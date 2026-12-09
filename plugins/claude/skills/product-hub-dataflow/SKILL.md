@@ -124,20 +124,6 @@ Design a single reusable workflow that supports **both** full historical backfil
   - `once`: `{"runAt": "2026-12-10T09:00:00"}`
   - Convenience aliases `daily` and `weekly` are normalized to `cron`. Pass `idempotencyKey` when retrying schedule creation.
 
-## 6. Configurable Product Attribute Center (属性中心, `pi_*` Tools)
+## 6. Product Attribute Center Scope
 
-Product Hub includes a fully configurable Product Attribute Center with **zero hardcoded categories or fields**. Every attribute profile, parsing/unit-conversion rule, on-demand image supplement policy, and grouping strategy is stored in `data/product_intel.db` and configured via `pi_*` MCP tools or the 「属性中心」 Web UI.
-
-### Recommended Setup & Governance Flow
-1. **Configure Model & Optional Embedding (`pi_get_model_settings` / `pi_update_model_settings`)**
-   - Point `defaultModel` at an OpenAI-compatible WeMM-Ecom endpoint (e.g. `tencent/WeMM-Ecom-2B` on vLLM/SGLang). Instruct structured mode (`presence_penalty=0.0`, `enable_thinking=False`) and prefix-cache prompt ordering are applied automatically.
-   - Optionally enable `advancedModel` (Thinking/OCR mode: `presence_penalty=2.0`, `repetition_penalty=1.05`, `enable_thinking=True`) and `embeddingModel` (`tencent/WeMM-Embedding` with Matryoshka `dimensions` 64..2048; falls back to lexical char/N-gram/pinyin + alias text search when disabled).
-2. **Create a Profile & Attributes (`pi_create_profile`, `pi_upsert_attribute`)**
-   - Choose `valueType` per field (`text`, `enum`, `numeric`, `composite`, `identifier`), `imagePolicy` (`never`, `on_missing`, `on_ambiguous`, `always`), and `groupingMode` (`none`, `exact_dict`, `dict_then_llm_full`, `dict_then_recall_llm`).
-   - Set `groupingConfig.scopeAttrCode` (e.g. `"brand"`) to isolate child attributes (e.g. `model_no`) per parent group, `strictness: "strict"` to avoid risky fuzzy merges, and `newGroupStatus: "pending"` when new groups need human review.
-3. **Interactive Debug & Batch Processing**
-   - Call `pi_run_single(profileId=..., text=..., images=[...])` to inspect the 4-step trace (text extraction -> image supplement -> grouping -> discoveries).
-   - Call `pi_run_dataset_batch(profileId=..., datasetName=...)` to process existing Data Center records, or drop a `product.extract_and_group` node (non-browser, `requiresPage: false`) into any workflow.
-4. **Govern Groups & Adopt Discovered Attributes**
-   - Call `pi_list_groups(profileId=..., status="pending")`, `pi_approve_group(groupId=...)`, and `pi_merge_groups(sourceGroupIds=[...], targetGroupId=...)`.
-   - Call `pi_list_discoveries(profileId=..., status="open")`, `pi_adopt_discovery(...)`, or `pi_ignore_discovery(...)`.
+Attribute profiles, field definitions, single-item testing, group governance, discovery adoption, dataset batch runs, and WeMM model settings are managed in the Product Hub Web console («属性中心» and «设置 → 模型服务») rather than via MCP tools. When orchestrating a workflow that needs attribute extraction, reference an existing `profileId` inside a `product.extract_and_group` node (non-browser, `requiresPage: false`).

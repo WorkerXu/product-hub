@@ -1,6 +1,6 @@
-"""Shared stdio MCP server for the standalone Product Hub dataflow platform.
+"""Shared MCP server (Streamable HTTP + stdio) for the standalone Product Hub dataflow platform.
 
-Exposes all 7 tool categories over JSON-RPC stdio (stdout strictly protocol, logs to stderr):
+Exposes all 7 dataflow tool categories (40 tools):
 1. Discovery & Probing: probe_http_api, recon_page, inspect_dom, inspect_api, test_locator
 2. Catalog & Environment: list_node_specs, describe_node, list_recipes, get_recipe,
    list_runtimes, list_proxies, list_output_targets
@@ -12,11 +12,10 @@ Exposes all 7 tool categories over JSON-RPC stdio (stdout strictly protocol, log
    toggle_schedule, run_schedule_now, delete_schedule
 7. Data Center: query_data_records, get_data_record, export_data_records,
    delete_data_records, redeliver_data_records
-8. Product Attribute Center (属性中心): pi_list_profiles, pi_create_profile,
-   pi_upsert_attribute, pi_delete_attribute, pi_run_single, pi_list_groups,
-   pi_merge_groups, pi_approve_group, pi_list_discoveries, pi_adopt_discovery,
-   pi_ignore_discovery, pi_run_dataset_batch, pi_get_model_settings,
-   pi_update_model_settings
+
+Product Attribute Center (属性中心) profile/attribute management, group governance, discovery
+adoption, single-item debug, dataset batch runs, and WeMM model settings are managed exclusively
+via the Product Hub Web console and backend REST APIs (`/desktop/product-intel/*`).
 """
 
 from __future__ import annotations
@@ -62,18 +61,14 @@ _MAX_DRY_RUN_CACHE = 40
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped"})
 
 _SERVER_INSTRUCTIONS = (
-    "Product Hub is a general-purpose visual dataflow platform (browser-optional) with a fully "
-    "configurable Product Attribute Center (属性中心). "
+    "Product Hub is a general-purpose visual dataflow platform (browser-optional). "
     "Choose the lightest tool matching user intent: for ad-hoc one-off API checks or data lookups, "
     "call probe_http_api or query_data_records directly without creating a workflow or schedule. "
     "For reusable HTTP/REST/JSON/CSV pipelines, prefer browserMode='none' with net.http_request, "
     "data.transform, code.script (purePython), io.cache (read-only checkNew -> output.emit with dedupeKey -> "
     "commitKeys -> advanceWatermark), product.extract_and_group, and output.emit. "
     "For workflow changes: probe_http_api -> list_recipes / describe_node -> create_workflow / "
-    "upsert_nodes -> dry_run_workflow -> review_output; run_workflow_task and create_schedule only when requested. "
-    "For configurable attribute extraction/grouping/discovery, use pi_create_profile, pi_upsert_attribute, "
-    "pi_run_single, pi_list_groups/pi_merge_groups/pi_approve_group, pi_list_discoveries/pi_adopt_discovery, "
-    "and pi_run_dataset_batch."
+    "upsert_nodes -> dry_run_workflow -> review_output; run_workflow_task and create_schedule only when requested."
 )
 
 
@@ -1249,264 +1244,6 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "overrides": overrides or {},
         }
         return await hub.request_json("POST", "/desktop/data/records/redeliver", json_body=payload)
-
-    # =====================================================================
-    # 8. Product Attribute Center (属性中心)
-    # =====================================================================
-
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
-    async def pi_list_profiles(includeAttributes: bool = True) -> dict[str, Any]:
-        """List all configurable attribute profiles in 属性中心 (with their attribute definitions and stats)."""
-        return await hub.request_json(
-            "GET",
-            "/desktop/product-intel/profiles",
-            params={"includeAttributes": includeAttributes},
-        )
-
-    @mcp.tool(annotations=_WRITE_CREATE)
-    async def pi_create_profile(
-        name: str,
-        description: str = "",
-        parentProfileId: str | None = None,
-        discoverUndiscovered: bool = True,
-        ignoredDiscoveryKeys: list[str] | None = None,
-    ) -> dict[str, Any]:
-        """Create a new configurable attribute profile (属性方案). Zero hardcoded fields."""
-        payload: dict[str, Any] = {
-            "name": name,
-            "description": description,
-            "parentProfileId": parentProfileId,
-            "discoverUndiscovered": discoverUndiscovered,
-            "ignoredDiscoveryKeys": ignoredDiscoveryKeys or [],
-        }
-        return await hub.request_json("POST", "/desktop/product-intel/profiles", json_body=payload)
-
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
-    async def pi_upsert_attribute(
-        profileId: str,
-        code: str,
-        label: str,
-        valueType: Literal["text", "enum", "numeric", "composite", "identifier"] = "text",
-        description: str = "",
-        extractionHint: str = "",
-        required: bool = False,
-        multiValue: bool = False,
-        enabled: bool = True,
-        sortOrder: int = 0,
-        parseConfig: dict[str, Any] | None = None,
-        imagePolicy: Literal["never", "on_missing", "on_ambiguous", "always"] = "never",
-        imageConfig: dict[str, Any] | None = None,
-        groupingMode: Literal["none", "exact_dict", "dict_then_llm_full", "dict_then_recall_llm"] = "none",
-        groupingConfig: dict[str, Any] | None = None,
-        attributeId: str | None = None,
-    ) -> dict[str, Any]:
-        """Create or update an attribute definition in a profile (valueType, parseConfig, imagePolicy, groupingMode)."""
-        payload: dict[str, Any] = {
-            "id": attributeId,
-            "code": code,
-            "label": label,
-            "description": description,
-            "extractionHint": extractionHint,
-            "required": required,
-            "multiValue": multiValue,
-            "enabled": enabled,
-            "sortOrder": sortOrder,
-            "valueType": valueType,
-            "parseConfig": parseConfig or {},
-            "imagePolicy": imagePolicy,
-            "imageConfig": imageConfig or {},
-            "groupingMode": groupingMode,
-            "groupingConfig": groupingConfig or {},
-        }
-        return await hub.request_json(
-            "POST",
-            f"/desktop/product-intel/profiles/{profileId}/attributes",
-            json_body=payload,
-        )
-
-    @mcp.tool(annotations=_DESTRUCTIVE)
-    async def pi_delete_attribute(profileId: str, attributeIdOrCode: str) -> dict[str, Any]:
-        """Delete an attribute definition from a profile by attribute ID or code."""
-        return await hub.request_json(
-            "DELETE",
-            f"/desktop/product-intel/profiles/{profileId}/attributes/{attributeIdOrCode}",
-        )
-
-    @mcp.tool(annotations=_EXEC_SANDBOXED)
-    async def pi_run_single(
-        profileId: str,
-        text: str = "",
-        item: dict[str, Any] | None = None,
-        images: list[str] | None = None,
-        persistResult: bool = True,
-        bypassCache: bool = False,
-    ) -> dict[str, Any]:
-        """Run single-item extraction + on-demand image supplement + grouping + discovery with full step-by-step trace."""
-        payload: dict[str, Any] = {
-            "profileId": profileId,
-            "text": text,
-            "item": item,
-            "images": images or [],
-            "persistResult": persistResult,
-            "bypassCache": bypassCache,
-        }
-        return await hub.request_json(
-            "POST",
-            "/desktop/product-intel/run-single",
-            json_body=payload,
-            timeout=180.0,
-        )
-
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
-    async def pi_list_groups(
-        profileId: str | None = None,
-        attrCode: str | None = None,
-        scopeKey: str | None = None,
-        status: Literal["all", "active", "pending", "merged"] | None = None,
-        query: str = "",
-    ) -> dict[str, Any]:
-        """List attribute groups and their aliases, filtered by profile, attribute, scope, status, or search text."""
-        return await hub.request_json(
-            "GET",
-            "/desktop/product-intel/groups",
-            params={
-                "profileId": profileId,
-                "attrCode": attrCode,
-                "scopeKey": scopeKey,
-                "status": None if status == "all" else status,
-                "q": query or None,
-            },
-        )
-
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
-    async def pi_merge_groups(
-        targetGroupId: str,
-        sourceGroupId: str | None = None,
-        sourceGroupIds: list[str] | None = None,
-    ) -> dict[str, Any]:
-        """Merge one or more source attribute groups into a target active group with transparent redirect pointers."""
-        payload: dict[str, Any] = {
-            "sourceGroupId": sourceGroupId,
-            "sourceGroupIds": sourceGroupIds or [],
-            "targetGroupId": targetGroupId,
-        }
-        return await hub.request_json("POST", "/desktop/product-intel/groups/merge", json_body=payload)
-
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
-    async def pi_approve_group(groupId: str) -> dict[str, Any]:
-        """Approve a pending attribute group so it transitions to active status."""
-        return await hub.request_json("POST", f"/desktop/product-intel/groups/{groupId}/approve")
-
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
-    async def pi_list_discoveries(
-        profileId: str | None = None,
-        status: Literal["all", "open", "adopted", "ignored"] | None = None,
-    ) -> dict[str, Any]:
-        """List aggregated open-schema undiscovered attribute candidates (occurrence count, sample values, evidences)."""
-        return await hub.request_json(
-            "GET",
-            "/desktop/product-intel/discoveries",
-            params={
-                "profileId": profileId,
-                "status": None if status == "all" else status,
-            },
-        )
-
-    @mcp.tool(annotations=_WRITE_CREATE)
-    async def pi_adopt_discovery(
-        discoveryId: str,
-        code: str | None = None,
-        label: str | None = None,
-        valueType: Literal["text", "enum", "numeric", "composite", "identifier"] = "text",
-        description: str = "",
-        extractionHint: str = "",
-        required: bool = False,
-        multiValue: bool = False,
-        parseConfig: dict[str, Any] | None = None,
-        imagePolicy: Literal["never", "on_missing", "on_ambiguous", "always"] = "never",
-        imageConfig: dict[str, Any] | None = None,
-        groupingMode: Literal["none", "exact_dict", "dict_then_llm_full", "dict_then_recall_llm"] = "none",
-        groupingConfig: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Adopt a discovered attribute into a formal profile attribute definition with user-supplied rules."""
-        payload: dict[str, Any] = {
-            "code": code,
-            "label": label,
-            "description": description,
-            "extractionHint": extractionHint,
-            "required": required,
-            "multiValue": multiValue,
-            "valueType": valueType,
-            "parseConfig": parseConfig or {},
-            "imagePolicy": imagePolicy,
-            "imageConfig": imageConfig or {},
-            "groupingMode": groupingMode,
-            "groupingConfig": groupingConfig or {},
-        }
-        return await hub.request_json(
-            "POST",
-            f"/desktop/product-intel/discoveries/{discoveryId}/adopt",
-            json_body=payload,
-        )
-
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
-    async def pi_ignore_discovery(discoveryId: str) -> dict[str, Any]:
-        """Ignore a discovered attribute and add it to the profile's ignore blacklist."""
-        return await hub.request_json("POST", f"/desktop/product-intel/discoveries/{discoveryId}/ignore")
-
-    @mcp.tool(annotations=_EXEC_SANDBOXED)
-    async def pi_run_dataset_batch(
-        profileId: str,
-        datasetName: str,
-        ruleId: str | None = None,
-        textFields: list[str] | None = None,
-        imageFields: list[str] | None = None,
-        limit: int = 200,
-        bypassCache: bool = False,
-        waitForCompletion: bool = True,
-    ) -> dict[str, Any]:
-        """Run batch attribute extraction, image supplement, grouping, and discovery on a Data Center dataset."""
-        payload: dict[str, Any] = {
-            "profileId": profileId,
-            "datasetName": datasetName,
-            "ruleId": ruleId,
-            "textFields": textFields or [],
-            "imageFields": imageFields or [],
-            "limit": limit,
-            "bypassCache": bypassCache,
-            "waitForCompletion": waitForCompletion,
-            "triggerSource": "mcp",
-        }
-        return await hub.request_json(
-            "POST",
-            "/desktop/product-intel/jobs/run-dataset",
-            json_body=payload,
-            timeout=300.0,
-        )
-
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
-    async def pi_get_model_settings() -> dict[str, Any]:
-        """Get Product Attribute Center model, embedding, and image budget settings (API keys masked)."""
-        return await hub.request_json("GET", "/desktop/product-intel/settings")
-
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
-    async def pi_update_model_settings(
-        defaultModel: dict[str, Any] | None = None,
-        advancedModel: dict[str, Any] | None = None,
-        embeddingModel: dict[str, Any] | None = None,
-        imageBudget: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Update WeMM-Ecom default/advanced LLM, WeMM-Embedding (Matryoshka dims 64..2048), or image pixel budget."""
-        payload: dict[str, Any] = {}
-        if defaultModel is not None:
-            payload["defaultModel"] = defaultModel
-        if advancedModel is not None:
-            payload["advancedModel"] = advancedModel
-        if embeddingModel is not None:
-            payload["embeddingModel"] = embeddingModel
-        if imageBudget is not None:
-            payload["imageBudget"] = imageBudget
-        return await hub.request_json("PUT", "/desktop/product-intel/settings", json_body=payload)
 
     return mcp
 

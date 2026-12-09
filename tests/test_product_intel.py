@@ -981,12 +981,12 @@ async def test_actuator_product_extract_and_group_node_no_browser(
 
 
 # ---------------------------------------------------------------------------
-# 6. REST API, Data Center Batch Job, Auto-Trigger Hook & MCP `pi_*` Tools
+# 6. Backend REST API, Data Center Batch Job & Auto-Trigger Hook (Non-MCP)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_rest_api_dataset_batch_auto_trigger_and_mcp_pi_tools(
+async def test_rest_api_dataset_batch_and_auto_trigger(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1024,15 +1024,16 @@ async def test_rest_api_dataset_batch_auto_trigger_and_mcp_pi_tools(
     try:
         app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
         with TestClient(app) as tc:
-            # 1. MCP client pointing to live TestClient
+            # Verify pi_* admin tools are NOT exposed on MCP
             hub_client = ProductHubClient(base_url="http://testserver", transport=_TestClientTransport(tc))
             mcp = create_mcp_server(client=hub_client)
+            mcp_tool_names = {t.name for t in await mcp.list_tools()}
+            assert not any(n.startswith("pi_") for n in mcp_tool_names)
 
-            # Configure model settings via MCP
-            updated_settings = await _mcp_call(
-                mcp,
-                "pi_update_model_settings",
-                {
+            # Configure model settings via backend REST API
+            r_put = tc.put(
+                "/desktop/product-intel/settings",
+                json={
                     "defaultModel": {
                         "baseUrl": srv.base_url,
                         "apiKey": "sk-test-987654",
@@ -1040,23 +1041,25 @@ async def test_rest_api_dataset_batch_auto_trigger_and_mcp_pi_tools(
                     }
                 },
             )
+            assert r_put.status_code == 200
+            updated_settings = r_put.json()
             assert updated_settings["defaultModel"]["hasApiKey"] is True
             assert updated_settings["defaultModel"]["apiKey"] == ""
 
-            got_settings = await _mcp_call(mcp, "pi_get_model_settings")
-            assert got_settings["defaultModel"]["model"] == "tencent/WeMM-Ecom-2B"
+            r_get = tc.get("/desktop/product-intel/settings")
+            assert r_get.status_code == 200
+            assert r_get.json()["defaultModel"]["model"] == "tencent/WeMM-Ecom-2B"
 
-            # Create profile & attribute via MCP
-            prof = await _mcp_call(mcp, "pi_create_profile", {"name": "MCP Custom Profile"})
-            pid = prof["id"]
-            profiles_list = await _mcp_call(mcp, "pi_list_profiles")
+            # Create profile & attribute via backend REST API
+            r_prof = tc.post("/desktop/product-intel/profiles", json={"name": "REST Custom Profile"})
+            assert r_prof.status_code == 201
+            pid = r_prof.json()["id"]
+            profiles_list = tc.get("/desktop/product-intel/profiles").json()
             assert any(p["id"] == pid for p in profiles_list["profiles"])
 
-            upserted = await _mcp_call(
-                mcp,
-                "pi_upsert_attribute",
-                {
-                    "profileId": pid,
+            r_attr = tc.post(
+                f"/desktop/product-intel/profiles/{pid}/attributes",
+                json={
                     "code": "sku_tag",
                     "label": "款型标签",
                     "valueType": "enum",
@@ -1064,52 +1067,62 @@ async def test_rest_api_dataset_batch_auto_trigger_and_mcp_pi_tools(
                     "groupingConfig": {"newGroupStatus": "pending"},
                 },
             )
-            assert upserted["attribute"]["code"] == "sku_tag"
+            assert r_attr.status_code == 200
+            assert r_attr.json()["attribute"]["code"] == "sku_tag"
 
-            # Single-item run via MCP
-            single = await _mcp_call(
-                mcp,
-                "pi_run_single",
-                {"profileId": pid, "text": "德国制造 Pro-A 工业模组", "persistResult": True},
+            # Single-item run via backend REST API
+            r_single = tc.post(
+                "/desktop/product-intel/run-single",
+                json={"profileId": pid, "text": "德国制造 Pro-A 工业模组", "persistResult": True},
             )
+            assert r_single.status_code == 200
+            single = r_single.json()
             assert single["attributes"]["sku_tag"]["normalizedValue"] == "Pro-A"
             assert single["groups"]["sku_tag"]["status"] == "pending"
 
-            # Groups list, approve, create extra & merge via MCP + REST
-            groups_res = await _mcp_call(mcp, "pi_list_groups", {"profileId": pid, "status": "pending"})
+            # Groups list, approve, create extra & merge via backend REST API
+            groups_res = tc.get(
+                "/desktop/product-intel/groups",
+                params={"profileId": pid, "status": "pending"},
+            ).json()
             assert groups_res["total"] == 1
             gid1 = groups_res["groups"][0]["id"]
-            approved = await _mcp_call(mcp, "pi_approve_group", {"groupId": gid1})
-            assert approved["status"] == "active"
+            r_approve = tc.post(f"/desktop/product-intel/groups/{gid1}/approve")
+            assert r_approve.status_code == 200
+            assert r_approve.json()["status"] == "active"
 
             extra_grp = tc.post(
                 "/desktop/product-intel/groups",
                 json={"profileId": pid, "attrCode": "sku_tag", "canonicalName": "Pro-A-Alt", "aliases": ["pro_a_alt"]},
             )
             assert extra_grp.status_code == 201
-            merged = await _mcp_call(
-                mcp,
-                "pi_merge_groups",
-                {"sourceGroupId": extra_grp.json()["id"], "targetGroupId": gid1},
+            r_merge = tc.post(
+                "/desktop/product-intel/groups/merge",
+                json={"sourceGroupId": extra_grp.json()["id"], "targetGroupId": gid1},
             )
-            assert extra_grp.json()["id"] in merged["mergedGroupIds"]
+            assert r_merge.status_code == 200
+            assert extra_grp.json()["id"] in r_merge.json()["mergedGroupIds"]
 
-            # Discoveries list + adopt via MCP
-            discs = await _mcp_call(mcp, "pi_list_discoveries", {"profileId": pid, "status": "open"})
+            # Discoveries list + adopt via backend REST API
+            discs = tc.get(
+                "/desktop/product-intel/discoveries",
+                params={"profileId": pid, "status": "open"},
+            ).json()
             assert discs["total"] == 1
             disc_id = discs["discoveries"][0]["id"]
-            adopted = await _mcp_call(
-                mcp,
-                "pi_adopt_discovery",
-                {"discoveryId": disc_id, "valueType": "text", "groupingMode": "none"},
+            r_adopt = tc.post(
+                f"/desktop/product-intel/discoveries/{disc_id}/adopt",
+                json={"valueType": "text", "groupingMode": "none"},
             )
-            assert adopted["attribute"]["code"] == "origin_country"
+            assert r_adopt.status_code == 200
+            assert r_adopt.json()["attribute"]["code"] == "origin_country"
 
-            # Delete adopted attribute via MCP
-            deleted = await _mcp_call(mcp, "pi_delete_attribute", {"profileId": pid, "attributeIdOrCode": "origin_country"})
-            assert deleted["deleted"] == "origin_country"
+            # Delete adopted attribute via backend REST API
+            r_del = tc.delete(f"/desktop/product-intel/profiles/{pid}/attributes/origin_country")
+            assert r_del.status_code == 200
+            assert r_del.json()["deleted"] == "origin_country"
 
-            # 2. Data Center Dataset Batch Run via MCP
+            # 2. Data Center Dataset Batch Run via backend REST API
             desktop_store = app.state.desktop_store
             desktop_store.insert_emitted_records(
                 run_id="run_seed_1",
@@ -1122,16 +1135,17 @@ async def test_rest_api_dataset_batch_auto_trigger_and_mcp_pi_tools(
                     {"title": "德国制造 Pro-B 套装"},
                 ],
             )
-            batch = await _mcp_call(
-                mcp,
-                "pi_run_dataset_batch",
-                {
+            r_batch = tc.post(
+                "/desktop/product-intel/jobs/run-dataset",
+                json={
                     "profileId": pid,
                     "datasetName": "ecom_raw_products",
                     "textFields": ["title"],
                     "waitForCompletion": True,
                 },
             )
+            assert r_batch.status_code == 200
+            batch = r_batch.json()
             assert batch["job"]["status"] == "completed"
             assert batch["job"]["total"] == 2
             assert batch["job"]["succeeded"] == 2

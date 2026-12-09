@@ -112,7 +112,8 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
 
         tools = await mcp.list_tools()
         tool_names = {t.name for t in tools}
-        assert len(tool_names) == 54
+        assert len(tool_names) == 40
+        assert not any(name.startswith("pi_") for name in tool_names)
         for required in (
             "probe_http_api",
             "list_node_specs",
@@ -138,20 +139,6 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
             "get_data_record",
             "export_data_records",
             "delete_data_records",
-            "pi_list_profiles",
-            "pi_create_profile",
-            "pi_upsert_attribute",
-            "pi_delete_attribute",
-            "pi_run_single",
-            "pi_list_groups",
-            "pi_merge_groups",
-            "pi_approve_group",
-            "pi_list_discoveries",
-            "pi_adopt_discovery",
-            "pi_ignore_discovery",
-            "pi_run_dataset_batch",
-            "pi_get_model_settings",
-            "pi_update_model_settings",
         ):
             assert required in tool_names
 
@@ -359,16 +346,18 @@ async def test_mcp_stdio_launcher_handshake():
             assert init.server_info.name == "product-hub"
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            assert len(names) == 54
-            assert "pi_run_single" in names
-            assert "pi_adopt_discovery" in names
+            assert len(names) == 40
+            assert not any(n.startswith("pi_") for n in names)
+            assert "probe_http_api" in names
+            assert "dry_run_workflow" in names
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_annotations_across_all_54_tools():
+async def test_mcp_tool_annotations_across_all_40_tools():
     mcp = create_mcp_server()
     tools = await mcp.list_tools()
-    assert len(tools) == 54
+    assert len(tools) == 40
+    assert not any(t.name.startswith("pi_") for t in tools)
 
     by_name = {t.name: t.annotations.model_dump(by_alias=True) for t in tools}
 
@@ -380,22 +369,19 @@ async def test_mcp_tool_annotations_across_all_54_tools():
 
     read_only_net = {"probe_http_api", "recon_page", "inspect_dom", "inspect_api", "test_locator"}
     exec_sandboxed = {
-        "dry_run_workflow", "pi_run_single", "pi_run_dataset_batch",
+        "dry_run_workflow",
         "run_workflow_task", "run_schedule_now", "redeliver_data_records",
     }
     write_create = {
         "create_workflow", "create_schedule", "export_data_records",
-        "pi_create_profile", "pi_adopt_discovery",
     }
     write_idempotent = {
         "save_workflow", "upsert_nodes", "update_schedule", "toggle_schedule",
-        "pause_task", "resume_task", "stop_task", "pi_upsert_attribute",
-        "pi_approve_group", "pi_ignore_discovery", "pi_update_model_settings",
-        "pi_merge_groups",
+        "pause_task", "resume_task", "stop_task",
     }
     destructive = {
         "delete_workflow", "delete_schedule", "delete_data_records",
-        "remove_node", "pi_delete_attribute",
+        "remove_node",
     }
 
     for name, ann in by_name.items():
@@ -565,7 +551,8 @@ async def test_isolated_codex_cache_dir_launch_and_tool_call(tmp_path: Path):
                 init = await session.initialize()
                 assert init.server_info.name == "product-hub"
                 tools = await session.list_tools()
-                assert len(tools.tools) == 54
+                assert len(tools.tools) == 40
+                assert not any(t.name.startswith("pi_") for t in tools.tools)
 
                 # Execute a real read-only tool call and prove it hit mock_url from config.json
                 res = await session.call_tool("list_workflows", {})
