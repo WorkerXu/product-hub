@@ -1,7 +1,11 @@
-"""Canonical shared `lxa_client` module and migrated Code Flow definitions for the 3 live LXA workflows.
+"""Canonical shared `lxa_client` module and migrated Code Flow definitions for the live LXA workflows.
 
-Preserves all existing production rule IDs, dataset names, shared KV keys, API endpoints,
-signing/AES-CBC decryption steps, pagination/rate-limit handling, and record schemas.
+Primary active production set on india (2 rules):
+  - wf_1277057711ff (雷小安分类品牌系列同步)
+  - wf_779e4bec9626 (雷小安商品全量与新品增量同步, including v5 trialMode)
+
+Optional legacy rule (only migrated when already present on target; never newly created):
+  - wf_37646e056fc9 (雷小安新品增量同步)
 """
 
 from __future__ import annotations
@@ -9,11 +13,14 @@ from __future__ import annotations
 from typing import Any
 
 
-LXA_RULE_IDS: tuple[str, str, str] = (
+LXA_ACTIVE_RULE_IDS: tuple[str, str] = (
     "wf_1277057711ff",
     "wf_779e4bec9626",
+)
+LXA_OPTIONAL_LEGACY_RULE_IDS: tuple[str, ...] = (
     "wf_37646e056fc9",
 )
+LXA_RULE_IDS: tuple[str, str] = LXA_ACTIVE_RULE_IDS
 
 LXA_SECRET_PROFILE_NAME = "lxa_api"
 LXA_SECRET_PLACEHOLDER_FIELDS: dict[str, str] = {
@@ -38,10 +45,12 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import os
 import random
 import string
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -49,6 +58,7 @@ from cryptography.hazmat.primitives.padding import PKCS7
 
 
 DEFAULT_BASE_URL = "https://api.leixiaoan.com"
+OFFICIAL_LXA_HOST = "api.leixiaoan.com"
 DEFAULT_SECRET_PROFILE = "lxa_api"
 
 SHARED_STATE_NAMESPACE = "lxa_shared_state_v2"
@@ -59,6 +69,7 @@ CATEGORIES_DATASET = "lxa_categories"
 BRANDS_DATASET = "lxa_brands"
 SERIES_DATASET = "lxa_series"
 PRODUCTS_DATASET = "lxa_market_products"
+PRODUCTS_TRIAL_DATASET = "lxa_market_products_trial"
 PRODUCTS_DEDUPE_NAMESPACE = "dataset:lxa_market_products"
 
 DIM_CATEGORIES_CACHE_NS = "lxa_dim_v2_categories"
@@ -178,6 +189,44 @@ def decrypt_data(value: str, decrypt_key: str) -> Any:
     return json.loads(plain.decode("utf-8"))
 
 
+def resolve_base_url(candidate: str | None = None) -> str:
+    """Pin production LXA traffic to the official HTTPS origin.
+
+    Local loopback HTTP overrides (`http://127.0.0.1:...` / `http://localhost:...`) are
+    accepted ONLY when `PRODUCT_HUB_ALLOW_LOCAL_TEST_URL=1` is set in the environment.
+    """
+    cleaned = str(candidate or "").strip().rstrip("/")
+    if not cleaned:
+        return DEFAULT_BASE_URL
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if (
+        scheme == "https"
+        and host == OFFICIAL_LXA_HOST
+        and parsed.port in (None, 443)
+        and not parsed.username
+        and not parsed.password
+        and parsed.path in ("", "/")
+        and not parsed.query
+        and not parsed.fragment
+    ):
+        return DEFAULT_BASE_URL
+    if (
+        os.environ.get("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL") == "1"
+        and scheme == "http"
+        and host in ("127.0.0.1", "localhost")
+        and not parsed.username
+        and not parsed.password
+        and not parsed.query
+        and not parsed.fragment
+    ):
+        return cleaned
+    raise ValueError(
+        f"baseUrl '{cleaned}' is not allowed; LXA client is pinned to {DEFAULT_BASE_URL}"
+    )
+
+
 def resolve_credentials(ctx: Any, secret_profile: str = DEFAULT_SECRET_PROFILE) -> dict[str, str]:
     """Load credentials from encrypted secret profile with optional runtime input overrides."""
     stored: dict[str, str] = {}
@@ -197,12 +246,15 @@ def resolve_credentials(ctx: Any, secret_profile: str = DEFAULT_SECRET_PROFILE) 
         stored_val = str(stored.get(key) or "").strip()
         return stored_val or default
 
+    raw_base_url = str(inputs.get("baseUrl") or "").strip() or str(stored.get("baseUrl") or "").strip()
+    pinned_base_url = resolve_base_url(raw_base_url)
+
     return {
         "accessToken": _pick("accessToken"),
         "signKey": _pick("signKey"),
         "decryptKey": _pick("decryptKey"),
         "registrationId": _pick("registrationId"),
-        "baseUrl": _pick("baseUrl", DEFAULT_BASE_URL).rstrip("/"),
+        "baseUrl": pinned_base_url,
     }
 
 
@@ -384,6 +436,7 @@ def normalize_product(
     series: dict[str, Any],
     *,
     mode: str,
+    trial_mode: bool = False,
     fetched_at: str | None = None,
 ) -> dict[str, Any]:
     item = item if isinstance(item, dict) else {}
@@ -439,7 +492,7 @@ def normalize_product(
         "image_url": media.get("official_positive_images"),
         "raw_payload": item,
         "source": "leixiaoan",
-        "sync_mode": mode,
+        "sync_mode": "trial" if trial_mode else mode,
         "first_seen_at": first_seen,
         "last_seen_at": ts,
         "last_full_at": ts if mode == "full" else "",
@@ -464,14 +517,14 @@ class LxaClient:
         base_url: str = DEFAULT_BASE_URL,
         pause_range: tuple[float, float] = (0.8, 1.3),
         rate_limit_sleep: float = 65.0,
-        max_attempts: int = 6,
+        max_attempts: int = 4,
     ) -> None:
         self.ctx = ctx
         self.access_token = access_token.strip()
         self.sign_key = sign_key.strip()
         self.decrypt_key = decrypt_key.strip()
         self.registration_id = registration_id.strip()
-        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        self.base_url = resolve_base_url(base_url)
         self.pause_range = pause_range
         self.rate_limit_sleep = rate_limit_sleep
         self.max_attempts = max(1, int(max_attempts))
@@ -485,7 +538,7 @@ class LxaClient:
         *,
         secret_profile: str = DEFAULT_SECRET_PROFILE,
         pause_range: tuple[float, float] = (0.8, 1.3),
-        max_attempts: int = 6,
+        max_attempts: int = 4,
     ) -> "LxaClient":
         creds = resolve_credentials(ctx, secret_profile=secret_profile)
         if not creds["accessToken"] or not creds["signKey"] or not creds["decryptKey"]:
@@ -912,26 +965,22 @@ from shared.lxa_client import (
 
 
 def _sync_dimension(ctx, *, dataset: str, cache_ns: str, rows: list[dict], mode: str, st) -> dict:
-    if mode == "incremental":
-        fresh_keys = set(ctx.dedupe.check_new(cache_ns, [r["cache_key"] for r in rows]))
-        to_emit = [r for r in rows if r["cache_key"] in fresh_keys]
-    else:
-        to_emit = list(rows)
-
+    # Persist rows by stable `record_key` while tracking change hashes (`cache_key`)
+    # inside `lxa_dim_v2_*` through `ctx.emit` so `cache_refs` are recorded on every
+    # emitted_record and Data Center deletion cleans up `lxa_dim_v2_*` cleanly.
     emit_res = ctx.emit(
         dataset,
-        to_emit,
+        rows,
         business_key="record_key",
-        mode="full",
-        dedupe_namespace=f"dataset:{dataset}",
+        mode=mode,
+        dedupe_namespace=cache_ns,
+        dedupe_key="cache_key",
     )
-    if to_emit:
-        ctx.dedupe.commit(cache_ns, [r["cache_key"] for r in to_emit])
-
     st.metric("fetched", len(rows))
-    st.metric("emitted", len(to_emit))
+    st.metric("emitted", int(emit_res.get("inserted") or 0) + int(emit_res.get("deduped") or 0))
     st.metric("inserted", emit_res.get("inserted", 0))
     st.metric("deduped", emit_res.get("deduped", 0))
+    st.metric("skipped", emit_res.get("skipped", 0))
     return emit_res
 
 
@@ -954,7 +1003,7 @@ def run(ctx):
         }
 
     fetched_at = utc_now_iso()
-    client = LxaClient.from_ctx(ctx)
+    client = LxaClient.from_ctx(ctx, max_attempts=4)
 
     with ctx.stage("fetch_dimensions", "初始化并抓取一级分类树") as st:
         top_categories = client.fetch_top_categories(category_filter=category_filter)
@@ -1021,7 +1070,7 @@ def run(ctx):
 '''
 
 
-WF_PRODUCTS_FULL_INC_CODE = '''"""雷小安商品全量与新品增量同步 (wf_779e4bec9626) - Code Flow."""
+WF_PRODUCTS_FULL_INC_CODE = '''"""雷小安商品全量与新品增量同步 (wf_779e4bec9626) - Code Flow (aligned with v5 trialMode)."""
 
 from datetime import datetime, timezone
 
@@ -1030,6 +1079,7 @@ from shared.lxa_client import (
     LxaClient,
     PRODUCTS_DATASET,
     PRODUCTS_DEDUPE_NAMESPACE,
+    PRODUCTS_TRIAL_DATASET,
     PRODUCT_SYNC_STATE_KEY,
     SERIES_CATALOG_KEY,
     SHARED_STATE_NAMESPACE,
@@ -1043,6 +1093,7 @@ def run(ctx):
     if mode not in ("full", "incremental"):
         raise ValueError("syncMode must be full or incremental")
 
+    trial_mode = bool(ctx.inputs.get("trialMode"))
     probe_only = bool(ctx.inputs.get("probeOnly"))
     max_series_batch = max(1, int(ctx.inputs.get("maxSeriesBatch") or 100))
     max_pages_full = int(ctx.inputs.get("maxPagesFull") or 0)
@@ -1072,11 +1123,13 @@ def run(ctx):
         next_state.setdefault("last_incremental_completed_at", "")
         next_state.setdefault("approximately_known_products", 0)
         st.metric("seriesCatalogSize", len(series_catalog))
+        st.metric("trialMode", trial_mode)
 
         if probe_only:
             st.metric("probeOnly", True)
             return {
                 "probeOnly": True,
+                "trialMode": trial_mode,
                 "syncMode": mode,
                 "seriesCatalogSize": len(series_catalog),
                 "pythonHttp": "httpx",
@@ -1087,11 +1140,11 @@ def run(ctx):
         if not series_catalog:
             raise ValueError("series catalog is empty; run the dimension sync workflow first")
 
-        if mode == "incremental" and not bool(next_state.get("baseline_complete")):
+        if mode == "incremental" and not trial_mode and not bool(next_state.get("baseline_complete")):
             st.metric("skipped", True)
-            return {"syncMode": mode, "skipped": True, "reason": "baseline_not_complete"}
+            return {"syncMode": mode, "trialMode": trial_mode, "skipped": True, "reason": "baseline_not_complete"}
 
-        if mode == "full" and next_state.get("last_full_completed_at"):
+        if mode == "full" and not trial_mode and next_state.get("last_full_completed_at"):
             try:
                 last_full = datetime.fromisoformat(str(next_state["last_full_completed_at"]).replace("Z", "+00:00"))
                 if last_full.tzinfo is None:
@@ -1100,6 +1153,7 @@ def run(ctx):
                     st.metric("skipped", True)
                     return {
                         "syncMode": mode,
+                        "trialMode": trial_mode,
                         "skipped": True,
                         "reason": "full_cycle_already_completed_within_6_days",
                     }
@@ -1133,7 +1187,7 @@ def run(ctx):
         filtered_series.sort(key=lambda r: r["record_key"])
         if not filtered_series:
             st.metric("skipped", True)
-            return {"syncMode": mode, "skipped": True, "reason": "no_series_matched_filters"}
+            return {"syncMode": mode, "trialMode": trial_mode, "skipped": True, "reason": "no_series_matched_filters"}
 
         cursor_key = "cursor_full" if mode == "full" else "cursor_incremental"
         cursor = str(next_state.get(cursor_key) or "")
@@ -1167,8 +1221,11 @@ def run(ctx):
     fresh_product_count = 0
     error_samples = []
     stop_reason = "batch_complete"
+    trial_truncated = False
+    seen_in_run: set[str] = set()
 
-    with ctx.stage("sync_product_batches", "分批抓取并原子入库商品") as st:
+    stage_label = "分批抓取并写入试跑商品数据集" if trial_mode else "分批抓取并原子入库商品"
+    with ctx.stage("sync_product_batches", stage_label) as st:
         for series in batch:
             series_seen += 1
             sid = int(series["series_id"])
@@ -1179,11 +1236,22 @@ def run(ctx):
             series_finished = False
             series_items = []
             series_fresh_pids = []
+            series_bloom_backfill_pids = []
             try:
                 while True:
                     if mode == "full" and max_pages_full > 0 and page > max_pages_full:
+                        if trial_mode:
+                            trial_truncated = True
+                            series_finished = True
+                            stop_reason = "trial_page_limit"
+                            break
                         raise RuntimeError(f"maxPagesFull reached for series {sid}; refusing silent truncation")
                     if mode == "incremental" and max_pages_inc > 0 and page > max_pages_inc:
+                        if trial_mode:
+                            trial_truncated = True
+                            series_finished = True
+                            stop_reason = "trial_page_limit"
+                            break
                         raise RuntimeError(f"maxPagesIncremental reached for series {sid}; refusing silent truncation")
                     if page > 2000:
                         raise RuntimeError(f"hard pagination guard reached for series {sid}")
@@ -1203,23 +1271,41 @@ def run(ctx):
 
                     valid_rows = [r for r in rows if isinstance(r, dict) and r.get("id") is not None]
                     if mode == "incremental":
-                        page_keys = [f"product:{r['id']}" for r in valid_rows]
-                        unseen_keys = set(ctx.dedupe.check_new(PRODUCTS_DEDUPE_NAMESPACE, page_keys)) if page_keys else set()
-                    else:
-                        unseen_keys = set()
+                        # 1. Primary check: persistent Bloom filter + in-run seen set
+                        bloom_candidates = []
+                        for row in valid_rows:
+                            pid = row["id"]
+                            pid_str = str(pid)
+                            if pid_str in seen_in_run or bloom.seen(pid):
+                                continue
+                            bloom_candidates.append((row, pid, pid_str, f"product:{pid}"))
 
-                    fresh_on_page = 0
-                    for row in valid_rows:
-                        pid = row["id"]
-                        rkey = f"product:{pid}"
-                        is_unseen = (rkey in unseen_keys) if mode == "incremental" else (not bloom.seen(pid))
-                        if mode == "full" or is_unseen:
-                            series_items.append(normalize_product(row, series, mode=mode, fetched_at=now_iso))
-                            if is_unseen:
+                        # 2. Secondary check: dataset-level dedupe store for Bloom misses
+                        if bloom_candidates:
+                            cand_keys = [rkey for _, _, _, rkey in bloom_candidates]
+                            unseen_keys = set(ctx.dedupe.check_new(PRODUCTS_DEDUPE_NAMESPACE, cand_keys))
+                        else:
+                            unseen_keys = set()
+
+                        fresh_on_page = 0
+                        for row, pid, pid_str, rkey in bloom_candidates:
+                            seen_in_run.add(pid_str)
+                            if rkey in unseen_keys:
+                                series_items.append(
+                                    normalize_product(
+                                        row,
+                                        series,
+                                        mode=mode,
+                                        trial_mode=trial_mode,
+                                        fetched_at=now_iso,
+                                    )
+                                )
                                 series_fresh_pids.append(pid)
                                 fresh_on_page += 1
+                            else:
+                                # Known in dataset dedupe but missing from Bloom; backfill Bloom on non-trial commit
+                                series_bloom_backfill_pids.append(pid)
 
-                    if mode == "incremental":
                         if fresh_on_page == 0:
                             consecutive_empty += 1
                         else:
@@ -1227,6 +1313,25 @@ def run(ctx):
                         if consecutive_empty >= 2:
                             series_finished = True
                             break
+                    else:
+                        for row in valid_rows:
+                            pid = row["id"]
+                            pid_str = str(pid)
+                            if pid_str in seen_in_run:
+                                continue
+                            seen_in_run.add(pid_str)
+                            series_items.append(
+                                normalize_product(
+                                    row,
+                                    series,
+                                    mode=mode,
+                                    trial_mode=trial_mode,
+                                    fetched_at=now_iso,
+                                )
+                            )
+                            if not bloom.seen(pid):
+                                series_fresh_pids.append(pid)
+
                     if not rows or not bool(data.get("has_more")):
                         series_finished = True
                         break
@@ -1250,35 +1355,52 @@ def run(ctx):
                 ctx.log("Series fetch failed", level="error", series_id=sid, error=message[:240])
                 break
 
-            # 1. Atomically persist series batch + commit unified dataset dedupe keys
-            # Platform persistence/checkpoint errors propagate so the run fails visibly without advancing cursor.
-            emit_res = ctx.emit(
-                PRODUCTS_DATASET,
-                series_items,
-                business_key="record_key",
-                mode=mode,
-                dedupe_namespace=PRODUCTS_DEDUPE_NAMESPACE,
-            )
-            emitted_total += len(series_items)
-            inserted_total += int(emit_res.get("inserted") or 0)
-            deduped_total += int(emit_res.get("deduped") or 0)
-            skipped_total += int(emit_res.get("skipped") or 0)
+            # Keep ctx.emit OUTSIDE broad try/except so persistence failures ALWAYS fail the stage/run.
+            if trial_mode:
+                emit_res = ctx.emit(
+                    PRODUCTS_TRIAL_DATASET,
+                    series_items,
+                    business_key="record_key",
+                    mode="full",
+                    dedupe_namespace=f"dataset:{PRODUCTS_TRIAL_DATASET}",
+                )
+                emitted_total += len(series_items)
+                inserted_total += int(emit_res.get("inserted") or 0)
+                deduped_total += int(emit_res.get("deduped") or 0)
+                skipped_total += int(emit_res.get("skipped") or 0)
+                fresh_product_count += len(series_fresh_pids)
+                series_ok += 1
+                client.pause()
+            else:
+                emit_res = ctx.emit(
+                    PRODUCTS_DATASET,
+                    series_items,
+                    business_key="record_key",
+                    mode=mode,
+                    dedupe_namespace=PRODUCTS_DEDUPE_NAMESPACE,
+                )
+                emitted_total += len(series_items)
+                inserted_total += int(emit_res.get("inserted") or 0)
+                deduped_total += int(emit_res.get("deduped") or 0)
+                skipped_total += int(emit_res.get("skipped") or 0)
 
-            # 2. ONLY AFTER ctx.emit succeeds: advance bloom & per-batch checkpoint cursor
-            for pid in series_fresh_pids:
-                bloom.add(pid)
-            fresh_product_count += len(series_fresh_pids)
-            series_ok += 1
-            last_successful_cursor = series["record_key"]
+                # ONLY AFTER ctx.emit succeeds: advance bloom & per-batch checkpoint cursor
+                for pid in series_fresh_pids:
+                    bloom.add(pid)
+                for pid in series_bloom_backfill_pids:
+                    bloom.add(pid)
+                fresh_product_count += len(series_fresh_pids)
+                series_ok += 1
+                last_successful_cursor = series["record_key"]
 
-            next_state[cursor_key] = last_successful_cursor
-            next_state["bloom"] = bloom.encode()
-            next_state["approximately_known_products"] = (
-                int(next_state.get("approximately_known_products") or 0) + len(series_fresh_pids)
-            )
-            next_state["updated_at"] = now_iso
-            ctx.checkpoint.set(PRODUCT_SYNC_STATE_KEY, next_state, namespace=SHARED_STATE_NAMESPACE)
-            client.pause()
+                next_state[cursor_key] = last_successful_cursor
+                next_state["bloom"] = bloom.encode()
+                next_state["approximately_known_products"] = (
+                    int(next_state.get("approximately_known_products") or 0) + len(series_fresh_pids)
+                )
+                next_state["updated_at"] = now_iso
+                ctx.checkpoint.set(PRODUCT_SYNC_STATE_KEY, next_state, namespace=SHARED_STATE_NAMESPACE)
+                client.pause()
 
         st.metric("seriesSeen", series_seen)
         st.metric("seriesOk", series_ok)
@@ -1289,23 +1411,37 @@ def run(ctx):
         st.metric("skipped", skipped_total)
 
     with ctx.stage("finalize_cycle_checkpoint", "更新批次周期状态与游标") as st:
-        cycle_completed = bool(reached_end and series_failed == 0)
-        if cycle_completed:
-            next_cursor = ""
-            next_state["last_incremental_completed_at" if mode == "incremental" else "last_full_completed_at"] = now_iso
-            if mode == "full":
-                next_state["baseline_complete"] = True
+        if trial_mode:
+            cycle_completed = False
+            next_cursor = str(state.get(cursor_key) or "")
+            st.metric("trialMode", True)
+            st.metric("stateChanged", False)
+            st.metric("cycleCompleted", False)
+            st.metric("nextCursor", next_cursor)
         else:
-            next_cursor = last_successful_cursor
-        next_state[cursor_key] = next_cursor
-        next_state["bloom"] = bloom.encode()
-        next_state["updated_at"] = now_iso
-        ctx.checkpoint.set(PRODUCT_SYNC_STATE_KEY, next_state, namespace=SHARED_STATE_NAMESPACE)
-        st.metric("cycleCompleted", cycle_completed)
-        st.metric("nextCursor", next_cursor)
+            cycle_completed = bool(reached_end and series_failed == 0)
+            if cycle_completed:
+                next_cursor = ""
+                next_state["last_incremental_completed_at" if mode == "incremental" else "last_full_completed_at"] = now_iso
+                if mode == "full":
+                    next_state["baseline_complete"] = True
+            else:
+                next_cursor = last_successful_cursor
+            next_state[cursor_key] = next_cursor
+            next_state["bloom"] = bloom.encode()
+            next_state["updated_at"] = now_iso
+            ctx.checkpoint.set(PRODUCT_SYNC_STATE_KEY, next_state, namespace=SHARED_STATE_NAMESPACE)
+            st.metric("trialMode", False)
+            st.metric("stateChanged", True)
+            st.metric("cycleCompleted", cycle_completed)
+            st.metric("nextCursor", next_cursor)
 
     return {
         "syncMode": mode,
+        "trialMode": trial_mode,
+        "stateChanged": not trial_mode,
+        "trialTruncated": trial_truncated,
+        "targetDataset": PRODUCTS_TRIAL_DATASET if trial_mode else PRODUCTS_DATASET,
         "seriesCatalogSize": len(filtered_series),
         "batchStartIndex": start_index,
         "batchSize": len(batch),
@@ -1385,6 +1521,7 @@ def run(ctx):
             cid = int(series.get("category_id") or 0)
             bid = int(series.get("brand_id") or 0)
             series_items = []
+            fetch_ok = False
             try:
                 for page in range(1, max_pages_inc + 1):
                     data = client.fetch_products_page(
@@ -1407,7 +1544,20 @@ def run(ctx):
                     if not rows or not data.get("has_more"):
                         break
                     client.pause((0.3, 0.8))
+                fetch_ok = True
+            except Exception as exc:
+                series_failed += 1
+                if len(errors) < 100:
+                    errors.append({
+                        "series_id": sid,
+                        "stage": "products",
+                        "type": type(exc).__name__,
+                        "message": str(exc)[:180],
+                    })
+                ctx.log("New-product series sync error", level="error", series_id=sid, error=str(exc)[:180])
 
+            # Keep ctx.emit outside try/except so persistence failures always surface loudly.
+            if fetch_ok:
                 emit_res = ctx.emit(
                     PRODUCTS_DATASET,
                     series_items,
@@ -1419,16 +1569,6 @@ def run(ctx):
                 deduped_total += int(emit_res.get("deduped") or 0)
                 skipped_total += int(emit_res.get("skipped") or 0)
                 series_ok += 1
-            except Exception as exc:
-                series_failed += 1
-                if len(errors) < 100:
-                    errors.append({
-                        "series_id": sid,
-                        "stage": "products",
-                        "type": type(exc).__name__,
-                        "message": str(exc)[:180],
-                    })
-                ctx.log("New-product series sync error", level="error", series_id=sid, error=str(exc)[:180])
             client.pause((0.3, 0.8))
 
         st.metric("seriesSeen", series_seen)
@@ -1466,165 +1606,8 @@ def _secret_input(name: str, label: str, description: str) -> dict[str, Any]:
     }
 
 
-def build_lxa_code_flow_workflows() -> list[dict[str, Any]]:
-    """Return the 3 migrated LXA Code Flow workflow payloads preserving live rule IDs & schemas."""
-    wf_dimensions = {
-        "kind": "code_flow",
-        "version": "1.0",
-        "id": "wf_1277057711ff",
-        "name": "雷小安分类品牌系列同步",
-        "description": (
-            "同步一级/二级分类、分类品牌关系与全部系列；支持 full 全量刷新和 incremental "
-            "按内容哈希增量更新，并将系列目录写入共享缓存供商品流程使用。"
-        ),
-        "entryCode": WF_DIMENSIONS_CODE,
-        "inputs": [
-            {
-                "name": "syncMode",
-                "type": "string",
-                "label": "同步模式",
-                "description": "full=全量刷新；incremental=仅输出新增或变更记录",
-                "default": "incremental",
-                "required": False,
-                "secret": False,
-                "options": ["full", "incremental"],
-            },
-            {
-                "name": "categoryId",
-                "type": "number",
-                "label": "一级分类 ID",
-                "description": "可选一级分类 ID；0 表示全部",
-                "default": 0,
-                "required": False,
-                "secret": False,
-            },
-            _secret_input("accessToken", "Bearer Token（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
-            _secret_input("signKey", "签名密钥（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
-            _secret_input("decryptKey", "AES 解密密钥（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
-            _secret_input("registrationId", "设备注册 ID（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
-            {
-                "name": "probeOnly",
-                "type": "boolean",
-                "label": "仅环境探测",
-                "description": "仅检查运行环境，不访问雷小安接口",
-                "default": False,
-                "required": False,
-                "secret": False,
-            },
-        ],
-        "outputs": [
-            {"datasetName": "lxa_categories", "businessKeyField": "record_key", "label": "雷小安分类"},
-            {"datasetName": "lxa_brands", "businessKeyField": "record_key", "label": "雷小安分类品牌关系"},
-            {"datasetName": "lxa_series", "businessKeyField": "record_key", "label": "雷小安系列"},
-        ],
-        "requiredSecrets": [LXA_SECRET_PROFILE_NAME],
-        "sharedModules": [LXA_SHARED_MODULE_NAME],
-        "dependsOn": [],
-        "autoTriggerOnUpstream": False,
-        "timeoutSeconds": 1800,
-        "browserMode": "none",
-    }
-
-    wf_products_full_inc = {
-        "kind": "code_flow",
-        "version": "1.0",
-        "id": "wf_779e4bec9626",
-        "name": "雷小安商品全量与新品增量同步",
-        "description": (
-            "从共享系列目录分批处理商品。full 全量回扫并更新商品行情；incremental 使用统一数据集级去重"
-            "与连续两页无新品停止规则，每批原子入库后推进游标检查点。"
-        ),
-        "entryCode": WF_PRODUCTS_FULL_INC_CODE,
-        "inputs": [
-            {
-                "name": "syncMode",
-                "type": "string",
-                "label": "同步模式",
-                "description": "full=商品全量回扫；incremental=只抓新品",
-                "default": "incremental",
-                "required": False,
-                "secret": False,
-                "options": ["full", "incremental"],
-            },
-            _secret_input("accessToken", "Bearer Token（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
-            _secret_input("signKey", "签名密钥（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
-            _secret_input("decryptKey", "AES 解密密钥（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
-            _secret_input("registrationId", "设备注册 ID（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
-            {
-                "name": "maxSeriesBatch",
-                "type": "number",
-                "label": "单批最大系列数",
-                "description": "每次任务处理的最大系列数",
-                "default": 100,
-                "required": False,
-                "secret": False,
-            },
-            {
-                "name": "maxPagesFull",
-                "type": "number",
-                "label": "全量单系列最大页数",
-                "description": "每个系列全量最大页数；0 表示不限制",
-                "default": 0,
-                "required": False,
-                "secret": False,
-            },
-            {
-                "name": "maxPagesIncremental",
-                "type": "number",
-                "label": "增量单系列最大页数",
-                "description": "每个系列新品安全页数上限；0 表示不限制",
-                "default": 200,
-                "required": False,
-                "secret": False,
-            },
-            {
-                "name": "categoryId",
-                "type": "number",
-                "label": "一级分类 ID",
-                "description": "可选一级分类 ID；0 表示全部",
-                "default": 0,
-                "required": False,
-                "secret": False,
-            },
-            {
-                "name": "brandId",
-                "type": "number",
-                "label": "品牌 ID",
-                "description": "可选品牌 ID；0 表示全部",
-                "default": 0,
-                "required": False,
-                "secret": False,
-            },
-            {
-                "name": "seriesId",
-                "type": "number",
-                "label": "系列 ID",
-                "description": "可选系列 ID；0 表示全部",
-                "default": 0,
-                "required": False,
-                "secret": False,
-            },
-            {
-                "name": "probeOnly",
-                "type": "boolean",
-                "label": "仅环境探测",
-                "description": "仅检查运行环境，不访问雷小安接口",
-                "default": False,
-                "required": False,
-                "secret": False,
-            },
-        ],
-        "outputs": [
-            {"datasetName": "lxa_market_products", "businessKeyField": "record_key", "label": "雷小安商品行情"},
-        ],
-        "requiredSecrets": [LXA_SECRET_PROFILE_NAME],
-        "sharedModules": [LXA_SHARED_MODULE_NAME],
-        "dependsOn": ["wf_1277057711ff"],
-        "autoTriggerOnUpstream": False,
-        "timeoutSeconds": 1800,
-        "browserMode": "none",
-    }
-
+def build_optional_lxa_legacy_workflows() -> list[dict[str, Any]]:
+    """Return optional legacy LXA workflows (migrated ONLY if already present on target)."""
     wf_new_products_inc = {
         "kind": "code_flow",
         "version": "1.0",
@@ -1705,5 +1688,183 @@ def build_lxa_code_flow_workflows() -> list[dict[str, Any]]:
         "timeoutSeconds": 1800,
         "browserMode": "none",
     }
+    return [wf_new_products_inc]
 
-    return [wf_dimensions, wf_products_full_inc, wf_new_products_inc]
+
+def build_lxa_code_flow_workflows(*, include_optional_legacy: bool = False) -> list[dict[str, Any]]:
+    """Return the active LXA Code Flow workflow payloads preserving live rule IDs & schemas.
+
+    By default returns the 2 active production rules (`wf_1277057711ff`, `wf_779e4bec9626`).
+    Pass `include_optional_legacy=True` only when explicitly including legacy `wf_37646e056fc9`.
+    """
+    wf_dimensions = {
+        "kind": "code_flow",
+        "version": "1.0",
+        "id": "wf_1277057711ff",
+        "name": "雷小安分类品牌系列同步",
+        "description": (
+            "同步一级/二级分类、分类品牌关系与全部系列；支持 full 全量刷新和 incremental "
+            "按内容哈希增量更新，并将系列目录写入共享缓存供商品流程使用。"
+        ),
+        "entryCode": WF_DIMENSIONS_CODE,
+        "inputs": [
+            {
+                "name": "syncMode",
+                "type": "string",
+                "label": "同步模式",
+                "description": "full=全量刷新；incremental=仅输出新增或变更记录",
+                "default": "incremental",
+                "required": False,
+                "secret": False,
+                "options": ["full", "incremental"],
+            },
+            {
+                "name": "categoryId",
+                "type": "number",
+                "label": "一级分类 ID",
+                "description": "可选一级分类 ID；0 表示全部",
+                "default": 0,
+                "required": False,
+                "secret": False,
+            },
+            _secret_input("accessToken", "Bearer Token（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
+            _secret_input("signKey", "签名密钥（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
+            _secret_input("decryptKey", "AES 解密密钥（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
+            _secret_input("registrationId", "设备注册 ID（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
+            {
+                "name": "probeOnly",
+                "type": "boolean",
+                "label": "仅环境探测",
+                "description": "仅检查运行环境，不访问雷小安接口",
+                "default": False,
+                "required": False,
+                "secret": False,
+            },
+        ],
+        "outputs": [
+            {"datasetName": "lxa_categories", "businessKeyField": "record_key", "label": "雷小安分类"},
+            {"datasetName": "lxa_brands", "businessKeyField": "record_key", "label": "雷小安分类品牌关系"},
+            {"datasetName": "lxa_series", "businessKeyField": "record_key", "label": "雷小安系列"},
+        ],
+        "requiredSecrets": [LXA_SECRET_PROFILE_NAME],
+        "sharedModules": [LXA_SHARED_MODULE_NAME],
+        "dependsOn": [],
+        "autoTriggerOnUpstream": False,
+        "timeoutSeconds": 1800,
+        "browserMode": "none",
+    }
+
+    wf_products_full_inc = {
+        "kind": "code_flow",
+        "version": "1.0",
+        "id": "wf_779e4bec9626",
+        "name": "雷小安商品全量与新品增量同步",
+        "description": (
+            "从共享系列目录分批处理商品。full 全量回扫并更新商品行情；incremental 使用持久 Bloom 过滤"
+            "结合统一数据集级去重与连续两页无新品停止规则；支持 trialMode 试跑隔离。"
+        ),
+        "entryCode": WF_PRODUCTS_FULL_INC_CODE,
+        "inputs": [
+            {
+                "name": "syncMode",
+                "type": "string",
+                "label": "同步模式",
+                "description": "full=商品全量回扫；incremental=只抓新品",
+                "default": "incremental",
+                "required": False,
+                "secret": False,
+                "options": ["full", "incremental"],
+            },
+            {
+                "name": "trialMode",
+                "type": "boolean",
+                "label": "试跑模式",
+                "description": "试跑模式：输出到试跑数据集，不推进生产游标、布隆过滤器或基线状态",
+                "default": False,
+                "required": False,
+                "secret": False,
+            },
+            _secret_input("accessToken", "Bearer Token（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
+            _secret_input("signKey", "签名密钥（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
+            _secret_input("decryptKey", "AES 解密密钥（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
+            _secret_input("registrationId", "设备注册 ID（可选覆盖）", "可选运行时覆盖；默认从加密凭据 lxa_api 读取"),
+            {
+                "name": "maxSeriesBatch",
+                "type": "number",
+                "label": "单批最大系列数",
+                "description": "每次任务处理的最大系列数",
+                "default": 100,
+                "required": False,
+                "secret": False,
+            },
+            {
+                "name": "maxPagesFull",
+                "type": "number",
+                "label": "全量单系列最大页数",
+                "description": "每个系列全量最大页数；0 表示不限制；试跑模式达到上限会正常停止",
+                "default": 0,
+                "required": False,
+                "secret": False,
+            },
+            {
+                "name": "maxPagesIncremental",
+                "type": "number",
+                "label": "增量单系列最大页数",
+                "description": "每个系列新品安全页数上限；0 表示不限制",
+                "default": 200,
+                "required": False,
+                "secret": False,
+            },
+            {
+                "name": "categoryId",
+                "type": "number",
+                "label": "一级分类 ID",
+                "description": "可选一级分类 ID；0 表示全部",
+                "default": 0,
+                "required": False,
+                "secret": False,
+            },
+            {
+                "name": "brandId",
+                "type": "number",
+                "label": "品牌 ID",
+                "description": "可选品牌 ID；0 表示全部",
+                "default": 0,
+                "required": False,
+                "secret": False,
+            },
+            {
+                "name": "seriesId",
+                "type": "number",
+                "label": "系列 ID",
+                "description": "可选系列 ID；0 表示全部",
+                "default": 0,
+                "required": False,
+                "secret": False,
+            },
+            {
+                "name": "probeOnly",
+                "type": "boolean",
+                "label": "仅环境探测",
+                "description": "仅检查运行环境，不访问雷小安接口",
+                "default": False,
+                "required": False,
+                "secret": False,
+            },
+        ],
+        "outputs": [
+            {"datasetName": "lxa_market_products", "businessKeyField": "record_key", "label": "雷小安商品行情"},
+            {"datasetName": "lxa_market_products_trial", "businessKeyField": "record_key", "label": "雷小安商品试跑数据集"},
+        ],
+        "requiredSecrets": [LXA_SECRET_PROFILE_NAME],
+        "sharedModules": [LXA_SHARED_MODULE_NAME],
+        "dependsOn": ["wf_1277057711ff"],
+        "autoTriggerOnUpstream": False,
+        "timeoutSeconds": 1800,
+        "browserMode": "none",
+    }
+
+    active = [wf_dimensions, wf_products_full_inc]
+    if include_optional_legacy:
+        active.extend(build_optional_lxa_legacy_workflows())
+    return active

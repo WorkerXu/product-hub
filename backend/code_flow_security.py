@@ -38,7 +38,7 @@ _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
 
 _SENSITIVE_KEY_NORMALIZE_RE = re.compile(r"[^a-z0-9_]+")
 _FERNET_PREFIX = "enc:fernet:"
-_MASKED_SENTINEL_RE = re.compile(r"^(\*{3,}|•{4,}|.{1,4}••••.{1,4})$")
+_MASKED_SENTINEL_RE = re.compile(r"^(\*{3,}|•{4,}.{0,2}|.{1,4}••••.{1,4})$")
 
 
 def is_sensitive_key(key_name: str) -> bool:
@@ -59,9 +59,9 @@ def mask_secret_value(plaintext: str) -> str:
     s = str(plaintext or "").strip()
     if not s:
         return ""
-    if len(s) <= 4:
-        return "****"
-    return f"{s[:2]}••••{s[-4:]}"
+    if len(s) < 12:
+        return "••••"
+    return f"••••{s[-2:]}"
 
 
 def is_masked_placeholder(value: Any) -> bool:
@@ -145,6 +145,34 @@ def collect_secret_values_from_inputs(
     return found
 
 
+def find_redacted_secret_inputs(
+    inputs: dict[str, Any] | None,
+    input_schemas: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Return sensitive input keys whose runtime values are masked placeholders (e.g. '***')."""
+    if not isinstance(inputs, dict):
+        return []
+    secret_names = extract_secret_input_names(input_schemas)
+    redacted_keys: list[str] = []
+
+    def _walk(mapping: dict[str, Any], prefix: str = "") -> None:
+        for raw_k, raw_v in mapping.items():
+            k = str(raw_k)
+            full_key = f"{prefix}.{k}" if prefix else k
+            if k in secret_names or is_sensitive_key(k):
+                if is_masked_placeholder(raw_v) and full_key not in redacted_keys:
+                    redacted_keys.append(full_key)
+            elif isinstance(raw_v, dict):
+                _walk(raw_v, full_key)
+            elif isinstance(raw_v, list):
+                for idx, el in enumerate(raw_v):
+                    if isinstance(el, dict):
+                        _walk(el, f"{full_key}[{idx}]")
+
+    _walk(inputs)
+    return redacted_keys
+
+
 class SecretBox:
     """Fernet encryption helper backed by a 0600 key file in `<data_dir>`."""
 
@@ -221,7 +249,7 @@ class SecretRedactor:
         added = False
         with self._lock:
             for cand in candidates:
-                if len(cand) >= 3 and not is_masked_placeholder(cand) and cand not in self._secrets:
+                if len(cand) >= 6 and not is_masked_placeholder(cand) and cand not in self._secrets:
                     self._secrets.add(cand)
                     added = True
             if added:

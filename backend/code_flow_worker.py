@@ -76,7 +76,7 @@ class _WorkerRedactor:
         added = False
         with self._lock:
             for cand in (value, value.strip()):
-                if len(cand) >= 3 and cand != "***" and cand not in self._secrets:
+                if len(cand) >= 6 and cand != "***" and cand not in self._secrets:
                     self._secrets.add(cand)
                     added = True
             if added:
@@ -147,19 +147,44 @@ class _RpcError(RuntimeError):
 
 
 class _HostRpcClient:
+    _DEFAULT_TIMEOUT_SEC = 60.0
+    _METHOD_TIMEOUTS: dict[str, float] = {
+        "llm.complete": 120.0,
+        "ocr.recognize": 120.0,
+        "db.query": 120.0,
+        "db.upsert_batch": 120.0,
+        "data.emit": 120.0,
+    }
+
     def __init__(self, rpc_url: str, rpc_token: str) -> None:
         self._url = rpc_url
         self._headers = {
             "Authorization": f"Bearer {rpc_token}",
             "Content-Type": "application/json",
         }
-        self._client = httpx.Client(timeout=None, trust_env=False)
+        self._client = httpx.Client(timeout=self._DEFAULT_TIMEOUT_SEC, trust_env=False)
         self._lock = threading.Lock()
 
-    def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
         payload = {"method": method, "params": params or {}}
+        req_timeout = (
+            float(timeout)
+            if timeout is not None
+            else self._METHOD_TIMEOUTS.get(method, self._DEFAULT_TIMEOUT_SEC)
+        )
         with self._lock:
-            resp = self._client.post(self._url, headers=self._headers, json=payload)
+            resp = self._client.post(
+                self._url,
+                headers=self._headers,
+                json=payload,
+                timeout=req_timeout,
+            )
         if resp.status_code != 200:
             raise _RpcError(f"Host RPC HTTP {resp.status_code}: {resp.text[:500]}")
         body = resp.json()
@@ -662,6 +687,7 @@ class CodeFlowContext:
         business_key: str | Callable[[Any], Any] | None = None,
         mode: str = "full",
         dedupe_namespace: str | None = None,
+        dedupe_key: str | Callable[[Any], Any] | None = None,
     ) -> dict[str, Any]:
         ds_name = str(dataset or "").strip()
         if not ds_name:
@@ -679,40 +705,47 @@ class CodeFlowContext:
         else:
             items_list = [items]
 
-        business_key_field: str | None = None
-        business_keys: list[str | None] | None = None
-        if callable(business_key):
-            business_keys = []
-            for item in items_list:
-                raw_val = business_key(item)
-                if raw_val is None or isinstance(raw_val, (bool, dict, list)):
-                    business_keys.append(None)
-                else:
-                    s = str(raw_val).strip()
-                    business_keys.append(s or None)
-        elif isinstance(business_key, str) and business_key.strip():
-            business_key_field = business_key.strip()
-            business_keys = []
-            for item in items_list:
-                raw_val = _extract_field_path(item, business_key_field)
-                if raw_val is None or isinstance(raw_val, (bool, dict, list)):
-                    business_keys.append(None)
-                else:
-                    s = str(raw_val).strip()
-                    business_keys.append(s or None)
+        def _extract_keys(spec: str | Callable[[Any], Any] | None) -> tuple[str | None, list[str | None] | None]:
+            key_field: str | None = None
+            key_vals: list[str | None] | None = None
+            if callable(spec):
+                key_vals = []
+                for item in items_list:
+                    raw_val = spec(item)
+                    if raw_val is None or isinstance(raw_val, (bool, dict, list)):
+                        key_vals.append(None)
+                    else:
+                        s = str(raw_val).strip()
+                        key_vals.append(s or None)
+            elif isinstance(spec, str) and spec.strip():
+                key_field = spec.strip()
+                key_vals = []
+                for item in items_list:
+                    raw_val = _extract_field_path(item, key_field)
+                    if raw_val is None or isinstance(raw_val, (bool, dict, list)):
+                        key_vals.append(None)
+                    else:
+                        s = str(raw_val).strip()
+                        key_vals.append(s or None)
+            return key_field, key_vals
 
-        return self._rpc.call(
-            "data.emit",
-            {
-                "dataset": ds_name,
-                "items": _json_safe(items_list),
-                "businessKeyField": business_key_field,
-                "businessKeys": business_keys,
-                "mode": norm_mode,
-                "dedupeNamespace": dedupe_namespace,
-                "stageId": self.active_stage_id,
-            },
-        )
+        business_key_field, business_keys = _extract_keys(business_key)
+        dedupe_key_field, dedupe_keys = _extract_keys(dedupe_key) if dedupe_key is not None else (None, None)
+
+        payload: dict[str, Any] = {
+            "dataset": ds_name,
+            "items": _json_safe(items_list),
+            "businessKeyField": business_key_field,
+            "businessKeys": business_keys,
+            "mode": norm_mode,
+            "dedupeNamespace": dedupe_namespace,
+            "stageId": self.active_stage_id,
+        }
+        if dedupe_key is not None:
+            payload["dedupeKeyField"] = dedupe_key_field
+            payload["dedupeKeys"] = dedupe_keys
+
+        return self._rpc.call("data.emit", payload)
 
 
 def _run_worker_main() -> int:

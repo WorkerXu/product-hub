@@ -119,8 +119,10 @@ def load_storage_config(data_dir: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         return normalize_storage_config(raw)
-    except Exception:
-        return dict(DEFAULT_STORAGE_CONFIG)
+    except Exception as exc:
+        raise RuntimeError(
+            f"无法解析已存在的存储配置文件 {path}：{exc}（已拒绝静默回退至本地 SQLite）。"
+        ) from exc
 
 
 def save_storage_config(data_dir: Path, config: dict[str, Any]) -> dict[str, Any]:
@@ -421,6 +423,10 @@ class DatabaseAdapter:
     def ensure_sqlite_wal(self, conn: DBConnection) -> None:
         if self.engine == "sqlite":
             conn.execute("PRAGMA journal_mode=WAL;")
+
+    def prepare_ddl_session(self, conn: DBConnection, *, lock_wait_timeout_sec: int = 15) -> None:
+        if self.engine == "mysql":
+            conn.execute(f"SET SESSION lock_wait_timeout = {max(1, int(lock_wait_timeout_sec))}")
 
     def table_columns(self, conn: DBConnection, table_name: str) -> set[str]:
         tbl = self.t(table_name)

@@ -175,8 +175,9 @@ class ProductHubClient:
             body["expectedVersion"] = expected_version
         return await self.request_json("PUT", f"/desktop/shared-modules/{name}", json_body=body)
 
-    async def delete_shared_module(self, name: str) -> dict[str, Any]:
-        return await self.request_json("DELETE", f"/desktop/shared-modules/{name}")
+    async def delete_shared_module(self, name: str, *, force: bool = False) -> dict[str, Any]:
+        params = {"force": "true"} if force else None
+        return await self.request_json("DELETE", f"/desktop/shared-modules/{name}", params=params)
 
     async def list_secret_profiles(self) -> dict[str, Any]:
         return await self.request_json("GET", "/desktop/secrets")
@@ -208,14 +209,13 @@ class ProductHubClient:
         inputs: dict[str, Any] | None = None,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"inputs": inputs or {}}
-        if timeout_seconds is not None:
-            body["timeoutSeconds"] = timeout_seconds
+        eff_timeout = float(timeout_seconds) if timeout_seconds is not None else 300.0
+        body: dict[str, Any] = {"inputs": inputs or {}, "timeoutSeconds": eff_timeout}
         return await self.request_json(
             "POST",
             f"/desktop/rules/{rule_id}/dry-run",
             json_body=body,
-            timeout=max(180.0, (timeout_seconds or 180.0) + 15.0),
+            timeout=max(315.0, eff_timeout + 15.0),
         )
 
     async def dry_run_inline_code_flow(
@@ -225,14 +225,17 @@ class ProductHubClient:
         inputs: dict[str, Any] | None = None,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"workflow": workflow, "inputs": inputs or {}}
-        if timeout_seconds is not None:
-            body["timeoutSeconds"] = timeout_seconds
+        eff_timeout = float(timeout_seconds) if timeout_seconds is not None else 300.0
+        body: dict[str, Any] = {
+            "workflow": workflow,
+            "inputs": inputs or {},
+            "timeoutSeconds": eff_timeout,
+        }
         return await self.request_json(
             "POST",
             "/desktop/code-flows/dry-run",
             json_body=body,
-            timeout=max(180.0, (timeout_seconds or 180.0) + 15.0),
+            timeout=max(315.0, eff_timeout + 15.0),
         )
 
     async def list_flow_snapshots(self, rule_id: str) -> dict[str, Any]:

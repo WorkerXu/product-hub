@@ -424,7 +424,13 @@ async def exec_code_script(
         if getattr(session, "artifacts", None) is not None and getattr(session.artifacts, "root_dir", None):
             candidate = Path(session.artifacts.root_dir).resolve().parent / "code_modules"
             if candidate.is_dir():
-                code_modules_dir = candidate
+                latest_rev_file = candidate / "latest_rev"
+                resolved_rev: Path | None = None
+                if latest_rev_file.is_file():
+                    rev_name = latest_rev_file.read_text(encoding="utf-8").strip()
+                    if rev_name and (candidate / rev_name).is_dir():
+                        resolved_rev = candidate / rev_name
+                code_modules_dir = resolved_rev or candidate
         result, state_after, _logs = await exec_pure_python_subprocess(
             code=code,
             args=bound_args,

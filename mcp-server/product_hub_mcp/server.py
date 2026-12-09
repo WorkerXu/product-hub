@@ -148,15 +148,27 @@ def _summarize_trace(trace: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-def _summarize_datasets(datasets: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+def _summarize_datasets(
+    datasets: dict[str, Any] | None,
+    dataset_counts: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
     result: dict[str, dict[str, Any]] = {}
-    for name, rows in (datasets or {}).items():
+    counts_map = dataset_counts if isinstance(dataset_counts, dict) else {}
+    all_names = list((datasets or {}).keys())
+    for k in counts_map:
+        if k not in (datasets or {}):
+            all_names.append(k)
+    for name in all_names:
+        rows = (datasets or {}).get(name)
         row_list = rows if isinstance(rows, list) else []
         fields: list[str] = []
         if row_list and isinstance(row_list[0], dict):
             fields = list(row_list[0].keys())[:30]
+        raw_count = counts_map.get(name)
+        true_count = int(raw_count) if isinstance(raw_count, (int, float)) else len(row_list)
         result[name] = {
-            "count": len(row_list),
+            "count": max(true_count, len(row_list)),
+            "sampleCount": len(row_list),
             "fields": fields,
             "sample": sample_value(row_list[:3]),
         }
@@ -489,9 +501,9 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         )
 
     @mcp.tool(annotations=_DESTRUCTIVE)
-    async def delete_shared_module(name: str) -> dict[str, Any]:
-        """Delete a shared Python module from Product Hub."""
-        return await hub.delete_shared_module(name)
+    async def delete_shared_module(name: str, force: bool = False) -> dict[str, Any]:
+        """Delete a shared Python module from Product Hub (returns 409 if still referenced unless force=True)."""
+        return await hub.delete_shared_module(name, force=force)
 
     @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_secret_profiles() -> dict[str, Any]:
@@ -570,7 +582,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         saved = await hub.request_json(
             "POST",
             "/desktop/rules",
-            json_body={"workflow": wf_payload, "runtimeId": "rt_none"},
+            json_body={"workflow": wf_payload, "runtimeId": "rt_none", "expectedVersion": 0},
         )
         return {"ok": True, "rule": saved, "flowKind": "code", "requiresBrowser": False}
 
@@ -647,24 +659,27 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         ruleId: str | None = None,
         workflow: dict[str, Any] | None = None,
         inputs: dict[str, Any] | None = None,
-        timeoutSeconds: float | None = None,
+        timeoutSeconds: float | None = 300.0,
     ) -> dict[str, Any]:
         """Dry-run a Code Flow in an isolated subprocess with zero real DB/KV/checkpoint/dedupe side effects.
 
         Provide either `ruleId` (saved Code Flow) or inline `workflow` dict (`kind: 'code_flow'`).
+        Note: inline unsaved dry-runs cannot access stored encrypted secret profiles; save the rule first
+        with `requiredSecrets` declared to dry-run secret-backed flows.
         Caches results for follow-up `inspect_step` and `review_output` calls.
         """
+        eff_timeout = float(timeoutSeconds) if timeoutSeconds is not None else 300.0
         if workflow is not None:
             result = await hub.dry_run_inline_code_flow(
                 workflow,
                 inputs=inputs or {},
-                timeout_seconds=timeoutSeconds,
+                timeout_seconds=eff_timeout,
             )
         elif ruleId:
             result = await hub.dry_run_rule(
                 ruleId,
                 inputs=inputs or {},
-                timeout_seconds=timeoutSeconds,
+                timeout_seconds=eff_timeout,
             )
         else:
             return {"ok": False, "error": "Provide either ruleId or workflow."}
@@ -673,6 +688,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         result["runId"] = run_id
         dry_runs.put(run_id, result)
         stages = result.get("stages") or result.get("traces") or []
+        dataset_counts = result.get("datasetCounts") if isinstance(result.get("datasetCounts"), dict) else None
         return {
             "ok": result.get("status") == "completed",
             "runId": run_id,
@@ -680,11 +696,13 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "flowKind": "code",
             "status": result.get("status"),
             "durationMs": result.get("durationMs"),
+            "totalRows": result.get("totalRows"),
             "error": result.get("error"),
             "result": sample_value(result.get("result")),
             "stages": stages,
             "steps": [_summarize_trace(s) for s in stages],
-            "datasets": _summarize_datasets(result.get("datasets")),
+            "datasets": _summarize_datasets(result.get("datasets"), dataset_counts),
+            "datasetCounts": dataset_counts or {},
             "outputSamples": output_samples(result),
             "logs": (result.get("logs") or [])[-50:],
             "httpStats": result.get("httpStats") or {},
@@ -863,6 +881,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "/desktop/data/records",
             params={"runId": run_id, "limit": 10},
         )
+        dataset_counts = detail.get("datasetCounts") if isinstance(detail.get("datasetCounts"), dict) else None
         return {
             "ok": detail.get("status") == "completed",
             "runId": run_id,
@@ -874,9 +893,12 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "durationMs": detail.get("durationMs"),
             "totalRows": detail.get("totalRows"),
             "errorMessage": detail.get("errorMessage"),
-            "datasets": _summarize_datasets(detail.get("datasets")),
+            "datasets": _summarize_datasets(detail.get("datasets"), dataset_counts),
+            "datasetCounts": dataset_counts or {},
             "stages": detail.get("stages") or [],
             "steps": [_summarize_trace(tr) for tr in (detail.get("traces") or [])],
+            "logs": (detail.get("logs") or [])[-50:],
+            "diagnostics": detail.get("diagnostics") or {},
             "dataCenterRecordsForRun": {
                 "total": records_info.get("total", 0),
                 "sample": [
@@ -909,6 +931,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
     async def get_task(runId: str) -> dict[str, Any]:
         """Get detailed status, stages, traces, and dataset summary for a Task Center run."""
         detail = await hub.request_json("GET", f"/desktop/tasks/{runId}")
+        dataset_counts = detail.get("datasetCounts") if isinstance(detail.get("datasetCounts"), dict) else None
         return {
             "runId": detail.get("runId"),
             "ruleId": detail.get("ruleId"),
@@ -922,9 +945,12 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "durationMs": detail.get("durationMs"),
             "totalRows": detail.get("totalRows"),
             "errorMessage": detail.get("errorMessage"),
-            "datasets": _summarize_datasets(detail.get("datasets")),
+            "datasets": _summarize_datasets(detail.get("datasets"), dataset_counts),
+            "datasetCounts": dataset_counts or {},
             "stages": detail.get("stages") or [],
             "steps": [_summarize_trace(tr) for tr in (detail.get("traces") or [])],
+            "logs": (detail.get("logs") or [])[-50:],
+            "diagnostics": detail.get("diagnostics") or {},
         }
 
     @mcp.tool(annotations=_WRITE_IDEMPOTENT)

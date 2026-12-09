@@ -11,6 +11,7 @@ import sqlite3
 import sys
 from typing import Any, Awaitable, Callable, Iterator
 
+from backend.code_flow_schema import is_code_flow_workflow
 from backend.store import DesktopStore
 
 log = logging.getLogger(__name__)
@@ -39,6 +40,7 @@ def own_task_queue(data_dir: Path) -> Iterator[None]:
 class TaskExecution:
     record: dict[str, Any]
     request: dict[str, Any]
+    has_live_request: bool = True
     stop_browser_run: Callable[[], None] | None = None
     interrupted: bool = False
     can_run: asyncio.Event = field(default_factory=asyncio.Event)
@@ -81,6 +83,7 @@ class DesktopTaskQueue:
         self._active: dict[str, tuple[TaskExecution, asyncio.Task[None]]] = {}
         self._runtime_requests: dict[str, dict[str, Any]] = {}
         self._retry: asyncio.TimerHandle | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     def register_runtime_request(self, run_id: str, request: dict[str, Any]) -> None:
         """Hold live unmasked runtime request payload in memory (never written raw to DB)."""
@@ -88,10 +91,21 @@ class DesktopTaskQueue:
 
     def start(self) -> None:
         self.accepting = True
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
         self.kick()
 
     def kick(self) -> None:
         if not self.accepting:
+            return
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if self._loop is not None and not self._loop.is_closed() and current_loop is not self._loop:
+            self._loop.call_soon_threadsafe(self.kick)
             return
         if self._retry is not None:
             self._retry.cancel()
@@ -105,8 +119,9 @@ class DesktopTaskQueue:
                 rec, db_req = claimed
                 run_id = rec["runId"]
                 live_req = self._runtime_requests.pop(run_id, None)
-                effective_req = {**db_req, **live_req} if isinstance(live_req, dict) else db_req
-                execution = TaskExecution(rec, effective_req)
+                has_live = isinstance(live_req, dict)
+                effective_req = {**db_req, **live_req} if has_live else db_req
+                execution = TaskExecution(rec, effective_req, has_live_request=has_live)
                 execution.on_pause_reached = lambda key=run_id: self.store.set_task_state(key, ("pausing",), "paused")
                 task = asyncio.create_task(self.execute(execution))
                 self._active[run_id] = (execution, task)
@@ -145,9 +160,20 @@ class DesktopTaskQueue:
         self._cancel(*current)
         return True
 
+    def is_code_flow_task(self, run_id: str) -> bool:
+        current = self._active.get(run_id)
+        if current is None:
+            return False
+        execution, _ = current
+        return execution.record.get("flowKind") == "code" or is_code_flow_workflow(
+            execution.record.get("workflowSnapshot")
+        )
+
     def pause(self, run_id: str) -> bool:
         current = self._active.get(run_id)
         if current is None or current[1].done() or current[1].cancelling():
+            return False
+        if self.is_code_flow_task(run_id):
             return False
         if not self.store.set_task_state(run_id, ("running",), "pausing"):
             return False
@@ -181,6 +207,9 @@ class DesktopTaskQueue:
         live_stages = getattr(execution.runner, "live_stages", None)
         if isinstance(live_stages, list):
             datasets = getattr(execution.runner, "live_datasets", None)
+            dataset_counts = getattr(execution.runner, "live_dataset_counts", None)
+            total_rows = getattr(execution.runner, "live_total_rows", None)
+            live_logs = getattr(execution.runner, "live_logs", None)
             return {
                 "sessionId": execution.session_id or None,
                 "activeCheckpoint": None,
@@ -190,6 +219,9 @@ class DesktopTaskQueue:
                 "traces": [dict(s) for s in live_stages],
                 "stages": [dict(s) for s in live_stages],
                 "datasets": {k: list(v) for k, v in datasets.items()} if isinstance(datasets, dict) else None,
+                "datasetCounts": dict(dataset_counts) if isinstance(dataset_counts, dict) else None,
+                "totalRows": int(total_rows) if isinstance(total_rows, int) else None,
+                "logs": list(live_logs) if isinstance(live_logs, list) else None,
             }
         completed_traces = [
             trace.model_dump() if hasattr(trace, "model_dump") else dict(trace)

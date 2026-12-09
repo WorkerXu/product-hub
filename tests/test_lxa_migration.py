@@ -25,13 +25,19 @@ from cryptography.hazmat.primitives.padding import PKCS7
 from fastapi.testclient import TestClient
 
 from backend.lxa_migration_defs import (
+    LXA_ACTIVE_RULE_IDS,
     LXA_CLIENT_CODE,
+    LXA_OPTIONAL_LEGACY_RULE_IDS,
     LXA_RULE_IDS,
     LXA_SECRET_PROFILE_NAME,
     LXA_SHARED_MODULE_NAME,
 )
 from backend.server import create_desktop_app
-from scripts.migrate_lxa_to_code_flows import run_migration
+from scripts.migrate_lxa_to_code_flows import (
+    migrate_schedule_secrets,
+    run_migration,
+    seed_lxa_dedupe_and_merge_duplicates,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -74,6 +80,7 @@ class MockLxaServer:
     def __init__(self) -> None:
         self.fail_brands = False
         self.requests_log: list[dict[str, Any]] = []
+        self.paged_products_by_series: dict[int, list[list[dict[str, Any]]]] = {}
         self.products_by_series: dict[int, list[dict[str, Any]]] = {
             101: [
                 {
@@ -184,8 +191,14 @@ class MockLxaServer:
                 elif parsed.path == "/app/v1/platform/list-es-v4":
                     sid = int(params.get("p_series_id") or 0)
                     page = int(params.get("page") or 1)
-                    rows = outer.products_by_series.get(sid, []) if page == 1 else []
-                    data = {"data": rows, "has_more": False}
+                    if sid in outer.paged_products_by_series:
+                        pages = outer.paged_products_by_series[sid]
+                        rows = pages[page - 1] if 1 <= page <= len(pages) else []
+                        has_more = page < len(pages)
+                        data = {"data": rows, "has_more": has_more}
+                    else:
+                        rows = outer.products_by_series.get(sid, []) if page == 1 else []
+                        data = {"data": rows, "has_more": False}
                 else:
                     self._send_json({"code": 404, "message": f"unknown path {parsed.path}", "is_encrypt": False, "data": None}, status=404)
                     return
@@ -238,12 +251,14 @@ class _TestClientTransport(httpx.BaseTransport):
         )
 
 
-def _seed_legacy_lxa_graph_rules(client: TestClient) -> None:
-    for rid, name in (
+def _seed_legacy_lxa_graph_rules(client: TestClient, *, include_optional_legacy: bool = True) -> None:
+    targets = [
         ("wf_1277057711ff", "雷小安分类品牌系列同步"),
         ("wf_779e4bec9626", "雷小安商品全量与新品增量同步"),
-        ("wf_37646e056fc9", "雷小安新品增量同步"),
-    ):
+    ]
+    if include_optional_legacy:
+        targets.append(("wf_37646e056fc9", "雷小安新品增量同步"))
+    for rid, name in targets:
         legacy_wf = {
             "version": "1.0",
             "id": rid,
@@ -290,60 +305,89 @@ def _configure_lxa_secrets(client: TestClient, base_url: str) -> None:
 
 
 def test_lxa_migration_cli_dry_run_backup_apply_and_idempotency(tmp_path: Path):
-    """Test scripts/migrate_lxa_to_code_flows.py dry-run, backup, apply, and idempotent re-run preserving existing secrets."""
+    """Test scripts/migrate_lxa_to_code_flows.py dry-run, exclusive backup, pre-migration snapshot, apply, and zero-bump idempotency."""
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     backup_file = tmp_path / "backups" / "lxa_pre_migration.json"
+    backup_file_2 = tmp_path / "backups" / "lxa_pre_migration_2.json"
 
     with TestClient(app) as client:
-        _seed_legacy_lxa_graph_rules(client)
+        _seed_legacy_lxa_graph_rules(client, include_optional_legacy=True)
         transport = _TestClientTransport(client)
+        all_present_ids = set(LXA_ACTIVE_RULE_IDS) | set(LXA_OPTIONAL_LEGACY_RULE_IDS)
 
         # 1. Dry-run must NOT mutate anything
         dry_plan = run_migration(api_base="http://testserver", apply=False, backup_file=backup_file, transport=transport)
         assert dry_plan["mode"] == "dry-run"
+        assert dry_plan["activeEngine"] == "sqlite"
         assert dry_plan["sharedModule"]["action"] == "create"
         assert dry_plan["secretProfile"]["action"] == "create_placeholder"
-        assert len(dry_plan["rules"]) == 3
+        assert len(dry_plan["rules"]) == 2
+        assert len(dry_plan["optionalLegacyRules"]) == 1
+        assert dry_plan["optionalLegacyRules"][0]["action"] == "update_to_code_flow"
         assert not backup_file.exists()
         assert client.get(f"/desktop/shared-modules/{LXA_SHARED_MODULE_NAME}").status_code == 404
         assert client.get(f"/desktop/secrets/{LXA_SECRET_PROFILE_NAME}").status_code == 404
         assert client.get("/desktop/rules/wf_1277057711ff").json()["flowKind"] == "graph"
 
-        # 2. Apply creates backup, lxa_client shared module, lxa_api placeholder, and converts all 3 rules to Code Flows
+        # 2. Apply creates backup, lxa_client shared module, lxa_api placeholder, snapshots original graph, and converts present rules
         apply_res = run_migration(api_base="http://testserver", apply=True, backup_file=backup_file, transport=transport)
         assert apply_res["verified"] is True
         assert apply_res["backedUpCount"] == 3
         assert backup_file.is_file()
         backup_data = json.loads(backup_file.read_text(encoding="utf-8"))
-        assert {r["id"] for r in backup_data["rules"]} == set(LXA_RULE_IDS)
+        assert {r["id"] for r in backup_data["rules"]} == all_present_ids
         assert all(r["flowKind"] == "graph" for r in backup_data["rules"])
 
         mod = client.get(f"/desktop/shared-modules/{LXA_SHARED_MODULE_NAME}").json()
         assert len(mod["referencedBy"]) == 3
-        for rid in LXA_RULE_IDS:
+        mod_ver_after_first = mod["version"]
+        rule_versions_after_first: dict[str, int] = {}
+        for rid in all_present_ids:
             r = client.get(f"/desktop/rules/{rid}").json()
             assert r["flowKind"] == "code"
             assert r["workflow"]["kind"] == "code_flow"
+            rule_versions_after_first[rid] = r["version"]
+            # Pre-migration graph version MUST have been snapshotted automatically in rule_snapshots!
+            snaps = client.get(f"/desktop/rules/{rid}/snapshots").json()["snapshots"]
+            assert any(s["flowKind"] == "graph" and s["version"] == 1 for s in snaps), snaps
+            assert any(s["flowKind"] == "code" and s["version"] == 2 for s in snaps), snaps
 
-        # 3. Populate real secret values in lxa_api, then re-run --apply idempotently -> secrets MUST be preserved!
+        # 3. Exclusive backup guard: re-running with the SAME backup file MUST raise FileExistsError without overwriting!
+        with pytest.raises(FileExistsError):
+            run_migration(api_base="http://testserver", apply=True, backup_file=backup_file, transport=transport)
+
+        # 4. Populate real secret values in lxa_api, then re-run --apply idempotently with a fresh backup file ->
+        # secrets MUST be preserved AND versions MUST NOT bump!
         _configure_lxa_secrets(client, "http://127.0.0.1:9999")
-        rerun_res = run_migration(api_base="http://testserver", apply=True, transport=transport)
+        rerun_res = run_migration(api_base="http://testserver", apply=True, backup_file=backup_file_2, transport=transport)
         assert rerun_res["verified"] is True
         assert rerun_res["secretProfile"]["action"] == "preserve_existing"
+        assert rerun_res["sharedModule"]["action"] == "unchanged"
+        assert all(r["action"] == "unchanged" for r in rerun_res["rules"])
+        assert client.get(f"/desktop/shared-modules/{LXA_SHARED_MODULE_NAME}").json()["version"] == mod_ver_after_first
+        for rid, expected_ver in rule_versions_after_first.items():
+            assert client.get(f"/desktop/rules/{rid}").json()["version"] == expected_ver
+
         resolved = app.state.desktop_store.resolve_secret_profile(LXA_SECRET_PROFILE_NAME)
         assert resolved["accessToken"] == MOCK_TOKEN
         assert resolved["signKey"] == MOCK_SIGN_KEY
         assert resolved["decryptKey"] == MOCK_DECRYPT_KEY
 
 
-def test_astra_criterion_1_single_shared_module_change_affects_all_3_flows(tmp_path: Path):
-    """Astra Criterion 1: Editing signing behavior ONLY in shared/lxa_client takes effect across ALL 3 migrated LXA Code Flows."""
+def test_astra_criterion_1_single_shared_module_change_affects_all_3_flows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Astra Criterion 1: Editing signing behavior ONLY in shared/lxa_client takes effect across ALL present migrated LXA Code Flows."""
+    monkeypatch.setenv("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL", "1")
     mock_lxa = MockLxaServer()
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     try:
         with TestClient(app) as client:
-            _seed_legacy_lxa_graph_rules(client)
-            run_migration(api_base="http://testserver", apply=True, transport=_TestClientTransport(client))
+            _seed_legacy_lxa_graph_rules(client, include_optional_legacy=True)
+            run_migration(
+                api_base="http://testserver",
+                apply=True,
+                backup_file=tmp_path / "backup_c1.json",
+                transport=_TestClientTransport(client),
+            )
             _configure_lxa_secrets(client, mock_lxa.base_url)
 
             # Edit ONLY shared/lxa_client to inject a new signing marker header
@@ -402,15 +446,21 @@ def test_astra_criterion_1_single_shared_module_change_affects_all_3_flows(tmp_p
         mock_lxa.close()
 
 
-def test_astra_criterion_2_sync_brands_failure_observability_and_checkpoint_not_advanced(tmp_path: Path):
+def test_astra_criterion_2_sync_brands_failure_observability_and_checkpoint_not_advanced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Astra Criterion 2: Simulating sync_brands failure shows sync_categories completed with row count, sync_brands failed, and catalog checkpoint NOT advanced."""
+    monkeypatch.setenv("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL", "1")
     mock_lxa = MockLxaServer()
     mock_lxa.fail_brands = True
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     try:
         with TestClient(app) as client:
-            _seed_legacy_lxa_graph_rules(client)
-            run_migration(api_base="http://testserver", apply=True, transport=_TestClientTransport(client))
+            _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
+            run_migration(
+                api_base="http://testserver",
+                apply=True,
+                backup_file=tmp_path / "backup_c2.json",
+                transport=_TestClientTransport(client),
+            )
             _configure_lxa_secrets(client, mock_lxa.base_url)
 
             run_id = client.post(
@@ -454,14 +504,20 @@ def test_astra_criterion_2_sync_brands_failure_observability_and_checkpoint_not_
         mock_lxa.close()
 
 
-def test_astra_criterion_3_fault_injection_after_emit_recovery_and_cross_flow_dedup(tmp_path: Path):
+def test_astra_criterion_3_fault_injection_after_emit_recovery_and_cross_flow_dedup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Astra Criterion 3: Abort right after ctx.emit persists rows and before checkpoint advances -> re-run has 0 missing, 0 duplicate rows across BOTH wf_779e4bec9626 & wf_37646e056fc9, and accurate checkpoint."""
+    monkeypatch.setenv("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL", "1")
     mock_lxa = MockLxaServer()
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     try:
         with TestClient(app) as client:
-            _seed_legacy_lxa_graph_rules(client)
-            run_migration(api_base="http://testserver", apply=True, transport=_TestClientTransport(client))
+            _seed_legacy_lxa_graph_rules(client, include_optional_legacy=True)
+            run_migration(
+                api_base="http://testserver",
+                apply=True,
+                backup_file=tmp_path / "backup_c3.json",
+                transport=_TestClientTransport(client),
+            )
             _configure_lxa_secrets(client, mock_lxa.base_url)
 
             # Step 1: Run dimension sync cleanly so series_catalog has series 101 & 102
@@ -564,3 +620,446 @@ def test_astra_criterion_3_fault_injection_after_emit_recovery_and_cross_flow_de
             assert sorted(r["payload"]["product_id"] for r in final_recs["records"]) == [9001, 9002, 9003, 9004, 9005]
     finally:
         mock_lxa.close()
+
+
+def test_lxa_fixed_https_origin_blocks_arbitrary_base_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P0-1: LXA client pins production host to https://api.leixiaoan.com and rejects non-official baseUrl overrides."""
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as client:
+        _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
+        run_migration(
+            api_base="http://testserver",
+            apply=True,
+            backup_file=tmp_path / "backup_url.json",
+            transport=_TestClientTransport(client),
+        )
+        _configure_lxa_secrets(client, "https://api.leixiaoan.com")
+
+        # 1. Without PRODUCT_HUB_ALLOW_LOCAL_TEST_URL=1, even http://127.0.0.1 override MUST be rejected!
+        monkeypatch.delenv("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL", raising=False)
+        r_local_blocked = client.post(
+            "/desktop/rules/wf_1277057711ff/dry-run",
+            json={"inputs": {"syncMode": "full", "baseUrl": "http://127.0.0.1:9999"}},
+        ).json()
+        assert r_local_blocked["status"] == "failed"
+        assert "not allowed" in str(r_local_blocked.get("error") or "")
+
+        # 2. Even WITH PRODUCT_HUB_ALLOW_LOCAL_TEST_URL=1, arbitrary external host MUST be rejected!
+        monkeypatch.setenv("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL", "1")
+        r_evil_blocked = client.post(
+            "/desktop/rules/wf_1277057711ff/dry-run",
+            json={"inputs": {"syncMode": "full", "baseUrl": "https://evil-attacker.example.com"}},
+        ).json()
+        assert r_evil_blocked["status"] == "failed"
+        assert "not allowed" in str(r_evil_blocked.get("error") or "")
+
+
+def test_lxa_migration_guards_require_engine_404_and_no_legacy_creation(tmp_path: Path):
+    """P0-7 + P0-3: require-engine mismatch rejected, missing active rule rejected without --allow-create, legacy wf_376 never created."""
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as client:
+        transport = _TestClientTransport(client)
+
+        # 1. --require-engine mysql against SQLite target MUST fail
+        with pytest.raises(RuntimeError, match="engine mismatch"):
+            run_migration(
+                api_base="http://testserver",
+                apply=False,
+                require_engine="mysql",
+                transport=transport,
+            )
+
+        # 2. --apply without --backup-file MUST fail
+        _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
+        with pytest.raises(ValueError, match="backup-file"):
+            run_migration(api_base="http://testserver", apply=True, backup_file=None, transport=transport)
+
+        # 3. Missing active rule (delete wf_779) MUST fail without --allow-create
+        assert client.delete("/desktop/rules/wf_779e4bec9626").status_code == 200
+        with pytest.raises(RuntimeError, match="Refusing to create missing"):
+            run_migration(
+                api_base="http://testserver",
+                apply=True,
+                backup_file=tmp_path / "backup_missing.json",
+                allow_create=False,
+                transport=transport,
+            )
+
+        # 4. With --allow-create, missing active rule IS created, while absent optional legacy wf_376 is NEVER created!
+        res = run_migration(
+            api_base="http://testserver",
+            apply=True,
+            backup_file=tmp_path / "backup_allow_create.json",
+            allow_create=True,
+            require_engine="sqlite",
+            transport=transport,
+        )
+        assert res["verified"] is True
+        assert {r["ruleId"] for r in res["verifiedRules"]} == set(LXA_ACTIVE_RULE_IDS)
+        assert client.get("/desktop/rules/wf_37646e056fc9").status_code == 404
+
+
+def test_lxa_wf779_trial_mode_isolation_and_bloom_primary_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P0-3: wf_779 trialMode writes to lxa_market_products_trial without touching prod state/dedupe; incremental uses Bloom primary stop + seen_in_run."""
+    monkeypatch.setenv("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL", "1")
+    mock_lxa = MockLxaServer()
+    mock_lxa.paged_products_by_series[101] = [
+        [{"id": 1001, "title": "P1001", "average_market_price": {"average_market_price": 10000}}],
+        [{"id": 1002, "title": "P1002", "average_market_price": {"average_market_price": 20000}}],
+        [{"id": 1003, "title": "P1003", "average_market_price": {"average_market_price": 30000}}],
+        [{"id": 1004, "title": "P1004", "average_market_price": {"average_market_price": 40000}}],
+    ]
+    mock_lxa.paged_products_by_series[102] = [
+        [{"id": 2001, "title": "P2001", "average_market_price": {"average_market_price": 50000}}],
+    ]
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    try:
+        with TestClient(app) as client:
+            _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
+            run_migration(
+                api_base="http://testserver",
+                apply=True,
+                backup_file=tmp_path / "backup_trial.json",
+                transport=_TestClientTransport(client),
+            )
+            _configure_lxa_secrets(client, mock_lxa.base_url)
+
+            # 1. Seed series catalog via wf_1277057711ff
+            dim_run = _wait_for_task(
+                client,
+                client.post(
+                    "/desktop/tasks/run",
+                    json={"ruleId": "wf_1277057711ff", "inputs": {"syncMode": "full", "disablePauses": True}},
+                ).json()["runId"],
+            )
+            assert dim_run["status"] == "completed", dim_run
+
+            # 2. Run wf_779 with trialMode=True, syncMode=full, maxPagesFull=1 ->
+            # MUST write to lxa_market_products_trial, truncate cleanly, and NOT touch prod dataset, prod dedupe, or prod checkpoint!
+            trial_run = _wait_for_task(
+                client,
+                client.post(
+                    "/desktop/tasks/run",
+                    json={
+                        "ruleId": "wf_779e4bec9626",
+                        "inputs": {
+                            "syncMode": "full",
+                            "trialMode": True,
+                            "seriesId": 101,
+                            "maxPagesFull": 1,
+                            "disablePauses": True,
+                        },
+                    },
+                ).json()["runId"],
+            )
+            assert trial_run["status"] == "completed", trial_run
+            trial_recs = client.get("/desktop/data/records", params={"datasetName": "lxa_market_products_trial"}).json()
+            assert trial_recs["total"] == 1
+            assert trial_recs["records"][0]["payload"]["product_id"] == 1001
+            assert trial_recs["records"][0]["payload"]["sync_mode"] == "trial"
+
+            # Prod dataset & prod checkpoint & prod dedupe MUST be completely untouched!
+            prod_recs_before = client.get("/desktop/data/records", params={"datasetName": "lxa_market_products"}).json()
+            assert prod_recs_before["total"] == 0
+
+            inspect_state_wf = {
+                "kind": "code_flow",
+                "id": "wf_inspect_state_trial",
+                "name": "Inspect State",
+                "entryCode": (
+                    "def run(ctx):\n"
+                    "    return {\n"
+                    "        'state': ctx.checkpoint.get('product_sync_state', {}, namespace='lxa_shared_state_v2'),\n"
+                    "        'fresh': ctx.dedupe.check_new('dataset:lxa_market_products', ['product:1001']),\n"
+                    "    }\n"
+                ),
+                "browserMode": "none",
+            }
+            insp = client.post("/desktop/code-flows/dry-run", json={"workflow": inspect_state_wf}).json()["result"]
+            assert insp["state"] == {}
+            assert insp["fresh"] == ["product:1001"]
+
+            # 3. Seed Bloom with page 1 (1001) & page 2 (1002) ONLY (leaving dataset:lxa_market_products EMPTY to prove Bloom is PRIMARY!)
+            seed_bloom_wf = {
+                "kind": "code_flow",
+                "id": "wf_seed_bloom_only",
+                "name": "Seed Bloom Only",
+                "sharedModules": ["lxa_client"],
+                "entryCode": (
+                    "from shared.lxa_client import BloomFilter, PRODUCT_SYNC_STATE_KEY, SHARED_STATE_NAMESPACE\n"
+                    "def run(ctx):\n"
+                    "    b = BloomFilter()\n"
+                    "    b.add(1001)\n"
+                    "    b.add(1002)\n"
+                    "    ctx.checkpoint.set(PRODUCT_SYNC_STATE_KEY, {'baseline_complete': True, 'bloom': b.encode()}, namespace=SHARED_STATE_NAMESPACE)\n"
+                    "    return {'ok': True}\n"
+                ),
+                "browserMode": "none",
+            }
+            assert client.post("/desktop/rules", json={"workflow": seed_bloom_wf, "runtimeId": "rt_none"}).status_code == 200
+            assert _wait_for_task(client, client.post("/desktop/tasks/run", json={"ruleId": "wf_seed_bloom_only"}).json()["runId"])["status"] == "completed"
+
+            # Run incremental for series 101: page 1 (1001 in bloom) & page 2 (1002 in bloom) ->
+            # Bloom primary check stops after 2 consecutive empty pages (pages 3 & 4 NEVER requested)!
+            mock_lxa.requests_log.clear()
+            inc_bloom_run = _wait_for_task(
+                client,
+                client.post(
+                    "/desktop/tasks/run",
+                    json={"ruleId": "wf_779e4bec9626", "inputs": {"syncMode": "incremental", "seriesId": 101, "disablePauses": True}},
+                ).json()["runId"],
+            )
+            assert inc_bloom_run["status"] == "completed", inc_bloom_run
+            prod_pages = [int(req["params"]["page"]) for req in mock_lxa.requests_log if req["path"] == "/app/v1/platform/list-es-v4"]
+            assert prod_pages == [1, 2], f"Expected Bloom 2-empty-page stop at [1, 2], got {prod_pages}"
+
+            # 4. In-run dedup across pages: page 1 returns new product 1099, page 2 repeats 1099 (pagination shift) + known 1001 ->
+            # 1099 is emitted ONCE (not twice!) and page 2 counts as 0 fresh!
+            mock_lxa.paged_products_by_series[101] = [
+                [{"id": 1099, "title": "P1099 New", "average_market_price": {"average_market_price": 99000}}],
+                [{"id": 1099, "title": "P1099 Shifted", "average_market_price": {"average_market_price": 99000}}, {"id": 1001, "title": "P1001"}],
+                [{"id": 1002, "title": "P1002"}],
+                [{"id": 1004, "title": "P1004 Should Not Reach"}],
+            ]
+            mock_lxa.requests_log.clear()
+            shift_run = _wait_for_task(
+                client,
+                client.post(
+                    "/desktop/tasks/run",
+                    json={"ruleId": "wf_779e4bec9626", "inputs": {"syncMode": "incremental", "seriesId": 101, "disablePauses": True}},
+                ).json()["runId"],
+            )
+            assert shift_run["status"] == "completed", shift_run
+            shift_pages = [int(req["params"]["page"]) for req in mock_lxa.requests_log if req["path"] == "/app/v1/platform/list-es-v4"]
+            assert shift_pages == [1, 2, 3], f"Expected stop after 2 consecutive empty pages (2, 3), got {shift_pages}"
+            recs_after = client.get("/desktop/data/records", params={"datasetName": "lxa_market_products"}).json()
+            assert recs_after["total"] == 1
+            assert recs_after["records"][0]["payload"]["product_id"] == 1099
+    finally:
+        mock_lxa.close()
+
+
+def test_lxa_wf127_dimension_cache_refs_deletion_resync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P0-3: wf_1277057711ff records lxa_dim_v2_* cache_refs on emitted_records so Data Center deletion clears cache and next incremental re-emits."""
+    monkeypatch.setenv("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL", "1")
+    mock_lxa = MockLxaServer()
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    try:
+        with TestClient(app) as client:
+            _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
+            run_migration(
+                api_base="http://testserver",
+                apply=True,
+                backup_file=tmp_path / "backup_dim.json",
+                transport=_TestClientTransport(client),
+            )
+            _configure_lxa_secrets(client, mock_lxa.base_url)
+
+            # 1. Full dimension sync
+            r_full = _wait_for_task(
+                client,
+                client.post(
+                    "/desktop/tasks/run",
+                    json={"ruleId": "wf_1277057711ff", "inputs": {"syncMode": "full", "disablePauses": True}},
+                ).json()["runId"],
+            )
+            assert r_full["status"] == "completed", r_full
+
+            cats = client.get("/desktop/data/records", params={"datasetName": "lxa_categories"}).json()
+            assert cats["total"] == 2
+            # Verify cache_refs linked to lxa_dim_v2_categories
+            first_cat_detail = client.get(f"/desktop/data/records/{cats['records'][0]['id']}").json()["record"]
+            assert any(ref.get("namespace") == "lxa_dim_v2_categories" for ref in (first_cat_detail.get("cacheRefs") or []))
+
+            # 2. Incremental sync immediately -> 0 inserted (all skipped)
+            r_inc1 = _wait_for_task(
+                client,
+                client.post(
+                    "/desktop/tasks/run",
+                    json={"ruleId": "wf_1277057711ff", "inputs": {"syncMode": "incremental", "disablePauses": True}},
+                ).json()["runId"],
+            )
+            assert r_inc1["status"] == "completed", r_inc1
+            st_cat1 = {s["name"]: s for s in r_inc1["stages"]}["sync_categories"]
+            assert st_cat1["metrics"]["inserted"] == 0
+            assert st_cat1["metrics"]["skipped"] == 2
+
+            # 3. Delete one category record with deleteCache=True -> next incremental MUST re-emit ONLY that 1 record!
+            del_r = client.post(
+                "/desktop/data/records/delete",
+                json={"ids": [cats["records"][0]["id"]], "deleteCache": True},
+            )
+            assert del_r.status_code == 200, del_r.text
+
+            r_inc2 = _wait_for_task(
+                client,
+                client.post(
+                    "/desktop/tasks/run",
+                    json={"ruleId": "wf_1277057711ff", "inputs": {"syncMode": "incremental", "disablePauses": True}},
+                ).json()["runId"],
+            )
+            assert r_inc2["status"] == "completed", r_inc2
+            st_cat2 = {s["name"]: s for s in r_inc2["stages"]}["sync_categories"]
+            assert st_cat2["metrics"]["inserted"] == 1
+            assert st_cat2["metrics"]["skipped"] == 1
+    finally:
+        mock_lxa.close()
+
+
+def test_lxa_schedule_secret_migration_dedupe_seeding_and_duplicate_merge(tmp_path: Path):
+    """P0-3 + P0-7: Schedule secret migration extracts plaintext secrets -> encrypted lxa_api -> scrubs schedules; seeds dedupe & merges cross-rule duplicates."""
+    data_dir = tmp_path / "data"
+    app = create_desktop_app(data_dir=data_dir, dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as client:
+        _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
+        store = app.state.desktop_store
+
+        # Pre-populate one existing field in lxa_api (`registrationId`) to verify existing values are preserved!
+        store.save_secret_profile(
+            LXA_SECRET_PROFILE_NAME,
+            description="Existing partial profile",
+            fields={"registrationId": "existing-reg-keep-me"},
+        )
+
+        # Seed 3 paused schedules mirroring live `india` with plaintext secrets + non-secret params
+        sched_defs = [
+            (
+                "Dim Sync Schedule",
+                "wf_1277057711ff",
+                {
+                    "syncMode": "incremental",
+                    "accessToken": MOCK_TOKEN,
+                    "signKey": MOCK_SIGN_KEY,
+                    "decryptKey": MOCK_DECRYPT_KEY,
+                    "registrationId": "sched-reg-001",
+                },
+            ),
+            (
+                "Prod Full Schedule",
+                "wf_779e4bec9626",
+                {
+                    "syncMode": "full",
+                    "trialMode": False,
+                    "maxSeriesBatch": 100,
+                    "accessToken": MOCK_TOKEN,
+                    "signKey": MOCK_SIGN_KEY,
+                    "decryptKey": MOCK_DECRYPT_KEY,
+                    "registrationId": "sched-reg-001",
+                },
+            ),
+            (
+                "Prod Inc Schedule",
+                "wf_779e4bec9626",
+                {
+                    "syncMode": "incremental",
+                    "trialMode": False,
+                    "maxSeriesBatch": 100,
+                    "accessToken": MOCK_TOKEN,
+                    "signKey": MOCK_SIGN_KEY,
+                    "decryptKey": MOCK_DECRYPT_KEY,
+                    "registrationId": "sched-reg-001",
+                },
+            ),
+        ]
+        sched_ids: list[str] = []
+        for name, rid, inputs in sched_defs:
+            r = client.post(
+                "/desktop/schedules",
+                json={
+                    "name": name,
+                    "ruleId": rid,
+                    "mode": "interval",
+                    "config": {"every": 60, "unit": "minutes"},
+                    "enabled": False,
+                    "inputs": inputs,
+                },
+            )
+            assert r.status_code in (200, 201), r.text
+            sched_ids.append(r.json()["id"])
+
+        # Seed cross-rule legacy duplicate rows for product:9001 and a category row with cache_key
+        store.record_emitted_items(
+            run_id="r_old_1",
+            rule_id="wf_779e4bec9626",
+            rule_name="Products",
+            node_id="emit_full",
+            dataset_name="lxa_market_products",
+            items=[{"record_key": "product:9001", "product_id": 9001, "title": "Old"}],
+            dedupe_key="record_key",
+            dedup_scope="rule",
+        )
+        store.record_emitted_items(
+            run_id="r_old_2",
+            rule_id="wf_37646e056fc9",
+            rule_name="New Products",
+            node_id="emit_new",
+            dataset_name="lxa_market_products",
+            items=[{"record_key": "product:9001", "product_id": 9001, "title": "Newer"}],
+            dedupe_key="record_key",
+            dedup_scope="rule",
+        )
+        store.record_emitted_items(
+            run_id="r_old_dim",
+            rule_id="wf_1277057711ff",
+            rule_name="Dims",
+            node_id="emit_cat",
+            dataset_name="lxa_categories",
+            items=[{"record_key": "category:1", "cache_key": "category:1:hash_abc", "name": "箱包"}],
+            dedupe_key="record_key",
+            dedup_scope="rule",
+        )
+        assert client.get("/desktop/data/records", params={"datasetName": "lxa_market_products"}).json()["total"] == 2
+
+        # Run full migration WITH schedule secret migration + dedupe seeding!
+        res = run_migration(
+            api_base="http://testserver",
+            apply=True,
+            backup_file=tmp_path / "backup_full_mig.json",
+            migrate_secrets_from_data_dir=data_dir,
+            seed_dedupe_from_data_dir=data_dir,
+            transport=_TestClientTransport(client),
+        )
+        assert res["verified"] is True
+        assert set(res["secretProfile"]["verifiedConfiguredFields"]) >= {"accessToken", "signKey", "decryptKey", "registrationId"}
+
+        # 1. Verify encrypted lxa_api has extracted secrets AND preserved existing registrationId!
+        resolved = store.resolve_secret_profile(LXA_SECRET_PROFILE_NAME)
+        assert resolved["accessToken"] == MOCK_TOKEN
+        assert resolved["signKey"] == MOCK_SIGN_KEY
+        assert resolved["decryptKey"] == MOCK_DECRYPT_KEY
+        assert resolved["registrationId"] == "existing-reg-keep-me"
+
+        # 2. Verify all 3 schedules scrubbed accessToken/signKey/decryptKey while keeping non-secret params intact!
+        for sid in sched_ids:
+            raw_sched = store.get_schedule(sid, include_secrets=True)
+            inputs = raw_sched["inputs"]
+            assert "accessToken" not in inputs
+            assert "signKey" not in inputs
+            assert "decryptKey" not in inputs
+            assert inputs["registrationId"] == "sched-reg-001"
+            assert inputs["syncMode"] in ("full", "incremental")
+
+        # 3. Verify legacy cross-rule duplicate rows merged into 1 row
+        assert res["dedupeSeeding"]["mergedDuplicatesDeleted"] == 1
+        merged_prods = client.get("/desktop/data/records", params={"datasetName": "lxa_market_products"}).json()
+        assert merged_prods["total"] == 1
+
+        # 4. Verify dedupe namespaces (`dataset:lxa_market_products` & `lxa_dim_v2_categories`) were seeded!
+        check_dedupe_wf = {
+            "kind": "code_flow",
+            "id": "wf_check_seeded_dedupe",
+            "name": "Check Seeded Dedupe",
+            "entryCode": (
+                "def run(ctx):\n"
+                "    return {\n"
+                "        'prodFresh': ctx.dedupe.check_new('dataset:lxa_market_products', ['product:9001', 'product:9999']),\n"
+                "        'catFresh': ctx.dedupe.check_new('lxa_dim_v2_categories', ['category:1:hash_abc', 'category:2:hash_new']),\n"
+                "    }\n"
+            ),
+            "browserMode": "none",
+        }
+        chk = client.post("/desktop/code-flows/dry-run", json={"workflow": check_dedupe_wf}).json()
+        assert chk["status"] == "completed", chk
+        assert chk["result"]["prodFresh"] == ["product:9999"]
+        assert chk["result"]["catFresh"] == ["category:2:hash_new"]
+

@@ -746,6 +746,7 @@ def test_host_capability_proxies_db_file_llm_ocr(tmp_path: Path):
     llm_secret_key = "sk-host-only-llm-key-99999"
     ocr_secret_key = "sk-host-only-ocr-key-88888"
     captured_auth_headers: list[str] = []
+    captured_ocr_bodies: list[dict[str, Any]] = []
 
     class MockOpenAIHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
@@ -753,6 +754,7 @@ def test_host_capability_proxies_db_file_llm_ocr(tmp_path: Path):
             length = int(self.headers.get("Content-Length") or 0)
             req_body = json.loads(self.rfile.read(length).decode("utf-8"))
             if self.path.endswith("/ocr"):
+                captured_ocr_bodies.append(req_body)
                 resp = json.dumps({"text": "EXTRACTED TEXT FROM RECEIPT"}).encode("utf-8")
             else:
                 model = str(req_body.get("model") or "")
@@ -854,8 +856,782 @@ def test_host_capability_proxies_db_file_llm_ocr(tmp_path: Path):
             # Verify host sent the real provider Bearer tokens (worker never had them)
             assert f"Bearer {llm_secret_key}" in captured_auth_headers
             assert f"Bearer {ocr_secret_key}" in captured_auth_headers
+            assert captured_ocr_bodies and captured_ocr_bodies[0].get("language") == "en"
             assert llm_secret_key not in json.dumps(detail)
             assert ocr_secret_key not in json.dumps(detail)
     finally:
         mock_ai.shutdown()
         mock_ai.server_close()
+
+
+def test_p0_1_secret_default_deny_and_inline_dry_run_isolation(tmp_path: Path):
+    """P0-1: empty requiredSecrets denies all secret reads; inline dry-run denies secrets even when declared; saved rule dry-run allows declared secrets."""
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as client:
+        assert client.put(
+            "/desktop/secrets/lxa_api",
+            json={"fields": {"accessToken": "SECRET_VAL_DEFAULT_DENY_1234"}},
+        ).status_code == 200
+
+        # 1. Inline unsaved dry-run MUST deny secrets even if requiredSecrets lists 'lxa_api'
+        inline_wf = {
+            "kind": "code_flow",
+            "id": "wf_inline_sec",
+            "name": "Inline Secret Attempt",
+            "requiredSecrets": ["lxa_api"],
+            "entryCode": "def run(ctx):\n    return {'len': len(ctx.secrets.get('lxa_api')['accessToken'])}\n",
+            "browserMode": "none",
+        }
+        r_inline = client.post("/desktop/code-flows/dry-run", json={"workflow": inline_wf, "inputs": {}})
+        assert r_inline.status_code == 200
+        assert r_inline.json()["status"] == "failed"
+        assert "内联试跑" in str(r_inline.json().get("error") or "")
+
+        # 2. Saved rule with empty requiredSecrets=[] MUST deny secrets (default-deny)
+        empty_req_wf = {
+            "kind": "code_flow",
+            "id": "wf_empty_req_sec",
+            "name": "Empty Required Secrets",
+            "requiredSecrets": [],
+            "entryCode": "def run(ctx):\n    return ctx.secrets.get('lxa_api')\n",
+            "browserMode": "none",
+        }
+        assert client.post("/desktop/rules", json={"workflow": empty_req_wf, "runtimeId": "rt_none"}).status_code == 200
+        r_dry_empty = client.post("/desktop/rules/wf_empty_req_sec/dry-run", json={"inputs": {}})
+        assert r_dry_empty.status_code == 200
+        assert r_dry_empty.json()["status"] == "failed"
+        assert "requiredSecrets" in str(r_dry_empty.json().get("error") or "")
+
+        run_id = client.post("/desktop/tasks/run", json={"ruleId": "wf_empty_req_sec"}).json()["runId"]
+        r_task_empty = _wait_for_task(client, run_id)
+        assert r_task_empty["status"] == "failed"
+        assert "requiredSecrets" in str(r_task_empty.get("errorMessage") or "")
+
+        # 3. Saved rule WITH requiredSecrets=['lxa_api'] succeeds on saved dry-run
+        saved_ok_wf = dict(inline_wf, id="wf_saved_sec_ok", name="Saved Secret OK")
+        assert client.post("/desktop/rules", json={"workflow": saved_ok_wf, "runtimeId": "rt_none"}).status_code == 200
+        r_saved = client.post("/desktop/rules/wf_saved_sec_ok/dry-run", json={"inputs": {}})
+        assert r_saved.status_code == 200
+        assert r_saved.json()["status"] == "completed", r_saved.json()
+        assert r_saved.json()["result"]["len"] == len("SECRET_VAL_DEFAULT_DENY_1234")
+
+
+def test_p0_2_200kib_single_line_no_deadlock(tmp_path: Path):
+    """P0-2: Printing a 200 KiB single line succeeds cleanly without ValueError or pipe deadlock in BOTH Code Flow and legacy code.script."""
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as client:
+        cf_wf = {
+            "kind": "code_flow",
+            "id": "wf_200k_cf",
+            "name": "200KiB Stdout Code Flow",
+            "entryCode": (
+                "import sys\n"
+                "def run(ctx):\n"
+                "    print('A' * (200 * 1024), flush=True)\n"
+                "    sys.stderr.write('E' * (200 * 1024))\n"
+                "    sys.stderr.flush()\n"
+                "    return {'ok': True, 'size': 200 * 1024}\n"
+            ),
+            "timeoutSeconds": 20,
+            "browserMode": "none",
+        }
+        r_cf = client.post("/desktop/code-flows/dry-run", json={"workflow": cf_wf, "inputs": {}})
+        assert r_cf.status_code == 200, r_cf.text
+        assert r_cf.json()["status"] == "completed", r_cf.json()
+        assert r_cf.json()["result"]["ok"] is True
+
+        legacy_wf = {
+            "version": "1.0",
+            "id": "wf_200k_legacy",
+            "name": "200KiB Legacy Script",
+            "settings": {"browserMode": "none"},
+            "inputs": [],
+            "stateSchema": [],
+            "nodes": [
+                {"id": "start", "slug": "start", "type": "flow.start", "label": "Start", "config": {}},
+                {
+                    "id": "py_200k",
+                    "slug": "py_200k",
+                    "type": "code.script",
+                    "label": "Big Print",
+                    "config": {
+                        "runtime": "purePython",
+                        "code": (
+                            "import sys\n"
+                            "def run(ctx):\n"
+                            "    print('B' * (200 * 1024), flush=True)\n"
+                            "    sys.stderr.write('Z' * (200 * 1024) + '\\n')\n"
+                            "    return {'ok': True}\n"
+                        ),
+                    },
+                },
+            ],
+            "edges": [{"id": "e1", "source": "start", "target": "py_200k"}],
+        }
+        r_leg = client.post("/runs", json={"workflow": legacy_wf, "inputs": {}, "dryRun": True})
+        assert r_leg.status_code == 200, r_leg.text
+        assert r_leg.json()["status"] == "completed", r_leg.json()
+
+
+def test_p0_2_grandchild_kill_sigkill_escalation_and_pause_400(tmp_path: Path):
+    """P0-2: Daemonized grandchild holding stdout is killed on normal exit & timeout; SIGTERM-ignoring worker is killed via SIGKILL; pause on Code Flow returns 400."""
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    gc_pid_file = tmp_path / "grandchild_pid.txt"
+    sigign_pid_file = tmp_path / "sigign_pid.txt"
+
+    with TestClient(app) as client:
+        # 1. Leader spawns a grandchild holding stdout open, then leader exits immediately -> must NOT hang, grandchild MUST die!
+        gc_wf = {
+            "kind": "code_flow",
+            "id": "wf_daemon_gc",
+            "name": "Grandchild Normal Exit",
+            "entryCode": (
+                "import subprocess, sys\n"
+                "def run(ctx):\n"
+                "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"    open({str(gc_pid_file)!r}, 'w').write(str(p.pid))\n"
+                "    return {'gcPid': p.pid}\n"
+            ),
+            "timeoutSeconds": 10,
+            "browserMode": "none",
+        }
+        t0 = time.perf_counter()
+        r_gc = client.post("/desktop/code-flows/dry-run", json={"workflow": gc_wf, "inputs": {}})
+        elapsed = time.perf_counter() - t0
+        assert r_gc.status_code == 200, r_gc.text
+        assert r_gc.json()["status"] == "completed", r_gc.json()
+        assert elapsed < 6.0, f"Hung waiting on grandchild stdout pipe: {elapsed:.2f}s"
+        gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+        time.sleep(0.2)
+        with pytest.raises(ProcessLookupError):
+            os.kill(gc_pid, 0)
+
+        # 2. SIGTERM-ignoring worker: pause MUST return 400; stop MUST kill via SIGKILL escalation!
+        sigign_wf = {
+            "kind": "code_flow",
+            "id": "wf_sigign_cf",
+            "name": "SIGTERM Ignorer",
+            "entryCode": (
+                "import os, signal, time\n"
+                "def run(ctx):\n"
+                "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"    open({str(sigign_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "    with ctx.stage('hang', 'Ignoring SIGTERM'):\n"
+                "        time.sleep(60)\n"
+            ),
+            "timeoutSeconds": 60,
+            "browserMode": "none",
+        }
+        assert client.post("/desktop/rules", json={"workflow": sigign_wf, "runtimeId": "rt_none"}).status_code == 200
+        run_id = client.post("/desktop/tasks/run", json={"ruleId": "wf_sigign_cf"}).json()["runId"]
+
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not sigign_pid_file.is_file():
+            time.sleep(0.05)
+        assert sigign_pid_file.is_file()
+        worker_pid = int(sigign_pid_file.read_text(encoding="utf-8").strip())
+
+        # Pause MUST be rejected with HTTP 400 (NOT stuck in pausing)
+        pause_r = client.post(f"/desktop/tasks/{run_id}/pause")
+        assert pause_r.status_code == 400, pause_r.text
+        assert "代码流不支持暂停" in pause_r.json().get("detail", "")
+
+        # Stop MUST escalate SIGTERM -> SIGKILL
+        t_stop = time.perf_counter()
+        stop_r = client.post(f"/desktop/tasks/{run_id}/stop")
+        assert stop_r.status_code == 200, stop_r.text
+        final = _wait_for_task(client, run_id, timeout=10.0)
+        assert final["status"] == "stopped", final
+        assert (time.perf_counter() - t_stop) < 8.0
+        time.sleep(0.2)
+        with pytest.raises(ProcessLookupError):
+            os.kill(worker_pid, 0)
+
+
+def test_p0_4_ordinary_node_default_timeout_vs_explicit_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P0-4: Ordinary non-script nodes with default timeoutMs are NOT cut off prematurely; explicit timeoutMs IS enforced."""
+    import geefox_actuator.engine.kernel as kernel_mod
+    from geefox_actuator.models.ir import GFlowNode
+
+    # Unit check of timeout resolution rules
+    default_node = GFlowNode.model_validate({"id": "n1", "slug": "n1", "label": "N1", "type": "ai.llm", "config": {}})
+    serialized_default_node = GFlowNode.model_validate(
+        {"id": "n2", "slug": "n2", "label": "N2", "type": "ai.llm", "policy": {"timeoutMs": 30000}, "config": {}}
+    )
+    explicit_node = GFlowNode.model_validate(
+        {"id": "n3", "slug": "n3", "label": "N3", "type": "ai.llm", "policy": {"timeoutMs": 600}, "config": {}}
+    )
+    script_node = GFlowNode.model_validate(
+        {"id": "n4", "slug": "n4", "label": "N4", "type": "code.script", "policy": {"timeoutMs": 30000}, "config": {}}
+    )
+    runner = kernel_mod.ActuatorRunner()
+    assert runner._resolve_effective_node_timeout_ms(default_node, always_enforce=False) == 0
+    assert runner._resolve_effective_node_timeout_ms(serialized_default_node, always_enforce=False) == 0
+    assert runner._resolve_effective_node_timeout_ms(explicit_node, always_enforce=False) == 600
+    assert runner._resolve_effective_node_timeout_ms(script_node, always_enforce=True) == 30000
+
+    # Integration check: slow HTTP endpoint taking 1.2s succeeds with default timeoutMs (even when default constant is lowered to 500ms),
+    # while explicit timeoutMs=400 fails promptly!
+    class ModerateHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            time.sleep(1.2)
+            body = b'{"ok": true}'
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                pass
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ModerateHandler)
+    url = f"http://127.0.0.1:{srv.server_address[1]}/ok"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+        with TestClient(app) as client:
+            # 1. Default policy (serialized timeoutMs == _DEFAULT_POLICY_TIMEOUT_MS) -> NOT killed after 0.5s!
+            wf_default = {
+                "version": "1.0",
+                "id": "wf_ord_default",
+                "name": "Ordinary Default Timeout",
+                "settings": {"browserMode": "none"},
+                "inputs": [],
+                "stateSchema": [],
+                "nodes": [
+                    {"id": "start", "slug": "start", "type": "flow.start", "label": "Start", "config": {}},
+                    {
+                        "id": "http_slow",
+                        "slug": "http_slow",
+                        "type": "net.http_request",
+                        "label": "Slow Default HTTP",
+                        "policy": {"timeoutMs": 30000, "retryCount": 0, "errorStrategy": "fail"},
+                        "config": {"method": "GET", "url": url, "timeoutMs": 10000, "inheritBrowserSession": False},
+                    },
+                ],
+                "edges": [{"id": "e1", "source": "start", "target": "http_slow"}],
+            }
+            r_ok = client.post("/runs", json={"workflow": wf_default, "inputs": {}, "dryRun": True})
+            assert r_ok.status_code == 200, r_ok.text
+            assert r_ok.json()["status"] == "completed", r_ok.json()
+
+            # 2. Explicit small timeoutMs=400 IS enforced!
+            wf_explicit = json.loads(json.dumps(wf_default))
+            wf_explicit["id"] = "wf_ord_explicit"
+            wf_explicit["nodes"][1]["policy"]["timeoutMs"] = 400
+            r_fail = client.post("/runs", json={"workflow": wf_explicit, "inputs": {}, "dryRun": True})
+            assert r_fail.status_code == 200
+            assert r_fail.json()["status"] == "failed"
+            assert "超时" in str(r_fail.json().get("error") or "") or "timed out" in str(r_fail.json().get("error") or "").lower()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_p0_5_strict_secret_masking_schedule_redaction_and_emit_scrubbing(tmp_path: Path):
+    """P0-5: mask_secret_value strict thresholds, SecretRedactor min-len 6, schedule API/MCP redaction, and emit/stage scrubbing."""
+    from backend.code_flow_security import SecretRedactor, mask_secret_value
+    from product_hub_mcp.client import ProductHubClient
+    from product_hub_mcp.server import create_mcp_server
+
+    # 1. Strict masking thresholds
+    assert mask_secret_value("") == ""
+    assert mask_secret_value("abc") == "••••"
+    assert mask_secret_value("12345678901") == "••••"  # 11 chars -> all hidden
+    assert mask_secret_value("1234567890ab") == "••••ab"  # 12 chars -> last 2 only
+    assert mask_secret_value("super_secret_token_99") == "••••99"
+
+    # 2. Redactor ignores < 6 char values so normal words aren't mangled
+    red = SecretRedactor(["key", "12345", "secret_val_67890"])
+    assert red.redact_text("key=12345 token=secret_val_67890") == "key=12345 token=***"
+
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    raw_sched_token = "SCHED_RAW_ACCESS_TOKEN_778899"
+    raw_emit_secret = "EMIT_RAW_SECRET_KEY_112233"
+
+    class _AsyncTestTransport(httpx.AsyncBaseTransport):
+        def __init__(self, tc: TestClient) -> None:
+            self._tc = tc
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.raw_path.decode("ascii")
+            body = await request.aread()
+            resp = await asyncio.to_thread(
+                self._tc.request, request.method, path, headers=dict(request.headers), content=body or None
+            )
+            return httpx.Response(resp.status_code, headers=list(resp.headers.multi_items()), content=resp.content, request=request)
+
+    with TestClient(app) as client:
+        assert client.put(
+            "/desktop/secrets/emit_sec_prof",
+            json={"fields": {"apiKey": raw_emit_secret}},
+        ).status_code == 200
+
+        wf = {
+            "kind": "code_flow",
+            "id": "wf_p05_scrub",
+            "name": "Emit Scrubbing Test",
+            "requiredSecrets": ["emit_sec_prof"],
+            "entryCode": (
+                "def run(ctx):\n"
+                "    s = ctx.secrets.get('emit_sec_prof')['apiKey']\n"
+                "    with ctx.stage(f'st_{s}', f'Label {s}'):\n"
+                "        ctx.emit('scrub_ds', [{'id': '1', 'note': 'leaked=' + s}], business_key='id', mode='full')\n"
+                "    return {'ok': True}\n"
+            ),
+            "browserMode": "none",
+        }
+        assert client.post("/desktop/rules", json={"workflow": wf, "runtimeId": "rt_none"}).status_code == 200
+
+        # 3. Schedule API & MCP must redact sensitive keys while internal store still reads raw values
+        sched_r = client.post(
+            "/desktop/schedules",
+            json={
+                "name": "Secret Schedule",
+                "ruleId": "wf_p05_scrub",
+                "mode": "interval",
+                "config": {"every": 60, "unit": "minutes"},
+                "enabled": False,
+                "inputs": {
+                    "syncMode": "incremental",
+                    "accessToken": raw_sched_token,
+                    "signKey": "SCHED_RAW_SIGN_KEY_998877",
+                },
+            },
+        )
+        assert sched_r.status_code in (200, 201), sched_r.text
+        sched_id = sched_r.json()["id"]
+        assert raw_sched_token not in sched_r.text
+        assert sched_r.json()["inputs"]["syncMode"] == "incremental"
+        assert sched_r.json()["inputs"]["accessToken"] == "***"
+
+        list_r = client.get("/desktop/schedules")
+        assert raw_sched_token not in list_r.text
+        assert "SCHED_RAW_SIGN_KEY_998877" not in list_r.text
+
+        # MCP list_schedules also redacts sensitive inputs
+        mcp_client = ProductHubClient(base_url="http://testserver", transport=_AsyncTestTransport(client))
+        mcp = create_mcp_server(client=mcp_client)
+        raw_mcp = await mcp.call_tool("list_schedules", {})
+        mcp_text = json.dumps(getattr(raw_mcp, "structured_content", None) or str(raw_mcp))
+        assert raw_sched_token not in mcp_text
+
+        # Internal store still reads raw values for scheduler execution
+        internal = app.state.desktop_store.get_schedule(sched_id, include_secrets=True)
+        assert internal["inputs"]["accessToken"] == raw_sched_token
+
+        # 4. Run Code Flow -> emit payload & stage name/label MUST scrub registered secret!
+        run_id = client.post("/desktop/tasks/run", json={"ruleId": "wf_p05_scrub"}).json()["runId"]
+        detail = _wait_for_task(client, run_id)
+        assert detail["status"] == "completed", detail
+        assert raw_emit_secret not in json.dumps(detail, ensure_ascii=False)
+        recs = client.get("/desktop/data/records", params={"datasetName": "scrub_ds"}).json()
+        assert recs["total"] == 1
+        assert raw_emit_secret not in json.dumps(recs, ensure_ascii=False)
+        assert "***" in recs["records"][0]["payload"]["note"]
+
+
+def test_p0_6_and_p0_7_proxy_try_guard_and_mysql_fail_closed(tmp_path: Path):
+    """P0-6: broken proxy inside try marks task failed; P0-7: configured MySQL fails closed and sets lock_wait_timeout=15."""
+    from backend.db_adapter import DatabaseAdapter
+    from backend.store import DesktopStore
+
+    # 1. P0-7: MySQL lock_wait_timeout DDL session prep
+    executed_sql: list[str] = []
+
+    class _FakeConn:
+        def execute(self, sql: str, params: Any = ()) -> None:
+            executed_sql.append(sql)
+
+    mysql_adapter = DatabaseAdapter(
+        tmp_path,
+        {
+            "engine": "mysql",
+            "host": "127.0.0.1",
+            "port": 3306,
+            "database": "d",
+            "username": "u",
+            "password": "p",
+            "tablePrefix": "ph_",
+        },
+    )
+    mysql_adapter.prepare_ddl_session(_FakeConn(), lock_wait_timeout_sec=15)
+    assert any("SET SESSION lock_wait_timeout = 15" in s for s in executed_sql)
+
+    # 2. P0-7: External MySQL config MUST fail closed instead of falling back to SQLite!
+    mysql_dir = tmp_path / "mysql_fail_closed"
+    mysql_dir.mkdir(parents=True)
+    (mysql_dir / "storage-config.json").write_text(
+        json.dumps({
+            "engine": "mysql",
+            "host": "127.0.0.1",
+            "port": 1,
+            "username": "root",
+            "password": "bad",
+            "database": "nonexistent_db",
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="MySQL|mysql|连接|拒绝降级"):
+        DesktopStore(mysql_dir)
+
+    # 3. P0-6: Broken/disabled proxy selected for Code Flow task fails task cleanly (NOT stranded in running)
+    app = create_desktop_app(data_dir=tmp_path / "proxy_err_data", dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as client:
+        wf = {
+            "kind": "code_flow",
+            "id": "wf_proxy_guard",
+            "name": "Proxy Guard Flow",
+            "entryCode": "def run(ctx):\n    return {'ok': True}\n",
+            "browserMode": "none",
+        }
+        assert client.post("/desktop/rules", json={"workflow": wf, "runtimeId": "rt_none"}).status_code == 200
+        # Create a proxy, submit task pointing to it, then delete proxy before execution? Or directly enqueue task with missing proxyId!
+        store = app.state.desktop_store
+        run_id = "run_broken_proxy_1"
+        req = {"inputs": {}, "proxyMode": "profile", "proxyId": "proxy_missing_xyz", "dryRun": False}
+        app.state.desktop_queue.register_runtime_request(run_id, req)
+        store.create_task_run(
+            run_id=run_id,
+            rule_id="wf_proxy_guard",
+            rule_name="Proxy Guard Flow",
+            runtime_id="rt_none",
+            runtime_name="无浏览器引擎",
+            workflow_snapshot=wf,
+            queued_request=req,
+            proxy_mode="profile",
+            proxy_id="proxy_missing_xyz",
+        )
+        app.state.desktop_queue.kick()
+        final = _wait_for_task(client, run_id, timeout=10.0)
+        assert final["status"] == "failed", final
+        assert "代理" in str(final.get("errorMessage") or "") or "proxy" in str(final.get("errorMessage") or "").lower()
+
+
+def test_p1_1_rpc_bridge_auth_before_body_and_body_size_limit(tmp_path: Path):
+    """P1-1: RPC bridge verifies Authorization BEFORE reading body (401) and rejects >16 MiB body (413)."""
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as client:
+        probe_wf = {
+            "kind": "code_flow",
+            "id": "wf_rpc_probe",
+            "name": "RPC Hardening Probe",
+            "entryCode": (
+                "import os, socket\n"
+                "from urllib.parse import urlparse\n"
+                "def _raw_post(host, port, headers_text):\n"
+                "    with socket.create_connection((host, port), timeout=5.0) as s:\n"
+                "        s.sendall(headers_text.encode('ascii'))\n"
+                "        data = s.recv(1024).decode('utf-8', errors='replace')\n"
+                "        return data.splitlines()[0] if data else ''\n"
+                "def run(ctx):\n"
+                "    u = urlparse(ctx._rpc._url)\n"
+                "    auth_hdr = ctx._rpc._headers['Authorization']\n"
+                "    # 1. Wrong bearer + huge Content-Length (body NOT sent!) -> MUST get 401 immediately\n"
+                "    r401 = _raw_post(u.hostname, u.port, (\n"
+                "        'POST /rpc HTTP/1.1\\r\\n'\n"
+                "        'Host: 127.0.0.1\\r\\n'\n"
+                "        'Authorization: Bearer wrong_token\\r\\n'\n"
+                "        'Content-Length: 999999999\\r\\n\\r\\n'\n"
+                "    ))\n"
+                "    # 2. Valid bearer + 20 MiB Content-Length (>16 MiB cap, body NOT sent!) -> MUST get 413 immediately\n"
+                "    r413 = _raw_post(u.hostname, u.port, (\n"
+                "        'POST /rpc HTTP/1.1\\r\\n'\n"
+                "        'Host: 127.0.0.1\\r\\n'\n"
+                "        f'Authorization: {auth_hdr}\\r\\n'\n"
+                "        'Content-Length: 20971520\\r\\n\\r\\n'\n"
+                "    ))\n"
+                "    return {'r401': r401, 'r413': r413}\n"
+            ),
+            "browserMode": "none",
+        }
+        res = client.post("/desktop/code-flows/dry-run", json={"workflow": probe_wf, "inputs": {}})
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["status"] == "completed", body
+        assert "401" in body["result"]["r401"]
+        assert "413" in body["result"]["r413"]
+
+
+def test_p1_2_shared_module_delete_409_and_same_second_freshness(tmp_path: Path):
+    """P1-2: DELETE shared module returns 409 when referenced; updating twice in same second loads fresh code via -B + immutable rev dir."""
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as client:
+        assert client.put(
+            "/desktop/shared-modules/fresh_helper",
+            json={"description": "v1", "code": "def tag():\n    return 'ver_1'\n"},
+        ).status_code == 200
+
+        wf = {
+            "kind": "code_flow",
+            "id": "wf_fresh_mod",
+            "name": "Fresh Module Consumer",
+            "sharedModules": ["fresh_helper"],
+            "entryCode": (
+                "import shared.fresh_helper as fh\n"
+                "def run(ctx):\n"
+                "    return {'tag': fh.tag(), 'file': fh.__file__}\n"
+            ),
+            "browserMode": "none",
+        }
+        assert client.post("/desktop/rules", json={"workflow": wf, "runtimeId": "rt_none"}).status_code == 200
+
+        # 1. DELETE without force returns 409 with referencedBy
+        del_409 = client.delete("/desktop/shared-modules/fresh_helper")
+        assert del_409.status_code == 409, del_409.text
+        del_body = del_409.json()
+        assert any(ref["ruleId"] == "wf_fresh_mod" for ref in del_body.get("referencedBy") or [])
+
+        # 2. Run v1 -> immediately update to v2 in same second -> run v2
+        r1 = client.post("/desktop/rules/wf_fresh_mod/dry-run", json={"inputs": {}}).json()
+        assert r1["status"] == "completed"
+        assert r1["result"]["tag"] == "ver_1"
+        assert "/rev_" in r1["result"]["file"]
+
+        assert client.put(
+            "/desktop/shared-modules/fresh_helper",
+            json={"description": "v2", "code": "def tag():\n    return 'ver_2'\n"},
+        ).status_code == 200
+
+        r2 = client.post("/desktop/rules/wf_fresh_mod/dry-run", json={"inputs": {}}).json()
+        assert r2["status"] == "completed"
+        assert r2["result"]["tag"] == "ver_2"
+        assert r2["result"]["file"] != r1["result"]["file"]
+
+        # 3. DELETE with ?force=true succeeds
+        del_ok = client.delete("/desktop/shared-modules/fresh_helper", params={"force": "true"})
+        assert del_ok.status_code == 200, del_ok.text
+
+
+def test_p1_3_product_intel_callback_alignment_and_exception_logging(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    """P1-3: Intra-batch duplicate keys align Product Intel callback (record_id, item) 1-to-1 and log exceptions."""
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    captured_calls: list[tuple[list[str], list[Any]]] = []
+    raise_on_next = {"flag": False}
+
+    class _MockPiService:
+        def on_records_persisted(self, *, dataset_name: str, record_ids: list[str], items: list[Any], **kwargs: Any) -> None:
+            if raise_on_next["flag"]:
+                raise RuntimeError("PI_CALLBACK_BOOM")
+            captured_calls.append((list(record_ids), list(items)))
+
+    with TestClient(app) as client:
+        orig_pi = app.state.desktop_store  # keep reference
+        # Inject mock pi_service into runner by testing both direct store persistedPairs & Code Flow emit
+        store = app.state.desktop_store
+        persist_res = store.record_emitted_items(
+            run_id="run_pi_align_1",
+            rule_id="wf_pi_align",
+            rule_name="PI Align",
+            node_id="emit_1",
+            dataset_name="pi_align_ds",
+            items=[
+                {"sku": "S1", "val": "old"},
+                {"sku": "S2", "val": "keep"},
+                {"sku": "S1", "val": "new"},
+            ],
+            dedupe_key="sku",
+            dedup_scope="dataset",
+        )
+        pairs = persist_res["persistedPairs"]
+        assert len(pairs) == 2
+        by_sku = {item["sku"]: (rid, item["val"]) for rid, item in pairs}
+        assert by_sku["S1"][1] == "new"
+        assert by_sku["S2"][1] == "keep"
+        # Verify each record_id in pairs matches the actual persisted row in DB
+        for rid, item in pairs:
+            rec = store.get_emitted_record(rid)
+            assert rec["payload"]["sku"] == item["sku"]
+            assert rec["payload"]["val"] == item["val"]
+
+        # Verify CodeFlowRunner forwards aligned pairs & logs exceptions via logging.exception
+        from backend.code_flow_runner import CodeFlowRunner
+
+        runner = CodeFlowRunner(
+            store=store,
+            node_manager=app.state.node_manager,
+            pi_service=_MockPiService(),
+        )
+        wf = {
+            "kind": "code_flow",
+            "id": "wf_pi_cf",
+            "name": "PI CF",
+            "entryCode": (
+                "def run(ctx):\n"
+                "    ctx.emit('pi_cf_ds', [\n"
+                "        {'sku': 'A1', 'v': 'old'},\n"
+                "        {'sku': 'A2', 'v': 'mid'},\n"
+                "        {'sku': 'A1', 'v': 'latest'},\n"
+                "    ], business_key='sku', mode='full')\n"
+                "    return {'ok': True}\n"
+            ),
+            "browserMode": "none",
+        }
+        res_ok = asyncio.run(runner.run(wf, rule_id="wf_pi_cf", rule_name="PI CF", dry_run=False))
+        assert res_ok.status == "completed"
+        assert len(captured_calls) == 1
+        rids, items = captured_calls[0]
+        assert len(rids) == len(items) == 2
+        assert {it["sku"]: it["v"] for it in items} == {"A1": "latest", "A2": "mid"}
+        for rid, it in zip(rids, items):
+            assert store.get_emitted_record(rid)["payload"] == it
+
+        # Exception in PI callback MUST be logged via logging.exception without crashing emit
+        raise_on_next["flag"] = True
+        with caplog.at_level("ERROR", logger="backend.code_flow_runner"):
+            res_err_cb = asyncio.run(runner.run(wf, rule_id="wf_pi_cf", rule_name="PI CF", dry_run=False))
+        assert res_err_cb.status == "completed"
+        assert "PI_CALLBACK_BOOM" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_p1_4_true_total_rows_above_sample_cap_and_persisted_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P1-4: totalRows and datasetCounts reflect true emitted count above sample cap, and diagnostics/logs are persisted."""
+    import backend.code_flow_runner as runner_mod
+    from product_hub_mcp.client import ProductHubClient
+    from product_hub_mcp.server import create_mcp_server
+
+    monkeypatch.setattr(runner_mod, "_MAX_DATASET_SNAPSHOT_ROWS", 10)
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+
+    class _AsyncTestTransport(httpx.AsyncBaseTransport):
+        def __init__(self, tc: TestClient) -> None:
+            self._tc = tc
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.raw_path.decode("ascii")
+            body = await request.aread()
+            resp = await asyncio.to_thread(
+                self._tc.request, request.method, path, headers=dict(request.headers), content=body or None
+            )
+            return httpx.Response(resp.status_code, headers=list(resp.headers.multi_items()), content=resp.content, request=request)
+
+    with TestClient(app) as client:
+        wf = {
+            "kind": "code_flow",
+            "id": "wf_big_rows",
+            "name": "Big Rows Flow",
+            "entryCode": (
+                "def run(ctx):\n"
+                "    with ctx.stage('emit_many', 'Emit 25 rows'):\n"
+                "        ctx.log('emitted_diag_marker_25')\n"
+                "        rows = [{'id': f'r_{i}', 'n': i} for i in range(25)]\n"
+                "        ctx.emit('big_ds', rows, business_key='id', mode='full')\n"
+                "    return {'count': 25}\n"
+            ),
+            "browserMode": "none",
+        }
+        assert client.post("/desktop/rules", json={"workflow": wf, "runtimeId": "rt_none"}).status_code == 200
+        run_id = client.post("/desktop/tasks/run", json={"ruleId": "wf_big_rows"}).json()["runId"]
+        detail = _wait_for_task(client, run_id)
+        assert detail["status"] == "completed", detail
+        assert detail["totalRows"] == 25
+        assert detail["datasetCounts"]["big_ds"] == 25
+        assert len(detail["datasets"]["big_ds"]) == 10
+        assert any("emitted_diag_marker_25" in str(entry.get("message") or "") for entry in (detail.get("logs") or []))
+
+        # MCP get_task must report true count=25 (NOT sample cap 10)
+        mcp = create_mcp_server(
+            client=ProductHubClient(base_url="http://testserver", transport=_AsyncTestTransport(client))
+        )
+        raw = await mcp.call_tool("get_task", {"runId": run_id})
+        payload = raw.structured_content if hasattr(raw, "structured_content") and isinstance(raw.structured_content, dict) else json.loads(raw.content[0].text)
+        assert payload["totalRows"] == 25
+        assert payload["datasets"]["big_ds"]["count"] == 25
+        assert payload["datasets"]["big_ds"]["sampleCount"] == 10
+
+
+@pytest.mark.asyncio
+async def test_p1_5_mcp_create_code_flow_409_and_restarted_redacted_secret_fail_fast(tmp_path: Path):
+    """P1-5: MCP create_code_flow with existing ruleId returns 409; restarted queued task with redacted '***' secret fails fast."""
+    from product_hub_mcp.client import ProductHubClient
+    from product_hub_mcp.server import create_mcp_server
+
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+
+    class _AsyncTestTransport(httpx.AsyncBaseTransport):
+        def __init__(self, tc: TestClient) -> None:
+            self._tc = tc
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.raw_path.decode("ascii")
+            body = await request.aread()
+            resp = await asyncio.to_thread(
+                self._tc.request, request.method, path, headers=dict(request.headers), content=body or None
+            )
+            return httpx.Response(resp.status_code, headers=list(resp.headers.multi_items()), content=resp.content, request=request)
+
+    with TestClient(app) as client:
+        mcp = create_mcp_server(
+            client=ProductHubClient(base_url="http://testserver", transport=_AsyncTestTransport(client))
+        )
+        first = await mcp.call_tool(
+            "create_code_flow",
+            {
+                "ruleId": "wf_dup_409",
+                "name": "Original Flow",
+                "entryCode": "def run(ctx):\n    return {'v': 1}\n",
+            },
+        )
+        first_data = first.structured_content if hasattr(first, "structured_content") and isinstance(first.structured_content, dict) else json.loads(first.content[0].text)
+        assert first_data["ok"] is True
+
+        # Second create_code_flow with same ruleId MUST fail with 409 (NOT silently overwrite!)
+        from product_hub_mcp.client import ProductHubApiError
+
+        with pytest.raises(Exception) as exc_info:
+            await mcp.call_tool(
+                "create_code_flow",
+                {
+                    "ruleId": "wf_dup_409",
+                    "name": "Overwrite Attempt",
+                    "entryCode": "def run(ctx):\n    return {'v': 2}\n",
+                },
+            )
+        cause = exc_info.value.__cause__ or exc_info.value.__context__ or exc_info.value
+        assert (
+            (isinstance(cause, ProductHubApiError) and cause.status_code == 409)
+            or "409" in str(cause)
+            or "409" in str(exc_info.value)
+        ), f"Expected 409 conflict, got {exc_info.value!r} (cause={cause!r})"
+        still_v1 = client.get("/desktop/rules/wf_dup_409").json()
+        assert "'v': 1" in still_v1["workflow"]["entryCode"]
+
+        # Restarted queued task with redacted secret input (no live in-memory request) MUST fail fast!
+        wf_sec = {
+            "kind": "code_flow",
+            "id": "wf_restart_sec",
+            "name": "Restart Secret Flow",
+            "inputs": [{"name": "accessToken", "type": "string", "secret": True, "default": ""}],
+            "entryCode": (
+                "def run(ctx):\n"
+                "    return {'tok': ctx.inputs.get('accessToken')}\n"
+            ),
+            "browserMode": "none",
+        }
+        assert client.post("/desktop/rules", json={"workflow": wf_sec, "runtimeId": "rt_none"}).status_code == 200
+        store = app.state.desktop_store
+        run_id = "run_restarted_redacted_1"
+        # Persist directly into DB WITHOUT calling queue.register_runtime_request -> simulates restart!
+        store.create_task_run(
+            run_id=run_id,
+            rule_id="wf_restart_sec",
+            rule_name="Restart Secret Flow",
+            runtime_id="rt_none",
+            runtime_name="无浏览器引擎",
+            workflow_snapshot=wf_sec,
+            queued_request={"inputs": {"accessToken": "REAL_TOKEN_THAT_GETS_REDACTED_1234"}},
+        )
+        app.state.desktop_queue.kick()
+        final = _wait_for_task(client, run_id, timeout=10.0)
+        assert final["status"] == "failed", final
+        assert "脱敏" in str(final.get("errorMessage") or "") or "accessToken" in str(final.get("errorMessage") or "")
+

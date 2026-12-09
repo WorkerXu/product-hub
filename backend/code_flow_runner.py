@@ -43,42 +43,93 @@ _WORKER_SCRIPT = Path(__file__).resolve().parent / "code_flow_worker.py"
 _MAX_STAGE_LOGS = 500
 _MAX_RUN_LOGS = 2000
 _MAX_DATASET_SNAPSHOT_ROWS = 5000
+_STREAM_LINE_CAP_BYTES = 16 * 1024
+_RPC_MAX_BODY_BYTES = 16 * 1024 * 1024
+_RPC_HEADER_TIMEOUT_SEC = 15.0
+_RPC_BODY_TIMEOUT_SEC = 30.0
 
 
-async def terminate_process_group(proc: asyncio.subprocess.Process | None, *, grace_sec: float = 1.0) -> None:
-    """Terminate a child subprocess and its entire process group (SIGTERM -> grace -> SIGKILL)."""
-    if proc is None or proc.returncode is not None:
-        return
-    pid = proc.pid
+async def _wait_for_leader_exit(
+    proc: asyncio.subprocess.Process,
+    *,
+    timeout: float | None = None,
+) -> int:
+    """Wait until the subprocess leader exits without blocking on grandchildren holding pipes open.
+
+    In CPython asyncio, `proc.wait()` waits for both leader exit AND EOF on all stdout/stderr pipes.
+    When a worker spawns a daemonized grandchild that inherits stdout/stderr, `proc.returncode` becomes
+    non-None immediately upon leader exit even though `proc.wait()` would hang until pipe EOF.
+    """
+    if proc.returncode is not None:
+        return proc.returncode
+
+    wait_task = asyncio.create_task(proc.wait())
+
+    async def _watch_returncode() -> int:
+        while proc.returncode is None:
+            await asyncio.sleep(0.025)
+        return proc.returncode
+
+    watch_task = asyncio.create_task(_watch_returncode())
     try:
-        if sys.platform != "win32" and pid:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        else:
-            proc.terminate()
-    except ProcessLookupError:
-        return
-    except Exception:
+        done, pending = await asyncio.wait(
+            {wait_task, watch_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            p.cancel()
+        if pending:
+            with suppress(Exception):
+                await asyncio.gather(*pending, return_exceptions=True)
+        if not done:
+            raise asyncio.TimeoutError()
+        if proc.returncode is not None:
+            return proc.returncode
+        return int(done.pop().result())
+    except BaseException:
+        for t in (wait_task, watch_task):
+            if not t.done():
+                t.cancel()
         with suppress(Exception):
-            proc.terminate()
+            await asyncio.gather(wait_task, watch_task, return_exceptions=True)
+        raise
 
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=max(0.1, grace_sec))
-        return
-    except asyncio.TimeoutError:
-        pass
 
-    try:
-        if sys.platform != "win32" and pid:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-        else:
-            proc.kill()
-    except ProcessLookupError:
-        return
-    except Exception:
+async def terminate_process_group(
+    proc: asyncio.subprocess.Process | None,
+    *,
+    pgid: int | None = None,
+    grace_sec: float = 1.0,
+) -> None:
+    """Terminate a child subprocess and its entire process group (SIGTERM -> grace -> unconditional SIGKILL)."""
+    effective_pgid = pgid if pgid is not None else (proc.pid if (proc is not None and sys.platform != "win32" and proc.pid) else None)
+    if proc is not None and proc.returncode is None:
+        try:
+            if sys.platform != "win32" and effective_pgid:
+                os.killpg(effective_pgid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        except Exception:
+            with suppress(Exception):
+                proc.terminate()
+
+        with suppress(asyncio.TimeoutError, Exception):
+            await _wait_for_leader_exit(proc, timeout=max(0.1, grace_sec))
+
+    # Always SIGKILL the recorded process group even if the leader already exited so
+    # daemonized grandchildren cannot survive or hold stdout/stderr pipes open.
+    if sys.platform != "win32" and effective_pgid:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(effective_pgid, signal.SIGKILL)
+    if proc is not None:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                proc.kill()
         with suppress(Exception):
-            proc.kill()
-    with suppress(Exception):
-        await asyncio.wait_for(proc.wait(), timeout=3.0)
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
 @dataclass
@@ -92,6 +143,8 @@ class CodeFlowRunResult:
     result: Any = None
     stages: list[dict[str, Any]] = field(default_factory=list)
     datasets: dict[str, list[Any]] = field(default_factory=dict)
+    datasetCounts: dict[str, int] = field(default_factory=dict)
+    totalRows: int = 0
     logs: list[dict[str, Any]] = field(default_factory=list)
     dryRun: bool = False
     httpStats: dict[str, int] = field(default_factory=dict)
@@ -109,6 +162,8 @@ class CodeFlowRunResult:
             "stages": self.stages,
             "traces": self.stages,
             "datasets": self.datasets,
+            "datasetCounts": self.datasetCounts,
+            "totalRows": self.totalRows,
             "logs": self.logs,
             "dryRun": self.dryRun,
             "httpStats": self.httpStats,
@@ -159,21 +214,61 @@ class CodeFlowRunner:
 
         self.live_stages: list[dict[str, Any]] = []
         self.live_datasets: dict[str, list[Any]] = {}
+        self.live_dataset_counts: dict[str, int] = {}
+        self.live_total_rows: int = 0
+        self.live_logs: list[dict[str, Any]] = []
+        self.redactor: SecretRedactor = SecretRedactor()
         self._proc: asyncio.subprocess.Process | None = None
+        self._pgid: int | None = None
         self._stop_requested = False
+        self._rpc_token_revoked = False
+        self._kill_escalation_task: asyncio.Task[None] | None = None
 
-    def request_stop(self) -> None:
+    def request_stop(self, *, grace_sec: float = 2.0) -> None:
         self._stop_requested = True
+        self._rpc_token_revoked = True
         proc = self._proc
+        pgid = self._pgid
         if proc is not None and proc.returncode is None:
             try:
-                if sys.platform != "win32" and proc.pid:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                if sys.platform != "win32" and pgid:
+                    os.killpg(pgid, signal.SIGTERM)
                 else:
                     proc.terminate()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
             except Exception:
                 with suppress(Exception):
                     proc.terminate()
+
+            # Escalate to SIGKILL after grace_sec if the worker ignores SIGTERM.
+            if self._kill_escalation_task is None or self._kill_escalation_task.done():
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None and not loop.is_closed():
+                    async def _escalate_kill(
+                        target_proc: asyncio.subprocess.Process = proc,
+                        target_pgid: int | None = pgid,
+                        wait_sec: float = max(0.2, float(grace_sec)),
+                    ) -> None:
+                        try:
+                            if target_proc.returncode is None:
+                                with suppress(asyncio.TimeoutError, Exception):
+                                    await asyncio.wait_for(target_proc.wait(), timeout=wait_sec)
+                        finally:
+                            if sys.platform != "win32" and target_pgid:
+                                with suppress(ProcessLookupError, PermissionError, OSError):
+                                    os.killpg(target_pgid, signal.SIGKILL)
+                            elif target_proc.returncode is None:
+                                with suppress(ProcessLookupError, PermissionError, OSError):
+                                    target_proc.kill()
+
+                    self._kill_escalation_task = loop.create_task(_escalate_kill())
+        elif sys.platform != "win32" and pgid:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
 
     def _open_cache_for_run(self, *, dry_run: bool) -> tuple[dict[str, Any], Any]:
         if self.node_manager is None:
@@ -206,6 +301,7 @@ class CodeFlowRunner:
         trigger_source: str = "manual",
         schedule_id: str | None = None,
         timeout_seconds: float | None = None,
+        allow_secrets: bool = True,
     ) -> CodeFlowRunResult:
         workflow = normalize_code_flow_workflow(workflow_raw, validate_syntax=True)
         resolved_inputs = validate_code_flow_inputs(workflow, inputs)
@@ -227,21 +323,34 @@ class CodeFlowRunner:
         redactor = SecretRedactor(
             collect_secret_values_from_inputs(resolved_inputs, workflow.get("inputs"))
         )
-        required_secrets = {
-            str(s).strip()
-            for s in (workflow.get("requiredSecrets") or [])
-            if str(s).strip()
-        }
+        self.redactor = redactor
+        self._rpc_token_revoked = False
+        self._pgid = None
+        self._kill_escalation_task = None
+
+        allowed_secrets: set[str] = (
+            set()
+            if not allow_secrets
+            else {
+                str(s).strip()
+                for s in (workflow.get("requiredSecrets") or [])
+                if str(s).strip()
+            }
+        )
 
         stages: list[dict[str, Any]] = []
         stages_by_id: dict[str, dict[str, Any]] = {}
         stage_start_mono: dict[str, float] = {}
         datasets: dict[str, list[Any]] = {}
+        dataset_counts: dict[str, int] = {}
         run_logs: list[dict[str, Any]] = []
         active_stage_id: str | None = None
 
         self.live_stages = stages
         self.live_datasets = datasets
+        self.live_dataset_counts = dataset_counts
+        self.live_total_rows = 0
+        self.live_logs = run_logs
 
         # Ephemeral overlays for dry_run=True (zero mutations to real DB/KV/dedupe)
         dry_kv: dict[tuple[str, str], Any] = {}
@@ -271,6 +380,9 @@ class CodeFlowRunner:
         }
 
         async def _notify_stage_progress(label: str) -> None:
+            safe_label = redactor.redact_text(label)
+            safe_stages = redactor.redact_obj(stages)
+            safe_datasets = redactor.redact_obj(datasets)
             if self.broadcaster is not None:
                 try:
                     self.broadcaster.publish(
@@ -279,7 +391,7 @@ class CodeFlowRunner:
                         entity_id=effective_run_id,
                         meta={
                             "ruleId": effective_rule_id,
-                            "label": label,
+                            "label": safe_label,
                             "stages": [
                                 {
                                     "id": s["id"],
@@ -289,7 +401,7 @@ class CodeFlowRunner:
                                     "durationMs": s["durationMs"],
                                     "datasets": s["datasets"],
                                 }
-                                for s in stages
+                                for s in safe_stages
                             ],
                         },
                     )
@@ -297,7 +409,7 @@ class CodeFlowRunner:
                     pass
             if self.on_progress is not None:
                 try:
-                    res = self.on_progress(stages, datasets, label)
+                    res = self.on_progress(safe_stages, safe_datasets, safe_label)
                     if asyncio.iscoroutine(res):
                         await res
                 except Exception:
@@ -480,7 +592,11 @@ class CodeFlowRunner:
                 profile_name = str(params.get("profileName") or "").strip()
                 if not profile_name:
                     raise ValueError("secret profile 名称不能为空。")
-                if required_secrets and profile_name not in required_secrets:
+                if not allow_secrets:
+                    raise PermissionError(
+                        f"未保存的内联试跑禁止读取已存储凭据 '{profile_name}'，请先保存流程并在 requiredSecrets 中声明。"
+                    )
+                if not allowed_secrets or profile_name not in allowed_secrets:
                     raise PermissionError(
                         f"Code Flow 未在 requiredSecrets 中声明凭据 '{profile_name}'，已拒绝访问。"
                     )
@@ -489,9 +605,9 @@ class CodeFlowRunner:
                 return resolved
 
             if method == "stage.start":
-                sid = str(params.get("id") or params.get("name") or f"stage_{len(stages) + 1}")
-                sname = str(params.get("name") or sid)
-                slabel = str(params.get("label") or sname)
+                sid = redactor.redact_text(str(params.get("id") or params.get("name") or f"stage_{len(stages) + 1}"))
+                sname = redactor.redact_text(str(params.get("name") or sid))
+                slabel = redactor.redact_text(str(params.get("label") or sname))
                 started_at = str(params.get("startedAt") or utc_now_iso())
                 stage_obj: dict[str, Any] = {
                     "id": sid,
@@ -514,7 +630,7 @@ class CodeFlowRunner:
                 return {"ok": True, "id": sid}
 
             if method == "stage.finish":
-                sid = str(params.get("id") or "")
+                sid = redactor.redact_text(str(params.get("id") or ""))
                 stage_obj = stages_by_id.get(sid)
                 if stage_obj is not None:
                     status = str(params.get("status") or "completed")
@@ -534,13 +650,15 @@ class CodeFlowRunner:
                 return {"ok": True}
 
             if method == "log.append":
+                raw_stage_id = params.get("stageId")
+                safe_stage_id = redactor.redact_text(str(raw_stage_id)) if raw_stage_id else None
                 entry = {
                     "timestamp": str(params.get("timestamp") or utc_now_iso()),
                     "level": str(params.get("level") or "info").lower(),
                     "message": redactor.redact_text(str(params.get("message") or "")),
                     "fields": redactor.redact_obj(params.get("fields") or {}),
                 }
-                _append_log(entry, params.get("stageId"))
+                _append_log(entry, safe_stage_id)
                 return {"ok": True}
 
             if method == "kv.get":
@@ -588,45 +706,67 @@ class CodeFlowRunner:
                 items_in = params.get("items") or []
                 if not isinstance(items_in, list):
                     items_in = [items_in]
+                # Scrub any registered secrets BEFORE persisting to Data Center or dataset previews.
+                items_in = redactor.redact_obj(items_in)
                 bkey_field = params.get("businessKeyField")
-                explicit_bkeys = params.get("businessKeys")
+                explicit_bkeys = (
+                    redactor.redact_obj(params.get("businessKeys"))
+                    if isinstance(params.get("businessKeys"), list)
+                    else None
+                )
+                dkey_field = params.get("dedupeKeyField") or bkey_field
+                explicit_dkeys = (
+                    redactor.redact_obj(params.get("dedupeKeys"))
+                    if isinstance(params.get("dedupeKeys"), list)
+                    else explicit_bkeys
+                )
                 dedupe_ns = str(params.get("dedupeNamespace") or "").strip() or f"dataset:{dataset}"
-                stage_id = params.get("stageId") or active_stage_id
+                raw_stage_id = params.get("stageId")
+                stage_id = (redactor.redact_text(str(raw_stage_id)) if raw_stage_id else None) or active_stage_id
                 received_count = len(items_in)
 
-                # Normalize business keys per item
-                normalized_items: list[tuple[Any, str | None]] = []
+                # Normalize business keys & dedupe keys per item
+                normalized_items: list[tuple[Any, str | None, str | None]] = []
                 for idx, item in enumerate(items_in):
-                    exp_k = explicit_bkeys[idx] if isinstance(explicit_bkeys, list) and idx < len(explicit_bkeys) else None
-                    bk = self.store._normalize_business_key(item, dedupe_key=bkey_field, explicit_key=exp_k)  # noqa: SLF001
-                    normalized_items.append((item, bk))
+                    exp_bk = explicit_bkeys[idx] if isinstance(explicit_bkeys, list) and idx < len(explicit_bkeys) else None
+                    bk = self.store._normalize_business_key(item, dedupe_key=bkey_field, explicit_key=exp_bk)  # noqa: SLF001
+                    exp_dk = explicit_dkeys[idx] if isinstance(explicit_dkeys, list) and idx < len(explicit_dkeys) else None
+                    dk = (
+                        self.store._normalize_business_key(item, dedupe_key=dkey_field, explicit_key=exp_dk)  # noqa: SLF001
+                        if (params.get("dedupeKeyField") or isinstance(params.get("dedupeKeys"), list))
+                        else bk
+                    )
+                    normalized_items.append((item, bk, dk))
 
                 skipped_count = 0
                 if emit_mode == "incremental":
-                    keyed_list = [bk for _, bk in normalized_items if bk is not None]
+                    keyed_list = [dk for _, _, dk in normalized_items if dk is not None]
                     fresh_key_set = set(await _dedupe_check_new(dedupe_ns, keyed_list)) if keyed_list else set()
                     seen_in_batch: set[str] = set()
-                    fresh_pairs: list[tuple[Any, str | None]] = []
-                    for item, bk in normalized_items:
-                        if bk is not None:
-                            if bk not in fresh_key_set or bk in seen_in_batch:
+                    fresh_pairs: list[tuple[Any, str | None, str | None]] = []
+                    for item, bk, dk in normalized_items:
+                        if dk is not None:
+                            if dk not in fresh_key_set or dk in seen_in_batch:
                                 skipped_count += 1
                                 continue
-                            seen_in_batch.add(bk)
-                        fresh_pairs.append((item, bk))
+                            seen_in_batch.add(dk)
+                        fresh_pairs.append((item, bk, dk))
                 else:
                     fresh_pairs = normalized_items
 
-                fresh_items = [item for item, _ in fresh_pairs]
-                fresh_bkeys = [bk for _, bk in fresh_pairs]
-                non_null_keys = [bk for bk in fresh_bkeys if bk is not None]
+                fresh_items = [item for item, _, _ in fresh_pairs]
+                fresh_bkeys = [bk for _, bk, _ in fresh_pairs]
+                fresh_dkeys = [dk for _, _, dk in fresh_pairs]
+                non_null_dkeys = [dk for dk in fresh_dkeys if dk is not None]
 
                 if dry_run:
-                    if non_null_keys:
-                        await _dedupe_commit(dedupe_ns, non_null_keys, ttl_seconds=0)
+                    if non_null_dkeys:
+                        await _dedupe_commit(dedupe_ns, non_null_dkeys, ttl_seconds=0)
                     ds_bucket = datasets.setdefault(dataset, [])
                     if len(ds_bucket) < _MAX_DATASET_SNAPSHOT_ROWS:
                         ds_bucket.extend(fresh_items[: _MAX_DATASET_SNAPSHOT_ROWS - len(ds_bucket)])
+                    dataset_counts[dataset] = dataset_counts.get(dataset, 0) + len(fresh_items)
+                    self.live_total_rows = sum(dataset_counts.values())
                     emit_summary = {
                         "dataset": dataset,
                         "mode": emit_mode,
@@ -654,9 +794,9 @@ class CodeFlowRunner:
                             cache_prefix = str(cvals.get("keyPrefix") or "geefox")
                         except Exception:
                             pass
-                    for bk in fresh_bkeys:
-                        if bk is not None:
-                            phys_k = _build_cache_key(cache_prefix, dedupe_ns, bk, hash_key=True)
+                    for dk in fresh_dkeys:
+                        if dk is not None:
+                            phys_k = _build_cache_key(cache_prefix, dedupe_ns, dk, hash_key=True)
                             cache_refs_per_item.append([
                                 {
                                     "profileId": cache_prof_id,
@@ -664,7 +804,7 @@ class CodeFlowRunner:
                                     "driver": cache_driver,
                                     "namespace": dedupe_ns,
                                     "key": phys_k,
-                                    "rawKey": bk,
+                                    "rawKey": dk,
                                     "nodeId": str(stage_id or "code_flow"),
                                 }
                             ])
@@ -672,6 +812,7 @@ class CodeFlowRunner:
                             cache_refs_per_item.append([])
 
                     # 1. Persist idempotently to Data Center with dataset-scoped dedup FIRST!
+                    storage_dest = self.store.active_storage_summary()
                     persist_res = await asyncio.to_thread(
                         self.store.record_emitted_items,
                         run_id=effective_run_id,
@@ -688,7 +829,7 @@ class CodeFlowRunner:
                                 "label": "数据中心入库",
                                 "status": "ok",
                                 "count": len(fresh_items),
-                                "destination": self.store.storage_status().get("activeSummary", "本地 SQLite"),
+                                "destination": storage_dest,
                             }
                         ]
                         if fresh_items
@@ -706,25 +847,40 @@ class CodeFlowRunner:
                             await hook_res
 
                     # 2. ONLY AFTER DB persistence succeeds: commit dedupe keys!
-                    if non_null_keys:
-                        await _dedupe_commit(dedupe_ns, non_null_keys, ttl_seconds=0)
+                    if non_null_dkeys:
+                        await _dedupe_commit(dedupe_ns, non_null_dkeys, ttl_seconds=0)
 
-                    # 3. Trigger Product Intel ingestion callback on real runs (same as output.emit)
-                    record_ids = list(persist_res.get("recordIds") or [])
-                    if self.pi_service is not None and record_ids:
+                    # 3. Trigger Product Intel ingestion callback with exact 1-to-1 persisted (record_id, item) pairs
+                    persisted_pairs = list(persist_res.get("persistedPairs") or [])
+                    if persisted_pairs:
+                        aligned_ids = [str(rid) for rid, _ in persisted_pairs]
+                        aligned_items = [it for _, it in persisted_pairs]
+                    else:
+                        aligned_ids = list(persist_res.get("recordIds") or [])
+                        aligned_items = list(persist_res.get("persistedItems") or fresh_items[: len(aligned_ids)])
+                    if self.pi_service is not None and aligned_ids:
                         try:
-                            self.pi_service.on_records_persisted(
+                            await asyncio.to_thread(
+                                self.pi_service.on_records_persisted,
                                 dataset_name=dataset,
                                 rule_id=effective_rule_id,
-                                record_ids=record_ids,
-                                items=fresh_items,
+                                record_ids=aligned_ids,
+                                items=aligned_items,
                             )
                         except Exception:
-                            pass
+                            log.exception(
+                                "Product Intel on_records_persisted callback failed (dataset=%s, rule_id=%s, count=%d)",
+                                dataset,
+                                effective_rule_id,
+                                len(aligned_ids),
+                            )
 
                     ds_bucket = datasets.setdefault(dataset, [])
                     if len(ds_bucket) < _MAX_DATASET_SNAPSHOT_ROWS:
                         ds_bucket.extend(fresh_items[: _MAX_DATASET_SNAPSHOT_ROWS - len(ds_bucket)])
+                    persisted_count = int(persist_res.get("persistedCount") or 0)
+                    dataset_counts[dataset] = dataset_counts.get(dataset, 0) + persisted_count
+                    self.live_total_rows = sum(dataset_counts.values())
 
                     emit_summary = {
                         "dataset": dataset,
@@ -804,20 +960,19 @@ class CodeFlowRunner:
                 return await _handle_llm_complete(params)
 
             if method == "ocr.recognize":
-                static_body: dict[str, Any] = {}
+                ocr_cfg: dict[str, Any] = {
+                    "profileId": str(params.get("profile") or ""),
+                    "sourceType": "base64",
+                    "base64Data": str(params.get("imageBase64") or ""),
+                }
                 if params.get("language"):
-                    static_body["language"] = str(params["language"])
+                    ocr_cfg["language"] = str(params["language"])
                 node = GFlowNode(
                     id="rpc_ocr",
                     slug="rpc_ocr",
                     type="doc.ocr",
                     label="ctx.ocr.recognize",
-                    config={
-                        "profileId": str(params.get("profile") or ""),
-                        "sourceType": "base64",
-                        "base64Data": str(params.get("imageBase64") or ""),
-                        "staticBodyJson": json.dumps(static_body, ensure_ascii=False) if static_body else "{}",
-                    },
+                    config=ocr_cfg,
                 )
                 return await exec_doc_ocr(node, proxy_session, proxy_scope, node_manager=self.node_manager)
 
@@ -874,6 +1029,8 @@ class CodeFlowRunner:
 
         rpc_token = secrets.token_hex(32)
         expected_auth = f"Bearer {rpc_token}"
+        active_rpc_tasks: set[asyncio.Task[Any]] = set()
+        active_rpc_writers: set[asyncio.StreamWriter] = set()
 
         async def _send_http_response(
             writer: asyncio.StreamWriter,
@@ -896,11 +1053,18 @@ class CodeFlowRunner:
             await writer.drain()
 
         async def _handle_rpc_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            cur_task = asyncio.current_task()
+            if cur_task is not None:
+                active_rpc_tasks.add(cur_task)
+            active_rpc_writers.add(writer)
             try:
-                while True:
+                while not self._rpc_token_revoked:
                     try:
-                        header_bytes = await reader.readuntil(b"\r\n\r\n")
-                    except (asyncio.IncompleteReadError, ConnectionResetError):
+                        header_bytes = await asyncio.wait_for(
+                            reader.readuntil(b"\r\n\r\n"),
+                            timeout=_RPC_HEADER_TIMEOUT_SEC,
+                        )
+                    except (asyncio.IncompleteReadError, ConnectionResetError, asyncio.TimeoutError, asyncio.LimitOverrunError):
                         break
                     header_text = header_bytes.decode("latin-1", errors="replace")
                     lines = header_text.split("\r\n")
@@ -917,18 +1081,47 @@ class CodeFlowRunner:
                             k, v = line.split(":", 1)
                             headers[k.strip().lower()] = v.strip()
 
-                    content_len = int(headers.get("content-length") or "0")
-                    body_bytes = await reader.readexactly(content_len) if content_len > 0 else b""
-                    keep_alive = headers.get("connection", "").lower() != "close"
-
+                    # Verify Bearer token BEFORE reading request body or Content-Length bytes!
                     auth_hdr = headers.get("authorization", "")
-                    if not hmac.compare_digest(auth_hdr, expected_auth):
+                    if self._rpc_token_revoked or not hmac.compare_digest(auth_hdr, expected_auth):
                         await _send_http_response(writer, 401, "Unauthorized", {"ok": False, "error": "Unauthorized"})
                         break
 
                     if http_method != "POST" or req_path != "/rpc":
                         await _send_http_response(writer, 404, "Not Found", {"ok": False, "error": "Not Found"})
                         break
+
+                    try:
+                        content_len = int(headers.get("content-length") or "0")
+                        if content_len < 0:
+                            raise ValueError("negative content-length")
+                    except ValueError:
+                        await _send_http_response(writer, 400, "Bad Request", {"ok": False, "error": "Invalid Content-Length"})
+                        break
+
+                    if content_len > _RPC_MAX_BODY_BYTES:
+                        await _send_http_response(
+                            writer,
+                            413,
+                            "Payload Too Large",
+                            {"ok": False, "error": f"RPC payload exceeds {_RPC_MAX_BODY_BYTES} bytes limit"},
+                        )
+                        break
+
+                    try:
+                        body_bytes = (
+                            await asyncio.wait_for(reader.readexactly(content_len), timeout=_RPC_BODY_TIMEOUT_SEC)
+                            if content_len > 0
+                            else b""
+                        )
+                    except (asyncio.IncompleteReadError, ConnectionResetError, asyncio.TimeoutError):
+                        break
+
+                    if self._rpc_token_revoked:
+                        await _send_http_response(writer, 401, "Unauthorized", {"ok": False, "error": "Run ended"})
+                        break
+
+                    keep_alive = headers.get("connection", "").lower() != "close"
 
                     try:
                         req_json = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
@@ -940,8 +1133,10 @@ class CodeFlowRunner:
                             200,
                             "OK",
                             {"ok": True, "result": result_val},
-                            keep_alive=keep_alive,
+                            keep_alive=keep_alive and not self._rpc_token_revoked,
                         )
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as exc:
                         err_msg = redactor.redact_text(str(exc))
                         await _send_http_response(
@@ -949,16 +1144,21 @@ class CodeFlowRunner:
                             200,
                             "OK",
                             {"ok": False, "error": err_msg, "errorType": type(exc).__name__},
-                            keep_alive=keep_alive,
+                            keep_alive=keep_alive and not self._rpc_token_revoked,
                         )
                     if not keep_alive:
                         break
+            except asyncio.CancelledError:
+                pass
             except Exception:
                 log.debug("Loopback RPC client handler closed with exception", exc_info=True)
             finally:
+                active_rpc_writers.discard(writer)
+                if cur_task is not None:
+                    active_rpc_tasks.discard(cur_task)
                 with suppress(Exception):
                     writer.close()
-                    await writer.wait_closed()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
 
         rpc_server = await asyncio.start_server(_handle_rpc_client, "127.0.0.1", 0, limit=1024 * 1024)
         sock = rpc_server.sockets[0]
@@ -983,12 +1183,15 @@ class CodeFlowRunner:
         ):
             if k in os.environ:
                 worker_env[k] = os.environ[k]
+        if os.environ.get("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL") == "1":
+            worker_env["PRODUCT_HUB_ALLOW_LOCAL_TEST_URL"] = "1"
         existing_py = os.environ.get("PYTHONPATH", "")
         py_parts = [str(code_modules_dir), str(_REPO_ROOT)]
         if existing_py:
             py_parts.append(existing_py)
         worker_env["PYTHONPATH"] = os.pathsep.join(py_parts)
         worker_env["PYTHONUNBUFFERED"] = "1"
+        worker_env["PYTHONDONTWRITEBYTECODE"] = "1"
         worker_env["PH_RPC_URL"] = rpc_url
         worker_env["PH_RPC_TOKEN"] = rpc_token
 
@@ -996,17 +1199,20 @@ class CodeFlowRunner:
         stdout_task: asyncio.Task[None] | None = None
         stderr_task: asyncio.Task[None] | None = None
         proc: asyncio.subprocess.Process | None = None
+        pgid: int | None = None
 
         async def _pump_stream(stream: asyncio.StreamReader | None, level: str) -> None:
             if stream is None:
                 return
-            while True:
-                line = await stream.readline()
-                if not line:
-                    break
-                text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+            buf = bytearray()
+            discarding = False
+
+            def _emit_line(raw_line: bytes, truncated: bool = False) -> None:
+                text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                 if not text:
-                    continue
+                    return
+                if truncated:
+                    text = f"{text}... [truncated]"
                 redacted = redactor.redact_text(text[:4000])
                 _append_log(
                     {
@@ -1018,9 +1224,44 @@ class CodeFlowRunner:
                     None,
                 )
 
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    break
+                start = 0
+                while start < len(chunk):
+                    nl = chunk.find(b"\n", start)
+                    if nl == -1:
+                        piece = chunk[start:]
+                        if not discarding:
+                            rem = _STREAM_LINE_CAP_BYTES - len(buf)
+                            if len(piece) <= rem:
+                                buf.extend(piece)
+                            else:
+                                buf.extend(piece[:rem])
+                                discarding = True
+                        break
+                    piece = chunk[start:nl]
+                    if not discarding:
+                        rem = _STREAM_LINE_CAP_BYTES - len(buf)
+                        if len(piece) <= rem:
+                            buf.extend(piece)
+                            _emit_line(bytes(buf), truncated=False)
+                        else:
+                            buf.extend(piece[:rem])
+                            _emit_line(bytes(buf), truncated=True)
+                    else:
+                        _emit_line(bytes(buf), truncated=True)
+                    buf.clear()
+                    discarding = False
+                    start = nl + 1
+            if buf:
+                _emit_line(bytes(buf), truncated=discarding)
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
+                "-B",
                 "-u",
                 str(_WORKER_SCRIPT),
                 stdout=asyncio.subprocess.PIPE,
@@ -1028,24 +1269,43 @@ class CodeFlowRunner:
                 env=worker_env,
                 start_new_session=(sys.platform != "win32"),
             )
+            pgid = proc.pid if (sys.platform != "win32" and proc.pid) else None
             self._proc = proc
+            self._pgid = pgid
             stdout_task = asyncio.create_task(_pump_stream(proc.stdout, "info"))
             stderr_task = asyncio.create_task(_pump_stream(proc.stderr, "error"))
 
             if self._stop_requested:
-                await terminate_process_group(proc)
+                await terminate_process_group(proc, pgid=pgid)
             else:
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=effective_timeout if effective_timeout > 0 else None)
+                    await _wait_for_leader_exit(proc, timeout=effective_timeout if effective_timeout > 0 else None)
                 except asyncio.TimeoutError:
-                    await terminate_process_group(proc)
+                    self._rpc_token_revoked = True
+                    await terminate_process_group(proc, pgid=pgid)
                     completion_state["failed"] = True
                     completion_state["error"] = f"Code Flow 执行超时（超过 {effective_timeout:g} 秒），已强制终止工作进程。"
 
-            await asyncio.gather(
-                *(t for t in (stdout_task, stderr_task) if t is not None),
-                return_exceptions=True,
-            )
+            # Always kill any surviving grandchildren in the worker's process group before
+            # waiting for stdout/stderr EOF and transport teardown so daemonized children
+            # cannot survive or hold pipes open.
+            self._rpc_token_revoked = True
+            if sys.platform != "win32" and pgid:
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(pgid, signal.SIGKILL)
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+            pump_tasks = [t for t in (stdout_task, stderr_task) if t is not None]
+            if pump_tasks:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*pump_tasks, return_exceptions=True), timeout=2.0)
+                except asyncio.TimeoutError:
+                    for t in pump_tasks:
+                        if not t.done():
+                            t.cancel()
+                    with suppress(Exception):
+                        await asyncio.wait_for(asyncio.gather(*pump_tasks, return_exceptions=True), timeout=1.0)
 
             duration_ms = (time.perf_counter() - t0) * 1000.0
             if self._stop_requested:
@@ -1057,12 +1317,13 @@ class CodeFlowRunner:
             else:
                 status = "failed"
                 err_msg = completion_state.get("error") or f"工作进程异常退出（exit code={proc.returncode}）。"
+                safe_err = redactor.redact_text(err_msg)
                 # Mark any still-running stage as failed
                 for s in stages:
                     if s.get("status") == "running":
                         s["status"] = "failed"
                         s["finishedAt"] = utc_now_iso()
-                        s["error"] = err_msg
+                        s["error"] = safe_err
 
             return CodeFlowRunResult(
                 runId=effective_run_id,
@@ -1070,27 +1331,50 @@ class CodeFlowRunner:
                 status=status,
                 durationMs=round(duration_ms, 1),
                 error=redactor.redact_text(err_msg) if err_msg else None,
-                traceback=completion_state.get("traceback"),
+                traceback=redactor.redact_text(completion_state["traceback"]) if completion_state.get("traceback") else None,
                 result=redactor.redact_obj(completion_state.get("result")),
                 stages=redactor.redact_obj(stages),
                 datasets=redactor.redact_obj(datasets),
+                datasetCounts=dict(dataset_counts),
+                totalRows=sum(dataset_counts.values()),
                 logs=redactor.redact_obj(run_logs),
                 dryRun=dry_run,
                 httpStats=dict(completion_state.get("httpStats") or {}),
             )
         except asyncio.CancelledError:
-            await terminate_process_group(proc)
+            self._rpc_token_revoked = True
+            await terminate_process_group(proc, pgid=pgid)
             raise
         finally:
+            self._rpc_token_revoked = True
+            esc_task = self._kill_escalation_task
+            self._kill_escalation_task = None
+            if esc_task is not None and not esc_task.done():
+                esc_task.cancel()
+                with suppress(Exception):
+                    await esc_task
             self._proc = None
-            if proc is not None and proc.returncode is None:
-                await terminate_process_group(proc)
+            self._pgid = None
+            if proc is not None or pgid is not None:
+                await terminate_process_group(proc, pgid=pgid)
             for t in (stdout_task, stderr_task):
                 if t is not None and not t.done():
                     t.cancel()
             rpc_server.close()
+            for w in list(active_rpc_writers):
+                with suppress(Exception):
+                    w.close()
+            for rpc_t in list(active_rpc_tasks):
+                if not rpc_t.done():
+                    rpc_t.cancel()
+            if active_rpc_tasks:
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        asyncio.gather(*list(active_rpc_tasks), return_exceptions=True),
+                        timeout=2.0,
+                    )
             with suppress(Exception):
-                await rpc_server.wait_closed()
+                await asyncio.wait_for(rpc_server.wait_closed(), timeout=2.0)
             # Clean up any dry-run temporary file sandboxes created by ctx.file.write_text
             sandbox_dirs = getattr(proxy_scope.state_store, "_dryrun_sandbox_dirs", None)
             if sandbox_dirs:

@@ -57,6 +57,7 @@ export function SharedModulesModal({
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [forceDeleteReady, setForceDeleteReady] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [conflictState, setConflictState] = useState(false);
   const [noticeMsg, setNoticeMsg] = useState("");
@@ -70,6 +71,7 @@ export function SharedModulesModal({
     setCode(mod.code || "");
     setLoadedVersion(mod.version);
     setConfirmDelete(false);
+    setForceDeleteReady(false);
     setErrorMsg("");
     setConflictState(false);
     setNoticeMsg("");
@@ -82,6 +84,7 @@ export function SharedModulesModal({
     setCode(STARTER_MODULE_CODE);
     setLoadedVersion(null);
     setConfirmDelete(false);
+    setForceDeleteReady(false);
     setErrorMsg("");
     setConflictState(false);
     setNoticeMsg("");
@@ -220,15 +223,32 @@ export function SharedModulesModal({
     }
   };
 
-  const handleDelete = async () => {
+  const handleDelete = async (force = false) => {
     if (!activeModule || deleting) return;
     setDeleting(true);
     setErrorMsg("");
     setNoticeMsg("");
     try {
-      const resp = await fetch(`/api/actuator/desktop/shared-modules/${encodeURIComponent(activeModule.name)}`, {
+      const qs = force ? "?force=true" : "";
+      const resp = await fetch(`/api/actuator/desktop/shared-modules/${encodeURIComponent(activeModule.name)}${qs}`, {
         method: "DELETE",
       });
+      if (resp.status === 409 && !force) {
+        const body = await resp.json().catch(() => null);
+        if (Array.isArray(body?.referencedBy)) {
+          setModules((prev) =>
+            prev.map((m) => (m.name === activeModule.name ? { ...m, referencedBy: body.referencedBy } : m)),
+          );
+        }
+        setConfirmDelete(false);
+        setForceDeleteReady(true);
+        setErrorMsg(
+          typeof body?.detail === "string"
+            ? body.detail
+            : `共享模块「${activeModule.name}」仍被流程引用，无法直接删除。`,
+        );
+        return;
+      }
       if (!resp.ok) {
         const body = await resp.json().catch(() => null);
         throw new Error(typeof body?.detail === "string" ? body.detail : `删除失败（HTTP ${resp.status}）`);
@@ -237,6 +257,7 @@ export function SharedModulesModal({
       const remaining = modules.filter((m) => m.name !== removedName);
       setModules(remaining);
       setConfirmDelete(false);
+      setForceDeleteReady(false);
       if (remaining.length > 0) {
         selectModule(remaining[0]);
       } else {
@@ -393,6 +414,16 @@ export function SharedModulesModal({
                       <span>加载最新</span>
                     </StudioButton>
                   )}
+                  {forceDeleteReady && activeModule && (
+                    <StudioButton
+                      type="button"
+                      className="studio-button workflow-delete-confirm !min-h-6 !px-2 shrink-0"
+                      disabled={deleting}
+                      onClick={() => void handleDelete(true)}
+                    >
+                      <span>{deleting ? "删除中…" : "强制删除"}</span>
+                    </StudioButton>
+                  )}
                 </div>
               )}
 
@@ -404,14 +435,22 @@ export function SharedModulesModal({
                       : `确认删除共享模块「${activeModule.name}」？`}
                   </span>
                   <div className="flex items-center gap-2 shrink-0">
-                    <StudioButton type="button" className="studio-button" disabled={deleting} onClick={() => setConfirmDelete(false)}>
+                    <StudioButton
+                      type="button"
+                      className="studio-button"
+                      disabled={deleting}
+                      onClick={() => {
+                        setConfirmDelete(false);
+                        setForceDeleteReady(false);
+                      }}
+                    >
                       取消
                     </StudioButton>
                     <StudioButton
                       type="button"
                       className="studio-button workflow-delete-confirm"
                       disabled={deleting}
-                      onClick={() => void handleDelete()}
+                      onClick={() => void handleDelete(false)}
                     >
                       {deleting ? "删除中…" : "确认删除"}
                     </StudioButton>

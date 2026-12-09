@@ -159,6 +159,9 @@ _BROWSER_MUTATIONS = {
 }
 
 
+_DEFAULT_POLICY_TIMEOUT_MS = 30000
+
+
 def _supports_replay(node_type: str) -> bool:
     return node_type == "page.tab_scope" or (
         (node_type in _LINEAR_EXECUTORS or node_type in _MANAGER_EXECUTORS)
@@ -1090,8 +1093,33 @@ class ActuatorRunner:
         )
         raise last_err
 
-    async def _run_with_node_timeout(self, node: GFlowNode, coro: Awaitable[Any]) -> Any:
+    def _resolve_effective_node_timeout_ms(self, node: GFlowNode, *, always_enforce: bool = False) -> int:
         timeout_ms = int(getattr(node.policy, "timeoutMs", 0) or 0)
+        if timeout_ms <= 0:
+            return 0
+        if always_enforce or node.type == "code.script":
+            return timeout_ms
+        # Ordinary long-running nodes (ai.llm, product.extract_and_group, io.database, wait.until, etc.)
+        # carry the serialized IR default timeoutMs=30000 on every saved workflow.
+        # Only apply a hard asyncio.timeout cutoff when timeoutMs was explicitly configured
+        # to a non-default value (or policy.enforceTimeout is explicitly True).
+        if getattr(node.policy, "enforceTimeout", False) is True:
+            return timeout_ms
+        fields_set = getattr(node.policy, "model_fields_set", set()) or set()
+        if "timeoutMs" not in fields_set:
+            return 0
+        if timeout_ms == _DEFAULT_POLICY_TIMEOUT_MS:
+            return 0
+        return timeout_ms
+
+    async def _run_with_node_timeout(
+        self,
+        node: GFlowNode,
+        coro: Awaitable[Any],
+        *,
+        always_enforce: bool = False,
+    ) -> Any:
+        timeout_ms = self._resolve_effective_node_timeout_ms(node, always_enforce=always_enforce)
         if timeout_ms <= 0:
             return await coro
         try:
@@ -1128,6 +1156,7 @@ class ActuatorRunner:
                 out, logs = await self._run_with_node_timeout(
                     node,
                     exec_python_handler_node(node, package, session, scope, node_manager=self.node_manager),
+                    always_enforce=True,
                 )
                 if step_logs is not None and logs:
                     step_logs.extend(logs)

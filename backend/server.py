@@ -19,6 +19,7 @@ import csv
 from datetime import datetime
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -55,7 +56,11 @@ from backend.code_flow_schema import (
     normalize_code_flow_workflow,
     validate_code_flow_inputs,
 )
-from backend.code_flow_security import SecretRedactor, collect_secret_values_from_inputs
+from backend.code_flow_security import (
+    SecretRedactor,
+    collect_secret_values_from_inputs,
+    find_redacted_secret_inputs,
+)
 from backend.db_adapter import DatabaseAdapter
 from backend.events import ChangeBroadcaster
 from backend.extension_bridge import ExtensionBridgeHub, _resolve_wake_lang
@@ -86,7 +91,12 @@ from backend.scheduler import (
     compute_preview_runs,
     normalize_schedule_config,
 )
-from backend.store import DesktopStore, MAX_TASK_PARALLELISM, RuleVersionConflictError
+from backend.store import (
+    DesktopStore,
+    MAX_TASK_PARALLELISM,
+    RuleVersionConflictError,
+    SharedModuleInUseError,
+)
 from backend.task_queue import DesktopTaskQueue, TaskExecution, own_task_queue
 from geefox_actuator.browser.fingerprint import reset_profile_seed
 from geefox_actuator.browser.geoip import GeoIpDbManager
@@ -110,6 +120,9 @@ from geefox_actuator.node_packages import NodeRegistry, validate_output
 from geefox_actuator.protocol import get_node_spec_map
 from geefox_actuator.server.app import create_actuator_app
 from geefox_actuator.server.sessions import SessionActivity, SessionHub
+
+log = logging.getLogger(__name__)
+_DEFAULT_DRY_RUN_TIMEOUT_SEC = 300.0
 
 
 class RuleSaveRequest(BaseModel):
@@ -406,17 +419,28 @@ def _make_emit_context(
 ) -> OutputEmitContext:
     def _persist_records_with_hook(**kwargs: Any) -> dict[str, Any]:
         res = store.record_emitted_items(**kwargs)
-        record_ids = list(res.get("recordIds") or [])
-        if pi_service is not None and record_ids:
+        persisted_pairs = list(res.get("persistedPairs") or [])
+        if persisted_pairs:
+            aligned_ids = [str(rid) for rid, _ in persisted_pairs]
+            aligned_items = [it for _, it in persisted_pairs]
+        else:
+            aligned_ids = list(res.get("recordIds") or [])
+            aligned_items = list(res.get("persistedItems") or list(kwargs.get("items") or [])[: len(aligned_ids)])
+        if pi_service is not None and aligned_ids:
             try:
                 pi_service.on_records_persisted(
                     dataset_name=str(kwargs.get("dataset_name") or ""),
                     rule_id=str(kwargs.get("rule_id") or "") or None,
-                    record_ids=record_ids,
-                    items=list(kwargs.get("items") or []),
+                    record_ids=aligned_ids,
+                    items=aligned_items,
                 )
             except Exception:
-                pass
+                log.exception(
+                    "Product Intel on_records_persisted callback failed (dataset=%s, rule_id=%s, count=%d)",
+                    kwargs.get("dataset_name"),
+                    kwargs.get("rule_id"),
+                    len(aligned_ids),
+                )
         return res
 
     return OutputEmitContext(
@@ -428,7 +452,7 @@ def _make_emit_context(
         persist_records=_persist_records_with_hook,
         attach_cache_refs=store.attach_emitted_record_cache_refs,
         resolve_target=store.resolve_output_target,
-        storage_summary=lambda: store.storage_status()["activeSummary"],
+        storage_summary=store.active_storage_summary,
     )
 
 
@@ -583,6 +607,7 @@ def _enqueue_downstream_code_flows(
     upstream_rule_id: str,
     upstream_run_id: str,
     upstream_chain: list[str],
+    kick_queue: bool = True,
 ) -> list[str]:
     if queue is None or not queue.accepting:
         return []
@@ -623,7 +648,7 @@ def _enqueue_downstream_code_flows(
             trigger_source="upstream",
         )
         enqueued_run_ids.append(down_run_id)
-    if enqueued_run_ids:
+    if enqueued_run_ids and kick_queue:
         queue.kick()
     return enqueued_run_ids
 
@@ -645,13 +670,49 @@ async def execute_desktop_task(
     workflow_snapshot = record["workflowSnapshot"]
     shutdown_reason = "服务关闭，任务已中断。"
 
+    # Fail fast if a queued task survived a backend restart with redacted '***' secret inputs
+    # and no live in-memory request override.
+    if not execution.has_live_request:
+        redacted_secret_keys = find_redacted_secret_inputs(
+            execution.request.get("inputs"),
+            workflow_snapshot.get("inputs") if isinstance(workflow_snapshot, dict) else None,
+        )
+        if redacted_secret_keys:
+            await asyncio.to_thread(
+                store.finalize_task_run,
+                run_id,
+                rule_id=record["ruleId"],
+                status="failed",
+                duration_ms=(time.perf_counter() - started) * 1000,
+                traces=[],
+                datasets={},
+                total_rows=0,
+                error_message=(
+                    f"排队任务在服务重启后丢失了内存中的敏感输入参数（{', '.join(redacted_secret_keys)} 已脱敏为 '***'），"
+                    "已拒绝以占位符继续执行，请重新触发任务或将凭据保存至加密凭据库。"
+                ),
+            )
+            return
+
     if is_code_flow_workflow(workflow_snapshot):
         is_dry_run = bool(execution.request.get("dryRun", False))
+        code_runner: CodeFlowRunner | None = None
+        fallback_redactor = SecretRedactor(
+            collect_secret_values_from_inputs(
+                execution.request.get("inputs"),
+                workflow_snapshot.get("inputs") if isinstance(workflow_snapshot, dict) else None,
+            )
+        )
 
         async def _on_code_progress(stages: list[dict[str, Any]], datasets: dict[str, list[Any]], label: str) -> None:
             done_cnt = sum(1 for s in stages if s.get("status") == "completed")
-            row_cnt = sum(len(v) for v in datasets.values() if isinstance(v, list))
-            store.update_task_progress(
+            row_cnt = (
+                code_runner.live_total_rows
+                if code_runner is not None
+                else sum(len(v) for v in datasets.values() if isinstance(v, list))
+            )
+            await asyncio.to_thread(
+                store.update_task_progress,
                 run_id,
                 completed_steps=done_cnt,
                 total_steps=max(len(stages), done_cnt),
@@ -661,19 +722,21 @@ async def execute_desktop_task(
                 datasets=datasets,
             )
 
-        code_runner = CodeFlowRunner(
-            store=store,
-            node_manager=node_manager,
-            pi_service=pi_service,
-            broadcaster=broadcaster,
-            proxy_context=_make_proxy_context(store, execution.request),
-            on_progress=_on_code_progress,
-            emit_hook_after_persist=emit_hook_getter() if callable(emit_hook_getter) else None,
-        )
         execution.session_id = f"code_{run_id}"
-        execution.runner = code_runner
-        execution.stop_browser_run = code_runner.request_stop
         try:
+            proxy_ctx = await asyncio.to_thread(_make_proxy_context, store, execution.request)
+            code_runner = CodeFlowRunner(
+                store=store,
+                node_manager=node_manager,
+                pi_service=pi_service,
+                broadcaster=broadcaster,
+                proxy_context=proxy_ctx,
+                on_progress=_on_code_progress,
+                emit_hook_after_persist=emit_hook_getter() if callable(emit_hook_getter) else None,
+            )
+            execution.runner = code_runner
+            execution.stop_browser_run = code_runner.request_stop
+
             res = await code_runner.run(
                 workflow_snapshot,
                 inputs=execution.request.get("inputs", {}),
@@ -683,53 +746,79 @@ async def execute_desktop_task(
                 dry_run=is_dry_run,
                 trigger_source=record.get("triggerSource") or "manual",
                 schedule_id=record.get("scheduleId"),
+                allow_secrets=True,
             )
             interrupted = execution.interrupted and res.status == "stopped"
             final_status = "failed" if interrupted else res.status
-            store.finalize_task_run(
+            diag_payload = {
+                "logs": res.logs,
+                "traceback": res.traceback,
+                "httpStats": res.httpStats,
+                "datasetCounts": res.datasetCounts,
+            }
+            await asyncio.to_thread(
+                store.finalize_task_run,
                 run_id,
                 rule_id=record["ruleId"],
                 status=final_status,
                 duration_ms=res.durationMs,
                 traces=res.stages,
                 datasets=res.datasets,
+                total_rows=res.totalRows,
+                diagnostics=diag_payload,
                 error_message=shutdown_reason if interrupted else res.error,
             )
             if not is_dry_run and final_status == "completed":
                 chain = list(execution.request.get("upstreamChain") or [record["ruleId"]])
-                _enqueue_downstream_code_flows(
+                enqueued_downstream = await asyncio.to_thread(
+                    _enqueue_downstream_code_flows,
                     store=store,
                     queue=queue,
                     upstream_rule_id=record["ruleId"],
                     upstream_run_id=run_id,
                     upstream_chain=chain,
+                    kick_queue=False,
                 )
+                if enqueued_downstream and queue is not None:
+                    queue.kick()
         except asyncio.CancelledError:
-            store.finalize_task_run(
+            active_redactor = code_runner.redactor if code_runner is not None else fallback_redactor
+            safe_stages = active_redactor.redact_obj(list(code_runner.live_stages or [])) if code_runner is not None else []
+            safe_datasets = active_redactor.redact_obj(dict(code_runner.live_datasets or {})) if code_runner is not None else {}
+            safe_logs = active_redactor.redact_obj(list(code_runner.live_logs or [])) if code_runner is not None else []
+            live_counts = dict(code_runner.live_dataset_counts or {}) if code_runner is not None else {}
+            live_total = code_runner.live_total_rows if code_runner is not None else 0
+            await asyncio.to_thread(
+                store.finalize_task_run,
                 run_id,
                 rule_id=record["ruleId"],
                 status="failed" if execution.interrupted else "stopped",
                 duration_ms=(time.perf_counter() - started) * 1000,
-                traces=list(code_runner.live_stages or []),
-                datasets=dict(code_runner.live_datasets or {}),
+                traces=safe_stages,
+                datasets=safe_datasets,
+                total_rows=live_total,
+                diagnostics={"logs": safe_logs, "datasetCounts": live_counts},
                 error_message=shutdown_reason if execution.interrupted else None,
             )
             raise
         except Exception as exc:
-            redactor = SecretRedactor(
-                collect_secret_values_from_inputs(
-                    execution.request.get("inputs"),
-                    workflow_snapshot.get("inputs"),
-                )
-            )
-            store.finalize_task_run(
+            active_redactor = code_runner.redactor if code_runner is not None else fallback_redactor
+            safe_stages = active_redactor.redact_obj(list(code_runner.live_stages or [])) if code_runner is not None else []
+            safe_datasets = active_redactor.redact_obj(dict(code_runner.live_datasets or {})) if code_runner is not None else {}
+            safe_logs = active_redactor.redact_obj(list(code_runner.live_logs or [])) if code_runner is not None else []
+            live_counts = dict(code_runner.live_dataset_counts or {}) if code_runner is not None else {}
+            live_total = code_runner.live_total_rows if code_runner is not None else 0
+            await asyncio.to_thread(
+                store.finalize_task_run,
                 run_id,
                 rule_id=record["ruleId"],
                 status="failed",
                 duration_ms=(time.perf_counter() - started) * 1000,
-                traces=list(code_runner.live_stages or []),
-                datasets=dict(code_runner.live_datasets or {}),
-                error_message=redactor.redact_text(str(exc)),
+                traces=safe_stages,
+                datasets=safe_datasets,
+                total_rows=live_total,
+                diagnostics={"logs": safe_logs, "datasetCounts": live_counts},
+                error_message=active_redactor.redact_text(str(exc)),
             )
         finally:
             execution.runner = None
@@ -975,6 +1064,7 @@ def create_desktop_router(
     geoip_mgr = geoip_manager if geoip_manager is not None else GeoIpDbManager(store.data_dir)
     ext_hub = extension_hub if extension_hub is not None else ExtensionBridgeHub(store=store)
     events = broadcaster if broadcaster is not None else ChangeBroadcaster()
+    dry_run_semaphore = asyncio.Semaphore(2)
 
     @router.get("/health")
     async def desktop_health() -> dict[str, Any]:
@@ -1046,7 +1136,17 @@ def create_desktop_router(
             detail["stages"] = live["stages"]
         if live["datasets"] is not None:
             detail["datasets"] = live["datasets"]
-            detail["totalRows"] = sum(len(rows) for rows in live["datasets"].values() if isinstance(rows, list))
+            detail["totalRows"] = (
+                int(live["totalRows"])
+                if live.get("totalRows") is not None
+                else sum(len(rows) for rows in live["datasets"].values() if isinstance(rows, list))
+            )
+        elif live.get("totalRows") is not None:
+            detail["totalRows"] = int(live["totalRows"])
+        if live.get("datasetCounts") is not None:
+            detail["datasetCounts"] = live["datasetCounts"]
+        if live.get("logs") is not None:
+            detail["logs"] = live["logs"]
         return detail
 
     @router.get("/bootstrap")
@@ -1154,9 +1254,18 @@ def create_desktop_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.delete("/shared-modules/{name}")
-    async def delete_shared_module(name: str) -> dict[str, Any]:
+    async def delete_shared_module(name: str, force: bool = Query(default=False)) -> Any:
         try:
-            deleted = store.delete_shared_module(name)
+            deleted = store.delete_shared_module(name, force=force)
+        except SharedModuleInUseError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "name": exc.name,
+                    "referencedBy": exc.referenced_by,
+                },
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not deleted:
@@ -1234,27 +1343,35 @@ def create_desktop_router(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="找不到指定的流程。") from exc
         wf = rule["workflow"]
+        wf_timeout = float(wf.get("timeoutSeconds") or _DEFAULT_DRY_RUN_TIMEOUT_SEC) if isinstance(wf, dict) else _DEFAULT_DRY_RUN_TIMEOUT_SEC
+        effective_timeout = (
+            float(body.timeoutSeconds)
+            if body.timeoutSeconds is not None
+            else min(wf_timeout, _DEFAULT_DRY_RUN_TIMEOUT_SEC)
+        )
         if is_code_flow_workflow(wf):
             try:
                 validate_code_flow_inputs(wf, body.inputs)
             except (ValidationError, ValueError) as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-            code_runner = CodeFlowRunner(
-                store=store,
-                node_manager=node_manager,
-                pi_service=None,
-                broadcaster=events,
-                proxy_context=_make_proxy_context(store, None),
-            )
-            res = await code_runner.run(
-                wf,
-                inputs=body.inputs,
-                rule_id=rule["id"],
-                rule_name=rule["name"],
-                dry_run=True,
-                mode="dry_run",
-                timeout_seconds=body.timeoutSeconds,
-            )
+            async with dry_run_semaphore:
+                code_runner = CodeFlowRunner(
+                    store=store,
+                    node_manager=node_manager,
+                    pi_service=None,
+                    broadcaster=events,
+                    proxy_context=_make_proxy_context(store, None),
+                )
+                res = await code_runner.run(
+                    wf,
+                    inputs=body.inputs,
+                    rule_id=rule["id"],
+                    rule_name=rule["name"],
+                    dry_run=True,
+                    mode="dry_run",
+                    timeout_seconds=effective_timeout,
+                    allow_secrets=True,
+                )
             return res.to_dict()
 
         # Graph flow dry-run fallback
@@ -1267,16 +1384,29 @@ def create_desktop_router(
                 validate_output(value, field, field.name)
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        runner = ActuatorRunner(
-            headless=True,
-            artifact_dir=str(store.data_dir / "artifacts"),
-            node_manager=node_manager,
-            auto_skip_human_checkpoint=True,
-            allow_output_delivery=False,
-            dry_run=True,
-            proxy_context=_make_proxy_context(store, None),
-        )
-        run_res = await runner.run(gflow, inputs=body.inputs)
+        async with dry_run_semaphore:
+            runner = ActuatorRunner(
+                headless=True,
+                artifact_dir=str(store.data_dir / "artifacts"),
+                node_manager=node_manager,
+                auto_skip_human_checkpoint=True,
+                allow_output_delivery=False,
+                dry_run=True,
+                proxy_context=_make_proxy_context(store, None),
+            )
+            try:
+                async with asyncio.timeout(effective_timeout):
+                    run_res = await runner.run(gflow, inputs=body.inputs)
+            except TimeoutError:
+                runner.request_stop()
+                return {
+                    "ok": False,
+                    "ruleId": rule["id"],
+                    "flowKind": "graph",
+                    "status": "failed",
+                    "error": f"试跑超时（超过 {effective_timeout:g} 秒）。",
+                    "dryRun": True,
+                }
         dumped = run_res.model_dump()
         dumped["ok"] = run_res.status == "completed"
         dumped["ruleId"] = rule["id"]
@@ -1291,22 +1421,30 @@ def create_desktop_router(
             validate_code_flow_inputs(wf, req.inputs)
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        code_runner = CodeFlowRunner(
-            store=store,
-            node_manager=node_manager,
-            pi_service=None,
-            broadcaster=events,
-            proxy_context=_make_proxy_context(store, None),
+        wf_timeout = float(wf.get("timeoutSeconds") or _DEFAULT_DRY_RUN_TIMEOUT_SEC)
+        effective_timeout = (
+            float(req.timeoutSeconds)
+            if req.timeoutSeconds is not None
+            else min(wf_timeout, _DEFAULT_DRY_RUN_TIMEOUT_SEC)
         )
-        res = await code_runner.run(
-            wf,
-            inputs=req.inputs,
-            rule_id=str(wf.get("id") or "inline_code_flow"),
-            rule_name=str(wf.get("name") or "Inline Code Flow"),
-            dry_run=True,
-            mode="dry_run",
-            timeout_seconds=req.timeoutSeconds,
-        )
+        async with dry_run_semaphore:
+            code_runner = CodeFlowRunner(
+                store=store,
+                node_manager=node_manager,
+                pi_service=None,
+                broadcaster=events,
+                proxy_context=_make_proxy_context(store, None),
+            )
+            res = await code_runner.run(
+                wf,
+                inputs=req.inputs,
+                rule_id=str(wf.get("id") or "inline_code_flow"),
+                rule_name=str(wf.get("name") or "Inline Code Flow"),
+                dry_run=True,
+                mode="dry_run",
+                timeout_seconds=effective_timeout,
+                allow_secrets=False,
+            )
         return res.to_dict()
 
     @router.delete("/rules/{rule_id}")
@@ -1507,6 +1645,14 @@ def create_desktop_router(
 
     @router.post("/tasks/{run_id}/pause")
     async def pause_task_run(run_id: str) -> dict[str, bool]:
+        if queue.is_code_flow_task(run_id):
+            raise HTTPException(status_code=400, detail="代码流不支持暂停，请使用停止任务。")
+        try:
+            task_rec = store.get_task(run_id)
+            if task_rec.get("flowKind") == "code":
+                raise HTTPException(status_code=400, detail="代码流不支持暂停，请使用停止任务。")
+        except KeyError:
+            pass
         if not queue.pause(run_id):
             raise HTTPException(status_code=409, detail="任务已结束或当前无法暂停。")
         events.publish("tasks", "paused", entity_id=run_id)
@@ -2712,6 +2858,7 @@ def create_desktop_app(
             },
         )
     core_app.state.desktop_store = store
+    core_app.state.desktop_queue = queue
     core_app.state.code_flow_emit_hook = None
     core_app.state.desktop_scheduler = scheduler
     core_app.state.extension_hub = extension_hub

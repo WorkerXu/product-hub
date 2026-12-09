@@ -1104,7 +1104,7 @@ class DesktopScheduler:
                 self._pending_catchups.extend(ready[idx:])
                 break
             try:
-                sch = self.store.get_schedule(schedule_id)
+                sch = self.store.get_schedule(schedule_id, include_secrets=True)
             except KeyError:
                 continue
             if not sch["enabled"] or sch["status"] != "active":
@@ -1152,7 +1152,7 @@ class DesktopScheduler:
             now_mono = _py_time.monotonic()
             dispatched = self._drain_ready_catchups(ref=ref, now_mono=now_mono)
 
-            due = self.store.list_due_schedules(now_iso)
+            due = self.store.list_due_schedules(now_iso, include_secrets=True)
             settings = self.store.scheduler_settings()
             detect_sleep = bool(settings.get("detectSleepWakeMisfire"))
             sleep_catchup_idx = 0
@@ -1216,10 +1216,10 @@ class DesktopScheduler:
             def _run() -> dict[str, Any]:
                 with self._sync_lock:
                     self._pending_catchups = [item for item in self._pending_catchups if item[1] != schedule_id]
-                    sch = self.store.get_schedule(schedule_id)
+                    sch = self.store.get_schedule(schedule_id, include_secrets=True)
                     advance = sch.get("mode") == "once" and sch.get("status") == "missed"
                     task = self._enqueue_schedule_run(sch, advance_schedule=advance, kick=False)
-                    return {"task": task, "schedule": self.store.get_schedule(schedule_id)}
+                    return {"task": task, "schedule": self.store.get_schedule(schedule_id, include_secrets=False)}
 
             result = await asyncio.to_thread(_run)
             self.queue.kick()

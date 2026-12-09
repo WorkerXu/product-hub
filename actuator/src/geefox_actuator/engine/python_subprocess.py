@@ -42,7 +42,7 @@ def _json_safe(value: Any, _depth: int = 0) -> Any:
 def _collect_sensitive_values(mapping: dict[str, Any]) -> list[str]:
     vals: set[str] = set()
     for k, v in (mapping or {}).items():
-        if _SENSITIVE_ARG_RE.search(str(k)) and isinstance(v, str) and len(v.strip()) >= 3:
+        if _SENSITIVE_ARG_RE.search(str(k)) and isinstance(v, str) and len(v.strip()) >= 6:
             vals.add(v)
             vals.add(v.strip())
     return sorted(vals, key=len, reverse=True)
@@ -56,37 +56,103 @@ def _redact_text(text: str, secrets_list: list[str]) -> str:
     return out
 
 
-async def _terminate_process_group(proc: asyncio.subprocess.Process | None, *, grace_sec: float = 0.8) -> None:
-    if proc is None or proc.returncode is not None:
-        return
-    pid = proc.pid
+_STREAM_LINE_CAP_CHARS = 16 * 1024
+_STDERR_CAP_BYTES = 2 * 1024 * 1024
+
+
+async def _wait_for_leader_exit(
+    proc: asyncio.subprocess.Process,
+    *,
+    timeout: float | None = None,
+) -> int:
+    if proc.returncode is not None:
+        return proc.returncode
+    wait_task = asyncio.create_task(proc.wait())
+
+    async def _watch_returncode() -> int:
+        while proc.returncode is None:
+            await asyncio.sleep(0.025)
+        return proc.returncode
+
+    watch_task = asyncio.create_task(_watch_returncode())
     try:
-        if sys.platform != "win32" and pid:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        else:
-            proc.terminate()
-    except ProcessLookupError:
-        return
-    except Exception:
+        done, pending = await asyncio.wait(
+            {wait_task, watch_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            p.cancel()
+        if pending:
+            with suppress(Exception):
+                await asyncio.gather(*pending, return_exceptions=True)
+        if not done:
+            raise asyncio.TimeoutError()
+        if proc.returncode is not None:
+            return proc.returncode
+        return int(done.pop().result())
+    except BaseException:
+        for t in (wait_task, watch_task):
+            if not t.done():
+                t.cancel()
         with suppress(Exception):
-            proc.terminate()
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=grace_sec)
-        return
-    except asyncio.TimeoutError:
-        pass
-    try:
-        if sys.platform != "win32" and pid:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-        else:
-            proc.kill()
-    except ProcessLookupError:
-        return
-    except Exception:
+            await asyncio.gather(wait_task, watch_task, return_exceptions=True)
+        raise
+
+
+async def _terminate_process_group(
+    proc: asyncio.subprocess.Process | None,
+    *,
+    pgid: int | None = None,
+    grace_sec: float = 0.8,
+) -> None:
+    effective_pgid = pgid if pgid is not None else (proc.pid if (proc is not None and sys.platform != "win32" and proc.pid) else None)
+    if proc is not None and proc.returncode is None:
+        try:
+            if sys.platform != "win32" and effective_pgid:
+                os.killpg(effective_pgid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        except Exception:
+            with suppress(Exception):
+                proc.terminate()
+        with suppress(asyncio.TimeoutError, Exception):
+            await _wait_for_leader_exit(proc, timeout=max(0.1, grace_sec))
+
+    # Always SIGKILL the recorded process group even if the leader exited normally so
+    # daemonized grandchildren cannot survive or hold pipes open.
+    if sys.platform != "win32" and effective_pgid:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(effective_pgid, signal.SIGKILL)
+    if proc is not None:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                proc.kill()
         with suppress(Exception):
-            proc.kill()
-    with suppress(Exception):
-        await asyncio.wait_for(proc.wait(), timeout=3.0)
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+
+async def _read_stream_chunked(
+    stream: asyncio.StreamReader | None,
+    *,
+    max_bytes: int | None = None,
+) -> bytes:
+    if stream is None:
+        return b""
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if max_bytes is None:
+            buf.extend(chunk)
+        else:
+            rem = max_bytes - len(buf)
+            if rem > 0:
+                buf.extend(chunk[:rem])
+    return bytes(buf)
 
 
 async def exec_pure_python_subprocess(
@@ -136,11 +202,18 @@ async def exec_pure_python_subprocess(
     if py_parts:
         env["PYTHONPATH"] = os.pathsep.join(py_parts)
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     proc: asyncio.subprocess.Process | None = None
+    pgid: int | None = None
+    stdout_task: asyncio.Task[bytes] | None = None
+    stderr_task: asyncio.Task[bytes] | None = None
+    stdout_bytes = b""
+    stderr_bytes = b""
     try:
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
+            "-B",
             "-u",
             str(Path(__file__).resolve()),
             stdin=asyncio.subprocess.PIPE,
@@ -149,13 +222,50 @@ async def exec_pure_python_subprocess(
             env=env,
             start_new_session=(sys.platform != "win32"),
         )
-        stdout_bytes, stderr_bytes = await proc.communicate(stdin_bytes)
+        pgid = proc.pid if (sys.platform != "win32" and proc.pid) else None
+        stdout_task = asyncio.create_task(_read_stream_chunked(proc.stdout))
+        stderr_task = asyncio.create_task(_read_stream_chunked(proc.stderr, max_bytes=_STDERR_CAP_BYTES))
+
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_bytes)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                with suppress(Exception):
+                    proc.stdin.close()
+
+        await _wait_for_leader_exit(proc)
+
+        # Reap any daemonized grandchildren in the process group immediately before awaiting EOF.
+        if sys.platform != "win32" and pgid:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
+        with suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                asyncio.gather(stdout_task, stderr_task),
+                timeout=2.0,
+            )
+        except asyncio.TimeoutError:
+            for t in (stdout_task, stderr_task):
+                if not t.done():
+                    t.cancel()
+            results = await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            stdout_bytes = results[0] if isinstance(results[0], bytes) else b""
+            stderr_bytes = results[1] if isinstance(results[1], bytes) else b""
     except (asyncio.CancelledError, TimeoutError):
-        await _terminate_process_group(proc)
+        await _terminate_process_group(proc, pgid=pgid)
         raise
     finally:
-        if proc is not None and proc.returncode is None:
-            await _terminate_process_group(proc)
+        if proc is not None or pgid is not None:
+            await _terminate_process_group(proc, pgid=pgid)
+        for t in (stdout_task, stderr_task):
+            if t is not None and not t.done():
+                t.cancel()
 
     raw_out = stdout_bytes.decode("utf-8", errors="replace").strip()
     raw_err = stderr_bytes.decode("utf-8", errors="replace").strip()
@@ -264,8 +374,8 @@ def _worker_entrypoint() -> int:
             sys.stdout = real_stdout
             sys.stderr = sys.__stderr__
 
-        logs = [line for line in captured_out.getvalue().splitlines() if line]
-        logs.extend(line for line in captured_err.getvalue().splitlines() if line)
+        logs = [line[:_STREAM_LINE_CAP_CHARS] for line in captured_out.getvalue().splitlines() if line]
+        logs.extend(line[:_STREAM_LINE_CAP_CHARS] for line in captured_err.getvalue().splitlines() if line)
         out_payload = {
             "ok": True,
             "result": _json_safe(res),
@@ -278,8 +388,8 @@ def _worker_entrypoint() -> int:
     except BaseException as exc:
         sys.stdout = real_stdout
         sys.stderr = sys.__stderr__
-        logs = [line for line in captured_out.getvalue().splitlines() if line]
-        logs.extend(line for line in captured_err.getvalue().splitlines() if line)
+        logs = [line[:_STREAM_LINE_CAP_CHARS] for line in captured_out.getvalue().splitlines() if line]
+        logs.extend(line[:_STREAM_LINE_CAP_CHARS] for line in captured_err.getvalue().splitlines() if line)
         out_payload = {
             "ok": False,
             "errorType": type(exc).__name__,
