@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# @hidden: true
+# @desc: Product Hub MCP stdio 内部入口脚本（供插件调用）
+# @risk: read
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

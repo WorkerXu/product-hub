@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# @desc: 同步 shared 插件技能与 MCP 启动脚本到 Claude/Codex 插件目录
+# @risk: write
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

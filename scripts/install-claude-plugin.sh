@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# @desc: 校验并安装/更新 Product Hub 的 Claude Code 本地插件
+# @risk: write
+# @args: [--url <PRODUCT_HUB_URL>] [--write-root]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

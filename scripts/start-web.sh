@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# @desc: 启动 Product Hub 本地后端与 Web 服务 (默认 127.0.0.1:8765)
+# @risk: write
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
