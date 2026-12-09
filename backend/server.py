@@ -55,6 +55,11 @@ from backend.extension_bridge import ExtensionBridgeHub, _resolve_wake_lang
 from backend.http_probe import HttpProbeRequest, probe_http_endpoint
 from backend.plugin_routes import create_plugin_router
 from backend.product_intel_routes import create_product_intel_router
+from backend.ws_session_auth import (
+    WsSessionCookieManager,
+    is_same_origin,
+    parse_cookie_value,
+)
 from product_hub_mcp.client import ProductHubClient
 from product_hub_mcp.server import create_mcp_server
 from product_intel.service import ProductIntelService
@@ -2294,6 +2299,22 @@ def create_desktop_app(
     core_app.state.extension_hub = extension_hub
     core_app.state.change_broadcaster = broadcaster
     core_app.state.product_intel_service = pi_service
+    ws_cookie_auth = WsSessionCookieManager(store.data_dir)
+    core_app.state.ws_cookie_auth = ws_cookie_auth
+
+    @core_app.get("/_internal/auth/ws-cookie")
+    async def verify_ws_session_cookie(request: Request) -> Response:
+        auth_enabled = (request.headers.get("x-product-hub-auth-enabled") or "").strip()
+        if auth_enabled != "1":
+            return Response(status_code=204)
+        origin = request.headers.get("x-original-origin") or request.headers.get("origin")
+        host = request.headers.get("x-original-host") or request.headers.get("host")
+        if not is_same_origin(origin, host):
+            return Response(status_code=401)
+        token = parse_cookie_value(request.headers.get("cookie"))
+        if ws_cookie_auth.verify_token(token) is None:
+            return Response(status_code=401)
+        return Response(status_code=204)
 
     _EDITOR_SESSION_ACTIONS = frozenset({
         "step", "recon", "inspect-dom", "inspect-api", "test-locator",
@@ -2305,8 +2326,37 @@ def create_desktop_app(
             self.app_inner = app_inner
 
         async def __call__(self, scope, receive, send):
+            effective_send = send
             if scope["type"] in ("http", "websocket"):
                 path = scope.get("path", "")
+                if scope["type"] == "http" and path != "/_internal/auth/ws-cookie":
+                    remote_user = ""
+                    cookie_header = ""
+                    forwarded_proto = ""
+                    for raw_k, raw_v in scope.get("headers") or ():
+                        k = raw_k.lower()
+                        if k == b"x-product-hub-remote-user":
+                            remote_user = raw_v.decode("latin-1").strip()
+                        elif k == b"cookie":
+                            cookie_header = raw_v.decode("latin-1")
+                        elif k == b"x-forwarded-proto":
+                            forwarded_proto = raw_v.decode("latin-1").strip().lower()
+                    if remote_user and ws_cookie_auth.needs_cookie_refresh(cookie_header, remote_user):
+                        secure_cookie = forwarded_proto == "https" or scope.get("scheme") == "https"
+                        set_cookie_bytes = ws_cookie_auth.build_set_cookie_header(
+                            remote_user,
+                            secure=secure_cookie,
+                        ).encode("ascii")
+
+                        async def send_with_ws_cookie(message):
+                            if message.get("type") == "http.response.start":
+                                headers = list(message.get("headers") or ())
+                                headers.append((b"set-cookie", set_cookie_bytes))
+                                message = {**message, "headers": headers}
+                            await send(message)
+
+                        effective_send = send_with_ws_cookie
+
                 if path.startswith("/api/actuator/"):
                     scope = dict(scope)
                     scope["path"] = path[len("/api/actuator"):]
@@ -2329,11 +2379,11 @@ def create_desktop_app(
                 ):
                     token = _editor_run.set(True)
                     try:
-                        await self.app_inner(scope, receive, send)
+                        await self.app_inner(scope, receive, effective_send)
                     finally:
                         _editor_run.reset(token)
                     return
-            await self.app_inner(scope, receive, send)
+            await self.app_inner(scope, receive, effective_send)
 
     core_app.add_middleware(PathRewriteMiddleware)
 
