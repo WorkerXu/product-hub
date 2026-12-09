@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+/build/
+/dist/
+
+# Node / Web frontend
+node_modules/
+web/node_modules/
+dist-web/
+web/dist-web/
+.vite/
+*.tsbuildinfo
+
+# Runtime data, SQLite databases, artifacts & logs
+data/
+artifacts/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+.env
+.env.local
+.DS_Store

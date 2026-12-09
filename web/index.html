@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Product Hub · Dataflow Console</title>
+    <script>
+      (function () {
+        var theme = null;
+        var lang = null;
+        try {
+          var raw = localStorage.getItem("geefox.appearance.desktop.general");
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && (parsed.theme === "dark" || parsed.theme === "light" || parsed.theme === "system")) {
+              theme = parsed.theme;
+            }
+            if (parsed && (parsed.language === "zh-CN" || parsed.language === "en-US" || parsed.language === "system")) {
+              lang = parsed.language;
+            }
+          }
+        } catch (e) {}
+        var params = null;
+        try { params = new URLSearchParams(location.search); } catch (e) {}
+        if (!theme && params) {
+          var param = params.get("theme");
+          if (param === "dark" || param === "light" || param === "system") theme = param;
+        }
+        if (!lang && params) {
+          var langParam = params.get("lang");
+          if (langParam === "zh-CN" || langParam === "en-US" || langParam === "system") lang = langParam;
+        }
+        try {
+          var dark = theme === "dark" || (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+          if (dark) document.documentElement.dataset.prebootTheme = "dark";
+        } catch (e) {}
+        try {
+          var sysTag = (params && params.get("sysLocale")) ||
+            (navigator.languages && navigator.languages[0]) ||
+            navigator.language ||
+            "zh-CN";
+          var isEn = lang === "en-US" || (lang !== "zh-CN" && !String(sysTag).trim().toLowerCase().startsWith("zh"));
+          window.__gfPrebootEn = isEn;
+          document.documentElement.lang = isEn ? "en-US" : "zh-CN";
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      :root {
+        --pb-bg: #f6f8fc;
+        --pb-logo-shadow: rgba(55, 72, 108, .30);
+        --pb-fg: #182235;
+        --pb-muted: #45536a;
+        --pb-edition: #5b6a81;
+        --pb-accent: #2459e8;
+        --pb-track: #e3e8f0;
+      }
+      html[data-preboot-theme="dark"] {
+        --pb-bg: #191e29;
+        --pb-logo-shadow: transparent;
+        --pb-fg: #eef3fd;
+        --pb-muted: #bbc6d9;
+        --pb-edition: #9facbf;
+        --pb-accent: #8cabff;
+        --pb-track: #2f3748;
+      }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: var(--pb-bg);
+        color: var(--pb-fg);
+        font-family: "Inter", "Segoe UI Variable", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+        overflow: hidden;
+      }
+      #root {
+        height: 100%;
+      }
+      #preboot-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
+        display: grid;
+        place-items: center;
+        overflow: hidden;
+        background: var(--pb-bg);
+        user-select: none;
+        transition: opacity .26s cubic-bezier(.22, 1, .36, 1);
+      }
+      #preboot-splash[data-fade="true"] {
+        opacity: 0;
+        pointer-events: none;
+      }
+      #preboot-splash[data-hidden="true"] {
+        display: none;
+        pointer-events: none;
+      }
+      .preboot-stack {
+        position: relative;
+        z-index: 1;
+        width: min(450px, calc(100% - 40px));
+        display: grid;
+        justify-items: center;
+        transform: translateY(-16px);
+      }
+      .preboot-brand {
+        display: grid;
+        justify-items: center;
+        gap: 15px;
+        margin-bottom: 24px;
+        animation: pb-appear .6s cubic-bezier(.22, 1, .36, 1) both;
+      }
+      @keyframes pb-appear {
+        from { opacity: .5; transform: translateY(7px); }
+        to { opacity: 1; transform: translateY(0); }
+      }
+      .preboot-logo {
+        display: block;
+        width: 92px;
+        height: 92px;
+        object-fit: contain;
+        filter: drop-shadow(0 -1px 1px var(--pb-logo-shadow));
+      }
+      .preboot-title {
+        margin: 0;
+        font-size: 30px;
+        font-weight: 650;
+        letter-spacing: -0.04em;
+        line-height: 38px;
+        color: var(--pb-fg);
+        white-space: nowrap;
+      }
+      .preboot-title span {
+        color: var(--pb-edition);
+        font-weight: 400;
+      }
+      .preboot-track {
+        max-width: 340px;
+        width: 100%;
+        height: 5px;
+        border-radius: 999px;
+        background: var(--pb-track);
+        overflow: hidden;
+      }
+      .preboot-fill {
+        height: 100%;
+        width: 14%;
+        border-radius: 999px;
+        background: var(--pb-accent);
+        position: relative;
+        overflow: hidden;
+        transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .preboot-fill::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .45), transparent);
+        animation: pb-sheen 1.2s linear infinite;
+      }
+      @keyframes pb-sheen {
+        from { transform: translateX(-100%); }
+        to { transform: translateX(100%); }
+      }
+      .preboot-status {
+        margin-top: 20px;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        min-height: 22px;
+        max-width: 100%;
+        font-size: 12px;
+        font-weight: 560;
+        line-height: 20px;
+        color: var(--pb-muted);
+      }
+      #preboot-status-text {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .preboot-dots {
+        display: inline-flex;
+        flex: none;
+        gap: 3px;
+      }
+      .preboot-dots i {
+        width: 3.5px;
+        height: 3.5px;
+        border-radius: 50%;
+        background: var(--pb-accent);
+        opacity: .35;
+        animation: pb-dot 1.2s ease-in-out infinite;
+      }
+      .preboot-dots i:nth-child(2) { animation-delay: .2s; }
+      .preboot-dots i:nth-child(3) { animation-delay: .4s; }
+      @keyframes pb-dot {
+        0%, 80%, 100% { opacity: .25; transform: scale(.85); }
+        40% { opacity: .95; transform: scale(1.15); }
+      }
+      .preboot-track[aria-valuenow="100"] .preboot-fill::after,
+      .preboot-track[aria-valuenow="100"] + .preboot-status .preboot-dots {
+        display: none;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #preboot-splash, .preboot-fill { transition: none; }
+        .preboot-brand, .preboot-fill::after, .preboot-dots i { animation: none; }
+        .preboot-fill::after { display: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="preboot-splash" role="status" aria-live="polite">
+      <div class="preboot-stack">
+        <div class="preboot-brand">
+          <img class="preboot-logo" src="./preboot-logo.png" alt="" />
+          <h1 class="preboot-title">Product Hub <span>Web</span></h1>
+        </div>
+        <div class="preboot-track" role="progressbar" aria-label="启动进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="14" id="preboot-track">
+          <div class="preboot-fill" id="preboot-fill"></div>
+        </div>
+        <div class="preboot-status">
+          <span id="preboot-status-text">正在连接后端服务</span>
+          <span class="preboot-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        </div>
+      </div>
+    </div>
+
+    <div id="root"></div>
+    <script>
+      if (window.__gfPrebootEn) {
+        var statusText = document.getElementById("preboot-status-text");
+        if (statusText) statusText.textContent = "Connecting to service";
+        var track = document.getElementById("preboot-track");
+        if (track) track.setAttribute("aria-label", "Startup progress");
+      }
+    </script>
+    <script type="module" src="/src/boot.ts"></script>
+  </body>
+</html>

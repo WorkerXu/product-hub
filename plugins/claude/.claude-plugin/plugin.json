@@ -1,0 +1,17 @@
+{
+  "name": "product-hub",
+  "description": "Build, dry-run, validate, execute, and schedule general-purpose browser-optional dataflows on the standalone Product Hub platform via MCP.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Product Hub"
+  },
+  "license": "GeeFox Non-Commercial Source License v1.0",
+  "keywords": [
+    "dataflow",
+    "etl",
+    "api-sync",
+    "incremental-sync",
+    "scheduler",
+    "mcp"
+  ]
+}

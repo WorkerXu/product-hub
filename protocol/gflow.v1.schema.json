@@ -1,0 +1,258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://geefox.dev/protocol/gflow.v1.schema.json",
+  "title": "GFlow Workflow IR v1",
+  "description": "Canonical Intermediate Representation for GeeFox Core visual crawler workflows.",
+  "type": "object",
+  "required": ["version", "id", "name", "nodes", "edges"],
+  "properties": {
+    "version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "description": "Unique workflow identifier"
+    },
+    "name": {
+      "type": "string",
+      "description": "Human-readable workflow title"
+    },
+    "description": {
+      "type": "string",
+      "default": ""
+    },
+    "inputs": {
+      "type": "array",
+      "description": "Typed workflow input parameter definitions exposed as $input.<name>",
+      "items": {
+        "$ref": "#/$defs/FieldSchema"
+      },
+      "default": []
+    },
+    "stateSchema": {
+      "type": "array",
+      "description": "Initial workflow-level mutable state slots exposed as $state.<name>",
+      "items": {
+        "$ref": "#/$defs/StateSlotDef"
+      },
+      "default": []
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/GFlowNode"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/GFlowEdge"
+      }
+    }
+  },
+  "$defs": {
+    "FieldSchema": {
+      "type": "object",
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "type": "string" },
+        "type": {
+          "type": "string",
+          "enum": ["string", "number", "boolean", "object", "array", "url", "any"]
+        },
+        "description": { "type": "string" },
+        "required": { "type": "boolean", "default": false },
+        "default": {},
+        "items": { "$ref": "#/$defs/TypeDescriptor" },
+        "properties": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FieldSchema" }
+        }
+      }
+    },
+    "TypeDescriptor": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["string", "number", "boolean", "object", "array", "url", "any"]
+        },
+        "items": { "$ref": "#/$defs/TypeDescriptor" },
+        "properties": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FieldSchema" }
+        }
+      }
+    },
+    "StateSlotDef": {
+      "type": "object",
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "type": "string" },
+        "type": {
+          "type": "string",
+          "enum": ["array", "object", "string", "number", "boolean"]
+        },
+        "initialValue": {}
+      }
+    },
+    "ValueBinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["$kind", "path"],
+          "properties": {
+            "$kind": { "const": "ref" },
+            "path": {
+              "type": "string",
+              "description": "Dot/JMESPath into upstream slug or scope ($input, $state, $loop, $error)"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["$kind", "expr"],
+          "properties": {
+            "$kind": { "const": "expr" },
+            "expr": {
+              "type": "string",
+              "description": "Safe sandboxed expression / JMESPath query"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["$kind", "template"],
+          "properties": {
+            "$kind": { "const": "template" },
+            "template": {
+              "type": "string",
+              "description": "String with {{ path }} variable interpolations"
+            }
+          }
+        },
+        { "type": "string" },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "type": "array" },
+        { "type": "object" },
+        { "type": "null" }
+      ]
+    },
+    "SmartLocator": {
+      "type": "object",
+      "required": ["strategy", "selector"],
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["css", "xpath", "role", "text", "label", "placeholder", "testId"],
+          "default": "css"
+        },
+        "selector": { "type": "string" },
+        "roleName": { "type": "string" },
+        "exact": { "type": "boolean", "default": false },
+        "frameChain": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "withinScope": {
+          "type": "string",
+          "enum": ["page", "loopElement"],
+          "default": "page"
+        },
+        "hasText": { "type": "string" },
+        "hasSelector": { "type": "string" },
+        "visibleOnly": { "type": "boolean", "default": false },
+        "nth": {
+          "type": "string",
+          "enum": ["first", "last", "index", "all"],
+          "default": "first"
+        },
+        "index": { "type": "integer", "default": 0 },
+        "fallbacks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["strategy", "selector"],
+            "properties": {
+              "strategy": { "type": "string" },
+              "selector": { "type": "string" },
+              "roleName": { "type": "string" },
+              "exact": { "type": "boolean" }
+            }
+          },
+          "default": []
+        }
+      }
+    },
+    "RuntimePolicy": {
+      "type": "object",
+      "properties": {
+        "timeoutMs": { "type": "integer", "default": 30000, "minimum": 100 },
+        "retryCount": { "type": "integer", "default": 0, "minimum": 0, "maximum": 10 },
+        "retryBackoffMs": { "type": "integer", "default": 1000, "minimum": 0 },
+        "onError": {
+          "type": "string",
+          "enum": ["fail", "continue_with_null", "fallback_value"],
+          "default": "fail"
+        },
+        "fallbackValue": {},
+        "jitterDelayMs": {
+          "type": "array",
+          "items": { "type": "integer" },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "[minMs, maxMs] human-like pause before step"
+        }
+      }
+    },
+    "GFlowNode": {
+      "type": "object",
+      "required": ["id", "slug", "type", "label", "position", "config"],
+      "properties": {
+        "id": { "type": "string" },
+        "slug": {
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$",
+          "description": "Semantic variable identifier used by downstream references"
+        },
+        "type": { "type": "string" },
+        "packageDigest": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" },
+        "label": { "type": "string" },
+        "parentId": {
+          "type": ["string", "null"],
+          "description": "Enclosing container node ID (for loop, tab_scope, try_catch)"
+        },
+        "position": {
+          "type": "object",
+          "required": ["x", "y"],
+          "properties": {
+            "x": { "type": "number" },
+            "y": { "type": "number" }
+          }
+        },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "disabled": { "type": "boolean", "default": false },
+        "config": { "type": "object" },
+        "policy": { "$ref": "#/$defs/RuntimePolicy" },
+        "outputSchemaOverride": { "$ref": "#/$defs/TypeDescriptor" }
+      }
+    },
+    "GFlowEdge": {
+      "type": "object",
+      "required": ["id", "source", "target"],
+      "properties": {
+        "id": { "type": "string" },
+        "source": { "type": "string" },
+        "target": { "type": "string" },
+        "sourceHandle": { "type": "string", "default": "out" },
+        "targetHandle": { "type": "string", "default": "in" },
+        "label": { "type": "string" }
+      }
+    }
+  }
+}

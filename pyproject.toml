@@ -1,0 +1,33 @@
+[project]
+name = "product-hub"
+version = "0.1.0"
+description = "Standalone non-commercial Web dataflow platform and MCP toolkit derived from GeeFox"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = [
+    "geefox-actuator",
+    "mcp>=1.6.0",
+    "httpx>=0.27.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.10.0",
+    "jmespath>=1.0.1",
+    "sse-starlette>=2.1.0",
+    "openpyxl>=3.1.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.uv.sources]
+geefox-actuator = { path = "actuator", editable = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]

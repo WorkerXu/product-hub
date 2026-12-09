@@ -1,0 +1,18 @@
+{
+  "name": "product-hub-local",
+  "description": "Local marketplace for the standalone Product Hub dataflow platform plugin.",
+  "owner": {
+    "name": "Product Hub"
+  },
+  "plugins": [
+    {
+      "name": "product-hub",
+      "description": "Build, dry-run, validate, execute, and schedule general-purpose browser-optional dataflows on the standalone Product Hub platform via MCP.",
+      "author": {
+        "name": "Product Hub"
+      },
+      "category": "productivity",
+      "source": "./plugins/claude"
+    }
+  ]
+}
