@@ -61,13 +61,24 @@ interface CapabilityTargetItem {
   Icon: typeof Database;
 }
 
+interface BoundTestOutcome {
+  capabilityId: string;
+  profileId: string;
+  draftRevision: number;
+  ok: boolean;
+  status: "ok" | "error";
+  detail: string;
+  error?: string | null;
+  latencyMs?: number;
+}
+
 const CAPABILITY_META: Record<string, { title: string; sdkHint: string; Icon: typeof Database; order: number }> = {
   "io.database": { title: "数据库", sdkHint: "ctx.db", Icon: Database, order: 1 },
   "ai.llm": { title: "大模型服务", sdkHint: "ctx.llm", Icon: BrainCircuit, order: 2 },
   "doc.ocr": { title: "文档 OCR", sdkHint: "ctx.ocr", Icon: ScanText, order: 3 },
   "builtin.cache": { title: "缓存与去重", sdkHint: "ctx.kv · ctx.dedupe", Icon: DatabaseZap, order: 4 },
   "io.file": { title: "本地目录文件", sdkHint: "ctx.file", Icon: FolderOpen, order: 5 },
-  "net.notify": { title: "消息通知", sdkHint: "net.notify", Icon: Send, order: 6 },
+  "net.notify": { title: "消息通知", sdkHint: "通知通道（代码流用 ctx.http）", Icon: Send, order: 6 },
   "net.http_request": { title: "HTTP 预设", sdkHint: "ctx.http", Icon: Globe, order: 7 },
   "builtin.cloakbrowser": { title: "CloakBrowser 指纹", sdkHint: "cloakbrowser", Icon: ShieldCheck, order: 8 },
 };
@@ -97,6 +108,20 @@ function defaultFormValues(schema: ConfigSchemaSpec) {
     else out[field.key] = "";
   }
   return out;
+}
+
+function capabilityDraftFingerprint(
+  profileName: string,
+  profileDefault: boolean,
+  formValues: Record<string, unknown>,
+  clearSecrets: string[],
+): string {
+  return JSON.stringify({
+    name: profileName.trim(),
+    isDefault: Boolean(profileDefault),
+    values: formValues,
+    clearSecrets: [...clearSecrets].sort(),
+  });
 }
 
 function KvEditor({
@@ -296,50 +321,66 @@ export function CapabilitiesModal({
   const [activeTab, setActiveTab] = useState<CapabilitiesModalTab>(initialTab);
   const [selectedTargetId, setSelectedTargetId] = useState<string>("io.database");
 
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState("");
+  const [secretsDirty, setSecretsDirty] = useState(false);
+
   const [activeProfileId, setActiveProfileId] = useState<string>("new");
   const [profileName, setProfileName] = useState("默认配置");
   const [profileDefault, setProfileDefault] = useState(true);
   const [formValues, setFormValues] = useState<Record<string, any>>({});
   const [clearSecrets, setClearSecrets] = useState<string[]>([]);
+  const [savedFingerprint, setSavedFingerprint] = useState<string>("");
+  const [draftRevision, setDraftRevision] = useState(0);
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [noticeMsg, setNoticeMsg] = useState("");
-  const [testOutcome, setTestOutcome] = useState<{
-    ok: boolean;
-    status: "ok" | "error";
-    detail: string;
-    error?: string | null;
-    latencyMs?: number;
-  } | null>(null);
+  const [testOutcome, setTestOutcome] = useState<BoundTestOutcome | null>(null);
+  const [pendingAction, setPendingAction] = useState<{ label: string; run: () => void } | null>(null);
 
   const syncedKeyRef = useRef<string | null>(null);
   const activeProfileIdRef = useRef(activeProfileId);
   activeProfileIdRef.current = activeProfileId;
+  const activeContextKeyRef = useRef<string>("");
+  const draftRevRef = useRef(0);
+  const catalogFetchSeqRef = useRef(0);
+
+  const bumpDraftRevision = useCallback(() => {
+    draftRevRef.current += 1;
+    setDraftRevision(draftRevRef.current);
+  }, []);
+
+  const loadCatalog = useCallback(async (signal?: AbortSignal) => {
+    if (!actuatorOnline) return;
+    const seq = ++catalogFetchSeqRef.current;
+    setCatalogLoading(true);
+    setCatalogError("");
+    try {
+      await fetchNodeManagerPackages(signal);
+    } catch (err) {
+      if (signal?.aborted || seq !== catalogFetchSeqRef.current) return;
+      setCatalogError(err instanceof Error ? translateRuntimeMessage(err.message) : "无法读取平台能力配置。");
+    } finally {
+      if (!signal?.aborted && seq === catalogFetchSeqRef.current) {
+        setCatalogLoading(false);
+      }
+    }
+  }, [actuatorOnline]);
 
   useEffect(() => {
-    if (visible) setActiveTab(initialTab);
+    if (visible) {
+      setActiveTab(initialTab);
+      setPendingAction(null);
+    }
   }, [visible, initialTab]);
 
   useEffect(() => {
     if (!visible || !actuatorOnline) return;
     const ctrl = new AbortController();
-    void fetchNodeManagerPackages(ctrl.signal).catch((err) => {
-      if (!ctrl.signal.aborted) {
-        setErrorMsg(err instanceof Error ? translateRuntimeMessage(err.message) : "无法读取平台能力配置。");
-      }
-    });
+    void loadCatalog(ctrl.signal);
     return () => ctrl.abort();
-  }, [visible, actuatorOnline]);
-
-  useEffect(() => {
-    if (!visible) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [visible, onClose]);
+  }, [visible, actuatorOnline, loadCatalog]);
 
   const capabilityTargets = useMemo<CapabilityTargetItem[]>(() => {
     const packages: NodePackageMeta[] = catalog?.packages ?? [];
@@ -347,7 +388,6 @@ export function CapabilitiesModal({
     const seen = new Set<string>();
 
     for (const pkg of packages) {
-      // Strictly exclude legacy visual drag-and-drop core package and custom visual .gfn packages
       if (pkg.id === "builtin.core" || pkg.source === "local_custom" || pkg.source === "registry") continue;
 
       if (pkg.configTargetId && pkg.configSchema && CAPABILITY_META[pkg.configTargetId] && !seen.has(pkg.configTargetId)) {
@@ -397,19 +437,73 @@ export function CapabilitiesModal({
     [capabilityTargets, selectedTargetId],
   );
 
+  const capabilityFormDirty = useMemo(() => {
+    if (!activeTarget || !savedFingerprint) return false;
+    return capabilityDraftFingerprint(profileName, profileDefault, formValues, clearSecrets) !== savedFingerprint;
+  }, [activeTarget, savedFingerprint, profileName, profileDefault, formValues, clearSecrets]);
+
+  const isAnyDirty = activeTab === "secrets" ? secretsDirty : capabilityFormDirty;
+
+  const guardDirty = useCallback(
+    (label: string, action: () => void) => {
+      if (!isAnyDirty) {
+        setPendingAction(null);
+        action();
+        return;
+      }
+      setPendingAction({ label, run: action });
+    },
+    [isAnyDirty],
+  );
+
+  const handleRequestClose = useCallback(() => {
+    guardDirty("放弃未保存修改并关闭窗口", onClose);
+  }, [guardDirty, onClose]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        handleRequestClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [visible, handleRequestClose]);
+
   const hydrateProfile = useCallback(
-    (target: CapabilityTargetItem, prof: ConfigProfileDetail, preserveTest = false) => {
+    (target: CapabilityTargetItem, prof: ConfigProfileDetail, preservedOutcome?: BoundTestOutcome | null) => {
+      const nextRev = draftRevRef.current + 1;
+      draftRevRef.current = nextRev;
+      setDraftRevision(nextRev);
+
+      const nextValues = { ...defaultFormValues(target.schema), ...prof.values };
       syncedKeyRef.current = `${target.targetId}::${prof.id}`;
       activeProfileIdRef.current = prof.id;
+      activeContextKeyRef.current = `${target.targetId}::${prof.id}`;
       setActiveProfileId(prof.id);
       setProfileName(prof.name);
       setProfileDefault(prof.isDefault);
-      setFormValues({ ...defaultFormValues(target.schema), ...prof.values });
+      setFormValues(nextValues);
       setClearSecrets([]);
-      if (!preserveTest) {
+      setSavedFingerprint(capabilityDraftFingerprint(prof.name, prof.isDefault, nextValues, []));
+      setPendingAction(null);
+      if (preservedOutcome) {
+        setTestOutcome({
+          ...preservedOutcome,
+          capabilityId: target.targetId,
+          profileId: prof.id,
+          draftRevision: nextRev,
+        });
+      } else {
         setTestOutcome(
           prof.lastTestStatus
             ? {
+                capabilityId: target.targetId,
+                profileId: prof.id,
+                draftRevision: nextRev,
                 ok: prof.lastTestStatus === "ok",
                 status: prof.lastTestStatus,
                 detail: prof.lastTestStatus === "ok" ? "上次连通测试通过" : "",
@@ -422,15 +516,25 @@ export function CapabilitiesModal({
     [],
   );
 
-  const hydrateBlank = useCallback((target: CapabilityTargetItem) => {
-    syncedKeyRef.current = `${target.targetId}::new`;
-    activeProfileIdRef.current = "new";
-    setActiveProfileId("new");
-    setProfileName("默认配置");
-    setProfileDefault(target.profiles.length === 0);
-    setFormValues(defaultFormValues(target.schema));
+  const hydrateBlank = useCallback((target: CapabilityTargetItem, mode: "new" | "__creating__" = "new") => {
+    const nextRev = draftRevRef.current + 1;
+    draftRevRef.current = nextRev;
+    setDraftRevision(nextRev);
+
+    const nextName = mode === "__creating__" ? `配置方案 ${target.profiles.length + 1}` : "默认配置";
+    const nextDefault = target.profiles.length === 0;
+    const nextValues = defaultFormValues(target.schema);
+    syncedKeyRef.current = `${target.targetId}::${mode}`;
+    activeProfileIdRef.current = mode;
+    activeContextKeyRef.current = `${target.targetId}::${mode}`;
+    setActiveProfileId(mode);
+    setProfileName(nextName);
+    setProfileDefault(nextDefault);
+    setFormValues(nextValues);
     setClearSecrets([]);
+    setSavedFingerprint(capabilityDraftFingerprint(nextName, nextDefault, nextValues, []));
     setTestOutcome(null);
+    setPendingAction(null);
   }, []);
 
   useEffect(() => {
@@ -454,13 +558,33 @@ export function CapabilitiesModal({
     if (fallback) {
       hydrateProfile(activeTarget, fallback);
     } else {
-      hydrateBlank(activeTarget);
+      hydrateBlank(activeTarget, "new");
     }
   }, [visible, activeTab, activeTarget, hydrateProfile, hydrateBlank]);
+
+  // Stable callbacks for CloakVaultSection so parent re-renders do not re-trigger fetchCloakProfiles
+  const handleVaultNotice = useCallback((msg: string) => {
+    setErrorMsg("");
+    setNoticeMsg(msg);
+  }, []);
+
+  const handleVaultError = useCallback((msg: string) => {
+    setNoticeMsg("");
+    setErrorMsg(msg);
+  }, []);
 
   if (!visible) return null;
 
   const activeEditedProfile = activeTarget?.profiles.find((p) => p.id === activeProfileId) ?? null;
+
+  const visibleTestOutcome =
+    testOutcome
+    && activeTarget
+    && testOutcome.capabilityId === activeTarget.targetId
+    && testOutcome.profileId === activeProfileId
+    && testOutcome.draftRevision === draftRevision
+      ? testOutcome
+      : null;
 
   const handleToggleCapability = async (target: CapabilityTargetItem, nextEnabled: boolean) => {
     setBusy(true);
@@ -482,15 +606,34 @@ export function CapabilitiesModal({
 
   const handleTest = async () => {
     if (!activeTarget) return;
+    const targetId = activeTarget.targetId;
+    const profKey = activeProfileId;
+    const ctxKey = `${targetId}::${profKey}`;
+    const startRev = draftRevRef.current;
+
     setBusy(true);
     setErrorMsg("");
     setNoticeMsg("");
     try {
-      const pid = activeProfileId === "__creating__" || activeProfileId === "new" ? null : activeProfileId;
-      const res = await testConfigProfile(activeTarget.targetId, formValues, pid);
-      setTestOutcome(res);
-    } catch (err) {
+      const pid = profKey === "__creating__" || profKey === "new" ? null : profKey;
+      const res = await testConfigProfile(targetId, formValues, pid, clearSecrets);
+      if (activeContextKeyRef.current !== ctxKey || draftRevRef.current !== startRev) {
+        return;
+      }
       setTestOutcome({
+        capabilityId: targetId,
+        profileId: profKey,
+        draftRevision: startRev,
+        ...res,
+      });
+    } catch (err) {
+      if (activeContextKeyRef.current !== ctxKey || draftRevRef.current !== startRev) {
+        return;
+      }
+      setTestOutcome({
+        capabilityId: targetId,
+        profileId: profKey,
+        draftRevision: startRev,
         ok: false,
         status: "error",
         detail: "",
@@ -503,23 +646,48 @@ export function CapabilitiesModal({
 
   const handleSave = async (enableAfterSave: boolean) => {
     if (!activeTarget) return;
+    const targetSnapshot = activeTarget;
+    const targetId = targetSnapshot.targetId;
+    const profKey = activeProfileId;
+    const ctxKey = `${targetId}::${profKey}`;
+    const startRev = draftRevRef.current;
+    const validOutcome = visibleTestOutcome;
+
     setBusy(true);
     setErrorMsg("");
     setNoticeMsg("");
+    setPendingAction(null);
     try {
-      const pid = activeProfileId === "__creating__" ? "new" : (activeProfileId || "new");
-      const res = await saveConfigProfile(activeTarget.targetId, pid, {
+      const pid = profKey === "__creating__" ? "new" : (profKey || "new");
+      const res = await saveConfigProfile(targetId, pid, {
         name: profileName.trim() || "默认配置",
         values: formValues,
         isDefault: profileDefault,
         enableAfterSave,
         clearSecrets,
-        testResult: testOutcome ? { status: testOutcome.status, error: testOutcome.error } : null,
+        testResult: validOutcome ? { status: validOutcome.status, error: validOutcome.error } : null,
       });
-      hydrateProfile(activeTarget, res.profile, Boolean(testOutcome));
-      setNoticeMsg(enableAfterSave ? `已保存「${res.profile.name}」并启用` : `已保存「${res.profile.name}」`);
+      // Anti-race guard: ignore form hydration if user switched away during save
+      if (activeContextKeyRef.current !== ctxKey) {
+        return;
+      }
+      if (draftRevRef.current === startRev) {
+        hydrateProfile(targetSnapshot, res.profile, validOutcome);
+        setNoticeMsg(enableAfterSave ? `已保存「${res.profile.name}」并启用` : `已保存「${res.profile.name}」`);
+      } else {
+        // User continued editing while save was in-flight: bind profileId without clobbering newer edits
+        syncedKeyRef.current = `${targetId}::${res.profile.id}`;
+        activeProfileIdRef.current = res.profile.id;
+        activeContextKeyRef.current = `${targetId}::${res.profile.id}`;
+        setActiveProfileId(res.profile.id);
+        const savedVals = { ...defaultFormValues(targetSnapshot.schema), ...res.profile.values };
+        setSavedFingerprint(capabilityDraftFingerprint(res.profile.name, res.profile.isDefault, savedVals, []));
+        setNoticeMsg(`已保存「${res.profile.name}」，但检测到保存期间有新修改，请再次保存。`);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? translateRuntimeMessage(err.message) : "保存配置失败");
+      if (activeContextKeyRef.current === ctxKey) {
+        setErrorMsg(err instanceof Error ? translateRuntimeMessage(err.message) : "保存配置失败");
+      }
     } finally {
       setBusy(false);
     }
@@ -530,10 +698,12 @@ export function CapabilitiesModal({
     setBusy(true);
     setErrorMsg("");
     setNoticeMsg("");
+    setPendingAction(null);
     try {
       await deleteConfigProfile(activeTarget.targetId, activeProfileId);
       syncedKeyRef.current = null;
       activeProfileIdRef.current = "new";
+      activeContextKeyRef.current = `${activeTarget.targetId}::new`;
       setActiveProfileId("new");
       setNoticeMsg("已删除配置方案");
     } catch (err) {
@@ -548,7 +718,7 @@ export function CapabilitiesModal({
       className="cf-portal-backdrop"
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) handleRequestClose();
       }}
     >
       <div className="cf-portal-modal cf-portal-modal-xl" role="dialog" aria-modal="true" aria-label="能力与凭据">
@@ -563,7 +733,10 @@ export function CapabilitiesModal({
                 aria-selected={activeTab === "secrets"}
                 className="cf-seg-tab"
                 data-active={activeTab === "secrets"}
-                onClick={() => setActiveTab("secrets")}
+                onClick={() => {
+                  if (activeTab === "secrets") return;
+                  guardDirty("放弃未保存更改并切换至 API 凭据", () => setActiveTab("secrets"));
+                }}
               >
                 <KeyRound size={13} />
                 <span>API 凭据</span>
@@ -574,32 +747,98 @@ export function CapabilitiesModal({
                 aria-selected={activeTab === "capabilities"}
                 className="cf-seg-tab"
                 data-active={activeTab === "capabilities"}
-                onClick={() => setActiveTab("capabilities")}
+                onClick={() => {
+                  if (activeTab === "capabilities") return;
+                  guardDirty("放弃未保存更改并切换至平台能力", () => setActiveTab("capabilities"));
+                }}
               >
                 <Database size={13} />
                 <span>平台能力</span>
               </button>
             </div>
           </div>
-          <StudioButton type="button" className="studio-icon-button" aria-label="关闭能力与凭据" onClick={onClose}>
+          <StudioButton type="button" className="studio-icon-button" aria-label="关闭能力与凭据" onClick={handleRequestClose}>
             <X size={16} />
           </StudioButton>
         </header>
 
+        {pendingAction && (
+          <div className="px-4 pt-3 shrink-0">
+            <div className="cf-confirm-inline" role="alert">
+              <span>当前存在未保存修改，确认{pendingAction.label}？</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <StudioButton type="button" className="studio-button !min-h-7 !px-2.5" onClick={() => setPendingAction(null)}>
+                  继续编辑
+                </StudioButton>
+                <StudioButton
+                  type="button"
+                  className="studio-button workflow-delete-confirm !min-h-7 !px-2.5"
+                  onClick={() => {
+                    const fn = pendingAction.run;
+                    setPendingAction(null);
+                    fn();
+                  }}
+                >
+                  放弃修改
+                </StudioButton>
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="cf-portal-body">
           {activeTab === "secrets" ? (
-            <SecretProfilesPanel onChanged={onSecretsChanged} />
+            <SecretProfilesPanel onChanged={onSecretsChanged} onDirtyChange={setSecretsDirty} />
           ) : (
             <div className="cf-split-pane">
               <aside className="cf-split-sidebar" aria-label="平台能力列表">
                 <div className="cf-split-sidebar-head">
                   <span className="cf-section-label">内置托管能力 ({capabilityTargets.length})</span>
+                  <StudioButton
+                    type="button"
+                    className="studio-icon-button !w-7 !h-7"
+                    aria-label="刷新能力配置"
+                    disabled={catalogLoading || !actuatorOnline}
+                    onClick={() => void loadCatalog()}
+                  >
+                    <RefreshCw size={12} className={catalogLoading ? "animate-spin" : undefined} />
+                  </StudioButton>
                 </div>
                 <div className="cf-split-list">
-                  {capabilityTargets.length === 0 ? (
+                  {catalogLoading && capabilityTargets.length === 0 ? (
                     <div className="cf-inline-state" role="status">
                       <Loader2 size={14} className="animate-spin" />
                       <span>正在加载能力配置…</span>
+                    </div>
+                  ) : catalogError && capabilityTargets.length === 0 ? (
+                    <div className="cf-inline-error flex-col" role="alert">
+                      <div className="flex items-center gap-1.5">
+                        <AlertCircle size={14} />
+                        <span>{catalogError}</span>
+                      </div>
+                      <StudioButton
+                        type="button"
+                        className="studio-button !min-h-7 !px-2.5 mt-1"
+                        disabled={!actuatorOnline}
+                        onClick={() => void loadCatalog()}
+                      >
+                        <RefreshCw size={12} />
+                        <span>重试</span>
+                      </StudioButton>
+                    </div>
+                  ) : capabilityTargets.length === 0 ? (
+                    <div className="cf-inline-empty flex-col" role="status">
+                      <span>{actuatorOnline ? "暂无可配置的平台能力。" : "后端服务未连接，暂时无法加载平台能力。"}</span>
+                      {actuatorOnline && (
+                        <StudioButton
+                          type="button"
+                          className="studio-button !min-h-7 !px-2.5 mt-1"
+                          onClick={() => void loadCatalog()}
+                        >
+                          <RefreshCw size={12} />
+                          <span>重新加载</span>
+                        </StudioButton>
+                      )}
                     </div>
                   ) : (
                     capabilityTargets.map((item) => {
@@ -612,9 +851,12 @@ export function CapabilitiesModal({
                           className="cf-list-item"
                           data-active={activeTarget?.targetId === item.targetId}
                           onClick={() => {
-                            setSelectedTargetId(item.targetId);
-                            setErrorMsg("");
-                            setNoticeMsg("");
+                            if (activeTarget?.targetId === item.targetId) return;
+                            guardDirty(`放弃未保存更改并切换到「${item.title}」`, () => {
+                              setSelectedTargetId(item.targetId);
+                              setErrorMsg("");
+                              setNoticeMsg("");
+                            });
                           }}
                         >
                           <div className="cf-list-item-top">
@@ -625,8 +867,8 @@ export function CapabilitiesModal({
                             <span className={`desktop-badge desktop-badge-${st.tone}`}>{st.label}</span>
                           </div>
                           <div className="cf-list-item-meta">
-                            <code>{item.sdkHint}</code>
-                            <span>{item.profiles.length} 套方案</span>
+                            <code className="truncate">{item.sdkHint}</code>
+                            <span className="shrink-0">{item.profiles.length} 套方案</span>
                           </div>
                         </button>
                       );
@@ -636,8 +878,35 @@ export function CapabilitiesModal({
               </aside>
 
               <section className="cf-split-editor" aria-label="能力方案配置">
+                {catalogError && (
+                  <div className="cf-alert-bar is-error" role="alert">
+                    <AlertCircle size={14} />
+                    <span className="flex-1 min-w-0">{catalogError}</span>
+                    <StudioButton
+                      type="button"
+                      className="studio-button !min-h-6 !px-2 shrink-0"
+                      disabled={catalogLoading || !actuatorOnline}
+                      onClick={() => void loadCatalog()}
+                    >
+                      <RefreshCw size={12} />
+                      <span>重试</span>
+                    </StudioButton>
+                  </div>
+                )}
+
                 {!activeTarget ? (
-                  <div className="cf-inline-empty">请选择左侧能力进行配置。</div>
+                  catalogLoading ? (
+                    <div className="cf-inline-state" role="status">
+                      <Loader2 size={16} className="animate-spin" />
+                      <span>正在加载平台能力目录…</span>
+                    </div>
+                  ) : catalogError ? (
+                    <div className="cf-inline-error flex-col" role="alert">
+                      <span>未能读取能力配置，请点击上方重试。</span>
+                    </div>
+                  ) : (
+                    <div className="cf-inline-empty">请选择左侧能力进行配置。</div>
+                  )
                 ) : (
                   <>
                     <div className="cf-editor-head">
@@ -645,6 +914,7 @@ export function CapabilitiesModal({
                         <div className="flex items-center gap-2 flex-wrap">
                           <h3>{activeTarget.title}</h3>
                           <code className="cf-usage-code">{activeTarget.sdkHint}</code>
+                          {capabilityFormDirty && <span className="cf-pill cf-pill-warning">未保存</span>}
                         </div>
                       </div>
                       <div className="flex items-center gap-3 shrink-0">
@@ -674,7 +944,10 @@ export function CapabilitiesModal({
                             key={prof.id}
                             type="button"
                             className={`studio-button !min-h-7 !px-2.5 ${activeProfileId === prof.id ? "primary-button" : ""}`}
-                            onClick={() => hydrateProfile(activeTarget, prof)}
+                            onClick={() => {
+                              if (activeProfileId === prof.id) return;
+                              guardDirty(`放弃未保存更改并切换到方案「${prof.name}」`, () => hydrateProfile(activeTarget, prof));
+                            }}
                           >
                             {prof.isDefault && <Check size={11} />}
                             <span>{prof.name}</span>
@@ -684,15 +957,8 @@ export function CapabilitiesModal({
                           type="button"
                           className={`studio-button !min-h-7 !px-2.5 ${activeProfileId === "__creating__" || activeProfileId === "new" ? "primary-button" : ""}`}
                           onClick={() => {
-                            const idx = activeTarget.profiles.length + 1;
-                            syncedKeyRef.current = `${activeTarget.targetId}::__creating__`;
-                            activeProfileIdRef.current = "__creating__";
-                            setActiveProfileId("__creating__");
-                            setProfileName(`配置方案 ${idx}`);
-                            setProfileDefault(activeTarget.profiles.length === 0);
-                            setFormValues(defaultFormValues(activeTarget.schema));
-                            setClearSecrets([]);
-                            setTestOutcome(null);
+                            if (activeProfileId === "__creating__") return;
+                            guardDirty("放弃未保存更改并新建方案", () => hydrateBlank(activeTarget, "__creating__"));
                           }}
                         >
                           <Plus size={12} />
@@ -703,11 +969,26 @@ export function CapabilitiesModal({
                       <div className="cf-form-grid-2 mt-3">
                         <div className="cf-field">
                           <label>方案名称 *</label>
-                          <Input size="small" value={profileName} onChange={setProfileName} placeholder="如：生产 MySQL" />
+                          <Input
+                            size="small"
+                            value={profileName}
+                            onChange={(nextName) => {
+                              bumpDraftRevision();
+                              setProfileName(nextName);
+                            }}
+                            placeholder="如：生产 MySQL"
+                          />
                         </div>
                         <div className="cf-field cf-field-switch">
                           <label>设为默认方案</label>
-                          <Switch size="small" checked={profileDefault} onChange={setProfileDefault} />
+                          <Switch
+                            size="small"
+                            checked={profileDefault}
+                            onChange={(checked) => {
+                              bumpDraftRevision();
+                              setProfileDefault(checked);
+                            }}
+                          />
                         </div>
                       </div>
 
@@ -734,7 +1015,8 @@ export function CapabilitiesModal({
                                     type="button"
                                     className="cf-link-btn"
                                     onClick={() => {
-                                      setClearSecrets((prev) => [...prev, field.key]);
+                                      bumpDraftRevision();
+                                      setClearSecrets((prev) => (prev.includes(field.key) ? prev : [...prev, field.key]));
                                       setFormValues((prev) => ({ ...prev, [field.key]: "" }));
                                     }}
                                   >
@@ -757,7 +1039,10 @@ export function CapabilitiesModal({
                                           label: t(String(opt.label)),
                                         },
                                   )}
-                                  onChange={(nextVal) => setFormValues((prev) => ({ ...prev, [field.key]: nextVal }))}
+                                  onChange={(nextVal) => {
+                                    bumpDraftRevision();
+                                    setFormValues((prev) => ({ ...prev, [field.key]: nextVal }));
+                                  }}
                                 />
                               )}
 
@@ -766,7 +1051,10 @@ export function CapabilitiesModal({
                                   <Switch
                                     size="small"
                                     checked={Boolean(val)}
-                                    onChange={(checked) => setFormValues((prev) => ({ ...prev, [field.key]: checked }))}
+                                    onChange={(checked) => {
+                                      bumpDraftRevision();
+                                      setFormValues((prev) => ({ ...prev, [field.key]: checked }));
+                                    }}
                                   />
                                   <span className="cf-meta-text">{val ? "已开启" : "未开启"}</span>
                                 </div>
@@ -777,7 +1065,10 @@ export function CapabilitiesModal({
                                   size="small"
                                   className="w-full"
                                   value={val === "" || val == null ? undefined : Number(val)}
-                                  onChange={(nextNum) => setFormValues((prev) => ({ ...prev, [field.key]: nextNum ?? 0 }))}
+                                  onChange={(nextNum) => {
+                                    bumpDraftRevision();
+                                    setFormValues((prev) => ({ ...prev, [field.key]: nextNum ?? 0 }));
+                                  }}
                                 />
                               )}
 
@@ -788,14 +1079,20 @@ export function CapabilitiesModal({
                                     className="desktop-field-input font-mono !h-auto py-2"
                                     value={typeof val === "string" ? val : JSON.stringify(val ?? {}, null, 2)}
                                     placeholder={fieldPlaceholder}
-                                    onChange={(e) => setFormValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                                    onChange={(e) => {
+                                      bumpDraftRevision();
+                                      setFormValues((prev) => ({ ...prev, [field.key]: e.target.value }));
+                                    }}
                                   />
                                 ) : (
                                   <Input
                                     size="small"
                                     value={String(val ?? "")}
                                     placeholder={fieldPlaceholder}
-                                    onChange={(nextStr) => setFormValues((prev) => ({ ...prev, [field.key]: nextStr }))}
+                                    onChange={(nextStr) => {
+                                      bumpDraftRevision();
+                                      setFormValues((prev) => ({ ...prev, [field.key]: nextStr }));
+                                    }}
                                   />
                                 )
                               )}
@@ -812,6 +1109,7 @@ export function CapabilitiesModal({
                                         : (fieldPlaceholder || "输入密钥并加密保存")
                                     }
                                     onChange={(e) => {
+                                      bumpDraftRevision();
                                       const nextSecret = e.target.value;
                                       setFormValues((prev) => ({ ...prev, [field.key]: nextSecret }));
                                       setClearSecrets((prev) => prev.filter((k) => k !== field.key));
@@ -831,7 +1129,10 @@ export function CapabilitiesModal({
                               {field.kind === "kv" && (
                                 <KvEditor
                                   value={Array.isArray(val) ? val : []}
-                                  onChange={(nextKv) => setFormValues((prev) => ({ ...prev, [field.key]: nextKv }))}
+                                  onChange={(nextKv) => {
+                                    bumpDraftRevision();
+                                    setFormValues((prev) => ({ ...prev, [field.key]: nextKv }));
+                                  }}
                                 />
                               )}
                             </div>
@@ -839,10 +1140,14 @@ export function CapabilitiesModal({
                         })}
                       </div>
 
-                      {testOutcome && (
-                        <div className={`cf-alert-bar mt-3 ${testOutcome.ok ? "is-success" : "is-error"}`} role="status">
-                          {testOutcome.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
-                          <span>{testOutcome.ok ? (testOutcome.detail || "连通测试通过") : (testOutcome.error || "连接测试失败")}</span>
+                      {visibleTestOutcome && (
+                        <div className={`cf-alert-bar mt-3 ${visibleTestOutcome.ok ? "is-success" : "is-error"}`} role="status">
+                          {visibleTestOutcome.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
+                          <span>
+                            {visibleTestOutcome.ok
+                              ? (visibleTestOutcome.detail || "连通测试通过")
+                              : (visibleTestOutcome.error || "连接测试失败")}
+                          </span>
                         </div>
                       )}
 
@@ -894,8 +1199,8 @@ export function CapabilitiesModal({
                       {activeTarget.targetId === "builtin.cloakbrowser" && (
                         <CloakVaultSection
                           actuatorOnline={actuatorOnline}
-                          onNotice={(m) => { setErrorMsg(""); setNoticeMsg(m); }}
-                          onError={(m) => { setNoticeMsg(""); setErrorMsg(m); }}
+                          onNotice={handleVaultNotice}
+                          onError={handleVaultError}
                         />
                       )}
                     </div>

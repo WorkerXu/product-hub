@@ -244,5 +244,26 @@ class ProductHubClient:
     async def rollback_flow_snapshot(self, rule_id: str, version: int) -> dict[str, Any]:
         return await self.request_json("POST", f"/desktop/rules/{rule_id}/snapshots/{int(version)}/rollback")
 
+    async def list_tasks(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        q: str = "",
+        status: str | None = None,
+        rule_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.request_json(
+            "GET",
+            "/desktop/tasks",
+            params={
+                "page": page,
+                "pageSize": page_size,
+                "q": q,
+                "status": status,
+                "ruleId": rule_id,
+            },
+        )
+
     async def list_node_manager_packages(self) -> dict[str, Any]:
         return await self.request_json("GET", "/node-manager/packages")

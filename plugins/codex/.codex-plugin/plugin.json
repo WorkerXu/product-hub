@@ -1,7 +1,7 @@
 {
   "name": "product-hub",
-  "version": "0.1.0",
-  "description": "Build, dry-run, validate, execute, and schedule general-purpose browser-optional dataflows on the standalone Product Hub platform via MCP.",
+  "version": "0.2.0",
+  "description": "Orchestrate Code-First Python dataflows, shared modules, encrypted secret profiles, dry-runs, Task Center runs, Data Center queries, and schedules on Product Hub via 38 MCP tools.",
   "author": {
     "name": "Product Hub"
   },

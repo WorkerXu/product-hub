@@ -322,6 +322,7 @@ export function RulesManagerView({
   rules,
   sharedModuleCount = 0,
   secretProfileCount = 0,
+  creatingCodeFlow = false,
   onOpenRule,
   onRunRule,
   onScheduleRule,
@@ -333,6 +334,7 @@ export function RulesManagerView({
   rules: DesktopRuleRecord[];
   sharedModuleCount?: number;
   secretProfileCount?: number;
+  creatingCodeFlow?: boolean;
   onOpenRule: (rule: DesktopRuleRecord) => void;
   onRunRule: (rule: DesktopRuleRecord) => void;
   onScheduleRule: (rule: DesktopRuleRecord) => void;
@@ -349,9 +351,20 @@ export function RulesManagerView({
   const q = query.trim().toLowerCase();
   const filtered = rules.filter((rule) => {
     if (!q) return true;
-    const mods = (rule.workflow?.sharedModules ?? []).join(" ").toLowerCase();
-    const secs = (rule.workflow?.requiredSecrets ?? []).join(" ").toLowerCase();
-    const outs = (rule.workflow?.outputs ?? []).map((o) => o.datasetName).join(" ").toLowerCase();
+    const isCode = rule.flowKind === "code" || isCodeFlowWorkflow(rule.workflow);
+    const wf = rule.workflow as unknown as Record<string, unknown> | undefined;
+    const mods = isCode && Array.isArray(wf?.sharedModules)
+      ? wf.sharedModules.map((m) => String(m ?? "")).join(" ").toLowerCase()
+      : "";
+    const secs = isCode && Array.isArray(wf?.requiredSecrets)
+      ? wf.requiredSecrets.map((s) => String(s ?? "")).join(" ").toLowerCase()
+      : "";
+    const outs = isCode && Array.isArray(wf?.outputs)
+      ? wf.outputs
+          .map((o) => (o && typeof o === "object" ? String((o as { datasetName?: unknown }).datasetName ?? "") : ""))
+          .join(" ")
+          .toLowerCase()
+      : "";
     return (
       rule.name.toLowerCase().includes(q)
       || (rule.description || "").toLowerCase().includes(q)
@@ -397,9 +410,13 @@ export function RulesManagerView({
               <span>{t("共享模块")}</span>
               {sharedModuleCount > 0 && <span className="cf-btn-count tabular-nums">{sharedModuleCount}</span>}
             </StudioButton>
-            <StudioButton className="studio-button primary-button" onClick={onCreateCodeFlow}>
-              <FilePlus2 size={15} />
-              <span>{t("新建代码流")}</span>
+            <StudioButton
+              className="studio-button primary-button"
+              disabled={creatingCodeFlow}
+              onClick={onCreateCodeFlow}
+            >
+              {creatingCodeFlow ? <Loader2 size={15} className="animate-spin" /> : <FilePlus2 size={15} />}
+              <span>{creatingCodeFlow ? t("创建中…") : t("新建代码流")}</span>
             </StudioButton>
           </div>
         </div>

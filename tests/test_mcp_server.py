@@ -175,7 +175,7 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as tc:
         client = ProductHubClient(base_url="http://testserver", transport=_TestClientTransport(tc))
-        mcp = create_mcp_server(client=client)
+        mcp = create_mcp_server(client=client, export_dir=tmp_path / "data" / "exports")
 
         tools = await mcp.list_tools()
         tool_names = {t.name for t in tools}
@@ -366,11 +366,11 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
         rec_detail = await _call(mcp, "get_data_record", {"recordId": queried["records"][0]["id"]})
         assert rec_detail["record"]["datasetName"] == "mcp_cf_items"
 
-        export_file = tmp_path / "exported.csv"
+        export_file = tmp_path / "data" / "exports" / "exported.csv"
         exported = await _call(mcp, "export_data_records", {
             "ruleId": rule_id,
             "format": "csv",
-            "outputPath": str(export_file),
+            "outputPath": "exported.csv",
         })
         assert exported["ok"] is True
         assert export_file.is_file() and export_file.stat().st_size > 0

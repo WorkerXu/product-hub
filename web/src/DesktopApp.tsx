@@ -1,4 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Modal } from "@arco-design/web-react";
 import {
   CalendarClock,
@@ -225,6 +226,10 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     () => initialBootstrap?.secretProfiles ?? [],
   );
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null);
+  const [codeFlowDirty, setCodeFlowDirty] = useState(false);
+  const [pendingNavGuard, setPendingNavGuard] = useState<{ label: string; run: () => void } | null>(null);
+  const [creatingCodeFlow, setCreatingCodeFlow] = useState(false);
+  const creatingCodeFlowRef = useRef(false);
 
   const [sharedModulesModal, setSharedModulesModal] = useState<{ open: boolean; moduleName?: string | null }>({
     open: false,
@@ -288,7 +293,9 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
   const [taskLoading, setTaskLoading] = useState(false);
   const [taskListUnavailable, setTaskListUnavailable] = useState(false);
   const [taskDetailLoading, setTaskDetailLoading] = useState(false);
+  const [taskDetailError, setTaskDetailError] = useState<string | null>(null);
   const [taskDetailUnavailable, setTaskDetailUnavailable] = useState(false);
+  const [targetTaskRunId, setTargetTaskRunId] = useState<string | null>(null);
   const [pendingTaskAction, setPendingTaskAction] = useState<{ runId: string; action: DesktopTaskAction } | null>(null);
   const [pendingTaskDelete, setPendingTaskDelete] = useState<DesktopTaskSummary | null>(null);
   const taskLimitEpoch = useRef(0);
@@ -319,6 +326,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
   } | null>(null);
 
   const detailRequestSeq = useRef(0);
+  const detailFetchCtrlRef = useRef<AbortController | null>(null);
   const ruleWriteEpoch = useRef(0);
 
   const [runtimes, setRuntimes] = useState<DesktopRuntimeProfile[]>(
@@ -579,12 +587,45 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     };
   }, [actuatorOnline]);
 
+  const navigateWithGuard = useCallback(
+    (label: string, action: () => void) => {
+      if (navTab === "flow-detail" && codeFlowDirty) {
+        setPendingNavGuard({
+          label,
+          run: () => {
+            setCodeFlowDirty(false);
+            action();
+          },
+        });
+        return;
+      }
+      action();
+    },
+    [navTab, codeFlowDirty],
+  );
+
+  useEffect(() => {
+    if (!pendingNavGuard) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setPendingNavGuard(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingNavGuard]);
+
   const openRuleDetail = useCallback((rule: DesktopRuleRecord) => {
     setSelectedRuleId(rule.id);
     setNavTab("flow-detail");
   }, []);
 
   const handleCreateCodeFlow = async () => {
+    if (creatingCodeFlowRef.current) return;
+    creatingCodeFlowRef.current = true;
+    setCreatingCodeFlow(true);
     try {
       const wf = createStarterCodeFlow("新建代码流");
       const resp = await fetch("/api/actuator/desktop/rules", {
@@ -604,6 +645,9 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
         state: "error",
         title: error instanceof Error ? translateRuntimeMessage(error.message) : "新建代码流失败，请重试。",
       });
+    } finally {
+      creatingCodeFlowRef.current = false;
+      setCreatingCodeFlow(false);
     }
   };
 
@@ -976,28 +1020,37 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
 
   const openTaskDetail = useCallback(
     async (runId: string) => {
+      detailFetchCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      detailFetchCtrlRef.current = ctrl;
       const req = ++detailRequestSeq.current;
+
+      setTargetTaskRunId(runId);
+      setActiveTaskDetail((prev) => (prev?.runId === runId ? prev : null));
+      setTaskDetailError(null);
       setTaskDetailUnavailable(false);
       setTaskDetailLoading(true);
       setNavTab("task-detail");
       try {
         const resp = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(runId)}`, {
-          signal: AbortSignal.timeout(4500),
+          signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(4500)]),
           cache: "no-store",
         });
         await requireSuccess(resp, t("任务详情读取失败"));
         const detail: DesktopTaskDetail = await resp.json();
-        if (req !== detailRequestSeq.current) return;
+        if (ctrl.signal.aborted || req !== detailRequestSeq.current) return;
         setActiveTaskDetail(detail);
+        setTaskDetailError(null);
       } catch (error) {
-        if (req === detailRequestSeq.current) {
-          setOperationNotice({
-            state: "error",
-            title: error instanceof Error ? translateRuntimeMessage(error.message) : t("任务详情读取失败。"),
-          });
-        }
+        if (ctrl.signal.aborted || req !== detailRequestSeq.current) return;
+        const msg = error instanceof Error ? translateRuntimeMessage(error.message) : t("任务详情读取失败。");
+        setTaskDetailError(msg);
+        setOperationNotice({
+          state: "error",
+          title: msg,
+        });
       } finally {
-        if (req === detailRequestSeq.current) {
+        if (!ctrl.signal.aborted && req === detailRequestSeq.current) {
           setTaskDetailLoading(false);
         }
       }
@@ -1007,7 +1060,11 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
 
   // Live polling for active Task Detail without aborting final completion refresh
   const activeTaskRunId =
-    navTab === "task-detail" && activeTaskDetail && isActiveTaskStatus(activeTaskDetail.status)
+    navTab === "task-detail"
+    && targetTaskRunId
+    && activeTaskDetail
+    && activeTaskDetail.runId === targetTaskRunId
+    && isActiveTaskStatus(activeTaskDetail.status)
       ? activeTaskDetail.runId
       : null;
 
@@ -1020,10 +1077,10 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
         const response = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(activeTaskRunId)}`, {
           cache: "no-store",
         });
-        if (!response.ok) throw new Error("poll failed");
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const detail: DesktopTaskDetail = await response.json();
         if (disposed) return;
-        setActiveTaskDetail(detail);
+        setActiveTaskDetail((prev) => (prev && prev.runId !== detail.runId ? prev : detail));
         setTaskDetailUnavailable(false);
         if (!isActiveTaskStatus(detail.status)) {
           reloadTasks((revision) => revision + 1);
@@ -1257,7 +1314,10 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
       >
         <header className="workbench-header">
           <div className="workbench-identity">
-            <div className="workbench-brand cursor-pointer" onClick={() => setNavTab("rules")}>
+            <div
+              className="workbench-brand cursor-pointer"
+              onClick={() => navigateWithGuard(t("离开当前代码流并返回流程管理"), () => setNavTab("rules"))}
+            >
               <span className="brand-mark">
                 <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="" />
               </span>
@@ -1277,7 +1337,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
               runtimeReady={runtimeReady}
               runtimeName={activeRuntime?.name || t("未选择")}
               runtimeAvailability={runtimeAvailability}
-              onSwitchRuntime={() => setNavTab("runtime")}
+              onSwitchRuntime={() => navigateWithGuard(t("离开当前代码流并切换至运行环境"), () => setNavTab("runtime"))}
             />
             <StudioButton
               className="studio-icon-button theme-switch"
@@ -1324,8 +1384,11 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
                             : label
                   }
                   onClick={() => {
-                    if (id === "settings") setSettingsTabRequest(null);
-                    setNavTab(id);
+                    if (navTab === id) return;
+                    navigateWithGuard(t("离开当前代码流并切换至「{label}」", { label }), () => {
+                      if (id === "settings") setSettingsTabRequest(null);
+                      setNavTab(id);
+                    });
                   }}
                 >
                   <span className="desktop-island-icon" aria-hidden="true">
@@ -1375,6 +1438,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
               rules={rules}
               sharedModuleCount={sharedModules.length}
               secretProfileCount={secretProfiles.length}
+              creatingCodeFlow={creatingCodeFlow}
               onOpenRule={openRuleDetail}
               onRunRule={chooseTaskRuntime}
               onScheduleRule={handleOpenScheduleForRule}
@@ -1391,16 +1455,23 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
               allRules={rules}
               sharedModules={sharedModules}
               secretProfiles={secretProfiles}
-              onBack={() => setNavTab("rules")}
+              onBack={() => {
+                setCodeFlowDirty(false);
+                setNavTab("rules");
+              }}
               onRuleSaved={handleRuleSaved}
               onRunLegacyRule={chooseTaskRuntime}
               onScheduleRule={handleOpenScheduleForRule}
               onDeleteRule={setPendingRuleDelete}
               onOpenSharedModules={(modName) => setSharedModulesModal({ open: true, moduleName: modName ?? null })}
               onOpenCapabilities={(tabName) => setCapabilitiesModal({ open: true, tab: tabName ?? "secrets" })}
-              onOpenTaskDetail={(runId) => void openTaskDetail(runId)}
+              onOpenTaskDetail={(runId) => {
+                setCodeFlowDirty(false);
+                void openTaskDetail(runId);
+              }}
               onRefreshBootstrap={fetchBootstrap}
               onNotice={setOperationNotice}
+              onDirtyChange={setCodeFlowDirty}
             />
           )}
 
@@ -1421,13 +1492,34 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
           {navTab === "task-detail" && (
             <TaskDetailView
               task={activeTaskDetail}
+              targetRunId={targetTaskRunId}
               loading={taskDetailLoading}
+              error={taskDetailError}
+              pendingCheckpoint={
+                (taskResult.pendingCheckpoints ?? []).find(
+                  (cp) => cp.runId === (targetTaskRunId ?? activeTaskDetail?.runId),
+                )?.checkpoint ?? null
+              }
               pendingAction={pendingTaskAction}
-              canOpenFlow={Boolean(activeTaskDetail && rules.some((r) => r.id === activeTaskDetail.ruleId))}
-              canRerun={Boolean(activeTaskDetail && rules.some((r) => r.id === activeTaskDetail.ruleId))}
-              onBack={() => setNavTab("tasks")}
-              onOpenFlow={
+              canOpenFlow={Boolean(
                 activeTaskDetail
+                && (!targetTaskRunId || activeTaskDetail.runId === targetTaskRunId)
+                && rules.some((r) => r.id === activeTaskDetail.ruleId),
+              )}
+              canRerun={Boolean(
+                activeTaskDetail
+                && (!targetTaskRunId || activeTaskDetail.runId === targetTaskRunId)
+                && rules.some((r) => r.id === activeTaskDetail.ruleId),
+              )}
+              onBack={() => {
+                detailFetchCtrlRef.current?.abort();
+                setTargetTaskRunId(null);
+                setTaskDetailError(null);
+                setNavTab("tasks");
+              }}
+              onRetry={targetTaskRunId ? () => void openTaskDetail(targetTaskRunId) : undefined}
+              onOpenFlow={
+                activeTaskDetail && (!targetTaskRunId || activeTaskDetail.runId === targetTaskRunId)
                   ? () => {
                       const target = rules.find((r) => r.id === activeTaskDetail.ruleId);
                       if (target) openRuleDetail(target);
@@ -1435,7 +1527,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
                   : undefined
               }
               onRerun={
-                activeTaskDetail
+                activeTaskDetail && (!targetTaskRunId || activeTaskDetail.runId === targetTaskRunId)
                   ? () => {
                       const target = rules.find((r) => r.id === activeTaskDetail.ruleId);
                       if (target) chooseTaskRuntime(target);
@@ -1444,6 +1536,11 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
               }
               onTaskAction={(task, action) => void handleTaskAction(task, action)}
               onDeleteTask={setPendingTaskDelete}
+              onCheckpointResolved={() => {
+                reloadTasks((revision) => revision + 1);
+                void fetchBootstrap();
+                if (targetTaskRunId) void openTaskDetail(targetTaskRunId);
+              }}
             />
           )}
 
@@ -1953,7 +2050,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
               </div>
               <StudioButton
                 className="studio-button primary-button"
-                onClick={() => void openTaskDetail(item.runId)}
+                onClick={() => navigateWithGuard(t("离开当前代码流并处理人工介入任务"), () => void openTaskDetail(item.runId))}
               >
                 <span>{t("立即处理")}</span>
               </StudioButton>
@@ -1980,7 +2077,11 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
                 </div>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                <StudioButton className="studio-button" disabled={missedActionBusy} onClick={() => setNavTab("schedules")}>
+                <StudioButton
+                  className="studio-button"
+                  disabled={missedActionBusy}
+                  onClick={() => navigateWithGuard(t("离开当前代码流并查看计划任务"), () => setNavTab("schedules"))}
+                >
                   <span>{t("查看")}</span>
                 </StudioButton>
                 <StudioButton
@@ -2019,6 +2120,44 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
         onClose={() => setCapabilitiesModal((prev) => ({ ...prev, open: false }))}
         onSecretsChanged={() => void fetchBootstrap()}
       />
+
+      {pendingNavGuard && createPortal(
+        <div
+          className="cf-portal-backdrop"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setPendingNavGuard(null);
+          }}
+        >
+          <div className="cf-portal-modal cf-portal-modal-sm" role="dialog" aria-modal="true" aria-label={t("未保存修改确认")}>
+            <header className="cf-portal-header">
+              <div className="cf-portal-title">
+                <h2>{t("存在未保存修改")}</h2>
+              </div>
+            </header>
+            <div className="p-4 text-[13px] leading-relaxed text-[var(--fg)]">
+              {t("当前代码流有未保存的编辑内容，确认放弃更改并")}{pendingNavGuard.label}？
+            </div>
+            <footer className="cf-portal-footer">
+              <StudioButton type="button" className="studio-button" onClick={() => setPendingNavGuard(null)}>
+                {t("继续编辑")}
+              </StudioButton>
+              <StudioButton
+                type="button"
+                className="studio-button workflow-delete-confirm"
+                onClick={() => {
+                  const fn = pendingNavGuard.run;
+                  setPendingNavGuard(null);
+                  fn();
+                }}
+              >
+                {t("放弃并离开")}
+              </StudioButton>
+            </footer>
+          </div>
+        </div>,
+        document.body,
+      )}
 
       <StudioTooltipLayer />
     </>

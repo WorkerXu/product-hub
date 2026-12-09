@@ -1,6 +1,6 @@
 # Product Hub — Standalone Web Dataflow Platform + Codex & Claude Code Plugins
 
-Product Hub is a standalone, general-purpose, browser-optional visual dataflow platform with a configurable Product Attribute Center (属性中心), a shared 40-tool Python MCP server (Streamable HTTP `/mcp` + stdio), and native plugins for **Codex** and **Claude Code**.
+Product Hub is a standalone, general-purpose, Code-First Python dataflow platform with a configurable Product Attribute Center (属性中心), a shared 38-tool Python MCP server (Streamable HTTP `/mcp` + stdio), and native plugins for **Codex** and **Claude Code**.
 
 Built by adapting the core workflow IR, execution kernel, backend storage/scheduler, and visual FlowGram canvas from **GeeFox** under the **GeeFox Dual License (Non-Commercial Source License v1.0)**.
 
@@ -26,7 +26,7 @@ Built by adapting the core workflow IR, execution kernel, backend storage/schedu
      - Merged `geefox-orchestrator` and `geefox-desktop/src` into a pure Vite + React + Arco Design + FlowGram Web SPA using relative `/api/actuator/*`, `/desktop/*`, and protocol-aware `ws:`/`wss:` paths compatible with HTTPS reverse proxies.
   4. **Reusable Flow Kit & Shared MCP Server** (`flow_kit/`, `mcp-server/`):
      - Extracted non-LLM orchestration modules (`CanvasGraphBuilder`, `quality.py`, `recipes.py`) into `flow_kit/`.
-     - Built a 40-tool Python MCP server (`mcp-server/product_hub_mcp/`, Streamable HTTP `/mcp` + stdio) with accurate `ToolAnnotations` across all 7 dataflow tool categories.
+     - Built a 38-tool Python MCP server (`mcp-server/product_hub_mcp/`, Streamable HTTP `/mcp` + stdio) with accurate `ToolAnnotations` across all 7 dataflow tool categories.
   5. **Unified Codex & Claude Code Plugins** (`plugins/shared/`, `plugins/codex/`, `plugins/claude/`):
      - Single source of truth in `plugins/shared/` synced into both plugins via `scripts/sync-plugin-assets.sh`, configurable `PRODUCT_HUB_URL` (`userConfig` + `~/.config/product-hub/config.json` + env), durable root discovery, idempotent install scripts, and 512×512 PNG icons.
 
@@ -43,7 +43,7 @@ product-hub/
 ├── backend/                        # Standalone FastAPI server (/desktop/*, /api/actuator/*, SSE, HTTP probe, static SPA)
 ├── product_intel/                  # Configurable Product Attribute Center (属性中心)
 ├── flow_kit/                       # Non-LLM CanvasGraphBuilder, output quality reviewer, recipe loader
-├── mcp-server/product_hub_mcp/     # Shared 40-tool Python MCP server (HTTP /mcp + stdio)
+├── mcp-server/product_hub_mcp/     # Shared 38-tool Python MCP server (HTTP /mcp + stdio)
 ├── web/                            # Standalone React + FlowGram Web SPA source
 ├── dist-web/                       # Compiled Web SPA bundle served at /
 ├── plugins/
@@ -69,8 +69,8 @@ product-hub/
 ```bash
 uv sync --extra dev
 
-# Optional: rebuild Web frontend (pre-built in dist-web/)
-cd web && pnpm install && pnpm run build && cd ..
+# Build Web frontend into dist-web/ (required before first run or after editing web/)
+pnpm --dir web install && pnpm --dir web run build
 ```
 
 ### 2. Start Standalone Web Server

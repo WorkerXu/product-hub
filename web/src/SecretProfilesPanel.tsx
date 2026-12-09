@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   KeyRound,
   Loader2,
   Plus,
+  RefreshCw,
   Save,
   Trash2,
 } from "lucide-react";
@@ -28,6 +29,10 @@ function makeRowId() {
   return `f_${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function defaultNewRows(): FieldDraftRow[] {
+  return [{ rowId: makeRowId(), key: "apiKey", value: "", existingKey: null, maskedPreview: null, revealed: false }];
+}
+
 function profileToRows(profile: SecretProfileRecord): FieldDraftRow[] {
   const names = profile.fieldNames.length
     ? profile.fieldNames
@@ -45,10 +50,26 @@ function profileToRows(profile: SecretProfileRecord): FieldDraftRow[] {
   }));
 }
 
+function draftFingerprint(
+  name: string,
+  description: string,
+  rows: FieldDraftRow[],
+  deletedFields: string[],
+): string {
+  return JSON.stringify({
+    name: name.trim(),
+    description: description.trim(),
+    rows: rows.map((r) => ({ k: r.key, v: r.value, e: r.existingKey })),
+    deleted: [...deletedFields].sort(),
+  });
+}
+
 export function SecretProfilesPanel({
   onChanged,
+  onDirtyChange,
 }: {
   onChanged?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [profiles, setProfiles] = useState<SecretProfileRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -57,42 +78,86 @@ export function SecretProfilesPanel({
 
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [rows, setRows] = useState<FieldDraftRow[]>([
-    { rowId: makeRowId(), key: "apiKey", value: "", existingKey: null, maskedPreview: null, revealed: false },
-  ]);
+  const [rows, setRows] = useState<FieldDraftRow[]>(() => defaultNewRows());
   const [deletedFields, setDeletedFields] = useState<string[]>([]);
+  const [savedFingerprint, setSavedFingerprint] = useState<string>(() =>
+    draftFingerprint("", "", defaultNewRows(), []),
+  );
 
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [pendingNav, setPendingNav] = useState<{ label: string; run: () => void } | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [noticeMsg, setNoticeMsg] = useState("");
 
   const fetchSeq = useRef(0);
+  const selectedIdRef = useRef<string | "__new__">(selectedId);
+  selectedIdRef.current = selectedId;
+  const draftRevRef = useRef(0);
+  const bumpDraftRev = () => {
+    draftRevRef.current += 1;
+  };
 
-  const selectProfile = useCallback((profile: SecretProfileRecord) => {
+  const applySelectProfile = useCallback((profile: SecretProfileRecord) => {
+    bumpDraftRev();
+    const nextRows = profileToRows(profile);
+    const desc = profile.description || "";
+    selectedIdRef.current = profile.id;
     setSelectedId(profile.id);
     setName(profile.name);
-    setDescription(profile.description || "");
-    setRows(profileToRows(profile));
+    setDescription(desc);
+    setRows(nextRows);
     setDeletedFields([]);
+    setSavedFingerprint(draftFingerprint(profile.name, desc, nextRows, []));
     setConfirmDelete(false);
+    setPendingNav(null);
     setErrorMsg("");
     setNoticeMsg("");
   }, []);
 
-  const startNewProfile = useCallback(() => {
+  const applyStartNewProfile = useCallback(() => {
+    bumpDraftRev();
+    const nextRows = defaultNewRows();
+    selectedIdRef.current = "__new__";
     setSelectedId("__new__");
     setName("");
     setDescription("");
-    setRows([
-      { rowId: makeRowId(), key: "apiKey", value: "", existingKey: null, maskedPreview: null, revealed: false },
-    ]);
+    setRows(nextRows);
     setDeletedFields([]);
+    setSavedFingerprint(draftFingerprint("", "", nextRows, []));
     setConfirmDelete(false);
+    setPendingNav(null);
     setErrorMsg("");
     setNoticeMsg("");
   }, []);
+
+  const isDirty = useMemo(
+    () => draftFingerprint(name, description, rows, deletedFields) !== savedFingerprint,
+    [name, description, rows, deletedFields, savedFingerprint],
+  );
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  const guardDirty = useCallback(
+    (label: string, action: () => void) => {
+      if (!isDirty) {
+        setPendingNav(null);
+        action();
+        return;
+      }
+      setPendingNav({ label, run: action });
+    },
+    [isDirty],
+  );
 
   const fetchProfiles = useCallback(async (preferredNameOrId?: string, signal?: AbortSignal) => {
     const seq = ++fetchSeq.current;
@@ -111,14 +176,14 @@ export function SecretProfilesPanel({
       if (preferredNameOrId) {
         const target = list.find((p) => p.id === preferredNameOrId || p.name === preferredNameOrId);
         if (target) {
-          selectProfile(target);
+          applySelectProfile(target);
           return;
         }
       }
-      if (list.length > 0 && selectedId === "__new__" && !name.trim()) {
-        selectProfile(list[0]);
+      if (list.length > 0 && selectedIdRef.current === "__new__" && !name.trim()) {
+        applySelectProfile(list[0]);
       } else if (list.length === 0) {
-        startNewProfile();
+        applyStartNewProfile();
       }
     } catch (err) {
       if (signal?.aborted || seq !== fetchSeq.current) return;
@@ -128,13 +193,13 @@ export function SecretProfilesPanel({
         setLoading(false);
       }
     }
-  }, [name, selectProfile, selectedId, startNewProfile]);
+  }, [applySelectProfile, applyStartNewProfile, name]);
 
   useEffect(() => {
     const ctrl = new AbortController();
     void fetchProfiles(undefined, ctrl.signal);
     return () => ctrl.abort();
-    // Load once on mount; explicit reloads happen on save/delete
+    // Load once on mount; explicit reloads happen on save/delete/retry
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -146,6 +211,7 @@ export function SecretProfilesPanel({
   const nameInvalid = trimmedName.length > 0 && !SECRET_NAME_RE.test(trimmedName);
 
   const handleRemoveRow = (row: FieldDraftRow) => {
+    bumpDraftRev();
     if (row.existingKey) {
       setDeletedFields((prev) => (prev.includes(row.existingKey!) ? prev : [...prev, row.existingKey!]));
     }
@@ -155,6 +221,7 @@ export function SecretProfilesPanel({
   const handleSave = async () => {
     setErrorMsg("");
     setNoticeMsg("");
+    setPendingNav(null);
     if (!trimmedName) {
       setErrorMsg("请填写凭据名称。");
       return;
@@ -164,7 +231,6 @@ export function SecretProfilesPanel({
       return;
     }
 
-    // Edit-merge discipline: only send non-empty new/updated fields; blank existing fields stay untouched on backend.
     const fieldsPayload: Record<string, string> = {};
     const deleteSet = new Set(deletedFields);
     const seenKeys = new Set<string>();
@@ -179,7 +245,6 @@ export function SecretProfilesPanel({
       seenKeys.add(k);
 
       if (row.existingKey && row.existingKey !== k) {
-        // Renamed key: mark old key deleted and require non-empty value for new key
         if (!row.value.trim()) {
           setErrorMsg(`字段「${row.existingKey}」改名为「${k}」后需重新填写密钥值。`);
           return;
@@ -190,7 +255,6 @@ export function SecretProfilesPanel({
         fieldsPayload[k] = row.value;
         deleteSet.delete(k);
       } else if (!row.existingKey) {
-        // Newly added key with blank value: ignore empty draft row
         continue;
       }
     }
@@ -200,19 +264,44 @@ export function SecretProfilesPanel({
       return;
     }
 
+    const saveEntityKey = selectedIdRef.current;
+    const saveDraftRev = draftRevRef.current;
+    const isCreate = !activeProfile;
+
     setSaving(true);
     try {
-      const targetKey = activeProfile ? activeProfile.id : trimmedName;
-      const resp = await fetch(`/api/actuator/desktop/secrets/${encodeURIComponent(targetKey)}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: trimmedName,
-          description: description.trim(),
-          fields: fieldsPayload,
-          deleteFields: Array.from(deleteSet),
-        }),
-      });
+      const resp = isCreate
+        ? await fetch("/api/actuator/desktop/secrets", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: trimmedName,
+              description: description.trim(),
+              fields: fieldsPayload,
+              createOnly: true,
+            }),
+          })
+        : await fetch(`/api/actuator/desktop/secrets/${encodeURIComponent(activeProfile.id)}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: trimmedName,
+              description: description.trim(),
+              fields: fieldsPayload,
+              deleteFields: Array.from(deleteSet),
+            }),
+          });
+      if (resp.status === 409) {
+        const body = await resp.json().catch(() => null);
+        if (selectedIdRef.current === saveEntityKey) {
+          setErrorMsg(
+            typeof body?.detail === "string"
+              ? body.detail
+              : `凭据名称「${trimmedName}」已存在，请更换名称或从左侧选择已有凭据进行编辑。`,
+          );
+        }
+        return;
+      }
       if (!resp.ok) {
         const body = await resp.json().catch(() => null);
         throw new Error(typeof body?.detail === "string" ? body.detail : `保存失败（HTTP ${resp.status}）`);
@@ -223,11 +312,25 @@ export function SecretProfilesPanel({
         next.sort((a, b) => a.name.localeCompare(b.name));
         return next;
       });
-      selectProfile(saved);
-      setNoticeMsg(`已加密保存凭据「${saved.name}」。`);
       onChanged?.();
+
+      // Anti-race guard: only re-hydrate editor if user did not switch item or keep typing during save
+      if (selectedIdRef.current !== saveEntityKey) {
+        return;
+      }
+      if (draftRevRef.current === saveDraftRev) {
+        applySelectProfile(saved);
+        setNoticeMsg(`已加密保存凭据「${saved.name}」。`);
+      } else {
+        selectedIdRef.current = saved.id;
+        setSelectedId(saved.id);
+        setSavedFingerprint(draftFingerprint(saved.name, saved.description || "", profileToRows(saved), []));
+        setNoticeMsg(`已保存「${saved.name}」，但检测到保存期间有新修改，请再次保存以同步最新改动。`);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "保存凭据失败。");
+      if (selectedIdRef.current === saveEntityKey) {
+        setErrorMsg(err instanceof Error ? err.message : "保存凭据失败。");
+      }
     } finally {
       setSaving(false);
     }
@@ -238,24 +341,28 @@ export function SecretProfilesPanel({
     setDeleting(true);
     setErrorMsg("");
     setNoticeMsg("");
+    setPendingNav(null);
+    const deletingId = activeProfile.id;
+    const deletedName = activeProfile.name;
     try {
-      const resp = await fetch(`/api/actuator/desktop/secrets/${encodeURIComponent(activeProfile.id)}`, {
+      const resp = await fetch(`/api/actuator/desktop/secrets/${encodeURIComponent(deletingId)}`, {
         method: "DELETE",
       });
       if (!resp.ok) {
         const body = await resp.json().catch(() => null);
         throw new Error(typeof body?.detail === "string" ? body.detail : `删除失败（HTTP ${resp.status}）`);
       }
-      const deletedName = activeProfile.name;
-      const remaining = profiles.filter((p) => p.id !== activeProfile.id);
+      const remaining = profiles.filter((p) => p.id !== deletingId);
       setProfiles(remaining);
       setConfirmDelete(false);
-      if (remaining.length > 0) {
-        selectProfile(remaining[0]);
-      } else {
-        startNewProfile();
+      if (selectedIdRef.current === deletingId) {
+        if (remaining.length > 0) {
+          applySelectProfile(remaining[0]);
+        } else {
+          applyStartNewProfile();
+        }
+        setNoticeMsg(`已删除凭据「${deletedName}」。`);
       }
-      setNoticeMsg(`已删除凭据「${deletedName}」。`);
       onChanged?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "删除凭据失败。");
@@ -269,7 +376,11 @@ export function SecretProfilesPanel({
       <aside className="cf-split-sidebar" aria-label="API 凭据列表">
         <div className="cf-split-sidebar-head">
           <span className="cf-section-label">已存凭据 ({profiles.length})</span>
-          <StudioButton type="button" className="studio-button primary-button !min-h-7 !px-2.5" onClick={startNewProfile}>
+          <StudioButton
+            type="button"
+            className="studio-button primary-button !min-h-7 !px-2.5"
+            onClick={() => guardDirty("放弃未保存更改并新建凭据", applyStartNewProfile)}
+          >
             <Plus size={13} />
             <span>新建</span>
           </StudioButton>
@@ -282,9 +393,19 @@ export function SecretProfilesPanel({
               <span>读取中…</span>
             </div>
           ) : loadError ? (
-            <div className="cf-inline-error" role="alert">
-              <AlertCircle size={14} />
-              <span>{loadError}</span>
+            <div className="cf-inline-error flex-col" role="alert">
+              <div className="flex items-center gap-1.5">
+                <AlertCircle size={14} />
+                <span>{loadError}</span>
+              </div>
+              <StudioButton
+                type="button"
+                className="studio-button !min-h-7 !px-2.5 mt-1"
+                onClick={() => void fetchProfiles()}
+              >
+                <RefreshCw size={12} />
+                <span>重试</span>
+              </StudioButton>
             </div>
           ) : profiles.length === 0 ? (
             <div className="cf-inline-empty" role="status">
@@ -300,7 +421,10 @@ export function SecretProfilesPanel({
                   type="button"
                   className="cf-list-item"
                   data-active={active}
-                  onClick={() => selectProfile(prof)}
+                  onClick={() => {
+                    if (selectedId === prof.id) return;
+                    guardDirty(`放弃未保存更改并切换到「${prof.name}」`, () => applySelectProfile(prof));
+                  }}
                 >
                   <div className="cf-list-item-top">
                     <strong className="truncate">{prof.name}</strong>
@@ -325,8 +449,11 @@ export function SecretProfilesPanel({
 
       <section className="cf-split-editor" aria-label="API 凭据编辑">
         <div className="cf-editor-head">
-          <div>
-            <h3>{activeProfile ? `编辑凭据 · ${activeProfile.name}` : "新建 API 凭据"}</h3>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3>{activeProfile ? `编辑凭据 · ${activeProfile.name}` : "新建 API 凭据"}</h3>
+              {isDirty && <span className="cf-pill cf-pill-warning">未保存</span>}
+            </div>
             {trimmedName && !nameInvalid && (
               <code className="cf-usage-code">ctx.secrets.get("{trimmedName}")</code>
             )}
@@ -346,7 +473,7 @@ export function SecretProfilesPanel({
             <StudioButton
               type="button"
               className="studio-button primary-button"
-              disabled={saving || deleting || !trimmedName || nameInvalid}
+              disabled={saving || deleting || !trimmedName || nameInvalid || !isDirty}
               onClick={() => void handleSave()}
             >
               {saving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
@@ -354,6 +481,28 @@ export function SecretProfilesPanel({
             </StudioButton>
           </div>
         </div>
+
+        {pendingNav && (
+          <div className="cf-confirm-inline" role="alert">
+            <span>当前凭据有未保存修改，确认{pendingNav.label}？</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <StudioButton type="button" className="studio-button !min-h-7 !px-2.5" onClick={() => setPendingNav(null)}>
+                继续编辑
+              </StudioButton>
+              <StudioButton
+                type="button"
+                className="studio-button workflow-delete-confirm !min-h-7 !px-2.5"
+                onClick={() => {
+                  const fn = pendingNav.run;
+                  setPendingNav(null);
+                  fn();
+                }}
+              >
+                放弃修改
+              </StudioButton>
+            </div>
+          </div>
+        )}
 
         {(errorMsg || noticeMsg) && (
           <div className={`cf-alert-bar ${errorMsg ? "is-error" : "is-success"}`} role="status">
@@ -391,7 +540,10 @@ export function SecretProfilesPanel({
                 className="desktop-field-input"
                 value={name}
                 placeholder="例如：lxa_api"
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  bumpDraftRev();
+                  setName(e.target.value);
+                }}
               />
               {nameInvalid && <span className="cf-field-error">仅允许字母开头，含字母、数字、下划线、点或短横线。</span>}
             </div>
@@ -403,7 +555,10 @@ export function SecretProfilesPanel({
                 className="desktop-field-input"
                 value={description}
                 placeholder="用途说明（可选）"
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={(e) => {
+                  bumpDraftRev();
+                  setDescription(e.target.value);
+                }}
               />
             </div>
           </div>
@@ -414,12 +569,13 @@ export function SecretProfilesPanel({
               <StudioButton
                 type="button"
                 className="studio-button !min-h-7 !px-2.5"
-                onClick={() =>
+                onClick={() => {
+                  bumpDraftRev();
                   setRows((prev) => [
                     ...prev,
                     { rowId: makeRowId(), key: "", value: "", existingKey: null, maskedPreview: null, revealed: false },
-                  ])
-                }
+                  ]);
+                }}
               >
                 <Plus size={12} />
                 <span>添加字段</span>
@@ -438,11 +594,13 @@ export function SecretProfilesPanel({
                       aria-label="字段名"
                       placeholder="字段名，如 apiKey"
                       value={row.key}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        bumpDraftRev();
+                        const nextKey = e.target.value;
                         setRows((prev) =>
-                          prev.map((item) => (item.rowId === row.rowId ? { ...item, key: e.target.value } : item)),
-                        )
-                      }
+                          prev.map((item) => (item.rowId === row.rowId ? { ...item, key: nextKey } : item)),
+                        );
+                      }}
                     />
                     <div className="cf-secret-input-wrap">
                       <input
@@ -455,11 +613,13 @@ export function SecretProfilesPanel({
                             : "输入密钥值"
                         }
                         value={row.value}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          bumpDraftRev();
+                          const nextVal = e.target.value;
                           setRows((prev) =>
-                            prev.map((item) => (item.rowId === row.rowId ? { ...item, value: e.target.value } : item)),
-                          )
-                        }
+                            prev.map((item) => (item.rowId === row.rowId ? { ...item, value: nextVal } : item)),
+                          );
+                        }}
                       />
                       <StudioButton
                         type="button"

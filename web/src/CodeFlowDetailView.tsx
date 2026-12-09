@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Clock,
   Code2,
+  Copy,
   Database,
   Eye,
   EyeOff,
@@ -52,10 +53,84 @@ import { StageTimeline } from "./StageTimeline";
 
 type DetailTab = "execute" | "source" | "history";
 
+const INPUT_TYPE_OPTIONS: ReadonlyArray<CodeFlowInputSchema["type"]> = [
+  "string",
+  "number",
+  "boolean",
+  "url",
+  "array",
+  "object",
+  "any",
+];
+
+const MAX_POLL_RETRIES = 6;
+const POLL_BACKOFF_MS = [1200, 2000, 3200, 5000, 5000, 5000];
+
+function formatDefaultForEditor(inp: CodeFlowInputSchema): string {
+  if (inp.secret) return "";
+  if (inp.default === undefined || inp.default === null) return "";
+  if (typeof inp.default === "string") return inp.default;
+  if (typeof inp.default === "object") {
+    try {
+      return JSON.stringify(inp.default);
+    } catch {
+      return "";
+    }
+  }
+  return String(inp.default);
+}
+
+function parseContractDefaultValue(
+  type: CodeFlowInputSchema["type"],
+  raw: string,
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: undefined };
+  if (type === "number") {
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) return { ok: false, error: "默认值必须为有效数字" };
+    return { ok: true, value: n };
+  }
+  if (type === "boolean") {
+    const low = trimmed.toLowerCase();
+    if (low === "true") return { ok: true, value: true };
+    if (low === "false") return { ok: true, value: false };
+    return { ok: false, error: "默认值须为 true 或 false" };
+  }
+  if (type === "array") {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (!Array.isArray(parsed)) return { ok: false, error: "默认值须为 JSON 数组（如 [1, 2]）" };
+      return { ok: true, value: parsed };
+    } catch {
+      return { ok: false, error: "默认值须为有效 JSON 数组" };
+    }
+  }
+  if (type === "object") {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ok: false, error: "默认值须为 JSON 对象（如 {\"k\": 1}）" };
+      }
+      return { ok: true, value: parsed };
+    } catch {
+      return { ok: false, error: "默认值须为有效 JSON 对象" };
+    }
+  }
+  if (type === "any") {
+    try {
+      return { ok: true, value: JSON.parse(trimmed) };
+    } catch {
+      return { ok: true, value: raw };
+    }
+  }
+  return { ok: true, value: raw };
+}
+
 function initInputValues(inputs: CodeFlowInputSchema[]): Record<string, string> {
   const out: Record<string, string> = {};
   for (const field of inputs) {
-    if (field.default === undefined || field.default === null) {
+    if (field.secret || field.default === undefined || field.default === null) {
       out[field.name] = field.type === "boolean" ? "false" : "";
     } else if (field.type === "object" || field.type === "array" || field.type === "any") {
       out[field.name] = typeof field.default === "string" ? field.default : JSON.stringify(field.default);
@@ -74,7 +149,7 @@ function parseCodeFlowInputs(
   for (const field of schemas) {
     const raw = values[field.name] ?? "";
     if (!raw.trim()) {
-      if (field.required && (field.default === undefined || field.default === null)) {
+      if (field.required) {
         throw new Error(`请填写必填参数「${field.label || field.name}」。`);
       }
       continue;
@@ -149,6 +224,7 @@ export function CodeFlowDetailView({
   onOpenTaskDetail,
   onRefreshBootstrap,
   onNotice,
+  onDirtyChange,
 }: {
   rule: DesktopRuleRecord;
   allRules: DesktopRuleRecord[];
@@ -164,6 +240,7 @@ export function CodeFlowDetailView({
   onOpenTaskDetail: (runId: string) => void;
   onRefreshBootstrap: () => Promise<boolean>;
   onNotice: (notice: OperationNotice) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { formatDateTime } = useI18n();
   const isCodeFlow = rule.flowKind === "code" || isCodeFlowWorkflow(rule.workflow);
@@ -172,6 +249,10 @@ export function CodeFlowDetailView({
   const [draft, setDraft] = useState<CodeFlowWorkflow>(() => normalizeDraft(rule));
   const [savedSnapshotJson, setSavedSnapshotJson] = useState<string>(() => JSON.stringify(normalizeDraft(rule)));
   const [loadedVersion, setLoadedVersion] = useState<number>(rule.version ?? 1);
+
+  // Raw text buffer & inline errors for input schema default values (so typing JSON never breaks)
+  const [defaultDraftTexts, setDefaultDraftTexts] = useState<Record<number, string>>({});
+  const [defaultDraftErrors, setDefaultDraftErrors] = useState<Record<number, string>>({});
 
   const [inputValues, setInputValues] = useState<Record<string, string>>(() =>
     initInputValues(normalizeDraft(rule).inputs),
@@ -182,6 +263,7 @@ export function CodeFlowDetailView({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [conflictVersion, setConflictVersion] = useState<number | null>(null);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<{ label: string; run: () => void } | null>(null);
 
   // Execution & Stage timeline state
   const [runLoading, setRunLoading] = useState(false);
@@ -189,6 +271,7 @@ export function CodeFlowDetailView({
   const [submittingTask, setSubmittingTask] = useState(false);
   const [activeRun, setActiveRun] = useState<CodeFlowRunPayload | null>(null);
   const [pollingTaskId, setPollingTaskId] = useState<string | null>(null);
+  const [pollRetryNotice, setPollRetryNotice] = useState<string | null>(null);
   const [execError, setExecError] = useState<string | null>(null);
 
   // Contract collapsible panels
@@ -201,58 +284,134 @@ export function CodeFlowDetailView({
   // Snapshots & recent runs state
   const [snapshots, setSnapshots] = useState<CodeFlowSnapshot[]>([]);
   const [snapshotsLoading, setSnapshotsLoading] = useState(false);
+  const [snapshotsError, setSnapshotsError] = useState<string | null>(null);
   const [expandedSnapVer, setExpandedSnapVer] = useState<number | null>(null);
   const [rollbackTarget, setRollbackTarget] = useState<CodeFlowSnapshot | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
 
   const [recentRuns, setRecentRuns] = useState<DesktopTaskSummary[]>([]);
   const [recentRunsLoading, setRecentRunsLoading] = useState(false);
+  const [recentRunsError, setRecentRunsError] = useState<string | null>(null);
 
-  const dryRunCtrlRef = useRef<AbortController | null>(null);
-  const dryRunSeqRef = useRef(0);
+  // Unified timeline & draft anti-race refs
+  const timelineCtrlRef = useRef<AbortController | null>(null);
+  const timelineSeqRef = useRef(0);
+  const activeTimelineRunIdRef = useRef<string | null>(null);
   const historySeqRef = useRef(0);
-  const runDetailSeqRef = useRef(0);
+  const draftRevRef = useRef(0);
   const prevRuleIdRef = useRef(rule.id);
+  const activeRuleIdRef = useRef(rule.id);
+  activeRuleIdRef.current = rule.id;
+
+  const updateDraft = useCallback((updater: (prev: CodeFlowWorkflow) => CodeFlowWorkflow) => {
+    draftRevRef.current += 1;
+    setDraft(updater);
+  }, []);
 
   // Reset local editor when switching to a different rule ID
   useEffect(() => {
     if (prevRuleIdRef.current === rule.id) return;
     prevRuleIdRef.current = rule.id;
-    dryRunCtrlRef.current?.abort();
+    timelineCtrlRef.current?.abort();
+    timelineSeqRef.current += 1;
+    activeTimelineRunIdRef.current = null;
+    draftRevRef.current += 1;
+
     const fresh = normalizeDraft(rule);
     setDraft(fresh);
     setSavedSnapshotJson(JSON.stringify(fresh));
     setLoadedVersion(rule.version ?? 1);
+    setDefaultDraftTexts({});
+    setDefaultDraftErrors({});
     setInputValues(initInputValues(fresh.inputs));
     setSaveError(null);
     setConflictVersion(null);
+    setPendingLeaveAction(null);
     setExecError(null);
+    setPollRetryNotice(null);
     setActiveRun(null);
     setPollingTaskId(null);
+    setDryRunning(false);
+    setRunLoading(false);
     setTab("execute");
   }, [rule]);
 
-  // Abort in-flight dry-run on unmount
+  // Abort in-flight timeline requests on unmount
   useEffect(() => {
     return () => {
-      dryRunCtrlRef.current?.abort();
+      timelineCtrlRef.current?.abort();
+      onDirtyChange?.(false);
     };
-  }, []);
+  }, [onDirtyChange]);
 
-  const isDirty = useMemo(() => JSON.stringify(draft) !== savedSnapshotJson, [draft, savedSnapshotJson]);
+  const hasInvalidDefaults = Object.values(defaultDraftErrors).some(Boolean);
+  const isDirty = useMemo(
+    () => isCodeFlow && (JSON.stringify(draft) !== savedSnapshotJson || Object.keys(defaultDraftTexts).length > 0),
+    [isCodeFlow, draft, savedSnapshotJson, defaultDraftTexts],
+  );
 
-  const loadTaskIntoTimeline = useCallback(async (runId: string, signal?: AbortSignal) => {
-    const seq = ++runDetailSeqRef.current;
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  // Protect against accidental browser reload/tab close when unsaved edits exist
+  useEffect(() => {
+    if (!isDirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [isDirty]);
+
+  // Rollback modal Escape key with Chinese IME safety
+  useEffect(() => {
+    if (!rollbackTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape" && !rollingBack) {
+        e.preventDefault();
+        setRollbackTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [rollbackTarget, rollingBack]);
+
+  const guardDirtyAction = useCallback(
+    (label: string, action: () => void) => {
+      if (!isDirty) {
+        setPendingLeaveAction(null);
+        action();
+        return;
+      }
+      setPendingLeaveAction({ label, run: action });
+    },
+    [isDirty],
+  );
+
+  const loadTaskIntoTimeline = useCallback(async (runId: string) => {
+    timelineCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    timelineCtrlRef.current = ctrl;
+    const seq = ++timelineSeqRef.current;
+    activeTimelineRunIdRef.current = runId;
+
+    setPollingTaskId(null);
+    setDryRunning(false);
+    setPollRetryNotice(null);
     setRunLoading(true);
     setExecError(null);
+
     try {
       const resp = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(runId)}`, {
         cache: "no-store",
-        signal,
+        signal: ctrl.signal,
       });
       if (!resp.ok) throw new Error(`读取运行详情失败（HTTP ${resp.status}）`);
       const detail: DesktopTaskDetail = await resp.json();
-      if (signal?.aborted || seq !== runDetailSeqRef.current) return;
+      if (ctrl.signal.aborted || seq !== timelineSeqRef.current || activeTimelineRunIdRef.current !== runId) return;
       setActiveRun({
         ok: detail.status === "completed",
         runId: detail.runId,
@@ -270,10 +429,10 @@ export function CodeFlowDetailView({
         setPollingTaskId(detail.runId);
       }
     } catch (err) {
-      if (signal?.aborted || seq !== runDetailSeqRef.current) return;
+      if (ctrl.signal.aborted || seq !== timelineSeqRef.current) return;
       setExecError(err instanceof Error ? err.message : "读取运行详情失败");
     } finally {
-      if (seq === runDetailSeqRef.current && !signal?.aborted) {
+      if (seq === timelineSeqRef.current && !ctrl.signal.aborted) {
         setRunLoading(false);
       }
     }
@@ -282,9 +441,10 @@ export function CodeFlowDetailView({
   // Load latest persisted task run once when entering a Code Flow that has history
   useEffect(() => {
     if (!isCodeFlow || !rule.lastRunId) return;
-    const ctrl = new AbortController();
-    void loadTaskIntoTimeline(rule.lastRunId, ctrl.signal);
-    return () => ctrl.abort();
+    void loadTaskIntoTimeline(rule.lastRunId);
+    return () => {
+      timelineCtrlRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rule.id, isCodeFlow]);
 
@@ -292,31 +452,59 @@ export function CodeFlowDetailView({
     const seq = ++historySeqRef.current;
     setSnapshotsLoading(true);
     setRecentRunsLoading(true);
-    try {
-      const [snapRes, taskRes] = await Promise.all([
-        fetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}/snapshots`, { cache: "no-store", signal }),
-        fetch(`/api/actuator/desktop/tasks?page=1&pageSize=15&ruleId=${encodeURIComponent(rule.id)}`, { cache: "no-store", signal }),
-      ]);
-      if (signal?.aborted || seq !== historySeqRef.current) return;
-      if (snapRes.ok) {
-        const snapData = await snapRes.json();
+    setSnapshotsError(null);
+    setRecentRunsError(null);
+
+    const [snapOutcome, taskOutcome] = await Promise.allSettled([
+      fetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}/snapshots`, { cache: "no-store", signal }),
+      fetch(`/api/actuator/desktop/tasks?page=1&pageSize=15&ruleId=${encodeURIComponent(rule.id)}`, { cache: "no-store", signal }),
+    ]);
+
+    if (signal?.aborted || seq !== historySeqRef.current) return;
+
+    if (snapOutcome.status === "fulfilled") {
+      try {
+        const resp = snapOutcome.value;
+        if (!resp.ok) {
+          const body = await resp.json().catch(() => null);
+          throw new Error(typeof body?.detail === "string" ? body.detail : `加载快照失败（HTTP ${resp.status}）`);
+        }
+        const snapData = await resp.json();
         if (!signal?.aborted && seq === historySeqRef.current) {
           setSnapshots(Array.isArray(snapData?.snapshots) ? snapData.snapshots : []);
         }
+      } catch (err) {
+        if (!signal?.aborted && seq === historySeqRef.current) {
+          setSnapshotsError(err instanceof Error ? err.message : "无法读取版本快照。");
+        }
       }
-      if (taskRes.ok) {
-        const taskData = await taskRes.json();
+    } else if (!signal?.aborted) {
+      setSnapshotsError(snapOutcome.reason instanceof Error ? snapOutcome.reason.message : "无法读取版本快照。");
+    }
+
+    if (taskOutcome.status === "fulfilled") {
+      try {
+        const resp = taskOutcome.value;
+        if (!resp.ok) {
+          const body = await resp.json().catch(() => null);
+          throw new Error(typeof body?.detail === "string" ? body.detail : `加载执行记录失败（HTTP ${resp.status}）`);
+        }
+        const taskData = await resp.json();
         if (!signal?.aborted && seq === historySeqRef.current) {
           setRecentRuns(Array.isArray(taskData?.tasks) ? taskData.tasks : []);
         }
+      } catch (err) {
+        if (!signal?.aborted && seq === historySeqRef.current) {
+          setRecentRunsError(err instanceof Error ? err.message : "无法读取近期执行记录。");
+        }
       }
-    } catch {
-      // ignore transient abort/error
-    } finally {
-      if (!signal?.aborted && seq === historySeqRef.current) {
-        setSnapshotsLoading(false);
-        setRecentRunsLoading(false);
-      }
+    } else if (!signal?.aborted) {
+      setRecentRunsError(taskOutcome.reason instanceof Error ? taskOutcome.reason.message : "无法读取近期执行记录。");
+    }
+
+    if (!signal?.aborted && seq === historySeqRef.current) {
+      setSnapshotsLoading(false);
+      setRecentRunsLoading(false);
     }
   }, [rule.id]);
 
@@ -327,20 +515,47 @@ export function CodeFlowDetailView({
     return () => ctrl.abort();
   }, [isCodeFlow, tab, fetchHistoryData]);
 
-  // Poll active live task run cleanly without aborting final completion refresh
+  // Poll active live task run with unified timeline seq guard, 404 stop, and bounded 5xx/network backoff
   useEffect(() => {
     if (!pollingTaskId) return;
+    const targetRunId = pollingTaskId;
+    const startTimelineSeq = timelineSeqRef.current;
     let stopped = false;
     let timer: number | undefined;
+    let consecutiveErrors = 0;
+
+    const scheduleNext = (delayMs: number) => {
+      if (!stopped) {
+        timer = window.setTimeout(() => void poll(), delayMs);
+      }
+    };
 
     const poll = async () => {
+      if (stopped || activeTimelineRunIdRef.current !== targetRunId || timelineSeqRef.current !== startTimelineSeq) {
+        return;
+      }
       try {
-        const resp = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(pollingTaskId)}`, {
+        const resp = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(targetRunId)}`, {
           cache: "no-store",
         });
-        if (!resp.ok || stopped) return;
+        if (stopped || activeTimelineRunIdRef.current !== targetRunId || timelineSeqRef.current !== startTimelineSeq) {
+          return;
+        }
+        if (resp.status === 404) {
+          setPollingTaskId(null);
+          setPollRetryNotice(null);
+          setExecError("任务记录不存在或已被删除，已停止状态轮询。");
+          return;
+        }
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
         const detail: DesktopTaskDetail = await resp.json();
-        if (stopped) return;
+        if (stopped || activeTimelineRunIdRef.current !== targetRunId || timelineSeqRef.current !== startTimelineSeq) {
+          return;
+        }
+        consecutiveErrors = 0;
+        setPollRetryNotice(null);
         setActiveRun({
           ok: detail.status === "completed",
           runId: detail.runId,
@@ -361,11 +576,24 @@ export function CodeFlowDetailView({
           void fetchHistoryData();
           return;
         }
-      } catch {
-        // retry on next tick
-      }
-      if (!stopped) {
-        timer = window.setTimeout(() => void poll(), 900);
+        scheduleNext(900);
+      } catch (err) {
+        if (stopped || activeTimelineRunIdRef.current !== targetRunId || timelineSeqRef.current !== startTimelineSeq) {
+          return;
+        }
+        consecutiveErrors += 1;
+        const reason = err instanceof Error ? err.message : "网络异常";
+        if (consecutiveErrors >= MAX_POLL_RETRIES) {
+          setPollingTaskId(null);
+          setPollRetryNotice(null);
+          setExecError(`任务状态轮询连续失败（${reason}），已停止自动轮询，请点击重新查询。`);
+          return;
+        }
+        const backoff = POLL_BACKOFF_MS[Math.min(consecutiveErrors - 1, POLL_BACKOFF_MS.length - 1)];
+        setPollRetryNotice(
+          `状态轮询遇到临时异常（${reason}），${(backoff / 1000).toFixed(1)}s 后重试（${consecutiveErrors}/${MAX_POLL_RETRIES}）…`,
+        );
+        scheduleNext(backoff);
       }
     };
 
@@ -381,12 +609,17 @@ export function CodeFlowDetailView({
       const resp = await fetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}`, { cache: "no-store" });
       if (!resp.ok) throw new Error(`加载失败（HTTP ${resp.status}）`);
       const freshRule: DesktopRuleRecord = await resp.json();
+      if (activeRuleIdRef.current !== freshRule.id) return;
+      draftRevRef.current += 1;
       const next = normalizeDraft(freshRule);
       setDraft(next);
       setSavedSnapshotJson(JSON.stringify(next));
       setLoadedVersion(freshRule.version ?? 1);
+      setDefaultDraftTexts({});
+      setDefaultDraftErrors({});
       setSaveError(null);
       setConflictVersion(null);
+      setPendingLeaveAction(null);
       onRuleSaved(freshRule);
       onNotice({ state: "success", title: `已加载最新版本 v${freshRule.version ?? 1}。` });
     } catch (err) {
@@ -394,13 +627,41 @@ export function CodeFlowDetailView({
     }
   };
 
+  const handleCopyLocalCode = async () => {
+    try {
+      await navigator.clipboard.writeText(draft.entryCode);
+      onNotice({ state: "success", title: "已复制本地代码到剪贴板。" });
+    } catch {
+      setSaveError("浏览器拒绝访问剪贴板，请手动全选复制源码。");
+    }
+  };
+
   const handleSave = async (): Promise<boolean> => {
     if (saving) return false;
+    if (hasInvalidDefaults) {
+      setTab("source");
+      setContractOpen((p) => ({ ...p, inputs: true }));
+      setSaveError("输入参数默认值格式有误，请修正后再保存。");
+      return false;
+    }
+    for (const inp of draft.inputs) {
+      if (inp.secret && inp.default !== undefined && inp.default !== null && inp.default !== "") {
+        setTab("source");
+        setContractOpen((p) => ({ ...p, inputs: true }));
+        setSaveError(`敏感参数「${inp.name || "未命名"}」不支持明文默认值，请使用凭据配置。`);
+        return false;
+      }
+    }
+
+    const saveRuleId = rule.id;
+    const saveDraftRev = draftRevRef.current;
+
     setSaving(true);
     setSaveError(null);
     setConflictVersion(null);
+    setPendingLeaveAction(null);
     try {
-      const resp = await fetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}`, {
+      const resp = await fetch(`/api/actuator/desktop/rules/${encodeURIComponent(saveRuleId)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -411,26 +672,47 @@ export function CodeFlowDetailView({
       });
       if (resp.status === 409) {
         const body = await resp.json().catch(() => null);
-        setConflictVersion(typeof body?.currentVersion === "number" ? body.currentVersion : loadedVersion + 1);
-        setSaveError(typeof body?.detail === "string" ? body.detail : "流程版本冲突，请先加载最新版本。");
+        if (activeRuleIdRef.current === saveRuleId) {
+          setConflictVersion(typeof body?.currentVersion === "number" ? body.currentVersion : loadedVersion + 1);
+          setSaveError(typeof body?.detail === "string" ? body.detail : "流程版本冲突，请先复制本地代码或加载最新版本。");
+        }
         return false;
       }
       if (!resp.ok) {
         const body = await resp.json().catch(() => null);
         const msg = typeof body?.detail === "string" ? body.detail : `保存失败（HTTP ${resp.status}）`;
-        setSaveError(msg);
+        if (activeRuleIdRef.current === saveRuleId) {
+          setSaveError(msg);
+        }
         return false;
       }
       const saved: DesktopRuleRecord = await resp.json();
-      const nextDraft = normalizeDraft(saved);
-      setDraft(nextDraft);
-      setSavedSnapshotJson(JSON.stringify(nextDraft));
-      setLoadedVersion(saved.version ?? loadedVersion + 1);
       onRuleSaved(saved);
-      onNotice({ state: "success", title: `已保存「${saved.name}」(v${saved.version ?? 1})。` });
+
+      // Anti-race guard: do not overwrite if user switched rules or kept typing during save
+      if (activeRuleIdRef.current !== saveRuleId) {
+        return true;
+      }
+      const nextDraft = normalizeDraft(saved);
+      const nextJson = JSON.stringify(nextDraft);
+      setSavedSnapshotJson(nextJson);
+      setLoadedVersion(saved.version ?? loadedVersion + 1);
+      if (draftRevRef.current === saveDraftRev) {
+        setDraft(nextDraft);
+        setDefaultDraftTexts({});
+        setDefaultDraftErrors({});
+        onNotice({ state: "success", title: `已保存「${saved.name}」(v${saved.version ?? 1})。` });
+      } else {
+        onNotice({
+          state: "success",
+          title: `已保存「${saved.name}」(v${saved.version ?? 1})，检测到保存期间有新编辑，请再次保存。`,
+        });
+      }
       return true;
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "保存失败。");
+      if (activeRuleIdRef.current === saveRuleId) {
+        setSaveError(err instanceof Error ? err.message : "保存失败。");
+      }
       return false;
     } finally {
       setSaving(false);
@@ -439,6 +721,7 @@ export function CodeFlowDetailView({
 
   const handleDryRun = async () => {
     setExecError(null);
+    setPollRetryNotice(null);
     let parsedInputs: Record<string, unknown>;
     try {
       parsedInputs = parseCodeFlowInputs(draft.inputs, inputValues);
@@ -448,13 +731,15 @@ export function CodeFlowDetailView({
       return;
     }
 
-    dryRunCtrlRef.current?.abort();
+    timelineCtrlRef.current?.abort();
     const ctrl = new AbortController();
-    dryRunCtrlRef.current = ctrl;
-    const seq = ++dryRunSeqRef.current;
+    timelineCtrlRef.current = ctrl;
+    const seq = ++timelineSeqRef.current;
+    activeTimelineRunIdRef.current = "dry_pending";
 
     setTab("execute");
     setPollingTaskId(null);
+    setRunLoading(false);
     setDryRunning(true);
     setActiveRun({
       runId: "dry_pending",
@@ -476,16 +761,19 @@ export function CodeFlowDetailView({
         }),
       });
       const body = await resp.json().catch(() => null);
-      if (ctrl.signal.aborted || seq !== dryRunSeqRef.current) return;
+      if (ctrl.signal.aborted || seq !== timelineSeqRef.current) return;
       if (!resp.ok) {
         const msg = typeof body?.detail === "string" ? body.detail : `试跑失败（HTTP ${resp.status}）`;
         setExecError(msg);
         setActiveRun(null);
+        activeTimelineRunIdRef.current = null;
         return;
       }
+      const nextRunId = String(body?.runId || "dry");
+      activeTimelineRunIdRef.current = nextRunId;
       setActiveRun({
         ok: Boolean(body?.ok ?? body?.status === "completed"),
-        runId: String(body?.runId || "dry"),
+        runId: nextRunId,
         ruleId: rule.id,
         status: String(body?.status || "completed"),
         durationMs: typeof body?.durationMs === "number" ? body.durationMs : undefined,
@@ -498,11 +786,12 @@ export function CodeFlowDetailView({
         httpStats: body?.httpStats ?? undefined,
       });
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== dryRunSeqRef.current) return;
+      if (ctrl.signal.aborted || seq !== timelineSeqRef.current) return;
       setExecError(err instanceof Error ? err.message : "试跑请求失败。");
       setActiveRun(null);
+      activeTimelineRunIdRef.current = null;
     } finally {
-      if (seq === dryRunSeqRef.current) {
+      if (seq === timelineSeqRef.current) {
         setDryRunning(false);
       }
     }
@@ -511,6 +800,7 @@ export function CodeFlowDetailView({
   const handleRunProductionTask = async () => {
     if (submittingTask) return;
     setExecError(null);
+    setPollRetryNotice(null);
     if (isDirty) {
       const savedOk = await handleSave();
       if (!savedOk) return;
@@ -524,7 +814,12 @@ export function CodeFlowDetailView({
       return;
     }
 
+    timelineCtrlRef.current?.abort();
+    const seq = ++timelineSeqRef.current;
+
     setTab("execute");
+    setPollingTaskId(null);
+    setDryRunning(false);
     setSubmittingTask(true);
     try {
       const resp = await fetch("/api/actuator/desktop/tasks/run", {
@@ -538,11 +833,13 @@ export function CodeFlowDetailView({
         }),
       });
       const body = await resp.json().catch(() => null);
+      if (seq !== timelineSeqRef.current) return;
       if (!resp.ok) {
         throw new Error(typeof body?.detail === "string" ? body.detail : `任务发起失败（HTTP ${resp.status}）`);
       }
       const runId = String(body?.runId || "");
       if (runId) {
+        activeTimelineRunIdRef.current = runId;
         setActiveRun({
           runId,
           ruleId: rule.id,
@@ -555,7 +852,9 @@ export function CodeFlowDetailView({
       }
       onNotice({ state: "success", title: "任务已提交，正在跟踪执行阶段。" });
     } catch (err) {
-      setExecError(err instanceof Error ? err.message : "任务发起失败。");
+      if (seq === timelineSeqRef.current) {
+        setExecError(err instanceof Error ? err.message : "任务发起失败。");
+      }
     } finally {
       setSubmittingTask(false);
     }
@@ -575,11 +874,15 @@ export function CodeFlowDetailView({
         throw new Error(typeof body?.detail === "string" ? body.detail : `回滚失败（HTTP ${resp.status}）`);
       }
       const rolled: DesktopRuleRecord = body;
+      draftRevRef.current += 1;
       const next = normalizeDraft(rolled);
       setDraft(next);
       setSavedSnapshotJson(JSON.stringify(next));
       setLoadedVersion(rolled.version ?? loadedVersion + 1);
+      setDefaultDraftTexts({});
+      setDefaultDraftErrors({});
       setRollbackTarget(null);
+      setPendingLeaveAction(null);
       onRuleSaved(rolled);
       void fetchHistoryData();
       onNotice({
@@ -594,7 +897,7 @@ export function CodeFlowDetailView({
   };
 
   const toggleStringArray = (key: "requiredSecrets" | "sharedModules" | "dependsOn", value: string) => {
-    setDraft((prev) => {
+    updateDraft((prev) => {
       const current = prev[key];
       const next = current.includes(value) ? current.filter((v) => v !== value) : [...current, value];
       return { ...prev, [key]: next };
@@ -608,7 +911,7 @@ export function CodeFlowDetailView({
       const start = target.selectionStart;
       const end = target.selectionEnd;
       const next = draft.entryCode.slice(0, start) + "    " + draft.entryCode.slice(end);
-      setDraft((prev) => ({ ...prev, entryCode: next }));
+      updateDraft((prev) => ({ ...prev, entryCode: next }));
       window.requestAnimationFrame(() => {
         target.selectionStart = target.selectionEnd = start + 4;
       });
@@ -686,7 +989,11 @@ export function CodeFlowDetailView({
     <section className="desktop-page-view cf-detail-view" aria-label={`代码流 ${draft.name}`}>
       <header className="cf-detail-header">
         <div className="cf-detail-header-left">
-          <StudioButton type="button" className="studio-button shrink-0" onClick={onBack}>
+          <StudioButton
+            type="button"
+            className="studio-button shrink-0"
+            onClick={() => guardDirtyAction("放弃未保存更改并返回流程列表", onBack)}
+          >
             <ArrowLeft size={14} />
             <span>返回</span>
           </StudioButton>
@@ -698,7 +1005,7 @@ export function CodeFlowDetailView({
                 aria-label="代码流名称"
                 value={draft.name}
                 placeholder="输入流程名称"
-                onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+                onChange={(e) => updateDraft((prev) => ({ ...prev, name: e.target.value }))}
               />
               <span className="desktop-badge desktop-badge-accent shrink-0">代码流</span>
               <span className="cf-chip-muted tabular-nums shrink-0">v{loadedVersion}</span>
@@ -710,7 +1017,7 @@ export function CodeFlowDetailView({
               aria-label="代码流简介"
               value={draft.description}
               placeholder="添加流程简介…"
-              onChange={(e) => setDraft((prev) => ({ ...prev, description: e.target.value }))}
+              onChange={(e) => updateDraft((prev) => ({ ...prev, description: e.target.value }))}
             />
           </div>
         </div>
@@ -746,15 +1053,55 @@ export function CodeFlowDetailView({
         </div>
       </header>
 
+      {pendingLeaveAction && (
+        <div className="cf-confirm-inline" role="alert">
+          <span>当前代码流存在未保存修改，确认{pendingLeaveAction.label}？</span>
+          <div className="flex items-center gap-2 shrink-0">
+            <StudioButton type="button" className="studio-button !min-h-7 !px-2.5" onClick={() => setPendingLeaveAction(null)}>
+              继续编辑
+            </StudioButton>
+            <StudioButton
+              type="button"
+              className="studio-button workflow-delete-confirm !min-h-7 !px-2.5"
+              onClick={() => {
+                const fn = pendingLeaveAction.run;
+                setPendingLeaveAction(null);
+                fn();
+              }}
+            >
+              放弃修改
+            </StudioButton>
+          </div>
+        </div>
+      )}
+
       {saveError && (
         <div className="cf-alert-bar is-error" role="alert">
           <AlertCircle size={14} className="shrink-0" />
           <span className="flex-1 min-w-0 whitespace-pre-wrap">{saveError}</span>
           {conflictVersion !== null && (
-            <StudioButton type="button" className="studio-button !min-h-7 !px-2.5 shrink-0" onClick={() => void reloadLatestRule()}>
-              <RefreshCw size={12} />
-              <span>加载 v{conflictVersion}</span>
-            </StudioButton>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <StudioButton
+                type="button"
+                className="studio-button !min-h-7 !px-2.5"
+                onClick={() => void handleCopyLocalCode()}
+              >
+                <Copy size={12} />
+                <span>复制本地代码</span>
+              </StudioButton>
+              <StudioButton
+                type="button"
+                className="studio-button !min-h-7 !px-2.5"
+                onClick={() =>
+                  guardDirtyAction(`覆盖本地修改并加载最新版本 v${conflictVersion}`, () => {
+                    void reloadLatestRule();
+                  })
+                }
+              >
+                <RefreshCw size={12} />
+                <span>加载 v{conflictVersion}</span>
+              </StudioButton>
+            </div>
           )}
         </div>
       )}
@@ -913,17 +1260,38 @@ export function CodeFlowDetailView({
                 <StudioButton
                   type="button"
                   className="studio-button !min-h-7 !px-2.5"
-                  onClick={() => onOpenTaskDetail(activeRun.runId)}
+                  onClick={() =>
+                    guardDirtyAction("放弃未保存更改并在任务中心打开该任务", () => {
+                      onOpenTaskDetail(activeRun.runId);
+                    })
+                  }
                 >
                   <span>在任务中心打开</span>
                 </StudioButton>
               )}
             </div>
 
+            {pollRetryNotice && (
+              <div className="cf-alert-bar mt-3" role="status">
+                <Loader2 size={14} className="animate-spin shrink-0" />
+                <span className="flex-1 min-w-0">{pollRetryNotice}</span>
+              </div>
+            )}
+
             {execError && (
               <div className="cf-alert-bar is-error mt-3" role="alert">
-                <AlertCircle size={14} />
-                <span className="whitespace-pre-wrap">{execError}</span>
+                <AlertCircle size={14} className="shrink-0" />
+                <span className="flex-1 min-w-0 whitespace-pre-wrap">{execError}</span>
+                {activeRun && !activeRun.dryRun && activeRun.runId && activeRun.runId !== "dry_pending" && !pollingTaskId && (
+                  <StudioButton
+                    type="button"
+                    className="studio-button !min-h-6 !px-2 shrink-0"
+                    onClick={() => void loadTaskIntoTimeline(activeRun.runId)}
+                  >
+                    <RefreshCw size={12} />
+                    <span>重新查询</span>
+                  </StudioButton>
+                )}
               </div>
             )}
 
@@ -963,7 +1331,7 @@ export function CodeFlowDetailView({
               spellCheck={false}
               value={draft.entryCode}
               onKeyDown={handleCodeKeyDown}
-              onChange={(e) => setDraft((prev) => ({ ...prev, entryCode: e.target.value }))}
+              onChange={(e) => updateDraft((prev) => ({ ...prev, entryCode: e.target.value }))}
             />
           </div>
 
@@ -1062,7 +1430,7 @@ export function CodeFlowDetailView({
                         className="desktop-field-input"
                         value={draft.timeoutSeconds}
                         onChange={(e) =>
-                          setDraft((prev) => ({
+                          updateDraft((prev) => ({
                             ...prev,
                             timeoutSeconds: Math.max(1, Math.min(86400, Number(e.target.value) || 1800)),
                           }))
@@ -1097,7 +1465,7 @@ export function CodeFlowDetailView({
                       <Switch
                         size="small"
                         checked={draft.autoTriggerOnUpstream}
-                        onChange={(checked) => setDraft((prev) => ({ ...prev, autoTriggerOnUpstream: checked }))}
+                        onChange={(checked) => updateDraft((prev) => ({ ...prev, autoTriggerOnUpstream: checked }))}
                       />
                     </div>
                   </div>
@@ -1119,113 +1487,207 @@ export function CodeFlowDetailView({
                 </button>
                 {contractOpen.inputs && (
                   <div className="space-y-2 mt-2">
-                    {draft.inputs.map((inp, idx) => (
-                      <div key={idx} className="cf-schema-row">
-                        <div className="cf-form-grid-2">
-                          <input
-                            type="text"
-                            className="desktop-field-input font-mono"
-                            placeholder="参数名"
-                            value={inp.name}
-                            onChange={(e) =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, name: e.target.value } : it)),
-                              }))
-                            }
-                          />
-                          <StudioSelect
-                            size="small"
-                            value={inp.type}
-                            style={{ width: "100%" }}
-                            onChange={(val) =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, type: val as CodeFlowInputSchema["type"] } : it)),
-                              }))
-                            }
-                          >
-                            {["string", "number", "boolean", "url", "array", "object"].map((tp) => (
-                              <StudioSelect.Option key={tp} value={tp}>{tp}</StudioSelect.Option>
-                            ))}
-                          </StudioSelect>
-                        </div>
-                        <div className="cf-form-grid-2 mt-1.5">
-                          <input
-                            type="text"
-                            className="desktop-field-input"
-                            placeholder="显示名（可选）"
-                            value={inp.label ?? ""}
-                            onChange={(e) =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, label: e.target.value } : it)),
-                              }))
-                            }
-                          />
-                          <input
-                            type="text"
-                            className="desktop-field-input"
-                            placeholder="默认值"
-                            value={inp.default == null ? "" : String(inp.default)}
-                            onChange={(e) =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, default: e.target.value } : it)),
-                              }))
-                            }
-                          />
-                        </div>
-                        <div className="flex items-center justify-between gap-2 mt-1.5">
-                          <div className="flex items-center gap-3 text-[11px] text-[var(--muted)]">
-                            <label className="inline-flex items-center gap-1">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(inp.required)}
-                                onChange={(e) =>
-                                  setDraft((prev) => ({
+                    {draft.inputs.map((inp, idx) => {
+                      const isSecret = Boolean(inp.secret);
+                      const defaultInputText = isSecret
+                        ? ""
+                        : (defaultDraftTexts[idx] ?? formatDefaultForEditor(inp));
+                      const defaultErr = isSecret ? "" : (defaultDraftErrors[idx] ?? "");
+
+                      return (
+                        <div key={idx} className="cf-schema-row">
+                          <div className="cf-form-grid-2">
+                            <input
+                              type="text"
+                              className="desktop-field-input font-mono"
+                              placeholder="参数名"
+                              value={inp.name}
+                              onChange={(e) =>
+                                updateDraft((prev) => ({
+                                  ...prev,
+                                  inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, name: e.target.value } : it)),
+                                }))
+                              }
+                            />
+                            <StudioSelect
+                              size="small"
+                              value={inp.type}
+                              style={{ width: "100%" }}
+                              onChange={(val) => {
+                                const nextType = val as CodeFlowInputSchema["type"];
+                                const curText = defaultDraftTexts[idx] ?? formatDefaultForEditor(inp);
+                                if (!isSecret && curText.trim()) {
+                                  const parsed = parseContractDefaultValue(nextType, curText);
+                                  if (parsed.ok) {
+                                    setDefaultDraftErrors((p) => {
+                                      const n = { ...p };
+                                      delete n[idx];
+                                      return n;
+                                    });
+                                    setDefaultDraftTexts((p) => {
+                                      const n = { ...p };
+                                      delete n[idx];
+                                      return n;
+                                    });
+                                    updateDraft((prev) => ({
+                                      ...prev,
+                                      inputs: prev.inputs.map((it, i) =>
+                                        i === idx ? { ...it, type: nextType, default: parsed.value } : it,
+                                      ),
+                                    }));
+                                  } else {
+                                    setDefaultDraftTexts((p) => ({ ...p, [idx]: curText }));
+                                    setDefaultDraftErrors((p) => ({ ...p, [idx]: parsed.error }));
+                                    updateDraft((prev) => ({
+                                      ...prev,
+                                      inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, type: nextType } : it)),
+                                    }));
+                                  }
+                                } else {
+                                  updateDraft((prev) => ({
                                     ...prev,
-                                    inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, required: e.target.checked } : it)),
-                                  }))
+                                    inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, type: nextType } : it)),
+                                  }));
                                 }
-                              />
-                              必填
-                            </label>
-                            <label className="inline-flex items-center gap-1">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(inp.secret)}
-                                onChange={(e) =>
-                                  setDraft((prev) => ({
-                                    ...prev,
-                                    inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, secret: e.target.checked } : it)),
-                                  }))
-                                }
-                              />
-                              脱敏
-                            </label>
+                              }}
+                            >
+                              {INPUT_TYPE_OPTIONS.map((tp) => (
+                                <StudioSelect.Option key={tp} value={tp}>{tp}</StudioSelect.Option>
+                              ))}
+                            </StudioSelect>
                           </div>
-                          <StudioButton
-                            type="button"
-                            className="studio-icon-button !w-6 !h-6 hover:!text-[var(--danger)]"
-                            aria-label="删除输入参数"
-                            onClick={() =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                inputs: prev.inputs.filter((_, i) => i !== idx),
-                              }))
-                            }
-                          >
-                            <Trash2 size={12} />
-                          </StudioButton>
+                          <div className="cf-form-grid-2 mt-1.5">
+                            <input
+                              type="text"
+                              className="desktop-field-input"
+                              placeholder="显示名（可选）"
+                              value={inp.label ?? ""}
+                              onChange={(e) =>
+                                updateDraft((prev) => ({
+                                  ...prev,
+                                  inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, label: e.target.value } : it)),
+                                }))
+                              }
+                            />
+                            <input
+                              type="text"
+                              className="desktop-field-input"
+                              disabled={isSecret}
+                              title={isSecret ? "敏感参数不支持明文默认值，可复用密钥请使用凭据配置" : undefined}
+                              placeholder={
+                                isSecret
+                                  ? "敏感参数不支持明文默认值，可复用密钥请使用凭据配置"
+                                  : (inp.type === "array" ? "JSON 数组，如 [1,2]" : inp.type === "object" ? "JSON 对象，如 {}" : "默认值")
+                              }
+                              value={defaultInputText}
+                              onChange={(e) => {
+                                if (isSecret) return;
+                                const rawVal = e.target.value;
+                                const parsed = parseContractDefaultValue(inp.type, rawVal);
+                                if (parsed.ok) {
+                                  setDefaultDraftErrors((p) => {
+                                    const n = { ...p };
+                                    delete n[idx];
+                                    return n;
+                                  });
+                                  setDefaultDraftTexts((p) => {
+                                    const n = { ...p };
+                                    delete n[idx];
+                                    return n;
+                                  });
+                                  updateDraft((prev) => ({
+                                    ...prev,
+                                    inputs: prev.inputs.map((it, i) =>
+                                      i === idx ? { ...it, default: parsed.value } : it,
+                                    ),
+                                  }));
+                                } else {
+                                  setDefaultDraftTexts((p) => ({ ...p, [idx]: rawVal }));
+                                  setDefaultDraftErrors((p) => ({ ...p, [idx]: parsed.error }));
+                                }
+                              }}
+                            />
+                          </div>
+                          {isSecret && (
+                            <p className="cf-meta-text mt-1">
+                              敏感参数不支持明文默认值，可复用密钥请使用凭据配置。
+                            </p>
+                          )}
+                          {defaultErr && <span className="cf-field-error mt-1 block">{defaultErr}</span>}
+                          <div className="flex items-center justify-between gap-2 mt-1.5">
+                            <div className="flex items-center gap-3 text-[11px] text-[var(--muted)]">
+                              <label className="inline-flex items-center gap-1">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(inp.required)}
+                                  onChange={(e) =>
+                                    updateDraft((prev) => ({
+                                      ...prev,
+                                      inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, required: e.target.checked } : it)),
+                                    }))
+                                  }
+                                />
+                                必填
+                              </label>
+                              <label className="inline-flex items-center gap-1">
+                                <input
+                                  type="checkbox"
+                                  checked={isSecret}
+                                  onChange={(e) => {
+                                    const nextSecret = e.target.checked;
+                                    if (nextSecret) {
+                                      setDefaultDraftTexts((p) => {
+                                        const n = { ...p };
+                                        delete n[idx];
+                                        return n;
+                                      });
+                                      setDefaultDraftErrors((p) => {
+                                        const n = { ...p };
+                                        delete n[idx];
+                                        return n;
+                                      });
+                                    }
+                                    updateDraft((prev) => ({
+                                      ...prev,
+                                      inputs: prev.inputs.map((it, i) =>
+                                        i === idx
+                                          ? {
+                                              ...it,
+                                              secret: nextSecret,
+                                              ...(nextSecret ? { default: undefined } : {}),
+                                            }
+                                          : it,
+                                      ),
+                                    }));
+                                  }}
+                                />
+                                脱敏
+                              </label>
+                            </div>
+                            <StudioButton
+                              type="button"
+                              className="studio-icon-button !w-6 !h-6 hover:!text-[var(--danger)]"
+                              aria-label="删除输入参数"
+                              onClick={() => {
+                                setDefaultDraftTexts({});
+                                setDefaultDraftErrors({});
+                                updateDraft((prev) => ({
+                                  ...prev,
+                                  inputs: prev.inputs.filter((_, i) => i !== idx),
+                                }));
+                              }}
+                            >
+                              <Trash2 size={12} />
+                            </StudioButton>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                     <StudioButton
                       type="button"
                       className="studio-button !min-h-7 !px-2.5"
                       onClick={() =>
-                        setDraft((prev) => ({
+                        updateDraft((prev) => ({
                           ...prev,
                           inputs: [...prev.inputs, { name: "", label: "", type: "string", required: false, secret: false }],
                         }))
@@ -1262,7 +1724,7 @@ export function CodeFlowDetailView({
                             placeholder="数据集名"
                             value={outItem.datasetName}
                             onChange={(e) =>
-                              setDraft((prev) => ({
+                              updateDraft((prev) => ({
                                 ...prev,
                                 outputs: prev.outputs.map((it, i) => (i === idx ? { ...it, datasetName: e.target.value } : it)),
                               }))
@@ -1274,7 +1736,7 @@ export function CodeFlowDetailView({
                             placeholder="业务主键字段"
                             value={outItem.businessKeyField ?? ""}
                             onChange={(e) =>
-                              setDraft((prev) => ({
+                              updateDraft((prev) => ({
                                 ...prev,
                                 outputs: prev.outputs.map((it, i) => (i === idx ? { ...it, businessKeyField: e.target.value } : it)),
                               }))
@@ -1288,7 +1750,7 @@ export function CodeFlowDetailView({
                             placeholder="中文说明（可选）"
                             value={outItem.label ?? ""}
                             onChange={(e) =>
-                              setDraft((prev) => ({
+                              updateDraft((prev) => ({
                                 ...prev,
                                 outputs: prev.outputs.map((it, i) => (i === idx ? { ...it, label: e.target.value } : it)),
                               }))
@@ -1299,7 +1761,7 @@ export function CodeFlowDetailView({
                             className="studio-icon-button !w-7 !h-7 hover:!text-[var(--danger)]"
                             aria-label="删除输出数据集"
                             onClick={() =>
-                              setDraft((prev) => ({
+                              updateDraft((prev) => ({
                                 ...prev,
                                 outputs: prev.outputs.filter((_, i) => i !== idx),
                               }))
@@ -1314,7 +1776,7 @@ export function CodeFlowDetailView({
                       type="button"
                       className="studio-button !min-h-7 !px-2.5"
                       onClick={() =>
-                        setDraft((prev) => ({
+                        updateDraft((prev) => ({
                           ...prev,
                           outputs: [...prev.outputs, { datasetName: "", businessKeyField: "record_key", label: "" }],
                         }))
@@ -1338,7 +1800,7 @@ export function CodeFlowDetailView({
             <div className="cf-card-head">
               <h3>版本快照 ({snapshots.length})</h3>
               <StudioButton type="button" className="studio-icon-button !w-7 !h-7" aria-label="刷新快照" onClick={() => void fetchHistoryData()}>
-                <RefreshCw size={13} />
+                <RefreshCw size={13} className={snapshotsLoading ? "animate-spin" : undefined} />
               </StudioButton>
             </div>
 
@@ -1346,6 +1808,17 @@ export function CodeFlowDetailView({
               <div className="cf-inline-state mt-3" role="status">
                 <Loader2 size={14} className="animate-spin" />
                 <span>读取版本快照…</span>
+              </div>
+            ) : snapshotsError ? (
+              <div className="cf-inline-error flex-col mt-3" role="alert">
+                <div className="flex items-center gap-1.5">
+                  <AlertCircle size={14} />
+                  <span>{snapshotsError}</span>
+                </div>
+                <StudioButton type="button" className="studio-button !min-h-7 !px-2.5 mt-1" onClick={() => void fetchHistoryData()}>
+                  <RefreshCw size={12} />
+                  <span>重试</span>
+                </StudioButton>
               </div>
             ) : snapshots.length === 0 ? (
               <div className="cf-inline-empty mt-3">暂无版本快照。</div>
@@ -1400,12 +1873,26 @@ export function CodeFlowDetailView({
           <div className="desktop-surface-card cf-history-card">
             <div className="cf-card-head">
               <h3>近期执行记录 ({recentRuns.length})</h3>
+              <StudioButton type="button" className="studio-icon-button !w-7 !h-7" aria-label="刷新执行记录" onClick={() => void fetchHistoryData()}>
+                <RefreshCw size={13} className={recentRunsLoading ? "animate-spin" : undefined} />
+              </StudioButton>
             </div>
 
             {recentRunsLoading && recentRuns.length === 0 ? (
               <div className="cf-inline-state mt-3" role="status">
                 <Loader2 size={14} className="animate-spin" />
                 <span>读取执行记录…</span>
+              </div>
+            ) : recentRunsError ? (
+              <div className="cf-inline-error flex-col mt-3" role="alert">
+                <div className="flex items-center gap-1.5">
+                  <AlertCircle size={14} />
+                  <span>{recentRunsError}</span>
+                </div>
+                <StudioButton type="button" className="studio-button !min-h-7 !px-2.5 mt-1" onClick={() => void fetchHistoryData()}>
+                  <RefreshCw size={12} />
+                  <span>重试</span>
+                </StudioButton>
               </div>
             ) : recentRuns.length === 0 ? (
               <div className="cf-inline-empty mt-3">暂无执行记录。</div>
@@ -1468,8 +1955,15 @@ export function CodeFlowDetailView({
                 <X size={15} />
               </StudioButton>
             </header>
-            <div className="p-4 text-[13px] leading-relaxed text-[var(--fg)]">
-              确认将「{draft.name}」回滚至 <strong>v{rollbackTarget.version}</strong>？系统会基于该快照创建一个新的版本号，历史快照不会丢失。
+            <div className="p-4 text-[13px] leading-relaxed text-[var(--fg)] space-y-3">
+              <p className="m-0">
+                确认将「{draft.name}」回滚至 <strong>v{rollbackTarget.version}</strong>？系统会基于该快照创建一个新的版本号，历史快照不会丢失。
+              </p>
+              {isDirty && (
+                <div className="cf-confirm-inline" role="alert">
+                  <span>当前编辑器中存在未保存修改，确认回滚将覆盖本地草稿。</span>
+                </div>
+              )}
             </div>
             <footer className="cf-portal-footer">
               <StudioButton type="button" className="studio-button" disabled={rollingBack} onClick={() => setRollbackTarget(null)}>

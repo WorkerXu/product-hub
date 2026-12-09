@@ -112,7 +112,7 @@ export function StageTimeline({
             {dryRun && (
               <span className="cf-pill cf-pill-warning" role="status">
                 <FlaskConical size={12} />
-                <span>试跑结果，未写入生产库</span>
+                <span>{running ? "试跑中…" : "试跑完成（未写入生产库）"}</span>
               </span>
             )}
             {status && !running && (
@@ -154,7 +154,13 @@ export function StageTimeline({
       {running && (
         <div className="cf-running-banner" role="status" aria-live="polite">
           <Loader2 size={15} className="animate-spin shrink-0 text-[var(--accent)]" />
-          <span>{dryRun ? "正在试跑代码流，实时同步阶段状态…" : "任务执行中，实时同步阶段状态…"}</span>
+          <span>
+            {dryRun
+              ? "试跑中… 等待代码流执行完毕（不写入生产库）"
+              : status === "queued"
+                ? "任务排队中，等待调度执行…"
+                : "任务执行中，实时同步阶段状态…"}
+          </span>
         </div>
       )}
 

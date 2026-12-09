@@ -95,6 +95,7 @@ from backend.store import (
     DesktopStore,
     MAX_TASK_PARALLELISM,
     RuleVersionConflictError,
+    SecretProfileConflictError,
     SharedModuleInUseError,
 )
 from backend.task_queue import DesktopTaskQueue, TaskExecution, own_task_queue
@@ -145,6 +146,7 @@ class SecretProfileCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     description: str = ""
     fields: dict[str, Any] = Field(default_factory=dict)
+    createOnly: bool = True
 
 
 class SecretProfileUpdateRequest(BaseModel):
@@ -1201,7 +1203,10 @@ def create_desktop_router(
                 req.name,
                 description=req.description,
                 fields=req.fields,
+                create_only=req.createOnly,
             )
+        except SecretProfileConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1216,6 +1221,8 @@ def create_desktop_router(
                 delete_fields=req.deleteFields,
                 lookup_key=name_or_id,
             )
+        except SecretProfileConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -2793,7 +2800,7 @@ def create_desktop_app(
         base_url="http://product-hub.internal",
         transport=httpx.ASGITransport(app=core_app),
     )
-    mcp_server = create_mcp_server(client=mcp_client)
+    mcp_server = create_mcp_server(client=mcp_client, export_dir=resolved_data / "exports")
     mcp_http_app = mcp_server.streamable_http_app(
         streamable_http_path="/",
         stateless_http=True,

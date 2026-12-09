@@ -104,9 +104,30 @@ def is_code_flow_workflow(workflow: Any) -> bool:
     return isinstance(workflow, dict) and str(workflow.get("kind") or "").strip() == "code_flow"
 
 
+def validate_no_secret_input_defaults(workflow: dict[str, Any]) -> None:
+    """Reject non-empty plaintext `default` values on `secret: true` Code Flow inputs."""
+    if not isinstance(workflow, dict):
+        return
+    inputs = workflow.get("inputs")
+    if not isinstance(inputs, list):
+        return
+    for item in inputs:
+        if not isinstance(item, dict):
+            continue
+        if not bool(item.get("secret")):
+            continue
+        default_val = item.get("default")
+        if default_val is not None and default_val != "":
+            name = str(item.get("name") or "").strip() or "未命名参数"
+            raise ValueError(
+                f"敏感参数 '{name}'（secret=true）不支持设置明文默认值，请清空默认值并改用加密凭据配置（Secret Profiles）。"
+            )
+
+
 def normalize_code_flow_workflow(raw: dict[str, Any], *, validate_syntax: bool = True) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("Code Flow workflow 必须是 JSON 对象。")
+    validate_no_secret_input_defaults(raw)
     model = CodeFlowWorkflow.model_validate(raw)
     if validate_syntax:
         validate_python_syntax(model.entryCode, filename=f"{model.id or 'code_flow'}.py", require_run_fn=True)
@@ -127,6 +148,9 @@ def normalize_code_flow_workflow(raw: dict[str, Any], *, validate_syntax: bool =
             clean_deps.append(d)
 
     dumped = model.model_dump(mode="json")
+    for inp in dumped.get("inputs") or []:
+        if isinstance(inp, dict) and bool(inp.get("secret")) and inp.get("default") == "":
+            inp["default"] = None
     dumped["kind"] = "code_flow"
     dumped["browserMode"] = "none"
     dumped["sharedModules"] = clean_modules

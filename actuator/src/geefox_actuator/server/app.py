@@ -61,6 +61,7 @@ class ProfileSaveRequest(BaseModel):
 class ProfileTestRequest(BaseModel):
     values: dict[str, Any] = Field(default_factory=dict)
     profileId: str | None = None
+    clearSecrets: list[str] = Field(default_factory=list)
 
 
 class CloakProfileCreateRequest(BaseModel):
@@ -391,7 +392,12 @@ def create_actuator_app(
     @app.post("/node-manager/configs/{target_id}/test")
     async def test_managed_profile(target_id: str, req: ProfileTestRequest) -> dict[str, Any]:
         try:
-            result = await node_manager.test_profile(target_id, req.values, profile_id=req.profileId)
+            result = await node_manager.test_profile(
+                target_id,
+                req.values,
+                profile_id=req.profileId,
+                clear_secrets=req.clearSecrets,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {**result, "catalog": registry.catalog(node_manager)}

@@ -124,13 +124,18 @@ export async function testConfigProfile(
   targetId: string,
   values: Record<string, any>,
   profileId?: string | null,
+  clearSecrets?: string[],
 ): Promise<{ ok: boolean; status: "ok" | "error"; detail: string; error?: string | null; latencyMs: number; catalog: NodeCatalog }> {
   const response = await checkedResponse(await fetch(
     `${API}/node-manager/configs/${encodeURIComponent(targetId)}/test`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ values, profileId: profileId || null }),
+      body: JSON.stringify({
+        values,
+        profileId: profileId || null,
+        clearSecrets: clearSecrets ?? [],
+      }),
     },
   ));
   const data = await response.json();

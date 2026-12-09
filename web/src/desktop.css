@@ -11,22 +11,22 @@
   --desktop-font-sans: "Inter", "Segoe UI Variable", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
-:where(.workbench, .workbench-modal, .arco-modal, .arco-trigger-popup, .arco-select-popup, .arco-dropdown-menu, .arco-tooltip, .arco-picker-container, .arco-picker-range-container),
-:where(.workbench, .workbench-modal, .arco-modal, .arco-trigger-popup) :is(table, button, input, select, textarea, .arco-select-view, .arco-select-option, .arco-picker, .arco-picker input, .arco-input, .arco-input-number-input, .arco-btn, .arco-tabs-header-title) {
+:where(.workbench, .workbench-modal, .cf-portal-modal, .arco-modal, .arco-trigger, .arco-trigger-popup, .arco-select-popup, .arco-dropdown-menu, .arco-tooltip, .arco-picker-container, .arco-picker-range-container),
+:where(.workbench, .workbench-modal, .cf-portal-modal, .arco-modal, .arco-trigger, .arco-trigger-popup) :is(table, button, input, select, textarea, .arco-select-view, .arco-select-option, .arco-picker, .arco-picker input, .arco-input, .arco-input-number-input, .arco-btn, .arco-tabs-header-title) {
   font-family: var(--desktop-font-sans);
 }
 
-:where(.desktop-page-view, .workbench-modal) .arco-select-single .arco-select-view {
+:where(.desktop-page-view, .workbench-modal, .cf-portal-modal) .arco-select-single .arco-select-view {
   height: var(--desktop-control-height);
   min-height: var(--desktop-control-height);
   line-height: calc(var(--desktop-control-height) - 2px);
   box-sizing: border-box;
 }
-:where(.desktop-page-view, .workbench-modal) .arco-select-single .arco-select-view-value {
+:where(.desktop-page-view, .workbench-modal, .cf-portal-modal) .arco-select-single .arco-select-view-value {
   line-height: calc(var(--desktop-control-height) - 2px);
 }
-:where(.desktop-page-view, .workbench-modal) .arco-input:not(.arco-input-inner-wrapper .arco-input),
-:where(.desktop-page-view, .workbench-modal) .arco-input-number .arco-input-inner-wrapper {
+:where(.desktop-page-view, .workbench-modal, .cf-portal-modal) .arco-input:not(.arco-input-inner-wrapper .arco-input),
+:where(.desktop-page-view, .workbench-modal, .cf-portal-modal) .arco-input-number .arco-input-inner-wrapper {
   height: var(--desktop-control-height);
   min-height: var(--desktop-control-height);
   box-sizing: border-box;
@@ -1702,8 +1702,9 @@ textarea.desktop-field-input {
 .workbench-modal .arco-picker-suffix-icon {
   color: var(--muted);
 }
+.arco-trigger:has(:is(.arco-picker-container, .arco-picker-range-container)),
 .arco-trigger-popup:has(:is(.arco-picker-container, .arco-picker-range-container)) {
-  z-index: 1200;
+  z-index: 2100 !important;
 }
 :is(.arco-picker-container, .arco-picker-range-container) {
   border: 1px solid var(--line-strong);
@@ -2056,8 +2057,13 @@ textarea.desktop-field-input {
 .desktop-connectors-modal-wrap {
   z-index: 1121 !important;
 }
-.arco-trigger-popup:has(.arco-select-popup) {
-  z-index: 1200;
+.arco-trigger,
+.arco-trigger-popup,
+.arco-trigger:has(.arco-select-popup),
+.arco-trigger-popup:has(.arco-select-popup),
+.arco-select-popup,
+.arco-dropdown-popup {
+  z-index: 2100 !important;
 }
 .desktop-action-danger-btn {
   color: var(--danger);
@@ -4672,6 +4678,46 @@ textarea.desktop-field-input {
 
 .cf-inline-error {
   color: var(--danger);
+}
+
+.cf-checkpoint-card {
+  border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--line));
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface-raised));
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cf-checkpoint-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cf-checkpoint-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cf-confirm-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--line));
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface-raised));
+  color: var(--fg);
+  font-size: 12.5px;
 }
 
 /* Responsive Narrow Viewports */

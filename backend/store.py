@@ -24,6 +24,7 @@ from backend.code_flow_schema import (
     detect_shared_module_references,
     is_code_flow_workflow,
     normalize_code_flow_workflow,
+    validate_no_secret_input_defaults,
     validate_python_syntax,
     validate_secret_profile_name,
     validate_shared_module_name,
@@ -35,6 +36,7 @@ from backend.code_flow_security import (
     mask_secret_value,
     redact_inputs,
 )
+from backend.public_sanitizer import sanitize_output_target_summary
 from backend.db_adapter import (
     DEFAULT_STORAGE_CONFIG,
     DBConnection,
@@ -150,6 +152,14 @@ class SharedModuleInUseError(Exception):
         super().__init__(
             f"共享模块 '{name}' 仍被流程引用，无法直接删除：{refs_text}（可先移除引用或传 force=true 强制删除）。"
         )
+
+
+class SecretProfileConflictError(Exception):
+    """Raised when creating or renaming a secret profile collides with an existing profile name."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        super().__init__(f"凭据配置名 '{name}' 已存在，请更换名称或选择已有凭据进行编辑。")
 
 
 def select_default_runtime_id(installations: dict[str, dict[str, Any]]) -> str:
@@ -620,12 +630,14 @@ class DesktopStore:
                     )
                     """
                 )
+                flow_kind_col = "TEXT" if adapter.engine == "sqlite" else "VARCHAR(32)"
                 conn.execute(
                     f"""
                     CREATE TABLE IF NOT EXISTS {t("task_runs")} (
                         run_id {pk} PRIMARY KEY,
                         rule_id {pk} NOT NULL,
                         rule_name {s_str} NOT NULL,
+                        flow_kind {flow_kind_col} NOT NULL DEFAULT 'graph',
                         runtime_id {pk} NOT NULL,
                         runtime_name {s_str} NOT NULL,
                         status {pk} NOT NULL,
@@ -856,6 +868,26 @@ class DesktopStore:
                     conn.execute(f"ALTER TABLE {t('task_runs')} ADD COLUMN proxy_name {s_str}")
                 if "diagnostics_json" not in task_columns:
                     conn.execute(f"ALTER TABLE {t('task_runs')} ADD COLUMN diagnostics_json {l_txt}")
+                if "flow_kind" not in task_columns:
+                    conn.execute(
+                        f"ALTER TABLE {t('task_runs')} ADD COLUMN flow_kind {flow_kind_col} NOT NULL DEFAULT 'graph'"
+                    )
+                    existing_task_rows = conn.execute(
+                        f"SELECT run_id, workflow_snapshot_json FROM {t('task_runs')}"
+                    ).fetchall()
+                    code_run_ids: list[tuple[str]] = []
+                    for tr in existing_task_rows:
+                        try:
+                            snap_obj = json.loads(tr["workflow_snapshot_json"] or "{}")
+                        except Exception:
+                            snap_obj = {}
+                        if is_code_flow_workflow(snap_obj):
+                            code_run_ids.append((str(tr["run_id"]),))
+                    if code_run_ids:
+                        conn.executemany(
+                            f"UPDATE {t('task_runs')} SET flow_kind = 'code' WHERE run_id = ?",
+                            code_run_ids,
+                        )
 
                 rule_columns = adapter.table_columns(conn, "rules")
                 if "version" not in rule_columns:
@@ -883,6 +915,7 @@ class DesktopStore:
                 adapter.create_index_safe(conn, "task_runs_status_idx", "task_runs", "status")
                 adapter.create_index_safe(conn, "idx_task_runs_schedule_status", "task_runs", "schedule_id, status")
                 adapter.create_index_safe(conn, "idx_task_runs_queue_seq", "task_runs", "queue_seq")
+                adapter.create_index_safe(conn, "idx_task_runs_rule_started", "task_runs", "rule_id, started_at")
                 adapter.create_index_safe(conn, "agent_conversations_rule_idx", "agent_conversations", "rule_id, updated_at")
                 adapter.create_index_safe(conn, "idx_scheduled_jobs_due", "scheduled_jobs", "enabled, status, next_run_at")
                 adapter.create_index_safe(conn, "idx_scheduled_jobs_rule", "scheduled_jobs", "rule_id")
@@ -1433,6 +1466,8 @@ class DesktopStore:
     ) -> dict[str, Any]:
         now = utc_now_iso()
         is_code = is_code_flow_workflow(workflow)
+        if is_code:
+            validate_no_secret_input_defaults(workflow)
         flow_kind = "code" if is_code else "graph"
         rule_id = str(workflow.get("id") or "").strip() or f"rule_{uuid.uuid4().hex[:12]}"
         workflow["id"] = rule_id
@@ -1891,13 +1926,10 @@ class DesktopStore:
             page = min(page, max(1, (total + page_size - 1) // page_size))
             rows = conn.execute(
                 f"""
-                SELECT run_id, rule_id, rule_name, runtime_id, runtime_name, status,
+                SELECT run_id, rule_id, rule_name, flow_kind, runtime_id, runtime_name, status,
                        progress_text, total_steps, completed_steps, total_rows,
                        duration_ms, error_message, started_at, execution_started_at, finished_at,
                        trigger_source, schedule_id, schedule_name, proxy_mode, proxy_id, proxy_name,
-                       CASE WHEN workflow_snapshot_json LIKE '%"kind": "code_flow"%'
-                              OR workflow_snapshot_json LIKE '%"kind":"code_flow"%'
-                            THEN 'code' ELSE 'graph' END AS flow_kind,
                        CASE WHEN status = 'queued' THEN (SELECT count(*) FROM {tbl_tasks} AS earlier
                            WHERE earlier.status = 'queued' AND earlier.queue_seq <= {tbl_tasks}.queue_seq) END AS queue_position
                 FROM {tbl_tasks} {where}
@@ -2038,18 +2070,19 @@ class DesktopStore:
             conn.execute(
                 f"""
                 INSERT INTO {tbl_tasks} (
-                    run_id, rule_id, rule_name, runtime_id, runtime_name, status,
+                    run_id, rule_id, rule_name, flow_kind, runtime_id, runtime_name, status,
                     progress_text, total_steps, completed_steps, total_rows, duration_ms,
                     error_message, workflow_snapshot_json, traces_json, datasets_json,
                     started_at, finished_at, execution_started_at, request_json,
                     trigger_source, schedule_id, schedule_name, queue_seq,
                     proxy_mode, proxy_id, proxy_name
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, '[]', '{{}}', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, '[]', '{{}}', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
                     rule_id,
                     rule_name,
+                    "code" if is_code else "graph",
                     runtime_id,
                     runtime_name,
                     status,
@@ -3110,21 +3143,7 @@ class DesktopStore:
 
     @classmethod
     def _summarize_output_target(cls, kind: str, config: dict[str, Any]) -> str:
-        if kind == "kafka":
-            topic = f" · {config.get('topic')}" if config.get("topic") else ""
-            return f"{config.get('bootstrapServers', '')}{topic}"
-        if kind == "rabbitmq":
-            dest = config.get("queue") or (f"{config.get('exchange')}/{config.get('routingKey')}" if config.get("exchange") else config.get("routingKey"))
-            suffix = f" · {dest}" if dest else ""
-            if config.get("url"):
-                return f"AMQP URL{suffix}"
-            return f"{config.get('host', '127.0.0.1')}:{config.get('port', 5672)}{config.get('virtualHost', '/')}{suffix}"
-        if kind == "redis_stream":
-            stream = f" · {config.get('streamKey')}" if config.get("streamKey") else ""
-            return f"{config.get('host', '127.0.0.1')}:{config.get('port', 6379)}/{config.get('db', 0)}{stream}"
-        if kind == "webhook":
-            return f"{config.get('method', 'POST')} {config.get('url', '')}"
-        return ""
+        return sanitize_output_target_summary(kind, config)
 
     @classmethod
     def _row_to_output_target(cls, row: Any, *, include_secrets: bool = False) -> dict[str, Any]:
@@ -4512,6 +4531,7 @@ class DesktopStore:
         fields: dict[str, Any] | None = None,
         delete_fields: list[str] | None = None,
         lookup_key: str | None = None,
+        create_only: bool = False,
     ) -> dict[str, Any]:
         clean_name = validate_secret_profile_name(name)
         now = utc_now_iso()
@@ -4530,13 +4550,15 @@ class DesktopStore:
                 ).fetchone()
 
             if existing is not None:
+                if create_only:
+                    raise SecretProfileConflictError(clean_name)
                 if existing["name"] != clean_name:
                     conflict = conn.execute(
                         f"SELECT 1 FROM {t_sec} WHERE name = ? AND id != ? LIMIT 1",
                         (clean_name, existing["id"]),
                     ).fetchone()
                     if conflict is not None:
-                        raise ValueError(f"凭据配置名 '{clean_name}' 已存在。")
+                        raise SecretProfileConflictError(clean_name)
                 pid = str(existing["id"])
                 created_at = str(existing["created_at"])
                 next_desc = str(existing["description"] or "") if description is None else str(description).strip()

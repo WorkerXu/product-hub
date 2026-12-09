@@ -11,6 +11,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import sqlite3
@@ -730,13 +731,27 @@ def _field_visible(field: dict[str, Any], values: dict[str, Any]) -> bool:
     return True
 
 
+_MASKED_PLACEHOLDER_RE = re.compile(r"^(\*{3,}|•{4,}.{0,2}|.{1,4}••••.{1,4})$")
+
+
+def _is_masked_placeholder(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if not s:
+        return False
+    if s.endswith("(需重填)"):
+        return True
+    return bool(_MASKED_PLACEHOLDER_RE.fullmatch(s))
+
+
 def _secret_mask(plaintext: str) -> str:
-    s = plaintext.strip()
+    s = str(plaintext or "").strip()
     if not s:
         return ""
-    if len(s) <= 4:
-        return "****"
-    return f"{s[:2]}••••{s[-4:]}"
+    if len(s) < 12:
+        return "••••"
+    return f"••••{s[-2:]}"
 
 
 class NodeManagerStore:
@@ -1178,6 +1193,61 @@ class NodeManagerStore:
             raise ValueError(f"配置「{selected.get('name', selected['id'])}」缺少必填项: {', '.join(missing)}。")
         return {"id": selected["id"], "name": selected.get("name", selected["id"]), "values": values}
 
+    def _merge_profile_draft(
+        self,
+        target_id: str,
+        raw_values: dict[str, Any] | None,
+        existing: dict[str, Any] | None,
+        clear_secrets: list[str] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
+        """Unified merge of plain values and encrypted/decrypted secrets for both save and test.
+
+        Returns `(plain_values, next_encrypted_secrets, effective_decrypted_values)`.
+        - Keys in `clear_secrets` are removed and NOT inherited from `existing`.
+        - Empty strings, None, or masked placeholders (`••••` / `••••xx`) preserve any existing secret
+          instead of overwriting it with a literal mask string.
+        """
+        schema = self.get_config_schema(target_id) or {}
+        src = dict(raw_values or {})
+        secret_keys = self.secret_field_keys(target_id)
+        clear_set = {str(k) for k in (clear_secrets or []) if str(k)}
+        encrypted = dict(existing.get("encryptedSecrets") or {}) if existing else {}
+        plain_values: dict[str, Any] = {}
+        effective_values: dict[str, Any] = {}
+
+        for field in schema.get("fields", []):
+            key = field["key"]
+            raw_val = src.get(key)
+            if key in secret_keys:
+                if key in clear_set:
+                    encrypted.pop(key, None)
+                    effective_values[key] = ""
+                elif isinstance(raw_val, str) and raw_val.strip() and not _is_masked_placeholder(raw_val):
+                    clean_secret = raw_val.strip()
+                    encrypted[key] = self._protect_secret(clean_secret)
+                    effective_values[key] = clean_secret
+                else:
+                    token = str(encrypted.get(key) or "")
+                    if token:
+                        try:
+                            effective_values[key] = self._unprotect_secret(token)
+                        except ValueError:
+                            effective_values[key] = ""
+                    else:
+                        effective_values[key] = ""
+                continue
+
+            if raw_val is not None:
+                plain_values[key] = raw_val
+            elif existing and key in (existing.get("values") or {}):
+                plain_values[key] = deepcopy(existing["values"][key])
+            elif "default" in field:
+                plain_values[key] = deepcopy(field["default"])
+            if key in plain_values:
+                effective_values[key] = deepcopy(plain_values[key])
+
+        return plain_values, encrypted, effective_values
+
     def save_profile(
         self,
         target_id: str,
@@ -1197,25 +1267,12 @@ class NodeManagerStore:
         pid = (profile_id or "").strip() or f"prof_{uuid.uuid4().hex[:8]}"
         existing = next((p for p in profiles if p["id"] == pid), None)
 
-        secret_keys = self.secret_field_keys(target_id)
-        clear_set = set(clear_secrets or [])
-        encrypted = dict(existing.get("encryptedSecrets") or {}) if existing else {}
-        plain_values: dict[str, Any] = {}
-        for field in schema.get("fields", []):
-            key = field["key"]
-            raw_val = values.get(key)
-            if key in secret_keys:
-                if key in clear_set:
-                    encrypted.pop(key, None)
-                elif isinstance(raw_val, str) and raw_val.strip():
-                    encrypted[key] = self._protect_secret(raw_val.strip())
-                continue
-            if raw_val is not None:
-                plain_values[key] = raw_val
-            elif existing and key in (existing.get("values") or {}):
-                plain_values[key] = existing["values"][key]
-            elif "default" in field:
-                plain_values[key] = deepcopy(field["default"])
+        plain_values, encrypted, effective_values = self._merge_profile_draft(
+            target_id,
+            values,
+            existing,
+            clear_secrets=clear_secrets,
+        )
 
         if not profiles:
             is_default = True
@@ -1228,9 +1285,29 @@ class NodeManagerStore:
             if cap < 1 or cap > 16:
                 raise ValueError("单任务并发实例上限必须在 1 到 16 之间。")
             plain_values["maxConcurrentInstances"] = cap
+            effective_values["maxConcurrentInstances"] = cap
         if is_default:
             for item in profiles:
                 item["isDefault"] = False
+
+        config_changed = (
+            existing is None
+            or plain_values != (existing.get("values") or {})
+            or encrypted != (existing.get("encryptedSecrets") or {})
+            or bool(clear_secrets)
+        )
+        if test_result is not None:
+            last_test_status = test_result.get("status")
+            last_tested_at = utc_now_iso()
+            last_test_error = test_result.get("error")
+        elif config_changed:
+            last_test_status = None
+            last_tested_at = None
+            last_test_error = None
+        else:
+            last_test_status = existing.get("lastTestStatus") if existing else None
+            last_tested_at = existing.get("lastTestedAt") if existing else None
+            last_test_error = existing.get("lastTestError") if existing else None
 
         record: dict[str, Any] = {
             "id": pid,
@@ -1238,9 +1315,9 @@ class NodeManagerStore:
             "isDefault": bool(is_default or (existing and existing.get("isDefault") and not any(p.get("isDefault") and p["id"] != pid for p in profiles))),
             "values": plain_values,
             "encryptedSecrets": encrypted,
-            "lastTestStatus": test_result.get("status") if test_result else (existing.get("lastTestStatus") if existing else None),
-            "lastTestedAt": utc_now_iso() if test_result else (existing.get("lastTestedAt") if existing else None),
-            "lastTestError": test_result.get("error") if test_result else (existing.get("lastTestError") if existing else None),
+            "lastTestStatus": last_test_status,
+            "lastTestedAt": last_tested_at,
+            "lastTestError": last_test_error,
             "updatedAt": utc_now_iso(),
         }
         if existing is not None:
@@ -1252,8 +1329,7 @@ class NodeManagerStore:
 
         self._state.setdefault("profiles", {})[target_id] = profiles
 
-        decrypted = self._decrypt_profile_values(target_id, record)
-        missing = self.validate_profile_values(target_id, decrypted)
+        missing = self.validate_profile_values(target_id, effective_values)
         if enable_after_save:
             if missing:
                 self._save_state()
@@ -1268,7 +1344,7 @@ class NodeManagerStore:
             else:
                 self._state["nodeEnabled"][self._node_state_key(target_id)] = True
                 pkg_id = self.node_package_id(target_id)
-                if pkg_id in BUILTIN_PACKAGE_MAP or pkg_id in self._custom_packages:
+                if pkg_id and pkg_id != "builtin.core":
                     self._state["packageEnabled"][pkg_id] = True
 
         self._save_state()
@@ -1565,26 +1641,29 @@ class NodeManagerStore:
         raw_values: dict[str, Any],
         *,
         profile_id: str | None = None,
+        clear_secrets: list[str] | None = None,
         persist_status: bool = True,
     ) -> dict[str, Any]:
         schema = self.get_config_schema(target_id)
         if schema is None:
             raise ValueError(f"未知配置目标：{target_id}")
-        merged = deepcopy(raw_values or {})
         existing = next((p for p in self._raw_profiles(target_id) if profile_id and p["id"] == profile_id), None)
-        if existing:
-            stored = self._decrypt_profile_values(target_id, existing)
-            for k, v in stored.items():
-                if k not in merged or (k in self.secret_field_keys(target_id) and not str(merged.get(k) or "").strip()):
-                    merged[k] = v
-        for field in schema.get("fields", []):
-            if field["key"] not in merged and "default" in field:
-                merged[field["key"]] = deepcopy(field["default"])
+        plain_values, encrypted, merged = self._merge_profile_draft(
+            target_id,
+            raw_values,
+            existing,
+            clear_secrets=clear_secrets,
+        )
+        is_unsaved_draft = existing is not None and (
+            bool(clear_secrets)
+            or plain_values != (existing.get("values") or {})
+            or encrypted != (existing.get("encryptedSecrets") or {})
+        )
 
         missing = self.validate_profile_values(target_id, merged)
         if missing:
             res = {"ok": False, "status": "error", "error": f"缺少必填项：{', '.join(missing)}", "latencyMs": 0.0}
-            if existing and persist_status:
+            if existing and persist_status and not is_unsaved_draft:
                 self._record_test_outcome(target_id, existing["id"], res)
             return res
 
@@ -1598,7 +1677,7 @@ class NodeManagerStore:
             latency_ms = round((time.perf_counter() - t0) * 1000, 1)
             res = {"ok": False, "status": "error", "detail": "", "error": str(exc), "latencyMs": latency_ms}
 
-        if existing and persist_status:
+        if existing and persist_status and not is_unsaved_draft:
             self._record_test_outcome(target_id, existing["id"], res)
         return res
 

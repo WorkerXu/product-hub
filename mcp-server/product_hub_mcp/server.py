@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 import logging
+import os
 from pathlib import Path
 import sys
 import time
@@ -50,8 +51,14 @@ logging.basicConfig(
 logger = logging.getLogger("product_hub_mcp")
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from backend.public_sanitizer import (
+    sanitize_capability_profile,
+    sanitize_output_target_public,
+    sanitize_runtime_public,
+)
 from flow_kit.quality import OutputCheck, OutputReview, output_samples, review_output as evaluate_output_review
 from geefox_actuator.engine.debug import sample_value
 from product_hub_mcp.client import ProductHubApiError, ProductHubClient
@@ -60,15 +67,13 @@ from product_hub_mcp.client import ProductHubApiError, ProductHubClient
 _MAX_DRY_RUN_CACHE = 40
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped"})
 
-_SENSITIVE_KEY_TOKENS = ("secret", "password", "passwd", "token", "apikey", "api_key", "private", "auth")
-
 _CAPABILITY_SDK_METHODS: dict[str, str] = {
     "ai.llm": "ctx.llm.complete",
     "doc.ocr": "ctx.ocr.recognize",
     "io.database": "ctx.db.query / ctx.db.upsert_batch",
     "io.file": "ctx.file.read_text / ctx.file.write_text",
     "io.cache": "ctx.kv / ctx.checkpoint / ctx.dedupe",
-    "net.notify": "net.notify",
+    "net.notify": "platform channel (use ctx.http in Code Flows)",
     "net.http_request": "ctx.http",
 }
 
@@ -175,38 +180,8 @@ def _summarize_datasets(
     return result
 
 
-def _is_sensitive_key(key: str) -> bool:
-    lowered = key.strip().lower()
-    return any(tok in lowered for tok in _SENSITIVE_KEY_TOKENS)
-
-
-def _summarize_masked_capability_profile(prof: dict[str, Any]) -> dict[str, Any]:
-    configured_secrets = list(prof.get("configuredSecrets") or [])
-    masked_secrets = dict(prof.get("maskedSecrets") or {})
-    secret_keys = set(configured_secrets) | set(masked_secrets.keys())
-    raw_values = prof.get("values") if isinstance(prof.get("values"), dict) else {}
-    safe_values: dict[str, Any] = {}
-    for k, v in raw_values.items():
-        ks = str(k)
-        if ks in secret_keys or _is_sensitive_key(ks):
-            continue
-        if isinstance(v, (str, int, float, bool)) and v != "":
-            safe_values[ks] = v
-    return {
-        "id": prof.get("id"),
-        "name": prof.get("name"),
-        "isDefault": bool(prof.get("isDefault")),
-        "valid": bool(prof.get("valid", True)),
-        "missingFields": list(prof.get("missingFields") or []),
-        "configuredSecrets": configured_secrets,
-        "maskedSecrets": masked_secrets,
-        "lastTestStatus": prof.get("lastTestStatus"),
-        "config": safe_values,
-    }
-
-
 def _extract_node_manager_capabilities(packages_payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Build masked capability summaries for ai.llm, doc.ocr, io.database, io.file, io.cache, net.notify, net.http_request."""
+    """Build strictly allowlisted, credential-free capability summaries."""
     catalog = packages_payload.get("catalog") if isinstance(packages_payload, dict) else None
     pkgs = (
         (catalog.get("packages") if isinstance(catalog, dict) else None)
@@ -221,7 +196,7 @@ def _extract_node_manager_capabilities(packages_payload: dict[str, Any]) -> dict
         pkg_id = str(pkg.get("id") or "")
         if pkg_id == "builtin.cache":
             profiles = [
-                _summarize_masked_capability_profile(p)
+                sanitize_capability_profile("io.cache", p)
                 for p in (pkg.get("profiles") or [])
                 if isinstance(p, dict)
             ]
@@ -240,7 +215,7 @@ def _extract_node_manager_capabilities(packages_payload: dict[str, Any]) -> dict
                 continue
             avail = nc.get("availability") if isinstance(nc.get("availability"), dict) else {}
             profiles = [
-                _summarize_masked_capability_profile(p)
+                sanitize_capability_profile(cap_key, p)
                 for p in (nc.get("profiles") or [])
                 if isinstance(p, dict)
             ]
@@ -251,6 +226,41 @@ def _extract_node_manager_capabilities(packages_payload: dict[str, Any]) -> dict
                 "profiles": profiles,
             }
     return out
+
+
+def _resolve_exports_root(export_dir: Path | str | None = None) -> Path:
+    if export_dir is not None:
+        return Path(export_dir).expanduser().resolve()
+    env_export = os.environ.get("PRODUCT_HUB_EXPORT_DIR", "").strip()
+    if env_export:
+        return Path(env_export).expanduser().resolve()
+    env_data = os.environ.get("PRODUCT_HUB_DATA_DIR", "").strip()
+    if env_data:
+        return (Path(env_data).expanduser().resolve() / "exports").resolve()
+    return (_REPO_ROOT / "data" / "exports").resolve()
+
+
+def _resolve_confined_export_path(raw_output_path: str, exports_root: Path) -> Path:
+    """Confine `outputPath` strictly inside `exports_root`, rejecting traversal and external absolute paths."""
+    text = str(raw_output_path or "").strip()
+    if not text or "\x00" in text:
+        raise ValueError("Invalid outputPath: path must be a non-empty filename inside the exports directory.")
+    raw_path = Path(text)
+    if ".." in raw_path.parts:
+        raise ValueError(
+            f"Invalid outputPath {raw_output_path!r}: path traversal ('..') is forbidden; "
+            f"files must be written inside {exports_root}."
+        )
+    exports_root_resolved = exports_root.resolve()
+    if raw_path.is_absolute():
+        candidate = raw_path.expanduser().resolve()
+    else:
+        candidate = (exports_root_resolved / raw_path).resolve()
+    if not candidate.is_relative_to(exports_root_resolved) or candidate == exports_root_resolved:
+        raise ValueError(
+            f"Invalid outputPath {raw_output_path!r}: path must stay inside the confined exports directory ({exports_root_resolved})."
+        )
+    return candidate
 
 
 def _normalize_schedule_args(mode: str, config: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -279,9 +289,14 @@ _WRITE_IDEMPOTENT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, i
 _DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 
 
-def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
+def create_mcp_server(
+    client: ProductHubClient | None = None,
+    *,
+    export_dir: Path | str | None = None,
+) -> MCPServer:
     """Create and configure the Product Hub Code-First MCPServer instance."""
     hub = client or ProductHubClient()
+    exports_root = _resolve_exports_root(export_dir)
     dry_runs = _DryRunStore()
     mcp = MCPServer(
         name="product-hub",
@@ -329,25 +344,51 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
     async def list_capabilities() -> dict[str, Any]:
         """Discover all configured platform capabilities, masked API secret profiles, shared modules, runtimes, proxies, and output targets in one read-only call.
 
-        Returns masked capability summaries (`ai.llm`, `doc.ocr`, `io.database`, `io.file`, `io.cache`, `net.notify`, `net.http_request`),
+        Returns strictly sanitized capability summaries (`ai.llm`, `doc.ocr`, `io.database`, `io.file`, `io.cache`, `net.notify`, `net.http_request`),
         encrypted secret profile metadata (`maskedFields` only — NEVER raw secrets), shared Python modules, runtimes, proxies, and output targets.
+        Surfaces per-section status/errors on partial failure and fails explicitly if backend is unreachable.
         """
-        async def _safe_get(coro: Any, fallback: dict[str, Any]) -> dict[str, Any]:
+        async def _fetch_section(
+            coro: Any,
+            fallback: dict[str, Any],
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
             try:
                 res = await coro
-                return res if isinstance(res, dict) else fallback
+                if isinstance(res, dict):
+                    return res, {"status": "ok"}
+                return fallback, {"status": "error", "error": "Unexpected non-object response from backend."}
             except Exception as exc:
-                logger.debug("list_capabilities optional fetch failed: %s", exc)
-                return fallback
+                logger.debug("list_capabilities section fetch failed: %s", exc)
+                return fallback, {"status": "error", "error": str(exc)}
 
-        runtimes_data, proxies_data, targets_data, secrets_data, modules_data, nm_data = await asyncio.gather(
-            _safe_get(hub.request_json("GET", "/desktop/runtimes"), {"runtimes": []}),
-            _safe_get(hub.request_json("GET", "/desktop/proxies"), {"proxies": []}),
-            _safe_get(hub.request_json("GET", "/desktop/output-targets"), {"targets": []}),
-            _safe_get(hub.list_secret_profiles(), {"secrets": []}),
-            _safe_get(hub.list_shared_modules(), {"modules": []}),
-            _safe_get(hub.list_node_manager_packages(), {"packages": []}),
+        (
+            (runtimes_data, runtimes_status),
+            (proxies_data, proxies_status),
+            (targets_data, targets_status),
+            (secrets_data, secrets_status),
+            (modules_data, modules_status),
+            (nm_data, nm_status),
+        ) = await asyncio.gather(
+            _fetch_section(hub.request_json("GET", "/desktop/runtimes"), {"runtimes": []}),
+            _fetch_section(hub.request_json("GET", "/desktop/proxies"), {"proxies": []}),
+            _fetch_section(hub.request_json("GET", "/desktop/output-targets"), {"targets": []}),
+            _fetch_section(hub.list_secret_profiles(), {"secrets": []}),
+            _fetch_section(hub.list_shared_modules(), {"modules": []}),
+            _fetch_section(hub.list_node_manager_packages(), {"packages": []}),
         )
+
+        section_status: dict[str, dict[str, Any]] = {
+            "capabilities": nm_status,
+            "secretProfiles": secrets_status,
+            "sharedModules": modules_status,
+            "runtimes": runtimes_status,
+            "proxies": proxies_status,
+            "outputTargets": targets_status,
+        }
+        failed_sections = {k: v.get("error") or "unknown error" for k, v in section_status.items() if v.get("status") != "ok"}
+        if len(failed_sections) == len(section_status):
+            first_err = next(iter(failed_sections.values()))
+            raise ToolError(f"Failed to query Product Hub capabilities (all sections failed): {first_err}")
 
         capabilities = _extract_node_manager_capabilities(nm_data)
 
@@ -376,13 +417,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         ]
 
         browser_runtimes = [
-            {
-                "id": r.get("id"),
-                "name": r.get("name"),
-                "kind": r.get("kind"),
-                "isDefault": bool(r.get("isDefault")),
-                "installed": bool((r.get("installation") or {}).get("installed")) if isinstance(r.get("installation"), dict) else None,
-            }
+            sanitize_runtime_public(r, compact=True)
             for r in (runtimes_data.get("runtimes") or [])
             if isinstance(r, dict)
         ]
@@ -402,18 +437,14 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         ]
 
         external_targets = [
-            {
-                "id": t_item.get("id"),
-                "name": t_item.get("name"),
-                "kind": t_item.get("kind"),
-                "enabled": bool(t_item.get("enabled")),
-                "isDefault": bool(t_item.get("isDefault")),
-            }
+            sanitize_output_target_public(t_item, compact=True)
             for t_item in (targets_data.get("targets") or [])
             if isinstance(t_item, dict)
         ]
 
-        return {
+        response: dict[str, Any] = {
+            "ok": len(failed_sections) == 0,
+            "sectionStatus": section_status,
             "capabilities": capabilities,
             "secretProfiles": secret_profiles,
             "sharedModules": shared_modules,
@@ -436,12 +467,20 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
                 "externalTargets": external_targets,
             },
         }
+        if failed_sections:
+            response["errors"] = failed_sections
+        return response
 
     @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_runtimes() -> dict[str, Any]:
-        """List configured execution runtimes (including virtual non-browser rt_none and optional browsers)."""
+        """List configured execution runtimes (sanitized; strips proxy credentials and tokenized CDP endpoints)."""
         data = await hub.request_json("GET", "/desktop/runtimes")
-        runtimes = list(data.get("runtimes") or []) if isinstance(data, dict) else []
+        raw_runtimes = list(data.get("runtimes") or []) if isinstance(data, dict) else []
+        sanitized = [
+            sanitize_runtime_public(r, compact=False)
+            for r in raw_runtimes
+            if isinstance(r, dict)
+        ]
         return {
             "nonBrowserRuntime": {
                 "id": "rt_none",
@@ -449,7 +488,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
                 "kind": "none",
                 "alwaysAvailable": True,
             },
-            "browserRuntimes": runtimes,
+            "browserRuntimes": sanitized,
         }
 
     @mcp.tool(annotations=_READ_ONLY_LOCAL)
@@ -459,16 +498,21 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
 
     @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_output_targets() -> dict[str, Any]:
-        """List configured Data Center output targets (local SQLite plus optional webhook/Kafka/RabbitMQ/Redis)."""
+        """List configured Data Center output targets (sanitized; strips webhook URLs/headers and broker credentials)."""
         data = await hub.request_json("GET", "/desktop/output-targets")
-        targets = list(data.get("targets") or []) if isinstance(data, dict) else []
+        raw_targets = list(data.get("targets") or []) if isinstance(data, dict) else []
+        sanitized = [
+            sanitize_output_target_public(t_item, compact=False)
+            for t_item in raw_targets
+            if isinstance(t_item, dict)
+        ]
         return {
             "builtInTarget": {
                 "id": "local_db",
                 "name": "Data Center SQLite (Built-in)",
                 "kind": "local_db",
             },
-            "externalTargets": targets,
+            "externalTargets": sanitized,
         }
 
     # =========================================================================
@@ -670,12 +714,34 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         """
         eff_timeout = float(timeoutSeconds) if timeoutSeconds is not None else 300.0
         if workflow is not None:
+            if not isinstance(workflow, dict) or str(workflow.get("kind") or "").strip() != "code_flow":
+                return {
+                    "ok": False,
+                    "flowKind": str(workflow.get("kind") or "graph") if isinstance(workflow, dict) else "unknown",
+                    "error": "Inline dry_run_code_flow requires a Code Flow workflow with kind='code_flow'.",
+                }
             result = await hub.dry_run_inline_code_flow(
                 workflow,
                 inputs=inputs or {},
                 timeout_seconds=eff_timeout,
             )
         elif ruleId:
+            rule = await hub.request_json("GET", f"/desktop/rules/{ruleId}")
+            rule_wf = rule.get("workflow") if isinstance(rule, dict) else None
+            flow_kind = str(
+                rule.get("flowKind")
+                or ("code" if isinstance(rule_wf, dict) and rule_wf.get("kind") == "code_flow" else "graph")
+            )
+            if flow_kind != "code":
+                return {
+                    "ok": False,
+                    "ruleId": ruleId,
+                    "flowKind": flow_kind,
+                    "error": (
+                        f"Rule '{ruleId}' is a legacy graph flow (flowKind={flow_kind!r}), not a Code Flow. "
+                        "Migrate it to a Code Flow before calling dry_run_code_flow."
+                    ),
+                }
             result = await hub.dry_run_rule(
                 ruleId,
                 inputs=inputs or {},
@@ -736,8 +802,10 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         if run is None:
             try:
                 run = await hub.request_json("GET", f"/desktop/tasks/{runId}")
-            except ProductHubApiError:
-                return {"found": False, "error": f"Run {runId!r} not found in dry-run cache or Task Center."}
+            except ProductHubApiError as exc:
+                if exc.status_code == 404:
+                    return {"found": False, "error": f"Run {runId!r} not found in dry-run cache or Task Center."}
+                raise ToolError(str(exc)) from exc
 
         traces = run.get("stages") or run.get("traces") or []
         matches = [
@@ -814,12 +882,14 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
                     "traces": task.get("stages") or task.get("traces") or [],
                     "datasets": datasets,
                 }
-            except ProductHubApiError:
-                return {
-                    "ok": False,
-                    "status": "needs_repair",
-                    "error": f"Run {runId!r} not found. Run dry_run_code_flow or run_workflow_task first.",
-                }
+            except ProductHubApiError as exc:
+                if exc.status_code == 404:
+                    return {
+                        "ok": False,
+                        "status": "needs_repair",
+                        "error": f"Run {runId!r} not found. Run dry_run_code_flow or run_workflow_task first.",
+                    }
+                raise ToolError(str(exc)) from exc
 
         parsed_checks = [OutputCheck.model_validate(item) for item in (checks or [])]
         review = OutputReview(
@@ -919,12 +989,15 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         pageSize: int = 20,
         q: str = "",
         status: Literal["queued", "running", "pausing", "paused", "completed", "failed", "stopped"] | None = None,
+        ruleId: str | None = None,
     ) -> dict[str, Any]:
-        """List tasks in 任务中心 with optional search query and status filter."""
-        return await hub.request_json(
-            "GET",
-            "/desktop/tasks",
-            params={"page": page, "pageSize": pageSize, "q": q, "status": status},
+        """List tasks in 任务中心 with optional search query, status, and ruleId filters."""
+        return await hub.list_tasks(
+            page=page,
+            page_size=pageSize,
+            q=q,
+            status=status,
+            rule_id=ruleId,
         )
 
     @mcp.tool(annotations=_READ_ONLY_LOCAL)
@@ -1158,9 +1231,17 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Export Data Center records to JSON, JSONL, CSV, or XLSX.
 
-        If `outputPath` is provided, writes the exported bytes to disk and returns path + byteSize.
+        If `outputPath` is provided, writes the exported bytes strictly inside the server exports directory
+        (`<data_dir>/exports`, using a sanitized relative filename or path inside that directory — path traversal
+        and external absolute paths are rejected) and returns path + byteSize.
         Otherwise returns UTF-8 text content (truncated at 64 KB) for json/jsonl/csv.
         """
+        target: Path | None = None
+        if outputPath is not None and str(outputPath).strip():
+            try:
+                target = _resolve_confined_export_path(outputPath, exports_root)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
         payload: dict[str, Any] = {
             "format": format,
             "ids": ids,
@@ -1180,13 +1261,12 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "byteSize": len(raw_bytes),
             "contentType": headers.get("content-type", ""),
         }
-        if outputPath:
-            target = Path(outputPath).expanduser().resolve()
+        if target is not None:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(raw_bytes)
             result["outputPath"] = str(target)
         elif format == "xlsx":
-            result["note"] = "Binary XLSX returned; pass outputPath to save to a file."
+            result["note"] = f"Binary XLSX returned; pass a relative outputPath (saved under {exports_root}) to write to disk."
         else:
             text = raw_bytes.decode("utf-8", errors="replace")
             max_chars = 65536

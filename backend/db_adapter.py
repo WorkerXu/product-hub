@@ -172,8 +172,16 @@ def mask_storage_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def translate_placeholders(sql: str, engine: str) -> str:
-    """Convert SQLite-style `?` placeholders outside single quotes to `%s` for MySQL/PostgreSQL."""
-    if engine == "sqlite" or "?" not in sql:
+    """Convert SQLite-style `?` placeholders outside single quotes to `%s` and escape literal `%` for MySQL/PostgreSQL.
+
+    - MySQL (PyMySQL): Python `%`-formatting runs across the entire SQL string (including inside single quotes),
+      so every literal `%` (both inside and outside single quotes) is escaped to `%%` while preserving existing `%%`.
+    - PostgreSQL (pg8000 format style): `%` inside single quotes is copied verbatim by pg8000, while `%` outside
+      single quotes must be escaped to `%%` (preserving existing `%%`).
+    """
+    if engine == "sqlite":
+        return sql
+    if "?" not in sql and "%" not in sql:
         return sql
     out: list[str] = []
     in_single = False
@@ -190,6 +198,12 @@ def translate_placeholders(sql: str, engine: str) -> str:
             in_single = not in_single
         elif ch == "?" and not in_single:
             out.append("%s")
+        elif ch == "%" and (engine == "mysql" or not in_single):
+            if i + 1 < n and sql[i + 1] == "%":
+                out.append("%%")
+                i += 2
+                continue
+            out.append("%%")
         else:
             out.append(ch)
         i += 1
