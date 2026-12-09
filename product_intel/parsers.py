@@ -10,7 +10,13 @@ import re
 from typing import Any
 import unicodedata
 
+try:
+    from pypinyin import lazy_pinyin as _lazy_pinyin
+except Exception:  # pragma: no cover - optional fallback
+    _lazy_pinyin = None
 
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _PUNCT_RE = re.compile(r"[\s\-_/.,;:()\[\]{}'\"`~!@#$%^&*+=|\\<>?，。、；：（）【】《》“”‘’·—]+")
 _SPACE_RE = re.compile(r"\s+")
 _NUM_UNIT_RE = re.compile(
@@ -35,9 +41,19 @@ def normalize_alias_key(text: str | None, *, strip_punctuation: bool = False) ->
 
 def slugify_code(raw: str, fallback: str = "attr") -> str:
     """Turn arbitrary attribute/group code into a clean lowercase snake_case identifier."""
-    s = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    s = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    if s and _lazy_pinyin is not None and _CJK_RE.search(s):
+        parts: list[str] = []
+        for tok in _lazy_pinyin(s):
+            t = tok.strip().lower()
+            if t:
+                parts.append(t)
+        s = "_".join(parts)
+    else:
+        s = s.lower()
     s = re.sub(r"[\s\-./]+", "_", s)
     s = _SLUG_INVALID_RE.sub("", s).strip("_")
+    s = re.sub(r"_+", "_", s)
     if not s:
         return fallback
     if s[0].isdigit():

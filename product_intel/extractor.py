@@ -4,11 +4,43 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 from product_intel.image_prep import compute_image_ref_fingerprint, prepare_images
 from product_intel.model_client import ModelClient
 from product_intel.parsers import normalize_alias_key, parse_attribute_value, slugify_code
+
+
+_BARE_NUMBER_RE = re.compile(r"^[-+]?\d+(?:,\d{3})*(?:\.\d+)?$")
+_EVIDENCE_NUM_UNIT_RE = re.compile(
+    r"(?P<num>[-+]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<unit>[a-zA-Z%°℃℉µμ\u4e00-\u9fff/·^0-9]+)"
+)
+
+
+def _recover_numeric_unit_from_evidence(attr: dict[str, Any], raw_val: Any, evidence: str) -> Any:
+    """If the LLM returned a bare number (e.g. 33) while evidence has the original unit (e.g. '33cm'), keep the unit."""
+    if attr.get("valueType") != "numeric" or not evidence:
+        return raw_val
+    bare_num: float | None = None
+    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        bare_num = float(raw_val)
+    elif isinstance(raw_val, str) and _BARE_NUMBER_RE.match(raw_val.strip()):
+        try:
+            bare_num = float(raw_val.strip().replace(",", ""))
+        except ValueError:
+            return raw_val
+    else:
+        return raw_val
+
+    for m in _EVIDENCE_NUM_UNIT_RE.finditer(evidence):
+        try:
+            ev_num = float(m.group("num").replace(",", ""))
+        except ValueError:
+            continue
+        if abs(ev_num - bare_num) < 1e-6:
+            return f"{m.group('num')}{m.group('unit')}"
+    return raw_val
 
 
 def compute_content_hash(
@@ -67,10 +99,11 @@ def build_text_extraction_system_prompt(profile: dict[str, Any], enabled_attrs: 
     lines = [
         "You are a precise e-commerce product attribute extraction engine.",
         "Extract ONLY attributes supported by the input product text. Never guess or fabricate missing values.",
+        "For numeric attributes, ALWAYS return rawValue as a string preserving the exact original number AND unit from the text (e.g. \"33cm\", \"33mm\"); never drop or convert units yourself.",
         "For composite attributes with subFields, you may return either an object mapping subField keys or the verbatim dimension/composite phrase.",
         "For multiValue attributes, return an array of values (or null if absent).",
         "Return STRICT JSON matching this exact top-level structure:",
-        '{"attributes": {"<attr_code>": {"rawValue": <string|number|object|array|null>, "evidence": "<exact quote from text>", "confidence": <0.0-1.0>, "status": "ok"|"missing"|"ambiguous"}}, "discoveredAttributes": [{"suggestedCode": "<snake_case>", "suggestedLabel": "<concise label>", "rawValue": "<value>", "evidence": "<quote>", "reason": "<why useful>"}]}',
+        '{"attributes": {"<attr_code>": {"rawValue": <string|number|object|array|null>, "evidence": "<exact quote from text>", "confidence": <0.0-1.0>, "status": "ok"|"missing"|"ambiguous"}}, "discoveredAttributes": [{"suggestedCode": "<ascii_snake_case_e.g._strap_material>", "suggestedLabel": "<concise label>", "rawValue": "<value>", "evidence": "<quote>", "reason": "<why useful>"}]}',
         "",
         "Configured Attribute Schema (sorted deterministically):",
         schema_json,
@@ -249,7 +282,8 @@ async def extract_attributes_with_image_supplement(
             confidence = 0.85 if raw_val is not None else 0.0
             llm_status = None
 
-        parsed = parse_attribute_value(attr, raw_val, llm_status=llm_status)
+        effective_raw_val = _recover_numeric_unit_from_evidence(attr, raw_val, evidence)
+        parsed = parse_attribute_value(attr, effective_raw_val, llm_status=llm_status)
         attributes_out[code] = {
             "code": code,
             "label": attr["label"],
@@ -411,7 +445,8 @@ async def extract_attributes_with_image_supplement(
                     conf = 0.85
                     llm_status = None
 
-                parsed = parse_attribute_value(attr, raw_val, llm_status=llm_status)
+                effective_raw_val = _recover_numeric_unit_from_evidence(attr, raw_val, ev)
+                parsed = parse_attribute_value(attr, effective_raw_val, llm_status=llm_status)
                 if parsed["status"] == "missing":
                     continue
                 attributes_out[code] = {

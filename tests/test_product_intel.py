@@ -1226,3 +1226,104 @@ async def test_rest_api_dataset_batch_auto_trigger_and_mcp_pi_tools(
             assert len(ex_resp.json()["attributes"]) >= 4
     finally:
         srv.close()
+
+
+@pytest.mark.asyncio
+async def test_live_hardening_cjk_slug_evidence_unit_and_strict_identifier_guard(tmp_path: Path):
+    """Regression suite for 3 real-world WeMM-Ecom-2B findings:
+    1. CJK discovered attribute labels transliterate via pinyin instead of colliding on 'discovered'.
+    2. Bare numeric rawValue recovers its original unit from evidence (e.g. 33 + '33cm' -> 330mm unit_suspect).
+    3. Strict identifier grouping rejects unrelated model codes (W6920046 vs 64FDX) even if LLM hallucinates MATCH.
+    """
+    from product_intel.parsers import slugify_code
+
+    assert slugify_code("表带材质", fallback="discovered") == "biao_dai_cai_zhi"
+    assert slugify_code("防水深度", fallback="discovered") == "fang_shui_shen_du"
+    assert slugify_code("表带材质") != slugify_code("防水深度")
+
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        if "Configured Attribute Schema" in sys_msg:
+            txt = str(body["messages"][1]["content"])
+            if "64fdx" in txt:
+                out = {
+                    "attributes": {
+                        "diameter": {"rawValue": 33, "evidence": "33cm", "confidence": 1.0, "status": "ok"},
+                        "model_no": {"rawValue": "64fdx", "evidence": "64fdx", "confidence": 1.0, "status": "ok"},
+                    },
+                    "discoveredAttributes": [
+                        {"suggestedCode": "表带材质", "suggestedLabel": "表带材质", "rawValue": "鳄鱼皮", "evidence": "鳄鱼皮表带", "reason": "重要特征"},
+                        {"suggestedCode": "防水深度", "suggestedLabel": "防水深度", "rawValue": "30米", "evidence": "30米防水", "reason": "重要特征"},
+                    ],
+                }
+            else:
+                out = {
+                    "attributes": {
+                        "diameter": {"rawValue": "33mm", "evidence": "33mm", "confidence": 1.0, "status": "ok"},
+                        "model_no": {"rawValue": "W6920046", "evidence": "W6920046", "confidence": 1.0, "status": "ok"},
+                    },
+                    "discoveredAttributes": [],
+                }
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out)}}]}
+
+        if "candidate-matching judge" in sys_msg:
+            # Simulate a 2B hallucinated MATCH with confidence=1.0 on completely unrelated model codes
+            u = json.loads(body["messages"][1]["content"])
+            cands = u.get("candidates") or []
+            return {
+                "model": body["model"],
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": json.dumps({
+                            "decision": "MATCH",
+                            "groupCode": cands[0]["groupCode"],
+                            "confidence": 1.0,
+                            "reason": "hallucinated match",
+                        })
+                    },
+                }],
+            }
+        raise AssertionError(f"Unexpected call: {sys_msg[:80]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="Hardening Regression", discover_undiscovered=True)
+        svc.store.upsert_attribute(
+            prof["id"],
+            {
+                "code": "diameter",
+                "label": "表径",
+                "valueType": "numeric",
+                "parseConfig": {"targetUnit": "mm", "unitConversions": {"mm": 1, "cm": 10}, "minValue": 18, "maxValue": 55},
+                "groupingMode": "none",
+            },
+        )
+        svc.store.upsert_attribute(
+            prof["id"],
+            {
+                "code": "model_no",
+                "label": "型号",
+                "valueType": "identifier",
+                "parseConfig": {"stripSpaces": True, "stripPunctuation": True, "uppercase": True},
+                "groupingMode": "dict_then_recall_llm",
+                "groupingConfig": {"strictness": "strict", "newGroupStatus": "active", "topK": 15},
+            },
+        )
+
+        r1 = await svc.process_single(profile_id=prof["id"], text="卡地亚 33cm 64fdx 鳄鱼皮表带 30米防水", images=[])
+        assert r1["attributes"]["diameter"]["rawValue"] == "33cm"
+        assert r1["attributes"]["diameter"]["normalizedValue"] == "330mm"
+        assert r1["attributes"]["diameter"]["status"] == "unit_suspect"
+        disc_codes = {d["suggestedCode"] for d in r1["discoveredAttributes"]}
+        assert disc_codes == {"biao_dai_cai_zhi", "fang_shui_shen_du"}
+        g1 = r1["groups"]["model_no"]["groupCode"]
+
+        # Unrelated model W6920046 must NOT recall or merge into 64FDX
+        r2 = await svc.process_single(profile_id=prof["id"], text="卡地亚 33mm W6920046", images=[])
+        assert r2["groups"]["model_no"]["groupCode"] != g1
+        assert r2["trace"]["step3Grouping"]["model_no"]["llmCalled"] is False
+    finally:
+        srv.close()

@@ -206,16 +206,18 @@ async def _run_three_way_recall(
     raw_value: str,
     active_groups: list[dict[str, Any]],
     top_k: int,
+    strict_identifier: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """3-way union recall: lexical (char/N-gram/pinyin) + vector embedding (optional) + alias SQL text search."""
     by_id = {g["id"]: g for g in active_groups}
 
     # Way 1: Lexical (char + N-gram + pinyin)
+    min_lexical = 0.45 if strict_identifier else 0.05
     lexical_scored: list[tuple[float, str]] = []
     for g in active_groups:
         texts = [g["canonicalName"], *(a["rawAlias"] for a in (g.get("aliases") or []))]
         best = max((_lexical_similarity(raw_value, t) for t in texts if t), default=0.0)
-        if best > 0.05:
+        if best >= min_lexical:
             lexical_scored.append((best, g["id"]))
     lexical_scored.sort(key=lambda pair: pair[0], reverse=True)
     lexical_top = lexical_scored[:top_k]
@@ -269,8 +271,9 @@ async def _run_three_way_recall(
         rrf_scores[gid] = rrf_scores.get(gid, 0.0) + (1.0 / (20.0 + rank))
 
     ranked_ids = sorted(rrf_scores.keys(), key=lambda gid: rrf_scores[gid], reverse=True)[:top_k]
-    # Fallback: if union is empty (e.g. completely novel script/language), include up to top_k active groups
-    if not ranked_ids and active_groups:
+    # Fallback: for normal semantic enums, if union is empty (e.g. cross-language script), include up to top_k active groups.
+    # For strict identifiers (like model numbers), NEVER force unrelated codes into LLM comparison.
+    if not ranked_ids and active_groups and not strict_identifier:
         ranked_ids = [g["id"] for g in active_groups[:top_k]]
 
     candidates = [by_id[gid] for gid in ranked_ids if gid in by_id]
@@ -283,6 +286,29 @@ async def _run_three_way_recall(
         "unionCount": len(candidates),
     }
     return candidates, recall_stats
+
+
+_OCR_CONFUSION_TABLE = str.maketrans({"o": "0", "i": "1", "l": "1", "s": "5", "b": "8"})
+
+
+def _strict_identifier_match_guard(value: str, group: dict[str, Any]) -> bool:
+    """Deterministic safety net preventing small LLMs from merging completely unrelated model/SKU codes."""
+    q = normalize_alias_key(value, strip_punctuation=True)
+    if not q:
+        return False
+    q_ocr = q.translate(_OCR_CONFUSION_TABLE)
+    texts = [group.get("canonicalName") or "", *(a.get("rawAlias") or "" for a in (group.get("aliases") or []))]
+    for cand in texts:
+        c = normalize_alias_key(cand, strip_punctuation=True)
+        if not c:
+            continue
+        if q == c or q_ocr == c.translate(_OCR_CONFUSION_TABLE):
+            return True
+        if min(len(q), len(c)) >= 3 and (q in c or c in q):
+            return True
+        if SequenceMatcher(None, q, c).ratio() >= 0.65:
+            return True
+    return False
 
 
 async def _group_single_value(
@@ -428,6 +454,7 @@ async def _group_single_value(
         )
         llm_mode_path = "llm_full"
     else:
+        strict_identifier = attr.get("valueType") == "identifier" and strictness == "strict"
         candidates, recall_stats = await _run_three_way_recall(
             store=store,
             model_client=model_client,
@@ -437,7 +464,40 @@ async def _group_single_value(
             raw_value=display_val,
             active_groups=active_groups,
             top_k=top_k,
+            strict_identifier=strict_identifier,
         )
+        if not candidates:
+            grp, created = store.create_group_for_value_atomic(
+                profile_id=profile_id,
+                attr_code=attr["code"],
+                scope_key=scope_key,
+                raw_value=display_val,
+                normalized_alias=cache_key,
+                canonical_name=display_val,
+                status=new_status,
+                alias_source="recall_empty_new",
+            )
+            store.save_value_cache(
+                profile_id=profile_id,
+                attr_code=attr["code"],
+                scope_key=scope_key,
+                normalized_value=cache_key,
+                group_id=grp["id"],
+                source_path="recall_empty_new",
+            )
+            path = ("created_pending" if grp["status"] == "pending" else "created_active") if created else "dict_hit"
+            return {
+                "groupId": grp["id"],
+                "groupCode": grp["groupCode"],
+                "canonicalName": grp["canonicalName"],
+                "status": grp["status"],
+                "scopeKey": scope_key,
+                "path": path,
+                "candidatesCount": 0,
+                "recallStats": recall_stats,
+                "llmCalled": False,
+                "created": created,
+            }
         sys_prompt = _build_recall_system_prompt(attr=attr, strictness=strictness)
         cand_list = [
             {
@@ -485,6 +545,11 @@ async def _group_single_value(
             matched_group = store.resolve_group_by_code(profile_id, attr["code"], scope_key, chosen_code)
         elif matched_group.get("status") == "merged":
             matched_group = store.resolve_group_redirect(matched_group["id"])
+
+    if matched_group is not None and attr.get("valueType") == "identifier" and strictness == "strict":
+        if not _strict_identifier_match_guard(display_val, matched_group):
+            matched_group = None
+            reason = f"Rejected strict identifier merge ({display_val} != {chosen_code}): {reason}".strip()
 
     if matched_group is not None:
         store.save_value_cache(
