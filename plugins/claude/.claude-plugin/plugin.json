@@ -7,6 +7,7 @@
   },
   "homepage": "https://product-hub.xtmzb127896.space",
   "repository": "https://github.com/WorkerXu/product-hub",
+  "privacyPolicyUrl": "https://github.com/WorkerXu/product-hub/blob/main/LICENSE",
   "license": "GeeFox Non-Commercial Source License v1.0",
   "keywords": [
     "dataflow",
@@ -20,8 +21,8 @@
     "product_hub_url": {
       "type": "string",
       "title": "Product Hub URL",
-      "description": "Product Hub Web 后端地址（本地默认 http://127.0.0.1:8765，也可填公网域名）",
-      "default": "http://127.0.0.1:8765",
+      "description": "Product Hub 服务地址（默认公网域名，也可改为 http://127.0.0.1:8765）",
+      "default": "https://product-hub.xtmzb127896.space",
       "required": false
     }
   }

@@ -359,3 +359,104 @@ def test_legacy_sqlite_schema_migration_adds_version_idempotency_and_business_ke
     assert res1["insertedCount"] == 1
     assert res2["insertedCount"] == 0 and res2["dedupedCount"] == 1
     assert res1["recordIds"] == res2["recordIds"]
+
+
+def test_plugin_info_and_zip_download(tmp_path: Path):
+    import io
+    import json
+    import zipfile
+
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as client:
+        info = client.get("/desktop/plugins/info")
+        assert info.status_code == 200
+        info_json = info.json()
+        assert info_json["mcpPath"] == "/mcp"
+        assert info_json["plugins"]["claude"]["available"] is True
+        assert info_json["plugins"]["codex"]["available"] is True
+
+        for target in ("claude", "codex"):
+            resp = client.get(
+                f"/desktop/plugins/download/{target}",
+                params={"url": "https://product-hub.xtmzb127896.space/"},
+            )
+            assert resp.status_code == 200
+            assert resp.headers["content-type"] == "application/zip"
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                names = set(zf.namelist())
+                assert f"product-hub/plugins/{target}/.mcp.json" in names
+                assert "product-hub/INSTALL.md" in names
+                # Lightweight official plugin zip does not bundle server Python code
+                assert "product-hub/pyproject.toml" not in names
+                mcp_cfg = json.loads(zf.read(f"product-hub/plugins/{target}/.mcp.json").decode("utf-8"))
+                srv = mcp_cfg["mcpServers"]["product-hub"]
+                assert srv["type"] == "http"
+                if target == "codex":
+                    assert srv["url"] == "https://product-hub.xtmzb127896.space/mcp"
+                    assert "product-hub/.agents/plugins/marketplace.json" in names
+                else:
+                    assert srv["url"] == "${user_config.product_hub_url}/mcp"
+                    assert "product-hub/.claude-plugin/marketplace.json" in names
+                    manifest = json.loads(
+                        zf.read("product-hub/plugins/claude/.claude-plugin/plugin.json").decode("utf-8")
+                    )
+                    assert manifest["userConfig"]["product_hub_url"]["default"] == "https://product-hub.xtmzb127896.space"
+
+        bad_url = client.get("/desktop/plugins/download/codex", params={"url": "javascript:alert(1)"})
+        assert bad_url.status_code == 400
+        bad_target = client.get("/desktop/plugins/download/unknown")
+        assert bad_target.status_code == 404
+
+
+def test_streamable_http_mcp_endpoint_handshake_and_tools(tmp_path: Path):
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    with TestClient(app) as client:
+        # POST /mcp (without trailing slash) must NOT redirect 307
+        init_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-http-mcp", "version": "1.0"},
+                },
+            },
+            follow_redirects=False,
+        )
+        assert init_resp.status_code == 200, init_resp.text
+        init_body = init_resp.json()
+        assert init_body["result"]["serverInfo"]["name"] == "product-hub"
+
+        list_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            follow_redirects=False,
+        )
+        assert list_resp.status_code == 200, list_resp.text
+        tools = list_resp.json()["result"]["tools"]
+        assert len(tools) == 54
+
+        call_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "list_workflows", "arguments": {}},
+            },
+            follow_redirects=False,
+        )
+        assert call_resp.status_code == 200, call_resp.text
+        call_result = call_resp.json()["result"]
+        assert not call_result.get("isError")
+        assert "rules" in (call_result.get("structuredContent") or {})

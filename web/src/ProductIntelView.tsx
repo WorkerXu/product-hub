@@ -324,8 +324,10 @@ function formatVal(val: unknown): string {
 
 export function ProductIntelView({
   onNotice,
+  onOpenModelSettings,
 }: {
   onNotice: (notice: OperationNotice) => void;
+  onOpenModelSettings?: () => void;
 }) {
   const [subTab, setSubTab] = useState<PiSubTab>("profiles");
   const [loading, setLoading] = useState(true);
@@ -362,12 +364,6 @@ export function ProductIntelView({
   const [bindingAutoTrigger, setBindingAutoTrigger] = useState(false);
 
   const [settings, setSettings] = useState<PiModelSettings | null>(null);
-  const [defaultApiKeyInput, setDefaultApiKeyInput] = useState("");
-  const [advApiKeyInput, setAdvApiKeyInput] = useState("");
-  const [embApiKeyInput, setEmbApiKeyInput] = useState("");
-  const [showAdvancedModelConfig, setShowAdvancedModelConfig] = useState(false);
-  const [savingSettings, setSavingSettings] = useState(false);
-  const [testingTarget, setTestingTarget] = useState<string | null>(null);
 
   // Modals
   const [profileModal, setProfileModal] = useState<{
@@ -832,86 +828,6 @@ export function ProductIntelView({
     }
   };
 
-  const handleSaveSettings = async () => {
-    if (!settings) return;
-    setSavingSettings(true);
-    try {
-      const updated = await apiJson<PiModelSettings>("/settings", {
-        method: "PUT",
-        body: JSON.stringify({
-          defaultModel: {
-            baseUrl: settings.defaultModel.baseUrl,
-            ...(defaultApiKeyInput.trim() ? { apiKey: defaultApiKeyInput.trim() } : {}),
-            model: settings.defaultModel.model,
-            maxCompletionTokens: Number(settings.defaultModel.maxCompletionTokens) || 4096,
-            enablePrefixCacheOrdering: settings.defaultModel.enablePrefixCacheOrdering !== false,
-          },
-          advancedModel: {
-            enabled: Boolean(settings.advancedModel.enabled),
-            baseUrl: settings.advancedModel.baseUrl,
-            ...(advApiKeyInput.trim() ? { apiKey: advApiKeyInput.trim() } : {}),
-            model: settings.advancedModel.model,
-            enableThinking: settings.advancedModel.enableThinking !== false,
-            maxCompletionTokens: Number(settings.advancedModel.maxCompletionTokens) || 8192,
-          },
-          embeddingModel: {
-            enabled: Boolean(settings.embeddingModel.enabled),
-            baseUrl: settings.embeddingModel.baseUrl,
-            ...(embApiKeyInput.trim() ? { apiKey: embApiKeyInput.trim() } : {}),
-            model: settings.embeddingModel.model,
-            dimensions: settings.embeddingModel.dimensions ? Number(settings.embeddingModel.dimensions) : 512,
-          },
-          imageBudget: settings.imageBudget,
-        }),
-      });
-      setSettings(updated);
-      setDefaultApiKeyInput("");
-      setAdvApiKeyInput("");
-      setEmbApiKeyInput("");
-      onNotice({ state: "success", title: "模型与图像预算配置已保存" });
-    } catch (err) {
-      onNotice({ state: "error", title: err instanceof Error ? err.message : "保存配置失败" });
-    } finally {
-      setSavingSettings(false);
-    }
-  };
-
-  const handleTestModel = async (target: "default" | "advanced" | "embedding") => {
-    if (!settings) return;
-    setTestingTarget(target);
-    try {
-      const override = target === "default"
-        ? {
-            baseUrl: settings.defaultModel.baseUrl,
-            model: settings.defaultModel.model,
-            ...(defaultApiKeyInput.trim() ? { apiKey: defaultApiKeyInput.trim() } : {}),
-          }
-        : target === "advanced"
-          ? {
-              enabled: true,
-              baseUrl: settings.advancedModel.baseUrl,
-              model: settings.advancedModel.model,
-              ...(advApiKeyInput.trim() ? { apiKey: advApiKeyInput.trim() } : {}),
-            }
-          : {
-              enabled: true,
-              baseUrl: settings.embeddingModel.baseUrl,
-              model: settings.embeddingModel.model,
-              dimensions: settings.embeddingModel.dimensions ? Number(settings.embeddingModel.dimensions) : 512,
-              ...(embApiKeyInput.trim() ? { apiKey: embApiKeyInput.trim() } : {}),
-            };
-      const res = await apiJson<{ ok: boolean; message: string }>("/settings/test", {
-        method: "POST",
-        body: JSON.stringify({ target, override }),
-      });
-      onNotice({ state: res.ok ? "success" : "error", title: res.message });
-    } catch (err) {
-      onNotice({ state: "error", title: err instanceof Error ? err.message : "连接测试失败" });
-    } finally {
-      setTestingTarget(null);
-    }
-  };
-
   // ------------------------------------------------------------------
   // Render
   // ------------------------------------------------------------------
@@ -958,7 +874,7 @@ export function ProductIntelView({
             { id: "profiles", label: "属性方案与字段配置", Icon: Layers },
             { id: "groups", label: "属性组与别名管理", Icon: Tag },
             { id: "discoveries", label: "新属性发现池", Icon: Sparkles, badge: totalOpenDiscoveries },
-            { id: "debug", label: "试跑调试与批跑设置", Icon: Play },
+            { id: "debug", label: "试跑与批跑", Icon: Play },
           ] as const
         ).map(({ id, label, Icon, ...rest }) => {
           const badge = "badge" in rest ? rest.badge : 0;
@@ -1846,324 +1762,26 @@ export function ProductIntelView({
                 )}
               </div>
 
-              {/* 3. Model & Embedding Settings */}
+              {/* 3. Current Model Summary (Managed in Settings -> 模型服务) */}
               {settings && (
                 <div className="pi-card">
-                  <div className="pi-card-header">
-                    <h3>
-                      <Settings2 size={15} style={{ display: "inline", marginRight: 6 }} />
-                      模型与向量服务配置
-                    </h3>
-                    <StudioButton
-                      className="studio-button primary-button"
-                      disabled={savingSettings}
-                      onClick={() => void handleSaveSettings()}
-                    >
-                      {savingSettings ? <Loader2 size={13} className="desktop-studio-spin" /> : <Check size={13} />}
-                      <span>保存配置</span>
-                    </StudioButton>
-                  </div>
-
-                  {/* Default WeMM-Ecom Model */}
-                  <div className="pi-settings-section">
-                    <div className="pi-settings-section-head">
-                      <strong>默认多模态模型（WeMM-Ecom Instruct）</strong>
-                      <StudioButton
-                        className="studio-button"
-                        disabled={testingTarget !== null}
-                        onClick={() => void handleTestModel("default")}
-                      >
-                        {testingTarget === "default" ? <Loader2 size={12} className="desktop-studio-spin" /> : <Eye size={12} />}
-                        <span>连通性测试</span>
+                  <div className="pi-card-header" style={{ marginBottom: 0 }}>
+                    <div>
+                      <h3 style={{ marginBottom: 4 }}>
+                        <Settings2 size={15} style={{ display: "inline", marginRight: 6 }} />
+                        当前模型配置
+                      </h3>
+                      <div className="pi-cell-sub">
+                        默认：{settings.defaultModel.model || "未配置"}（{settings.defaultModel.baseUrl || "未配置地址"}）
+                        {settings.advancedModel.enabled ? ` · 进阶：${settings.advancedModel.model || "已启用"}` : ""}
+                        {settings.embeddingModel.enabled ? ` · 向量：${settings.embeddingModel.model || "已启用"}` : ""}
+                      </div>
+                    </div>
+                    {onOpenModelSettings && (
+                      <StudioButton className="studio-button" onClick={onOpenModelSettings}>
+                        <Settings2 size={13} />
+                        <span>前往设置配置模型</span>
                       </StudioButton>
-                    </div>
-                    <div className="pi-grid-3">
-                      <div className="pi-field">
-                        <label>Base URL</label>
-                        <input
-                          className="desktop-field-input"
-                          placeholder="http://127.0.0.1:8000/v1"
-                          value={settings.defaultModel.baseUrl}
-                          onChange={(e) =>
-                            setSettings({
-                              ...settings,
-                              defaultModel: { ...settings.defaultModel, baseUrl: e.target.value },
-                            })
-                          }
-                        />
-                      </div>
-                      <div className="pi-field">
-                        <label>Model</label>
-                        <input
-                          className="desktop-field-input"
-                          placeholder="tencent/WeMM-Ecom-2B"
-                          value={settings.defaultModel.model}
-                          onChange={(e) =>
-                            setSettings({
-                              ...settings,
-                              defaultModel: { ...settings.defaultModel, model: e.target.value },
-                            })
-                          }
-                        />
-                      </div>
-                      <div className="pi-field">
-                        <label>
-                          API Key {settings.defaultModel.hasApiKey ? `（已保存 ${settings.defaultModel.apiKeyMasked}）` : ""}
-                        </label>
-                        <input
-                          type="password"
-                          className="desktop-field-input"
-                          placeholder={settings.defaultModel.hasApiKey ? "留空保持不变" : "EMPTY 或密钥"}
-                          value={defaultApiKeyInput}
-                          onChange={(e) => setDefaultApiKeyInput(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Optional Advanced Thinking Model */}
-                  <div className="pi-settings-section">
-                    <div className="pi-settings-section-head">
-                      <label className="pi-switch-label">
-                        <Switch
-                          size="small"
-                          checked={Boolean(settings.advancedModel.enabled)}
-                          onChange={(v) =>
-                            setSettings({
-                              ...settings,
-                              advancedModel: { ...settings.advancedModel, enabled: v },
-                            })
-                          }
-                        />
-                        <strong>可选高级模型（Thinking / OCR / 疑难归组）</strong>
-                      </label>
-                      {settings.advancedModel.enabled && (
-                        <StudioButton
-                          className="studio-button"
-                          disabled={testingTarget !== null}
-                          onClick={() => void handleTestModel("advanced")}
-                        >
-                          {testingTarget === "advanced" ? <Loader2 size={12} className="desktop-studio-spin" /> : <Eye size={12} />}
-                          <span>连通性测试</span>
-                        </StudioButton>
-                      )}
-                    </div>
-                    {settings.advancedModel.enabled && (
-                      <div className="pi-grid-3">
-                        <div className="pi-field">
-                          <label>Base URL</label>
-                          <input
-                            className="desktop-field-input"
-                            placeholder="http://127.0.0.1:8001/v1"
-                            value={settings.advancedModel.baseUrl}
-                            onChange={(e) =>
-                              setSettings({
-                                ...settings,
-                                advancedModel: { ...settings.advancedModel, baseUrl: e.target.value },
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="pi-field">
-                          <label>Model</label>
-                          <input
-                            className="desktop-field-input"
-                            placeholder="tencent/WeMM-Ecom-9B"
-                            value={settings.advancedModel.model}
-                            onChange={(e) =>
-                              setSettings({
-                                ...settings,
-                                advancedModel: { ...settings.advancedModel, model: e.target.value },
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="pi-field">
-                          <label>API Key</label>
-                          <input
-                            type="password"
-                            className="desktop-field-input"
-                            placeholder={settings.advancedModel.hasApiKey ? "留空保持不变" : "EMPTY 或密钥"}
-                            value={advApiKeyInput}
-                            onChange={(e) => setAdvApiKeyInput(e.target.value)}
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Optional Embedding Model */}
-                  <div className="pi-settings-section">
-                    <div className="pi-settings-section-head">
-                      <label className="pi-switch-label">
-                        <Switch
-                          size="small"
-                          checked={Boolean(settings.embeddingModel.enabled)}
-                          onChange={(v) =>
-                            setSettings({
-                              ...settings,
-                              embeddingModel: { ...settings.embeddingModel, enabled: v },
-                            })
-                          }
-                        />
-                        <strong>可选向量召回模型（WeMM-Embedding，支持 64~2048 维）</strong>
-                      </label>
-                      {settings.embeddingModel.enabled && (
-                        <StudioButton
-                          className="studio-button"
-                          disabled={testingTarget !== null}
-                          onClick={() => void handleTestModel("embedding")}
-                        >
-                          {testingTarget === "embedding" ? <Loader2 size={12} className="desktop-studio-spin" /> : <Eye size={12} />}
-                          <span>连通性测试</span>
-                        </StudioButton>
-                      )}
-                    </div>
-                    {settings.embeddingModel.enabled && (
-                      <div className="pi-grid-4">
-                        <div className="pi-field">
-                          <label>Base URL</label>
-                          <input
-                            className="desktop-field-input"
-                            placeholder="http://127.0.0.1:8002/v1"
-                            value={settings.embeddingModel.baseUrl}
-                            onChange={(e) =>
-                              setSettings({
-                                ...settings,
-                                embeddingModel: { ...settings.embeddingModel, baseUrl: e.target.value },
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="pi-field">
-                          <label>Model</label>
-                          <input
-                            className="desktop-field-input"
-                            placeholder="tencent/WeMM-Embedding"
-                            value={settings.embeddingModel.model}
-                            onChange={(e) =>
-                              setSettings({
-                                ...settings,
-                                embeddingModel: { ...settings.embeddingModel, model: e.target.value },
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="pi-field">
-                          <label>Matryoshka 维度 (64~2048)</label>
-                          <input
-                            type="number"
-                            min={64}
-                            max={2048}
-                            className="desktop-field-input"
-                            value={settings.embeddingModel.dimensions ?? 512}
-                            onChange={(e) =>
-                              setSettings({
-                                ...settings,
-                                embeddingModel: {
-                                  ...settings.embeddingModel,
-                                  dimensions: Number(e.target.value) || 512,
-                                },
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="pi-field">
-                          <label>API Key</label>
-                          <input
-                            type="password"
-                            className="desktop-field-input"
-                            placeholder={settings.embeddingModel.hasApiKey ? "留空保持不变" : "EMPTY 或密钥"}
-                            value={embApiKeyInput}
-                            onChange={(e) => setEmbApiKeyInput(e.target.value)}
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Collapsible Advanced Image Budget & Prefix Cache */}
-                  <div className="pi-settings-section">
-                    <button
-                      type="button"
-                      className="pi-collapse-btn"
-                      onClick={() => setShowAdvancedModelConfig((v) => !v)}
-                    >
-                      {showAdvancedModelConfig ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                      <span>高级：图像像素预算与前缀缓存</span>
-                    </button>
-                    {showAdvancedModelConfig && (
-                      <div className="pi-grid-4" style={{ marginTop: 10 }}>
-                        <div className="pi-field">
-                          <label>最大多图数</label>
-                          <input
-                            type="number"
-                            min={1}
-                            max={16}
-                            className="desktop-field-input"
-                            value={settings.imageBudget.maxImages}
-                            onChange={(e) =>
-                              setSettings({
-                                ...settings,
-                                imageBudget: { ...settings.imageBudget, maxImages: Number(e.target.value) || 4 },
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="pi-field">
-                          <label>标准视觉像素上限</label>
-                          <input
-                            type="number"
-                            className="desktop-field-input"
-                            value={settings.imageBudget.standardMaxPixels}
-                            onChange={(e) =>
-                              setSettings({
-                                ...settings,
-                                imageBudget: {
-                                  ...settings.imageBudget,
-                                  standardMaxPixels: Number(e.target.value) || 200704,
-                                },
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="pi-field">
-                          <label>OCR 像素上限</label>
-                          <input
-                            type="number"
-                            className="desktop-field-input"
-                            value={settings.imageBudget.ocrMaxPixels}
-                            onChange={(e) =>
-                              setSettings({
-                                ...settings,
-                                imageBudget: {
-                                  ...settings.imageBudget,
-                                  ocrMaxPixels: Number(e.target.value) || 1003520,
-                                },
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="pi-field">
-                          <label>Max Completion Tokens</label>
-                          <input
-                            type="number"
-                            min={256}
-                            max={32768}
-                            className="desktop-field-input"
-                            value={settings.defaultModel.maxCompletionTokens ?? 4096}
-                            onChange={(e) =>
-                              setSettings({
-                                ...settings,
-                                defaultModel: {
-                                  ...settings.defaultModel,
-                                  maxCompletionTokens: Number(e.target.value) || 4096,
-                                },
-                              })
-                            }
-                          />
-                        </div>
-                      </div>
                     )}
                   </div>
                 </div>

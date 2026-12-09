@@ -3186,4 +3186,120 @@ textarea.desktop-field-input {
   align-items: center;
 }
 
+.settings-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.settings-section-bar h3 {
+  margin: 0;
+}
+.settings-model-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px 16px;
+  border-top: 1px solid var(--line);
+}
+.desktop-settings-group > .settings-model-grid:first-child {
+  border-top: none;
+}
+.settings-model-grid-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@media (max-width: 960px) {
+  .settings-model-grid,
+  .settings-model-grid-4 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.settings-inline-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.settings-inline-status.is-ok {
+  color: var(--ok, #16a34a);
+}
+.settings-inline-status.is-error {
+  color: var(--danger, #dc2626);
+}
+.settings-plugin-url-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1.4;
+  min-width: 300px;
+}
+.settings-plugin-url-bar .desktop-field-input {
+  flex: 1;
+  min-width: 180px;
+}
+.settings-plugin-switcher {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--surface-inset);
+  border: 1px solid var(--line);
+  gap: 2px;
+}
+.settings-plugin-pill {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 4px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.settings-plugin-pill.is-active {
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.settings-download-link {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.settings-plugin-body {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  border-top: 1px solid var(--line);
+}
+.settings-plugin-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.settings-plugin-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.settings-plugin-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-inset);
+  border: 1px solid var(--line);
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+}
+
 

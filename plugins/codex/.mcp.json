@@ -1,20 +1,8 @@
 {
   "mcpServers": {
     "product-hub": {
-      "command": "./scripts/launch-mcp.sh",
-      "args": [],
-      "cwd": ".",
-      "env_vars": [
-        "PRODUCT_HUB_URL",
-        "PRODUCT_HUB_ROOT",
-        "XDG_CONFIG_HOME",
-        "HOME",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "NO_PROXY"
-      ],
-      "startup_timeout_sec": 30,
-      "tool_timeout_sec": 180
+      "type": "http",
+      "url": "https://product-hub.xtmzb127896.space/mcp"
     }
   }
 }

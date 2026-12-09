@@ -34,13 +34,16 @@ for src_dir in (
     APP_ROOT,
     APP_ROOT / "actuator" / "src",
     APP_ROOT / "flow_kit",
+    APP_ROOT / "mcp-server",
 ):
     if src_dir.exists() and str(src_dir) not in sys.path:
         sys.path.insert(0, str(src_dir))
 
+import httpx
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field, ValidationError
 from sse_starlette.sse import EventSourceResponse
 import uvicorn
@@ -50,7 +53,10 @@ from backend.db_adapter import DatabaseAdapter
 from backend.events import ChangeBroadcaster
 from backend.extension_bridge import ExtensionBridgeHub, _resolve_wake_lang
 from backend.http_probe import HttpProbeRequest, probe_http_endpoint
+from backend.plugin_routes import create_plugin_router
 from backend.product_intel_routes import create_product_intel_router
+from product_hub_mcp.client import ProductHubClient
+from product_hub_mcp.server import create_mcp_server
 from product_intel.service import ProductIntelService
 from backend.runtime_providers import (
     DesktopBrowserPool,
@@ -2215,6 +2221,17 @@ def create_desktop_app(
         ),
     )
     scheduler = DesktopScheduler(store, queue, browsers)
+    mcp_client = ProductHubClient(
+        base_url="http://product-hub.internal",
+        transport=httpx.ASGITransport(app=core_app),
+    )
+    mcp_server = create_mcp_server(client=mcp_client)
+    mcp_http_app = mcp_server.streamable_http_app(
+        streamable_http_path="/",
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
     core_lifespan = core_app.router.lifespan_context
 
     @asynccontextmanager
@@ -2228,20 +2245,21 @@ def create_desktop_app(
             )
             store.recover_interrupted_tasks()
             pi_service.bind_event_loop(asyncio.get_running_loop())
-            async with core_lifespan(app):
-                queue.start()
-                scheduler.start()
-                try:
-                    yield
-                finally:
-                    unbind_runtime_hook()
-                    cloak_installer.cancel()
-                    geoip_manager.cancel()
-                    await pi_service.close()
-                    await scheduler.close()
-                    await queue.close()
-                    await extension_hub.close_all()
-                    await browsers.close_all()
+            async with mcp_server.session_manager.run():
+                async with core_lifespan(app):
+                    queue.start()
+                    scheduler.start()
+                    try:
+                        yield
+                    finally:
+                        unbind_runtime_hook()
+                        cloak_installer.cancel()
+                        geoip_manager.cancel()
+                        await pi_service.close()
+                        await scheduler.close()
+                        await queue.close()
+                        await extension_hub.close_all()
+                        await browsers.close_all()
 
     core_app.router.lifespan_context = desktop_lifespan
     desktop_router = create_desktop_router(
@@ -2257,6 +2275,8 @@ def create_desktop_app(
     )
     core_app.include_router(desktop_router)
     core_app.include_router(create_product_intel_router(pi_service, desktop_store=store))
+    core_app.include_router(create_plugin_router(APP_ROOT))
+    core_app.mount("/mcp", mcp_http_app, name="mcp")
 
     @core_app.exception_handler(RuleVersionConflictError)
     async def _handle_rule_version_conflict(_request: Request, exc: RuleVersionConflictError) -> JSONResponse:
@@ -2293,6 +2313,9 @@ def create_desktop_app(
                 elif path == "/api/actuator":
                     scope = dict(scope)
                     scope["path"] = "/"
+                elif path == "/mcp":
+                    scope = dict(scope)
+                    scope["path"] = "/mcp/"
                 elif path.startswith("/ws/actuator/"):
                     scope = dict(scope)
                     scope["path"] = "/ws/" + path[len("/ws/actuator/"):]

@@ -1,11 +1,8 @@
 {
   "mcpServers": {
     "product-hub": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/launch-mcp.sh",
-      "args": [],
-      "env": {
-        "PRODUCT_HUB_URL": "${user_config.product_hub_url}"
-      }
+      "type": "http",
+      "url": "${user_config.product_hub_url}/mcp"
     }
   }
 }

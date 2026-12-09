@@ -15,6 +15,8 @@ import { StudioSelect } from "@/components/ui/StudioSelect";
 import { SETTINGS_SAVED_TITLE, type OperationNotice } from "./DesktopNotice";
 import { DesktopPageHeading } from "./DesktopPageHeading";
 import { GeoIpAcceleratorCard } from "./GeoIpAcceleratorCard";
+import { ModelServiceSettingsPanel } from "./ModelServiceSettingsPanel";
+import { PluginConnectSettingsPanel } from "./PluginConnectSettingsPanel";
 import type { DesktopGeneralSettings, DesktopPage, DesktopTheme } from "./desktopPreferences";
 import { resolveLocale, SUPPORTED_LOCALES, useI18n, type LanguagePreference } from "@/i18n";
 import type { DesktopSchedulerSettings, RecurringMisfirePolicy } from "./scheduleTypes";
@@ -27,7 +29,7 @@ import {
   type StorageStatus,
 } from "./dataCenterTypes";
 
-export type WebSettingsTab = "general" | "editor" | "task" | "storage" | "about";
+export type WebSettingsTab = "general" | "editor" | "task" | "storage" | "models" | "plugins";
 
 const THEME_OPTIONS = [
   { value: "system", label: "跟随系统", Icon: Monitor },
@@ -280,11 +282,13 @@ export default function DesktopSettingsView({
 
   return (
     <section className="desktop-page-view desktop-settings-view" aria-label={t("设置")}>
-      <DesktopPageHeading title={t("设置")} description={t("调整界面外观、编排保存、任务并发、调度策略与数据存储引擎。")}>
-        <StudioButton className="studio-button primary-button" disabled={!canSave} aria-busy={saving} title={invalid} onClick={() => void save()}>
-          {saving ? <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}
-          <span>{t("保存设置")}</span>
-        </StudioButton>
+      <DesktopPageHeading title={t("设置")} description={t("调整界面外观、编排、任务调度、存储、WeMM 模型服务与插件接入。")}>
+        {tab !== "models" && tab !== "plugins" && (
+          <StudioButton className="studio-button primary-button" disabled={!canSave} aria-busy={saving} title={invalid} onClick={() => void save()}>
+            {saving ? <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}
+            <span>{t("保存设置")}</span>
+          </StudioButton>
+        )}
       </DesktopPageHeading>
 
       <Tabs className="desktop-settings-tabs" activeTab={tab} onChange={(next) => setTab(next as WebSettingsTab)}>
@@ -787,27 +791,12 @@ export default function DesktopSettingsView({
           </div>
         </Tabs.TabPane>
 
-        <Tabs.TabPane key="about" title={t("关于")}>
-          <div className="desktop-settings-groups">
-            <section aria-labelledby="desktop-settings-about-info">
-              <h3 id="desktop-settings-about-info">{t("平台与许可信息")}</h3>
-              <div className="desktop-settings-group">
-                <div className="desktop-settings-row">
-                  <div>
-                    <strong>Product Hub Web</strong>
-                    <p>{t("独立 Web 数据流编排与执行控制台，支持通过 MCP 插件与 Codex / Claude Code 协同编排。")}</p>
-                  </div>
-                  <span className="desktop-badge desktop-badge-accent">v0.1.0</span>
-                </div>
-                <div className="desktop-settings-row">
-                  <div>
-                    <strong>{t("上游来源与非商用许可")}</strong>
-                    <p>{t("基于 GeeFox（Copyright © 2026 Yansong Zhu）核心改编，遵循 GeeFox Non-Commercial Source License v1.0（仅限非商用）。")}</p>
-                  </div>
-                </div>
-              </div>
-            </section>
-          </div>
+        <Tabs.TabPane key="models" title={t("模型服务")}>
+          <ModelServiceSettingsPanel onNotice={onNotice} />
+        </Tabs.TabPane>
+
+        <Tabs.TabPane key="plugins" title={t("插件接入")}>
+          <PluginConnectSettingsPanel onNotice={onNotice} />
         </Tabs.TabPane>
       </Tabs>
 

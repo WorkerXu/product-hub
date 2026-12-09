@@ -1692,7 +1692,10 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
             )}
 
             {navTab === "attributes" && (
-              <ProductIntelView onNotice={setOperationNotice} />
+              <ProductIntelView
+                onNotice={setOperationNotice}
+                onOpenModelSettings={() => openSettingsPage("models")}
+              />
             )}
 
             {navTab === "runtime" && (
