@@ -128,3 +128,31 @@ Design a single reusable workflow that cleanly supports **both** full historical
   - `window_interval`: `{"every": 15, "unit": "minutes", "timeWindows": [{"start": "09:30", "end": "15:00"}], "weekdays": [1, 2, 3, 4, 5]}`
   - `once`: `{"runAt": "2026-12-10T09:00:00"}`
   - (Convenience aliases `daily` `{"hour": 15, "minute": 30}` and `weekly` `{"daysOfWeek": [1,2,3,4,5], "hour": 16, "minute": 0}` are also accepted by MCP and normalized to `cron`.)
+
+## 5. Configurable Product Attribute Center (属性中心, `pi_*` Tools)
+
+Product Hub includes a fully configurable Product Attribute Center with **zero hardcoded categories or fields**. Every attribute profile, parsing/unit-conversion rule, on-demand image supplement policy, and grouping strategy is stored in `data/product_intel.db` and configured via `pi_*` MCP tools or the 「属性中心」 Web UI.
+
+### Recommended Setup & Governance Flow
+1. **Configure Model & Optional Embedding (`pi_get_model_settings` / `pi_update_model_settings`)**
+   - Point `defaultModel` at an OpenAI-compatible WeMM-Ecom endpoint (e.g. `tencent/WeMM-Ecom-2B` on vLLM/SGLang). Instruct structured mode (`presence_penalty=0.0`, `enable_thinking=False`) and prefix-cache prompt ordering are applied automatically.
+   - Optionally enable `advancedModel` (Thinking/OCR mode: `presence_penalty=2.0`, `repetition_penalty=1.05`, `enable_thinking=True`) and `embeddingModel` (`tencent/WeMM-Embedding` with Matryoshka `dimensions` 64..2048; falls back to lexical char/N-gram/pinyin + alias text search when disabled).
+2. **Create a Profile & Attributes (`pi_create_profile`, `pi_upsert_attribute`)**
+   - Choose `valueType` per field:
+     - `text` / `enum`
+     - `numeric`: configure `parseConfig` with `targetUnit`, `unitConversions` (e.g. `{"cm": 10, "mm": 1}`), and `minValue` / `maxValue` (out-of-range values are flagged `unit_suspect` while preserving `rawValue`).
+     - `composite`: define `subFields` (e.g. `length`, `width`, `height`) with unit conversions and range checks.
+     - `identifier`: configure `stripSpaces`, `stripPunctuation`, `uppercase`, and optional `regexPattern`.
+   - Choose `imagePolicy`: `never` | `on_missing` | `on_ambiguous` | `always`, with `imageConfig.visualHint` and `imageConfig.requiresOcr` (selects high OCR pixel budget vs standard low pixel budget; EXIF transpose and RGBA-to-white compositing run automatically).
+   - Choose `groupingMode`:
+     - `none`: skip grouping (e.g. dimensions / free text).
+     - `exact_dict`: alias dictionary lookup only (0 LLM calls).
+     - `dict_then_llm_full`: alias dict + cache -> single-call full catalog choice (best for small/medium enums).
+     - `dict_then_recall_llm`: alias dict + cache -> 3-way union recall (char/N-gram/pinyin + optional vector + alias SQL search, Top-K) -> single-call choice.
+     - Set `groupingConfig.scopeAttrCode` (e.g. `"brand"`) to isolate child attributes (e.g. `model_no`) per parent group, `strictness: "strict"` to avoid risky fuzzy merges, and `newGroupStatus: "pending"` when new groups need human review.
+3. **Interactive Debug & Batch Processing**
+   - Call `pi_run_single(profileId=..., text=..., images=[...])` to inspect the full 4-step trace (text extraction -> whether image supplement triggered -> grouping path & groupCode -> discovered attributes).
+   - Call `pi_run_dataset_batch(profileId=..., datasetName=...)` to process existing Data Center records, or drop a `product.extract_and_group` node (non-browser, `requiresPage: false`) directly into any workflow.
+4. **Govern Groups & Adopt Discovered Attributes**
+   - Call `pi_list_groups(profileId=..., status="pending")` and `pi_approve_group(groupId=...)` to activate pending groups; call `pi_merge_groups(sourceGroupIds=[...], targetGroupId=...)` to consolidate duplicates with automatic redirect pointers.
+   - Call `pi_list_discoveries(profileId=..., status="open")` to review open-schema traits found in products; promote recurring ones with `pi_adopt_discovery(...)` or blacklist noise with `pi_ignore_discovery(...)`.

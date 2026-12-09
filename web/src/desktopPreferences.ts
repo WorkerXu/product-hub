@@ -1,7 +1,7 @@
 import { readPreference, savePreference } from "@/engine/appearance";
 import { normalizeLanguagePreference, type LanguagePreference } from "@/i18n";
 
-export type DesktopPage = "rules" | "tasks" | "schedules" | "data" | "runtime" | "proxies" | "settings";
+export type DesktopPage = "rules" | "tasks" | "schedules" | "data" | "attributes" | "runtime" | "proxies" | "settings";
 export type DesktopTheme = "system" | "light" | "dark";
 export type DesktopMenuPosition = "left" | "top";
 export type DesktopCloseBehavior = "minimize" | "quit";
@@ -73,5 +73,5 @@ export function readLastDesktopPage(): DesktopPage {
 }
 
 function normalizeDesktopPage(page: unknown): DesktopPage {
-  return page === "tasks" || page === "schedules" || page === "data" || page === "runtime" || page === "proxies" || page === "settings" ? page : "rules";
+  return page === "tasks" || page === "schedules" || page === "data" || page === "attributes" || page === "runtime" || page === "proxies" || page === "settings" ? page : "rules";
 }

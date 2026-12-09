@@ -1179,6 +1179,19 @@ export const NODE_SPECS_EN_US: Record<string, LocalizedNodeSpecText> = {
       extraParams: { label: "Extra Request Params (JSON Object)" },
     },
   },
+  "product.extract_and_group": {
+    label: "Product Attribute Extract & Group",
+    description: "Run the local Product Attribute Center pipeline (text extraction, on-demand multi-image supplement, configurable grouping, and open-schema discovery) without a browser.",
+    outputHandles: { out: "Extracted & Grouped" },
+    params: {
+      profileId: { label: "Attribute Profile ID", placeholder: "prof_xxxxxxxxxx" },
+      text: { label: "Product Text", placeholder: "{{ parse_item.text }}" },
+      item: { label: "Product Item Object (optional)" },
+      images: { label: "Product Images List or URL (optional)" },
+      persistResult: { label: "Persist Result & Discoveries" },
+      bypassCache: { label: "Bypass Content Hash Cache" },
+    },
+  },
   "io.file": {
     label: "Sandboxed File I/O",
     description: "Read/write JSON, JSONL, CSV, Excel, and text files inside an authorized root folder configured in Node Manager, list dirs, or convert Artifacts.",

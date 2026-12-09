@@ -65,6 +65,8 @@ def workflow_requires_browser(
             loop_mode = str(cfg.get("loopMode") or "forEachData").strip()
             if loop_mode in _BROWSER_LOOP_MODES:
                 return True
+        elif ntype == "product.extract_and_group":
+            continue
         elif ntype.startswith("custom."):
             spec = specs.get(ntype) or {}
             if spec.get("requiresPage") is True:

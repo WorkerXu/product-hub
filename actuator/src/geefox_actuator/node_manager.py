@@ -219,6 +219,7 @@ NODE_PACKAGE_BINDINGS: dict[str, tuple[str, bool, str, str | None]] = {
     "doc.parse": ("builtin.ai_doc", False, "node", None),
     "ai.llm": ("builtin.ai_doc", True, "node", "ai.llm"),
     "doc.ocr": ("builtin.ai_doc", True, "node", "doc.ocr"),
+    "product.extract_and_group": ("builtin.ai_doc", False, "node", None),
     "io.file": ("builtin.storage_system", True, "node", "io.file"),
     "io.database": ("builtin.storage_system", True, "node", "io.database"),
     "system.shell": ("builtin.storage_system", True, "node", "system.shell"),

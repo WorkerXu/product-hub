@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Modal } from "@arco-design/web-react";
-import { ArrowLeft, CalendarClock, ChevronsRight, Database, Globe, ListChecks, LoaderCircle, MonitorCog, Moon, Play, Settings, ShieldAlert, Sun, Waypoints } from "lucide-react";
+import { ArrowLeft, CalendarClock, ChevronsRight, Database, Globe, ListChecks, LoaderCircle, MonitorCog, Moon, Play, Settings, ShieldAlert, Sun, Tags, Waypoints } from "lucide-react";
 import { StudioButton } from "@/components/ui/StudioButton";
 import { StudioSelect } from "@/components/ui/StudioSelect";
 import { StudioTooltipLayer } from "@/components/ui/StudioTooltipLayer";
@@ -38,6 +38,7 @@ import type { InitialBootstrapPayload } from "./boot";
 import { ScheduleEditorModal } from "./ScheduleEditorModal";
 import { ScheduleManagerView } from "./ScheduleManagerView";
 import { DataCenterView } from "./DataCenterView";
+import { ProductIntelView } from "./ProductIntelView";
 import { OutputTargetsModal } from "./OutputTargetsModal";
 import { ProxyManagerView } from "./ProxyManagerView";
 import {
@@ -72,6 +73,7 @@ const DESKTOP_NAV_ITEMS = [
   { id: "tasks", label: "任务中心", Icon: ListChecks },
   { id: "schedules", label: "计划任务", Icon: CalendarClock },
   { id: "data", label: "数据中心", Icon: Database },
+  { id: "attributes", label: "属性中心", Icon: Tags },
   { id: "runtime", label: "运行环境", Icon: MonitorCog },
   { id: "proxies", label: "代理网络", Icon: Globe },
   { id: "settings", label: "设置", Icon: Settings },
@@ -731,6 +733,9 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
       if (topics.has("data")) {
         window.dispatchEvent(new CustomEvent("product-hub:data-changed"));
       }
+      if (topics.has("product_intel")) {
+        window.dispatchEvent(new CustomEvent("product-hub:product-intel-changed"));
+      }
     };
 
     const onChange = (event: MessageEvent) => {
@@ -1382,6 +1387,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     tasks: t("任务中心"),
     schedules: t("计划任务"),
     data: t("数据中心"),
+    attributes: t("属性中心"),
     runtime: t("运行环境"),
     proxies: t("代理网络"),
     settings: t("设置"),
@@ -1636,6 +1642,10 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
                 onStatsChange={setDataStats}
                 onNotice={setOperationNotice}
               />
+            )}
+
+            {navTab === "attributes" && (
+              <ProductIntelView onNotice={setOperationNotice} />
             )}
 
             {navTab === "runtime" && (

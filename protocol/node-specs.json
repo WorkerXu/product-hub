@@ -2200,6 +2200,46 @@
       }
     },
     {
+      "type": "product.extract_and_group",
+      "category": "ai_doc",
+      "label": "商品属性抽取与归组",
+      "defaultSlug": "extract_product_attrs",
+      "description": "调用本地属性中心引擎，按所选属性方案执行文本抽取、按需多图补抽、可配置属性归组与未定义属性发现（零浏览器执行）。",
+      "keywords": ["product", "attribute", "group", "wemm", "属性中心", "属性抽取", "归组", "商品", "看图补抽"],
+      "isContainer": false,
+      "hasInput": true,
+      "requiresPage": false,
+      "outputHandles": [{ "id": "out", "label": "抽取归组完成" }],
+      "defaultConfig": {
+        "profileId": "",
+        "text": "",
+        "item": "",
+        "images": [],
+        "persistResult": false,
+        "bypassCache": false
+      },
+      "params": [
+        { "key": "profileId", "label": "属性方案 ID", "kind": "string", "required": true, "placeholder": "prof_xxxxxxxxxx" },
+        { "key": "text", "label": "商品文本描述", "kind": "code", "placeholder": "{{ parse_item.text }}" },
+        { "key": "item", "label": "商品对象 (可选，自动提取文本与图片)", "kind": "any" },
+        { "key": "images", "label": "商品图片列表或 URL (可选)", "kind": "any" },
+        { "key": "persistResult", "label": "结果持久化到属性中心与发现池", "kind": "boolean", "default": false },
+        { "key": "bypassCache", "label": "忽略内容哈希缓存强制重跑", "kind": "boolean", "default": false }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "profileId", "type": "string" },
+          { "name": "itemId", "type": "string" },
+          { "name": "cacheHit", "type": "boolean" },
+          { "name": "attributes", "type": "object" },
+          { "name": "groups", "type": "object" },
+          { "name": "discoveredAttributes", "type": "array", "items": { "type": "object" } },
+          { "name": "trace", "type": "object" }
+        ]
+      }
+    },
+    {
       "type": "io.file",
       "category": "storage",
       "label": "本地文件安全读写",

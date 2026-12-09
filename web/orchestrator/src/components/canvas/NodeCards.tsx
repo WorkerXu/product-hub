@@ -139,6 +139,9 @@ function summarizeNodeConfig(node: GFlowNode, locale: AppLocale): React.ReactNod
   if (node.type === "doc.ocr") {
     return <>{t("图像识别")} · {displayBinding(cfg.artifactId || cfg.filePath || cfg.base64Data) ?? t("未绑定图像")}</>;
   }
+  if (node.type === "product.extract_and_group") {
+    return <>{t("属性抽取归组")} · {displayBinding(cfg.profileId) ?? t("未选方案")}</>;
+  }
   if (node.type === "io.file") {
     return <>{t("文件")} ({cfg.operation || "readJson"}) · {displayBinding(cfg.path) ?? t("未填路径")}</>;
   }

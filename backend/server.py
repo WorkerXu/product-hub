@@ -50,6 +50,8 @@ from backend.db_adapter import DatabaseAdapter
 from backend.events import ChangeBroadcaster
 from backend.extension_bridge import ExtensionBridgeHub, _resolve_wake_lang
 from backend.http_probe import HttpProbeRequest, probe_http_endpoint
+from backend.product_intel_routes import create_product_intel_router
+from product_intel.service import ProductIntelService
 from backend.runtime_providers import (
     DesktopBrowserPool,
     DesktopChromiumProvider,
@@ -349,14 +351,29 @@ def _make_emit_context(
     rule_name: str,
     schedule_id: str | None = None,
     trigger_source: str = "manual",
+    pi_service: ProductIntelService | None = None,
 ) -> OutputEmitContext:
+    def _persist_records_with_hook(**kwargs: Any) -> list[str]:
+        record_ids = store.insert_emitted_records(**kwargs)
+        if pi_service is not None and record_ids:
+            try:
+                pi_service.on_records_persisted(
+                    dataset_name=str(kwargs.get("dataset_name") or ""),
+                    rule_id=str(kwargs.get("rule_id") or "") or None,
+                    record_ids=record_ids,
+                    items=list(kwargs.get("items") or []),
+                )
+            except Exception:
+                pass
+        return record_ids
+
     return OutputEmitContext(
         run_id=run_id,
         rule_id=rule_id,
         rule_name=rule_name,
         schedule_id=schedule_id,
         trigger_source=trigger_source,
-        persist_records=store.insert_emitted_records,
+        persist_records=_persist_records_with_hook,
         attach_cache_refs=store.attach_emitted_record_cache_refs,
         resolve_target=store.resolve_output_target,
         storage_summary=lambda: store.storage_status()["activeSummary"],
@@ -512,6 +529,7 @@ async def execute_desktop_task(
     registry: NodeRegistry, browsers: DesktopBrowserPool,
     node_manager: Any = None,
     extension_hub: ExtensionBridgeHub | None = None,
+    pi_service: ProductIntelService | None = None,
 ) -> None:
     record = execution.record
     run_id = record["runId"]
@@ -666,6 +684,7 @@ async def execute_desktop_task(
             rule_name=record["ruleName"],
             schedule_id=record.get("scheduleId"),
             trigger_source=record.get("triggerSource") or "manual",
+            pi_service=pi_service,
         ),
         proxy_context=_make_proxy_context(store, execution.request),
     )
@@ -2109,6 +2128,16 @@ def create_desktop_app(
     cloak_installer = CloakBrowserInstaller()
     geoip_manager = GeoIpDbManager(resolved_data)
 
+    pi_service = ProductIntelService(data_dir=resolved_data, desktop_store=store)
+    pi_service.set_change_callback(
+        lambda topic, action, entity_id, meta: broadcaster.publish(
+            topic,
+            action,
+            entity_id=entity_id,
+            meta=meta,
+        )
+    )
+
     core_app = create_actuator_app(
         artifact_dir=str(resolved_data / "artifacts"),
         default_capture_step_screenshots=store.capture_step_screenshots,
@@ -2119,6 +2148,7 @@ def create_desktop_app(
             rule_name=wf.name,
             schedule_id=None,
             trigger_source=src,
+            pi_service=pi_service,
         ),
         proxy_context_factory=lambda override=None: _make_proxy_context(store, override),
     )
@@ -2126,6 +2156,7 @@ def create_desktop_app(
     bind_editor_runtime(hub, store, browsers, extension_hub=extension_hub)
     registry = core_app.state.registry
     node_manager = core_app.state.node_manager
+    node_manager.product_intel_service = pi_service
 
     def _runtime_status_for_node_manager() -> dict[str, Any]:
         env_override = os.getenv("GEEFOX_CLOAKBROWSER_INSTALLED")
@@ -2159,6 +2190,7 @@ def create_desktop_app(
             browsers,
             node_manager=node_manager,
             extension_hub=extension_hub,
+            pi_service=pi_service,
         ),
     )
     scheduler = DesktopScheduler(store, queue, browsers)
@@ -2174,6 +2206,7 @@ def create_desktop_app(
                 extension_hub=extension_hub,
             )
             store.recover_interrupted_tasks()
+            pi_service.bind_event_loop(asyncio.get_running_loop())
             async with core_lifespan(app):
                 queue.start()
                 scheduler.start()
@@ -2183,6 +2216,7 @@ def create_desktop_app(
                     unbind_runtime_hook()
                     cloak_installer.cancel()
                     geoip_manager.cancel()
+                    await pi_service.close()
                     await scheduler.close()
                     await queue.close()
                     await extension_hub.close_all()
@@ -2201,10 +2235,12 @@ def create_desktop_app(
         broadcaster=broadcaster,
     )
     core_app.include_router(desktop_router)
+    core_app.include_router(create_product_intel_router(pi_service, desktop_store=store))
     core_app.state.desktop_store = store
     core_app.state.desktop_scheduler = scheduler
     core_app.state.extension_hub = extension_hub
     core_app.state.change_broadcaster = broadcaster
+    core_app.state.product_intel_service = pi_service
 
     _EDITOR_SESSION_ACTIONS = frozenset({
         "step", "recon", "inspect-dom", "inspect-api", "test-locator",

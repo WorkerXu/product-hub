@@ -109,7 +109,7 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
 
         tools = await mcp.list_tools()
         tool_names = {t.name for t in tools}
-        assert len(tool_names) == 40
+        assert len(tool_names) == 54
         for required in (
             "probe_http_api",
             "list_node_specs",
@@ -135,6 +135,20 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
             "get_data_record",
             "export_data_records",
             "delete_data_records",
+            "pi_list_profiles",
+            "pi_create_profile",
+            "pi_upsert_attribute",
+            "pi_delete_attribute",
+            "pi_run_single",
+            "pi_list_groups",
+            "pi_merge_groups",
+            "pi_approve_group",
+            "pi_list_discoveries",
+            "pi_adopt_discovery",
+            "pi_ignore_discovery",
+            "pi_run_dataset_batch",
+            "pi_get_model_settings",
+            "pi_update_model_settings",
         ):
             assert required in tool_names
 
@@ -310,4 +324,7 @@ async def test_mcp_stdio_launcher_handshake():
             init = await session.initialize()
             assert init.server_info.name == "product-hub"
             tools = await session.list_tools()
-            assert len(tools.tools) == 40
+            names = {t.name for t in tools.tools}
+            assert len(names) == 54
+            assert "pi_run_single" in names
+            assert "pi_adopt_discovery" in names

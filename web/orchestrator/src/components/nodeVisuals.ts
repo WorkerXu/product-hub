@@ -2,7 +2,7 @@ import {
   AppWindow, BellRing, Bot, Braces, Code2, Crosshair, Database, DatabaseZap,
   FileDown, FileSpreadsheet, FileText, FolderOpen, FormInput, GitBranch, Globe,
   Hand, HardDrive, Keyboard, Layers, ListFilter, Mouse, MousePointerClick, Network, Radar,
-  RefreshCw, Regex, ScanLine, ScanText, Send, Shield, ShieldAlert, ShieldCheck, Table2, Terminal,
+  RefreshCw, Regex, ScanLine, ScanText, Send, Shield, ShieldAlert, ShieldCheck, Table2, Tags, Terminal,
   Timer, Waypoints, type LucideIcon,
 } from "lucide-react";
 
@@ -46,6 +46,7 @@ const nodeIcons: Record<string, LucideIcon> = {
   "doc.parse": FileText,
   "ai.llm": Bot,
   "doc.ocr": ScanText,
+  "product.extract_and_group": Tags,
   "io.file": FolderOpen,
   "io.database": FileSpreadsheet,
   "system.shell": Terminal,

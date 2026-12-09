@@ -15,6 +15,8 @@ dependencies = [
     "jmespath>=1.0.1",
     "sse-starlette>=2.1.0",
     "openpyxl>=3.1.5",
+    "pillow>=13.0.0",
+    "pypinyin>=0.55.0",
 ]
 
 [project.optional-dependencies]

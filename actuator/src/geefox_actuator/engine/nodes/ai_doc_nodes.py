@@ -1,4 +1,4 @@
-"""Executors for AI & Document Parsing nodes (`doc.parse`, `ai.llm`, `doc.ocr`)."""
+"""Executors for AI & Document Parsing nodes (`doc.parse`, `ai.llm`, `doc.ocr`, `product.extract_and_group`)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import base64
 import csv
 from io import BytesIO, StringIO
 import json
+import os
+from pathlib import Path
 import re
 from typing import Any
 import xml.etree.ElementTree as ET
@@ -522,4 +524,94 @@ async def exec_doc_ocr(
         "lines": lines_val,
         "lineCount": len(lines_val),
         "raw": raw_out,
+    }
+
+
+def _resolve_product_intel_service(node_manager: Any, session: BrowserSession, data_dir_override: str = "") -> Any:
+    existing = getattr(node_manager, "product_intel_service", None)
+    if existing is not None and not data_dir_override:
+        return existing
+
+    from product_intel.service import ProductIntelService
+
+    if data_dir_override:
+        data_dir = Path(data_dir_override).resolve()
+    elif os.environ.get("PRODUCT_HUB_DATA_DIR"):
+        data_dir = Path(os.environ["PRODUCT_HUB_DATA_DIR"]).resolve()
+    elif node_manager is not None and getattr(node_manager, "base_dir", None):
+        base = Path(node_manager.base_dir).resolve()
+        # node_manager lives at <data_dir>/artifacts/node-manager or <data_dir>/node-manager
+        if base.parent.name == "artifacts":
+            data_dir = base.parent.parent
+        else:
+            data_dir = base.parent
+    else:
+        art_dir = Path(getattr(session.artifacts, "base_dir", "artifacts")).resolve()
+        data_dir = art_dir.parent if art_dir.name == "artifacts" else art_dir
+
+    return ProductIntelService(data_dir=data_dir)
+
+
+async def exec_product_extract_and_group(
+    node: GFlowNode,
+    session: BrowserSession,
+    scope: ExecutionScope,
+    node_manager: Any = None,
+) -> dict[str, Any]:
+    """Non-browser node calling the local Product Attribute Center engine."""
+    cfg = node.config or {}
+    profile_id = str(resolve_value(cfg.get("profileId", ""), scope) or "").strip()
+    if not profile_id:
+        raise ValueError("product.extract_and_group 节点缺少必填参数 profileId。")
+
+    raw_text = resolve_value(cfg.get("text", ""), scope)
+    raw_item = resolve_value(cfg.get("item"), scope)
+    raw_images = resolve_value(cfg.get("images"), scope)
+    persist_result = bool(resolve_value(cfg.get("persistResult", False), scope))
+    bypass_cache = bool(resolve_value(cfg.get("bypassCache", False), scope))
+    data_dir_override = str(resolve_value(cfg.get("dataDir", ""), scope) or "").strip()
+
+    item_dict = raw_item if isinstance(raw_item, dict) else None
+    text_str = ""
+    if isinstance(raw_text, (dict, list)):
+        text_str = json.dumps(raw_text, ensure_ascii=False, default=str)
+    elif raw_text is not None:
+        text_str = str(raw_text)
+
+    images_list: list[str] = []
+    if isinstance(raw_images, list):
+        images_list = [str(x).strip() for x in raw_images if str(x or "").strip()]
+    elif isinstance(raw_images, str) and raw_images.strip():
+        stripped = raw_images.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            try:
+                parsed_imgs = json.loads(stripped)
+                if isinstance(parsed_imgs, list):
+                    images_list = [str(x).strip() for x in parsed_imgs if str(x or "").strip()]
+                else:
+                    images_list = [stripped]
+            except Exception:
+                images_list = [stripped]
+        elif "\n" in stripped:
+            images_list = [line.strip() for line in stripped.splitlines() if line.strip()]
+        else:
+            images_list = [stripped]
+
+    service = _resolve_product_intel_service(node_manager, session, data_dir_override=data_dir_override)
+    result = await service.process_single(
+        profile_id=profile_id,
+        text=text_str,
+        item=item_dict,
+        images=images_list,
+        persist_result=persist_result,
+        bypass_cache=bypass_cache,
+    )
+    return {
+        "profileId": result["profileId"],
+        "itemId": result.get("itemId"),
+        "cacheHit": bool(result.get("cacheHit")),
+        "attributes": result["attributes"],
+        "groups": result["groups"],
+        "discoveredAttributes": result["discoveredAttributes"],
+        "trace": result["trace"],
     }

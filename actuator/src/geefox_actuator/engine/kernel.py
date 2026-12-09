@@ -25,7 +25,12 @@ from geefox_actuator.engine.compiler import (
     workflow_requires_browser,
 )
 from geefox_actuator.engine.debug import StepCheckpoint, StepReplayError, inspect_step_inputs
-from geefox_actuator.engine.nodes.ai_doc_nodes import exec_ai_llm, exec_doc_ocr, exec_doc_parse
+from geefox_actuator.engine.nodes.ai_doc_nodes import (
+    exec_ai_llm,
+    exec_doc_ocr,
+    exec_doc_parse,
+    exec_product_extract_and_group,
+)
 from geefox_actuator.engine.nodes.cache_nodes import exec_io_cache
 from geefox_actuator.engine.nodes.cloak_nodes import (
     _parse_optional_seed,
@@ -130,6 +135,7 @@ _MANAGER_EXECUTORS = {
     "io.cache": exec_io_cache,
     "ai.llm": exec_ai_llm,
     "doc.ocr": exec_doc_ocr,
+    "product.extract_and_group": exec_product_extract_and_group,
     "io.file": exec_io_file,
     "io.database": exec_io_database,
     "system.shell": exec_system_shell,
