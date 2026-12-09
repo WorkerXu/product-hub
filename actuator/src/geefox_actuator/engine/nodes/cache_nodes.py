@@ -471,6 +471,24 @@ def _resolve_item_key(item: Any, expr: str, scope: ExecutionScope) -> str:
     return str(val or "").strip()
 
 
+def _is_watermark_greater(new_val: Any, old_val: Any) -> bool:
+    """Return True only when new_val is non-empty and strictly greater than old_val."""
+    if new_val is None or isinstance(new_val, (bool, dict, list)):
+        return False
+    new_str = str(new_val).strip()
+    if not new_str:
+        return False
+    if old_val is None or isinstance(old_val, (bool, dict, list)):
+        return True
+    old_str = str(old_val).strip()
+    if not old_str:
+        return True
+    try:
+        return float(new_str) > float(old_str)
+    except ValueError:
+        return new_str > old_str
+
+
 def _open_cache_backend(
     node_manager: Any,
     profile_id: str = "",
@@ -480,24 +498,43 @@ def _open_cache_backend(
     prof = node_manager.resolve_profile("builtin.cache", str(profile_id or "").strip())
     pvals = prof["values"]
     driver = str(pvals.get("driver") or "sqlite_local")
-    if driver == "sqlite_local":
-        db_name = str(pvals.get("dbName") or "cache.db").strip()
-        db_path = node_manager.root.parent / "cache" / Path(db_name).name
-        scope_vars = scope.to_eval_dict() if scope is not None else {}
-        if scope_vars.get("$dryRun"):
-            run_id = str(scope_vars.get("$runId") or "dryrun").strip() or "dryrun"
-            dry_path = db_path.parent / f".dryrun_{run_id}_{db_path.name}"
-            dry_path.parent.mkdir(parents=True, exist_ok=True)
-            tracked = getattr(scope.state_store, "_dryrun_cache_files", None)
-            if tracked is None:
-                tracked = set()
-                setattr(scope.state_store, "_dryrun_cache_files", tracked)
+    scope_vars = scope.to_eval_dict() if scope is not None else {}
+    is_dry_run = bool(
+        scope is not None and (getattr(scope, "is_dry_run", False) or scope_vars.get("$dryRun"))
+    )
+
+    if is_dry_run:
+        run_id = str(scope_vars.get("$runId") or "dryrun").strip() or "dryrun"
+        cache_dir = node_manager.root.parent / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tracked = getattr(scope.state_store, "_dryrun_cache_files", None)
+        if tracked is None:
+            tracked = set()
+            setattr(scope.state_store, "_dryrun_cache_files", tracked)
+        if driver == "sqlite_local":
+            db_name = str(pvals.get("dbName") or "cache.db").strip()
+            db_path = cache_dir / Path(db_name).name
+            dry_path = cache_dir / f".dryrun_{run_id}_{db_path.name}"
             if not dry_path.exists() and db_path.exists():
                 with sqlite3.connect(db_path, timeout=10.0) as src_conn, sqlite3.connect(dry_path, timeout=10.0) as dst_conn:
                     src_conn.backup(dst_conn)
             tracked.add(dry_path)
-            db_path = dry_path
-        backend: Any = _SqliteCacheBackend(db_path, max_entries=int(pvals.get("maxEntries") or 100000))
+            backend: Any = _SqliteCacheBackend(dry_path, max_entries=int(pvals.get("maxEntries") or 100000))
+            setattr(backend, "_dryrun_isolated_from", None)
+            return prof, backend
+        # External cache backends (redis / memcached / etc.) are NEVER touched during dry-run:
+        # route reads/writes to an ephemeral per-run SQLite cache file instead.
+        safe_pid = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in str(prof.get("id") or "default"))
+        dry_path = cache_dir / f".dryrun_{run_id}_{driver}_{safe_pid}.db"
+        tracked.add(dry_path)
+        backend = _SqliteCacheBackend(dry_path, max_entries=int(pvals.get("maxEntries") or 100000))
+        setattr(backend, "_dryrun_isolated_from", driver)
+        return prof, backend
+
+    if driver == "sqlite_local":
+        db_name = str(pvals.get("dbName") or "cache.db").strip()
+        db_path = node_manager.root.parent / "cache" / Path(db_name).name
+        backend = _SqliteCacheBackend(db_path, max_entries=int(pvals.get("maxEntries") or 100000))
     elif driver == "redis":
         backend = _RedisCacheBackend(pvals)
     elif driver == "memcached":
@@ -550,12 +587,20 @@ async def exec_io_cache(
         "keysChecked": 0,
     }
 
+    isolated_from = getattr(backend, "_dryrun_isolated_from", None)
+    if isolated_from:
+        out["dryRunSimulated"] = True
+        out["blockedSideEffect"] = f"cache_{isolated_from}"
+        out["dryRunIsolatedBackend"] = isolated_from
+
     try:
-        if op == "filterNew":
+        if op in ("filterNew", "checkNew"):
             raw_items = _unwrap_items_if_envelope(resolve_value(cfg.get("items"), scope))
             items_list = list(raw_items) if isinstance(raw_items, (list, tuple)) else ([] if raw_items is None else [raw_items])
             key_expr = str(resolve_value(cfg.get("itemKeyExpr", "url"), scope) or "url")
-            write_mode = str(resolve_value(cfg.get("writeMode", "none"), scope) or "none")
+            write_mode = "none" if op == "checkNew" else str(resolve_value(cfg.get("writeMode", "none"), scope) or "none")
+            if cfg.get("commitOnFilter") is not None and not bool(resolve_value(cfg.get("commitOnFilter"), scope)):
+                write_mode = "none"
             val_expr = cfg.get("itemValueExpr")
 
             keyed_items: list[tuple[str, str, Any]] = []
@@ -626,6 +671,8 @@ async def exec_io_cache(
                             )
                     out["writtenCount"] = sum(1 for w in written_flags if w)
                     out["skippedCount"] = len(cached)
+                else:
+                    out["skippedCount"] = len(cached)
 
             out["freshItems"] = fresh
             out["cachedItems"] = cached
@@ -633,7 +680,7 @@ async def exec_io_cache(
             out["cachedCount"] = len(cached)
             return out
 
-        if op == "setBatch":
+        if op in ("setBatch", "commitKeys"):
             raw_items = _unwrap_items_if_envelope(resolve_value(cfg.get("items"), scope))
             items_list = list(raw_items) if isinstance(raw_items, (list, tuple)) else ([] if raw_items is None else [raw_items])
             key_expr = str(resolve_value(cfg.get("itemKeyExpr", "url"), scope) or "url")
@@ -701,6 +748,27 @@ async def exec_io_cache(
             out["value"] = val if found else resolve_value(cfg.get("defaultValue"), scope)
             return out
 
+        if op == "advanceWatermark":
+            candidate = resolve_value(cfg.get("value"), scope)
+            found, existing_val, rem = await backend.get(phys_key)
+            out["found"] = found
+            out["exists"] = found
+            out["previousValue"] = existing_val if found else None
+            if _is_watermark_greater(candidate, existing_val if found else None):
+                written = await backend.set(phys_key, candidate, ttl_seconds, condition="always")
+                out["written"] = written
+                out["updated"] = written
+                out["advanced"] = written
+                out["exists"] = True if written else found
+                out["value"] = candidate if written else existing_val
+            else:
+                out["written"] = False
+                out["updated"] = False
+                out["advanced"] = False
+                out["value"] = existing_val if found else None
+                out["ttlRemaining"] = rem
+            return out
+
         if op == "set":
             val = resolve_value(cfg.get("value"), scope)
             cond = str(resolve_value(cfg.get("condition", "always"), scope) or "always")
@@ -761,7 +829,7 @@ def derive_cache_refs_from_workflow(
             continue
         op = str(cfg.get("operation") or "filterNew").strip()
         write_mode = str(cfg.get("writeMode") or "none").strip()
-        if not (op == "setBatch" or (op == "filterNew" and write_mode in ("claimNx", "markImmediately"))):
+        if not (op in ("setBatch", "commitKeys") or (op == "filterNew" and write_mode in ("claimNx", "markImmediately"))):
             continue
         raw_profile_id = str(cfg.get("profileId") or "").strip()
         namespace = str(cfg.get("namespace") or "default").strip() or "default"

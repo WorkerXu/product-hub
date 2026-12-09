@@ -76,6 +76,7 @@ class WorkflowRunResult(BaseModel):
     traces: list[StepTrace] = Field(default_factory=list)
     artifacts: list[dict[str, Any]] = Field(default_factory=list)
     error: str | None = None
+    dryRunMeta: dict[str, Any] | None = None
 
 
 class LocatorTestResult(BaseModel):

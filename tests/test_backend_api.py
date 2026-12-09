@@ -231,3 +231,131 @@ async def test_change_broadcaster_emits_monotonic_events():
     assert any(c["event"] == "hello" for c in received)
     assert any(c["event"] == "change" and '"topic": "rules"' in c["data"] for c in received)
     assert any(c["event"] == "change" and '"topic": "data"' in c["data"] for c in received)
+
+
+def test_workflow_optimistic_concurrency_409_and_schedule_idempotency_key(tmp_path: Path):
+    app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as client:
+        wf = {
+            "version": "1.0",
+            "id": "wf_occ_test",
+            "name": "OCC Flow v1",
+            "settings": {"browserMode": "none"},
+            "nodes": [
+                {"id": "start", "slug": "start", "type": "flow.start", "label": "Start", "position": {"x": 80, "y": 160}, "config": {"browserMode": "none"}},
+            ],
+            "edges": [],
+        }
+        r1 = client.post("/desktop/rules", json={"workflow": wf})
+        assert r1.status_code == 200
+        body1 = r1.json()
+        assert body1["version"] == 1
+
+        # Matching expectedVersion=1 succeeds and increments version -> 2
+        wf_v2 = {**wf, "name": "OCC Flow v2"}
+        r2 = client.put("/desktop/rules/wf_occ_test", json={"workflow": wf_v2, "expectedVersion": 1})
+        assert r2.status_code == 200
+        assert r2.json()["version"] == 2
+        assert r2.json()["name"] == "OCC Flow v2"
+
+        # Stale expectedVersion=1 MUST fail with HTTP 409 Conflict + currentVersion/expectedVersion
+        wf_stale = {**wf, "name": "Stale Overwrite"}
+        r_conflict = client.put("/desktop/rules/wf_occ_test", json={"workflow": wf_stale, "expectedVersion": 1})
+        assert r_conflict.status_code == 409
+        conflict_json = r_conflict.json()
+        assert conflict_json["currentVersion"] == 2
+        assert conflict_json["expectedVersion"] == 1
+        assert "detail" in conflict_json
+
+        # Stored workflow remained at v2
+        fetched = client.get("/desktop/rules/wf_occ_test").json()
+        assert fetched["version"] == 2
+        assert fetched["name"] == "OCC Flow v2"
+
+        # Schedule create with idempotencyKey deduplicates cleanly
+        sched_payload = {
+            "name": "Idempotent Daily Schedule",
+            "ruleId": "wf_occ_test",
+            "mode": "cron",
+            "config": {"expression": "0 9 * * *"},
+            "enabled": True,
+            "idempotencyKey": "idem-sched-wf-occ-daily",
+        }
+        s1 = client.post("/desktop/schedules", json=sched_payload)
+        assert s1.status_code == 201
+        s1_json = s1.json()
+        assert s1_json["deduplicated"] is False
+        assert s1_json["idempotencyKey"] == "idem-sched-wf-occ-daily"
+
+        # Retry with same idempotencyKey returns existing schedule, deduplicated=True, 0 duplicates
+        s2 = client.post("/desktop/schedules", json={**sched_payload, "name": "Different Retry Title"})
+        assert s2.status_code in (200, 201)
+        s2_json = s2.json()
+        assert s2_json["deduplicated"] is True
+        assert s2_json["id"] == s1_json["id"]
+        assert len(client.get("/desktop/schedules").json()["schedules"]) == 1
+
+
+def test_legacy_sqlite_schema_migration_adds_version_idempotency_and_business_key(tmp_path: Path):
+    import sqlite3
+    from backend.store import DesktopStore
+
+    data_dir = tmp_path / "legacy_data"
+    data_dir.mkdir(parents=True)
+    db_path = data_dir / "desktop.db"
+    # Create legacy tables without rules.version, scheduled_jobs.idempotency_key, emitted_records.business_key
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE rules (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
+                target_domain TEXT NOT NULL, runtime_id TEXT NOT NULL, node_count INTEGER NOT NULL,
+                last_run_id TEXT, last_run_status TEXT NOT NULL DEFAULT 'idle',
+                last_run_rows INTEGER NOT NULL DEFAULT 0, last_run_at TEXT,
+                workflow_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE scheduled_jobs (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, rule_id TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active',
+                mode TEXT NOT NULL, config_json TEXT NOT NULL, summary_text TEXT NOT NULL DEFAULT '',
+                timezone TEXT NOT NULL DEFAULT 'local', runtime_id TEXT, inputs_json TEXT NOT NULL,
+                headless INTEGER, overlap_policy TEXT NOT NULL DEFAULT 'skip',
+                misfire_policy TEXT NOT NULL DEFAULT 'skip', misfire_grace_sec INTEGER NOT NULL DEFAULT 1800,
+                next_run_at TEXT, last_triggered_at TEXT, last_trigger_status TEXT,
+                last_run_id TEXT, last_error TEXT, run_count INTEGER NOT NULL DEFAULT 0,
+                skip_count INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT 'user',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE emitted_records (
+                id TEXT PRIMARY KEY, run_id TEXT NOT NULL, rule_id TEXT NOT NULL,
+                rule_name TEXT NOT NULL, schedule_id TEXT, trigger_source TEXT NOT NULL DEFAULT 'manual',
+                node_id TEXT NOT NULL, dataset_name TEXT NOT NULL, record_index INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL, preview_text TEXT NOT NULL DEFAULT '',
+                deliveries_json TEXT NOT NULL, has_delivery_error INTEGER NOT NULL DEFAULT 0,
+                emitted_at TEXT NOT NULL
+            );
+            """
+        )
+
+    store = DesktopStore(data_dir)
+    with sqlite3.connect(db_path) as conn:
+        rule_cols = {r[1] for r in conn.execute("PRAGMA table_info(rules)").fetchall()}
+        sch_cols = {r[1] for r in conn.execute("PRAGMA table_info(scheduled_jobs)").fetchall()}
+        rec_cols = {r[1] for r in conn.execute("PRAGMA table_info(emitted_records)").fetchall()}
+        assert "version" in rule_cols
+        assert "idempotency_key" in sch_cols
+        assert "business_key" in rec_cols
+        assert "cache_refs_json" in rec_cols
+
+    # Verify idempotent upsert works on migrated DB
+    res1 = store.record_emitted_items(
+        run_id="r1", rule_id="rule_1", rule_name="R1", node_id="emit",
+        dataset_name="ds", items=[{"record_key": "k1", "v": 1}], dedupe_key="record_key",
+    )
+    res2 = store.record_emitted_items(
+        run_id="r2", rule_id="rule_1", rule_name="R1", node_id="emit",
+        dataset_name="ds", items=[{"record_key": "k1", "v": 2}], dedupe_key="record_key",
+    )
+    assert res1["insertedCount"] == 1
+    assert res2["insertedCount"] == 0 and res2["dedupedCount"] == 1
+    assert res1["recordIds"] == res2["recordIds"]

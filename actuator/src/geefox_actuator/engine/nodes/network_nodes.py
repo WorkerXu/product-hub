@@ -248,6 +248,22 @@ async def exec_net_notify(
     at_all = bool(resolve_value(cfg.get("atAll", False), scope))
     extra_json = _parse_json_obj(resolve_value(cfg.get("extraJson", "{}"), scope))
 
+    if scope.is_dry_run:
+        return {
+            "sent": False,
+            "provider": provider,
+            "status": 0,
+            "detail": "Dry-run simulated: live notification blocked",
+            "dryRunSimulated": True,
+            "blockedSideEffect": "net_notify",
+            "preview": {
+                "title": title,
+                "content": content[:500],
+                "format": fmt,
+                "atAll": at_all,
+            },
+        }
+
     if provider == "smtp":
         host = str(pvals.get("smtpHost") or "").strip()
         port = int(pvals.get("smtpPort") or 465)

@@ -6,6 +6,7 @@ import json
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 import secrets
 import sqlite3
@@ -99,6 +100,18 @@ DEFAULT_RUNTIME_PRIORITY = (
     ("rt_local_chrome", "local-chrome"),
     ("rt_local_edge", "local-edge"),
 )
+
+
+class RuleVersionConflictError(Exception):
+    """Raised when an optimistic concurrency check fails on workflow save."""
+
+    def __init__(self, rule_id: str, current_version: int, expected_version: int) -> None:
+        self.rule_id = rule_id
+        self.current_version = current_version
+        self.expected_version = expected_version
+        super().__init__(
+            f"流程 '{rule_id}' 版本冲突：期望版本 {expected_version}，当前存储版本 {current_version}。"
+        )
 
 
 def select_default_runtime_id(installations: dict[str, dict[str, Any]]) -> str:
@@ -533,6 +546,7 @@ class DesktopStore:
                         last_run_rows INTEGER NOT NULL DEFAULT 0,
                         last_run_at {pk},
                         workflow_json {l_txt} NOT NULL,
+                        version INTEGER NOT NULL DEFAULT 1,
                         created_at {pk} NOT NULL,
                         updated_at {pk} NOT NULL
                     )
@@ -627,6 +641,7 @@ class DesktopStore:
                         run_count INTEGER NOT NULL DEFAULT 0,
                         skip_count INTEGER NOT NULL DEFAULT 0,
                         created_by {pk} NOT NULL DEFAULT 'user',
+                        idempotency_key {pk},
                         created_at {pk} NOT NULL,
                         updated_at {pk} NOT NULL
                     )
@@ -685,7 +700,8 @@ class DesktopStore:
                         deliveries_json {l_txt} NOT NULL,
                         has_delivery_error INTEGER NOT NULL DEFAULT 0,
                         emitted_at {pk} NOT NULL,
-                        cache_refs_json {l_txt}
+                        cache_refs_json {l_txt},
+                        business_key {pk}
                     )
                     """
                 )
@@ -742,15 +758,23 @@ class DesktopStore:
                 if "proxy_name" not in task_columns:
                     conn.execute(f"ALTER TABLE {t('task_runs')} ADD COLUMN proxy_name {s_str}")
 
+                rule_columns = adapter.table_columns(conn, "rules")
+                if "version" not in rule_columns:
+                    conn.execute(f"ALTER TABLE {t('rules')} ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+
                 sch_columns = adapter.table_columns(conn, "scheduled_jobs")
                 if "proxy_mode" not in sch_columns:
                     conn.execute(f"ALTER TABLE {t('scheduled_jobs')} ADD COLUMN proxy_mode {pk} NOT NULL DEFAULT 'inherit'")
                 if "proxy_id" not in sch_columns:
                     conn.execute(f"ALTER TABLE {t('scheduled_jobs')} ADD COLUMN proxy_id {pk}")
+                if "idempotency_key" not in sch_columns:
+                    conn.execute(f"ALTER TABLE {t('scheduled_jobs')} ADD COLUMN idempotency_key {pk}")
 
                 rec_columns = adapter.table_columns(conn, "emitted_records")
                 if "cache_refs_json" not in rec_columns:
                     conn.execute(f"ALTER TABLE {t('emitted_records')} ADD COLUMN cache_refs_json {l_txt}")
+                if "business_key" not in rec_columns:
+                    conn.execute(f"ALTER TABLE {t('emitted_records')} ADD COLUMN business_key {pk}")
 
                 # Indexes across all 3 engines
                 adapter.create_index_safe(conn, "task_runs_status_idx", "task_runs", "status")
@@ -759,9 +783,23 @@ class DesktopStore:
                 adapter.create_index_safe(conn, "agent_conversations_rule_idx", "agent_conversations", "rule_id, updated_at")
                 adapter.create_index_safe(conn, "idx_scheduled_jobs_due", "scheduled_jobs", "enabled, status, next_run_at")
                 adapter.create_index_safe(conn, "idx_scheduled_jobs_rule", "scheduled_jobs", "rule_id")
+                adapter.create_unique_index_safe(
+                    conn,
+                    "ux_scheduled_jobs_idempotency_key",
+                    "scheduled_jobs",
+                    "idempotency_key",
+                    where_sql="idempotency_key IS NOT NULL AND idempotency_key != ''",
+                )
                 adapter.create_index_safe(conn, "idx_emitted_records_time", "emitted_records", "emitted_at")
                 adapter.create_index_safe(conn, "idx_emitted_records_rule_ds", "emitted_records", "rule_id, dataset_name, emitted_at")
                 adapter.create_index_safe(conn, "idx_emitted_records_run", "emitted_records", "run_id, record_index")
+                adapter.create_unique_index_safe(
+                    conn,
+                    "ux_emitted_records_rule_ds_bkey",
+                    "emitted_records",
+                    "rule_id, dataset_name, business_key",
+                    where_sql="business_key IS NOT NULL AND business_key != ''",
+                )
                 adapter.create_index_safe(conn, "idx_proxy_profiles_enabled_default", "proxy_profiles", "enabled, is_default")
                 adapter.create_index_safe(conn, "idx_proxy_profiles_group", "proxy_profiles", "group_name")
 
@@ -1267,7 +1305,13 @@ class DesktopStore:
             summaries = self._rule_schedule_summaries(conn, rule_id=rule_id)
             return self._row_to_rule(row, runtimes, default_rt, summaries.get(rule_id))
 
-    def save_rule(self, workflow: dict[str, Any], runtime_id: str | None = None) -> dict[str, Any]:
+    def save_rule(
+        self,
+        workflow: dict[str, Any],
+        runtime_id: str | None = None,
+        *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
         now = utc_now_iso()
         rule_id = str(workflow.get("id") or "").strip() or f"rule_{uuid.uuid4().hex[:12]}"
         workflow["id"] = rule_id
@@ -1280,15 +1324,23 @@ class DesktopStore:
         tbl_rules = self._db.t("rules")
 
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.begin_immediate()
             existing = conn.execute(f"SELECT * FROM {tbl_rules} WHERE id = ?", (rule_id,)).fetchone()
             effective_rt_id = runtime_id or (existing["runtime_id"] if existing else default_rt["id"])
             if existing:
-                conn.execute(
+                try:
+                    current_version = int(existing["version"] if existing["version"] is not None else 1)
+                except (KeyError, IndexError, TypeError, ValueError):
+                    current_version = 1
+                if expected_version is not None and current_version != expected_version:
+                    raise RuleVersionConflictError(rule_id, current_version, expected_version)
+                next_version = current_version + 1
+                cur = conn.execute(
                     f"""
                     UPDATE {tbl_rules}
                     SET name = ?, description = ?, target_domain = ?, runtime_id = ?,
-                        node_count = ?, workflow_json = ?, updated_at = ?
-                    WHERE id = ?
+                        node_count = ?, workflow_json = ?, version = ?, updated_at = ?
+                    WHERE id = ? AND version = ?
                     """,
                     (
                         name,
@@ -1297,18 +1349,30 @@ class DesktopStore:
                         effective_rt_id,
                         node_count,
                         json.dumps(workflow, ensure_ascii=False),
+                        next_version,
                         now,
                         rule_id,
+                        current_version,
                     ),
                 )
+                if cur.rowcount == 0:
+                    fresh = conn.execute(f"SELECT version FROM {tbl_rules} WHERE id = ?", (rule_id,)).fetchone()
+                    fresh_ver = int(fresh["version"]) if fresh and fresh["version"] is not None else current_version
+                    raise RuleVersionConflictError(
+                        rule_id,
+                        fresh_ver,
+                        expected_version if expected_version is not None else current_version,
+                    )
             else:
+                if expected_version is not None and expected_version != 0:
+                    raise RuleVersionConflictError(rule_id, 0, expected_version)
                 conn.execute(
                     f"""
                     INSERT INTO {tbl_rules} (
                         id, name, description, target_domain, runtime_id, node_count,
                         last_run_id, last_run_status, last_run_rows, last_run_at,
-                        workflow_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'idle', 0, NULL, ?, ?, ?)
+                        workflow_json, version, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'idle', 0, NULL, ?, 1, ?, ?)
                     """,
                     (
                         rule_id,
@@ -1380,6 +1444,10 @@ class DesktopStore:
             "id": "rt_local_chrome", "name": RUNTIME_NAMES["rt_local_chrome"], "logoKey": "chrome",
         }
         summary = schedule_summary or {}
+        try:
+            rule_version = int(row["version"] if row["version"] is not None else 1)
+        except (KeyError, IndexError, TypeError, ValueError):
+            rule_version = 1
         return {
             "id": row["id"],
             "name": row["name"],
@@ -1389,6 +1457,7 @@ class DesktopStore:
             "runtimeName": rt["name"],
             "runtimeLogoKey": rt.get("logoKey", "chrome"),
             "nodeCount": row["node_count"],
+            "version": rule_version,
             "lastRunId": row["last_run_id"],
             "lastRunStatus": row["last_run_status"],
             "lastRunRows": row["last_run_rows"],
@@ -2026,6 +2095,10 @@ class DesktopStore:
             proxy_name = "强制直连"
         else:
             proxy_name = None
+        try:
+            raw_ikey = row["idempotency_key"]
+        except (KeyError, IndexError, TypeError):
+            raw_ikey = None
         return {
             "id": row["id"],
             "name": row["name"],
@@ -2059,6 +2132,7 @@ class DesktopStore:
             "runCount": int(row["run_count"] or 0),
             "skipCount": int(row["skip_count"] or 0),
             "createdBy": row["created_by"] or "user",
+            "idempotencyKey": raw_ikey or None,
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
         }
@@ -2140,6 +2214,14 @@ class DesktopStore:
                 raise KeyError(f"Schedule '{schedule_id}' not found.")
             return self._row_to_schedule(row)
 
+    def get_schedule_by_idempotency_key(self, idempotency_key: str) -> dict[str, Any] | None:
+        clean = str(idempotency_key or "").strip()[:191]
+        if not clean:
+            return None
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(f"{self._schedule_select()} WHERE s.idempotency_key = ?", (clean,)).fetchone()
+            return self._row_to_schedule(row) if row is not None else None
+
     def create_schedule(
         self,
         *,
@@ -2163,46 +2245,70 @@ class DesktopStore:
         proxy_id: str | None = None,
         schedule_id: str | None = None,
         created_at: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         sid = schedule_id or f"sch_{uuid.uuid4().hex[:12]}"
         now = created_at or utc_now_iso()
+        clean_ikey = str(idempotency_key or "").strip()[:191] or None
         t_jobs = self._db.t("scheduled_jobs")
-        with self._lock, closing(self._connect()) as conn, conn:
-            conn.execute(
-                f"""
-                INSERT INTO {t_jobs} (
-                    id, name, rule_id, enabled, status, mode, config_json, summary_text,
-                    timezone, runtime_id, inputs_json, headless, overlap_policy, misfire_policy,
-                    misfire_grace_sec, next_run_at, last_triggered_at, last_trigger_status,
-                    last_run_id, last_error, run_count, skip_count, created_by, proxy_mode, proxy_id,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, 0, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sid,
-                    name,
-                    rule_id,
-                    1 if enabled else 0,
-                    status,
-                    mode,
-                    json.dumps(config, ensure_ascii=False),
-                    summary,
-                    timezone_name,
-                    runtime_id,
-                    json.dumps(inputs or {}, ensure_ascii=False),
-                    None if headless is None else (1 if headless else 0),
-                    overlap_policy,
-                    misfire_policy,
-                    int(misfire_grace_sec),
-                    next_run_at,
-                    created_by,
-                    proxy_mode or "inherit",
-                    proxy_id,
-                    now,
-                    now,
-                ),
-            )
-        return self.get_schedule(sid)
+        deduplicated = False
+        existing_id: str | None = None
+        try:
+            with self._lock, closing(self._connect()) as conn, conn:
+                conn.begin_immediate()
+                if clean_ikey is not None:
+                    existing = conn.execute(
+                        f"SELECT id FROM {t_jobs} WHERE idempotency_key = ?",
+                        (clean_ikey,),
+                    ).fetchone()
+                    if existing is not None:
+                        existing_id = str(existing["id"])
+                        deduplicated = True
+                if not deduplicated:
+                    conn.execute(
+                        f"""
+                        INSERT INTO {t_jobs} (
+                            id, name, rule_id, enabled, status, mode, config_json, summary_text,
+                            timezone, runtime_id, inputs_json, headless, overlap_policy, misfire_policy,
+                            misfire_grace_sec, next_run_at, last_triggered_at, last_trigger_status,
+                            last_run_id, last_error, run_count, skip_count, created_by, proxy_mode, proxy_id,
+                            idempotency_key, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, 0, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sid,
+                            name,
+                            rule_id,
+                            1 if enabled else 0,
+                            status,
+                            mode,
+                            json.dumps(config, ensure_ascii=False),
+                            summary,
+                            timezone_name,
+                            runtime_id,
+                            json.dumps(inputs or {}, ensure_ascii=False),
+                            None if headless is None else (1 if headless else 0),
+                            overlap_policy,
+                            misfire_policy,
+                            int(misfire_grace_sec),
+                            next_run_at,
+                            created_by,
+                            proxy_mode or "inherit",
+                            proxy_id,
+                            clean_ikey,
+                            now,
+                            now,
+                        ),
+                    )
+        except sqlite3.IntegrityError:
+            if clean_ikey is not None:
+                found = self.get_schedule_by_idempotency_key(clean_ikey)
+                if found is not None:
+                    return {**found, "deduplicated": True}
+            raise
+        if deduplicated and existing_id is not None:
+            return {**self.get_schedule(existing_id), "deduplicated": True}
+        return {**self.get_schedule(sid), "deduplicated": False}
 
     def update_schedule(
         self,
@@ -3223,6 +3329,10 @@ class DesktopStore:
             raw_cache_refs = row["cache_refs_json"]
         except (KeyError, IndexError, TypeError):
             raw_cache_refs = None
+        try:
+            raw_business_key = row["business_key"]
+        except (KeyError, IndexError, TypeError):
+            raw_business_key = None
         cache_refs = cls._parse_cache_refs(raw_cache_refs)
         out = {
             "id": row["id"],
@@ -3234,6 +3344,7 @@ class DesktopStore:
             "nodeId": row["node_id"],
             "datasetName": row["dataset_name"],
             "recordIndex": int(row["record_index"] or 0),
+            "businessKey": raw_business_key or None,
             "previewText": row["preview_text"] or "",
             "deliveries": deliveries,
             "hasDeliveryError": bool(row["has_delivery_error"]),
@@ -3243,6 +3354,282 @@ class DesktopStore:
         if include_payload:
             out["payload"] = payload
         return out
+
+    @staticmethod
+    def _extract_field_path(item: Any, field_path: str) -> Any:
+        if not field_path:
+            return None
+        if isinstance(item, dict):
+            if field_path in item:
+                return item[field_path]
+            cur: Any = item
+            for part in field_path.split("."):
+                if isinstance(cur, dict) and part in cur:
+                    cur = cur[part]
+                elif isinstance(cur, (list, tuple)) and part.isdigit():
+                    idx = int(part)
+                    cur = cur[idx] if 0 <= idx < len(cur) else None
+                else:
+                    return None
+            return cur
+        return None
+
+    @classmethod
+    def _normalize_business_key(
+        cls,
+        item: Any,
+        *,
+        dedupe_key: str | None = None,
+        explicit_key: str | None = None,
+    ) -> str | None:
+        raw_val: Any = explicit_key
+        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+            clean_dk = str(dedupe_key or "").strip()
+            if clean_dk:
+                raw_val = cls._extract_field_path(item, clean_dk)
+            elif isinstance(item, dict) and "record_key" in item:
+                raw_val = item.get("record_key")
+        if raw_val is None or isinstance(raw_val, (bool, dict, list)):
+            return None
+        clean = str(raw_val).strip()
+        if not clean:
+            return None
+        if len(clean) > 191:
+            return f"sha256:{hashlib.sha256(clean.encode('utf-8')).hexdigest()}"
+        return clean
+
+    @staticmethod
+    def _merge_cache_refs(existing: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        merged: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for ref in [*existing, *extra]:
+            if not isinstance(ref, dict):
+                continue
+            key = str(ref.get("key") or "").strip()
+            if not key:
+                continue
+            pid = str(ref.get("profileId") or "").strip()
+            pair = (pid, key)
+            if pair in seen:
+                continue
+            seen.add(pair)
+            merged.append(ref)
+        return merged
+
+    def record_emitted_items(
+        self,
+        *,
+        run_id: str,
+        rule_id: str,
+        rule_name: str,
+        schedule_id: str | None = None,
+        trigger_source: str = "manual",
+        node_id: str,
+        dataset_name: str,
+        items: list[Any],
+        deliveries: list[dict[str, Any]] | None = None,
+        emitted_at: str | None = None,
+        cache_refs_per_item: list[list[dict[str, Any]]] | None = None,
+        dedupe_key: str | None = None,
+        business_keys: list[str | None] | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently persist emitted items into Data Center, deduping by (rule_id, dataset_name, business_key)."""
+        if not items:
+            return {
+                "recordIds": [],
+                "insertedCount": 0,
+                "dedupedCount": 0,
+                "persistedCount": 0,
+            }
+        ts = emitted_at or utc_now_iso()
+        deliveries_list = [d for d in (deliveries or []) if isinstance(d, dict)]
+        has_err = self._compute_has_delivery_error(deliveries_list)
+        deliveries_raw = json.dumps(deliveries_list, ensure_ascii=False, default=str)
+        clean_rule = (rule_name or rule_id or "未命名流程")[:240]
+        clean_ds = (dataset_name or "default")[:180]
+        clean_src = (trigger_source or "manual")[:48]
+        t_rec = self._db.t("emitted_records")
+
+        prepared: list[tuple[int, Any, list[dict[str, Any]], str | None]] = []
+        batch_bkey_index: dict[str, int] = {}
+        batch_deduped = 0
+        for idx, item in enumerate(items):
+            item_refs = (
+                cache_refs_per_item[idx]
+                if cache_refs_per_item is not None and idx < len(cache_refs_per_item)
+                else []
+            )
+            refs_clean = [r for r in item_refs if isinstance(r, dict) and r.get("key")]
+            explicit_bk = business_keys[idx] if (business_keys is not None and idx < len(business_keys)) else None
+            bkey = self._normalize_business_key(item, dedupe_key=dedupe_key, explicit_key=explicit_bk)
+            if bkey is not None and bkey in batch_bkey_index:
+                prev_pos = batch_bkey_index[bkey]
+                prev_idx, _, prev_refs, _ = prepared[prev_pos]
+                prepared[prev_pos] = (prev_idx, item, self._merge_cache_refs(prev_refs, refs_clean), bkey)
+                batch_deduped += 1
+                continue
+            if bkey is not None:
+                batch_bkey_index[bkey] = len(prepared)
+            prepared.append((idx, item, refs_clean, bkey))
+
+        record_ids: list[str] = []
+        inserted_count = 0
+        deduped_count = batch_deduped
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.begin_immediate()
+            for idx, item, refs_clean, bkey in prepared:
+                payload_raw = json.dumps(item, ensure_ascii=False, default=str)
+                preview_text = self._summarize_record_payload(item)
+                if bkey is not None:
+                    existing = conn.execute(
+                        f"SELECT id, cache_refs_json FROM {t_rec} "
+                        f"WHERE rule_id = ? AND dataset_name = ? AND business_key = ?",
+                        (rule_id, clean_ds, bkey),
+                    ).fetchone()
+                    if existing is not None:
+                        existing_id = str(existing["id"])
+                        merged_refs = self._merge_cache_refs(
+                            self._parse_cache_refs(existing["cache_refs_json"]),
+                            refs_clean,
+                        )
+                        conn.execute(
+                            f"""
+                            UPDATE {t_rec}
+                            SET run_id = ?, rule_name = ?, schedule_id = ?, trigger_source = ?,
+                                node_id = ?, record_index = ?, payload_json = ?, preview_text = ?,
+                                deliveries_json = ?, has_delivery_error = ?, emitted_at = ?,
+                                cache_refs_json = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                run_id,
+                                clean_rule,
+                                schedule_id,
+                                clean_src,
+                                node_id,
+                                idx,
+                                payload_raw,
+                                preview_text,
+                                deliveries_raw,
+                                has_err,
+                                ts,
+                                json.dumps(merged_refs, ensure_ascii=False, default=str),
+                                existing_id,
+                            ),
+                        )
+                        record_ids.append(existing_id)
+                        deduped_count += 1
+                        continue
+
+                    rec_id = f"rec_{uuid.uuid4().hex[:12]}"
+                    refs_raw = json.dumps(refs_clean, ensure_ascii=False, default=str)
+                    if self._db.engine == "mysql":
+                        conn.execute(
+                            f"""
+                            INSERT INTO {t_rec} (
+                                id, run_id, rule_id, rule_name, schedule_id, trigger_source,
+                                node_id, dataset_name, record_index, payload_json, preview_text,
+                                deliveries_json, has_delivery_error, emitted_at, cache_refs_json, business_key
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON DUPLICATE KEY UPDATE
+                                run_id = VALUES(run_id), rule_name = VALUES(rule_name),
+                                schedule_id = VALUES(schedule_id), trigger_source = VALUES(trigger_source),
+                                node_id = VALUES(node_id), record_index = VALUES(record_index),
+                                payload_json = VALUES(payload_json), preview_text = VALUES(preview_text),
+                                deliveries_json = VALUES(deliveries_json),
+                                has_delivery_error = VALUES(has_delivery_error),
+                                emitted_at = VALUES(emitted_at), cache_refs_json = VALUES(cache_refs_json)
+                            """,
+                            (
+                                rec_id, run_id, rule_id, clean_rule, schedule_id, clean_src,
+                                node_id, clean_ds, idx, payload_raw, preview_text,
+                                deliveries_raw, has_err, ts, refs_raw, bkey,
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            f"""
+                            INSERT INTO {t_rec} (
+                                id, run_id, rule_id, rule_name, schedule_id, trigger_source,
+                                node_id, dataset_name, record_index, payload_json, preview_text,
+                                deliveries_json, has_delivery_error, emitted_at, cache_refs_json, business_key
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(rule_id, dataset_name, business_key)
+                            WHERE business_key IS NOT NULL AND business_key != ''
+                            DO UPDATE SET
+                                run_id = excluded.run_id, rule_name = excluded.rule_name,
+                                schedule_id = excluded.schedule_id, trigger_source = excluded.trigger_source,
+                                node_id = excluded.node_id, record_index = excluded.record_index,
+                                payload_json = excluded.payload_json, preview_text = excluded.preview_text,
+                                deliveries_json = excluded.deliveries_json,
+                                has_delivery_error = excluded.has_delivery_error,
+                                emitted_at = excluded.emitted_at, cache_refs_json = excluded.cache_refs_json
+                            """,
+                            (
+                                rec_id, run_id, rule_id, clean_rule, schedule_id, clean_src,
+                                node_id, clean_ds, idx, payload_raw, preview_text,
+                                deliveries_raw, has_err, ts, refs_raw, bkey,
+                            ),
+                        )
+                    actual = conn.execute(
+                        f"SELECT id FROM {t_rec} WHERE rule_id = ? AND dataset_name = ? AND business_key = ?",
+                        (rule_id, clean_ds, bkey),
+                    ).fetchone()
+                    final_id = str(actual["id"]) if actual is not None else rec_id
+                    record_ids.append(final_id)
+                    if final_id == rec_id:
+                        inserted_count += 1
+                    else:
+                        deduped_count += 1
+                else:
+                    rec_id = f"rec_{uuid.uuid4().hex[:12]}"
+                    conn.execute(
+                        f"""
+                        INSERT INTO {t_rec} (
+                            id, run_id, rule_id, rule_name, schedule_id, trigger_source,
+                            node_id, dataset_name, record_index, payload_json, preview_text,
+                            deliveries_json, has_delivery_error, emitted_at, cache_refs_json, business_key
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                        """,
+                        (
+                            rec_id,
+                            run_id,
+                            rule_id,
+                            clean_rule,
+                            schedule_id,
+                            clean_src,
+                            node_id,
+                            clean_ds,
+                            idx,
+                            payload_raw,
+                            preview_text,
+                            deliveries_raw,
+                            has_err,
+                            ts,
+                            json.dumps(refs_clean, ensure_ascii=False, default=str),
+                        ),
+                    )
+                    record_ids.append(rec_id)
+                    inserted_count += 1
+
+        self._notify_change(
+            "data",
+            "inserted",
+            run_id,
+            {
+                "ruleId": rule_id,
+                "datasetName": clean_ds,
+                "count": len(record_ids),
+                "insertedCount": inserted_count,
+                "dedupedCount": deduped_count,
+            },
+        )
+        return {
+            "recordIds": record_ids,
+            "insertedCount": inserted_count,
+            "dedupedCount": deduped_count,
+            "persistedCount": len(record_ids),
+        }
 
     def insert_emitted_records(
         self,
@@ -3258,60 +3645,25 @@ class DesktopStore:
         deliveries: list[dict[str, Any]] | None = None,
         emitted_at: str | None = None,
         cache_refs_per_item: list[list[dict[str, Any]]] | None = None,
+        dedupe_key: str | None = None,
+        business_keys: list[str | None] | None = None,
     ) -> list[str]:
-        if not items:
-            return []
-        ts = emitted_at or utc_now_iso()
-        deliveries_list = [d for d in (deliveries or []) if isinstance(d, dict)]
-        has_err = self._compute_has_delivery_error(deliveries_list)
-        deliveries_raw = json.dumps(deliveries_list, ensure_ascii=False, default=str)
-        clean_rule = (rule_name or rule_id or "未命名流程")[:240]
-        clean_ds = (dataset_name or "default")[:180]
-        clean_src = (trigger_source or "manual")[:48]
-        t_rec = self._db.t("emitted_records")
-        rows_to_insert: list[tuple[Any, ...]] = []
-        record_ids: list[str] = []
-        for idx, item in enumerate(items):
-            rec_id = f"rec_{uuid.uuid4().hex[:12]}"
-            record_ids.append(rec_id)
-            item_refs = (
-                cache_refs_per_item[idx]
-                if cache_refs_per_item is not None and idx < len(cache_refs_per_item)
-                else []
-            )
-            refs_clean = [r for r in item_refs if isinstance(r, dict) and r.get("key")]
-            rows_to_insert.append(
-                (
-                    rec_id,
-                    run_id,
-                    rule_id,
-                    clean_rule,
-                    schedule_id,
-                    clean_src,
-                    node_id,
-                    clean_ds,
-                    idx,
-                    json.dumps(item, ensure_ascii=False, default=str),
-                    self._summarize_record_payload(item),
-                    deliveries_raw,
-                    has_err,
-                    ts,
-                    json.dumps(refs_clean, ensure_ascii=False, default=str),
-                )
-            )
-        with self._lock, closing(self._connect()) as conn, conn:
-            conn.executemany(
-                f"""
-                INSERT INTO {t_rec} (
-                    id, run_id, rule_id, rule_name, schedule_id, trigger_source,
-                    node_id, dataset_name, record_index, payload_json, preview_text,
-                    deliveries_json, has_delivery_error, emitted_at, cache_refs_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows_to_insert,
-            )
-        self._notify_change("data", "inserted", run_id, {"ruleId": rule_id, "datasetName": clean_ds, "count": len(record_ids)})
-        return record_ids
+        res = self.record_emitted_items(
+            run_id=run_id,
+            rule_id=rule_id,
+            rule_name=rule_name,
+            schedule_id=schedule_id,
+            trigger_source=trigger_source,
+            node_id=node_id,
+            dataset_name=dataset_name,
+            items=items,
+            deliveries=deliveries,
+            emitted_at=emitted_at,
+            cache_refs_per_item=cache_refs_per_item,
+            dedupe_key=dedupe_key,
+            business_keys=business_keys,
+        )
+        return list(res["recordIds"])
 
     def attach_emitted_record_cache_refs(self, updates: dict[str, list[dict[str, Any]]]) -> int:
         if not updates:

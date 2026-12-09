@@ -49,7 +49,7 @@ class OutputEmitContext:
     rule_name: str = ""
     schedule_id: str | None = None
     trigger_source: str = "manual"
-    persist_records: Callable[..., list[str]] | None = None
+    persist_records: Callable[..., Any] | None = None
     attach_cache_refs: Callable[[dict[str, list[dict[str, Any]]]], int] | None = None
     resolve_target: Callable[[str | None, str], dict[str, Any] | None] | None = None
     storage_summary: Callable[[], str] | None = None
@@ -659,6 +659,7 @@ async def dispatch_output_targets(
     export_path: str,
     webhook_url: str,
     cache_refs_per_item: list[list[dict[str, Any]]] | None = None,
+    dedupe_key: str = "",
 ) -> dict[str, Any]:
     targets = normalize_output_targets(node_cfg, export_format=export_fmt, webhook_url=webhook_url)
     emitted_at = utc_now_iso()
@@ -778,6 +779,8 @@ async def dispatch_output_targets(
             )
 
     persisted_count = 0
+    inserted_count = 0
+    deduped_count = 0
     persisted_ids: list[str] = []
     if "local_db" in targets and records and context and context.persist_records:
         summary_label = context.storage_summary() if context.storage_summary else "数据中心"
@@ -805,26 +808,37 @@ async def dispatch_output_targets(
                 "deliveries": all_deliveries,
                 "emitted_at": emitted_at,
             }
-            if cache_refs_per_item is not None:
-                try:
-                    sig = inspect.signature(context.persist_records)
-                    if "cache_refs_per_item" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    ):
-                        persist_kwargs["cache_refs_per_item"] = cache_refs_per_item
-                except (TypeError, ValueError):
+            try:
+                sig = inspect.signature(context.persist_records)
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if cache_refs_per_item is not None and ("cache_refs_per_item" in sig.parameters or has_varkw):
                     persist_kwargs["cache_refs_per_item"] = cache_refs_per_item
-            inserted_ids = context.persist_records(**persist_kwargs)
-            persisted_ids = list(inserted_ids or [])
-            persisted_count = len(persisted_ids)
+                if dedupe_key and ("dedupe_key" in sig.parameters or has_varkw):
+                    persist_kwargs["dedupe_key"] = dedupe_key
+            except (TypeError, ValueError):
+                if cache_refs_per_item is not None:
+                    persist_kwargs["cache_refs_per_item"] = cache_refs_per_item
+                if dedupe_key:
+                    persist_kwargs["dedupe_key"] = dedupe_key
+
+            persist_res = context.persist_records(**persist_kwargs)
+            if isinstance(persist_res, dict):
+                persisted_ids = list(persist_res.get("recordIds") or [])
+                inserted_count = int(persist_res.get("insertedCount", len(persisted_ids)))
+                deduped_count = int(persist_res.get("dedupedCount", 0))
+                persisted_count = int(persist_res.get("persistedCount", len(persisted_ids)))
+            else:
+                persisted_ids = list(persist_res or [])
+                inserted_count = len(persisted_ids)
+                deduped_count = 0
+                persisted_count = len(persisted_ids)
+            local_receipt["insertedCount"] = inserted_count
+            local_receipt["dedupedCount"] = deduped_count
             deliveries = all_deliveries
         except Exception as exc:
-            err_msg = f"数据中心入库失败：{exc}"
-            errors.append(err_msg)
-            deliveries = [
-                {**local_receipt, "status": "error", "count": 0, "error": str(exc)},
-                *deliveries,
-            ]
+            # Never swallow Data Center persistence failures silently: fail the output.emit step
+            # so downstream cache/watermark commits are skipped and retries cannot lose data.
+            raise RuntimeError(f"数据中心入库失败：{exc}") from exc
     elif "local_db" in targets:
         deliveries = [
             {
@@ -847,6 +861,8 @@ async def dispatch_output_targets(
         "exportFile": export_file,
         "deliveries": deliveries,
         "persistedCount": persisted_count,
+        "insertedCount": inserted_count,
+        "dedupedCount": deduped_count,
         "persistedIds": persisted_ids,
         "errors": errors,
     }

@@ -11,6 +11,13 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
 fi
 
 export PYTHONPATH="${ROOT_DIR}:${ROOT_DIR}/mcp-server${PYTHONPATH:+:${PYTHONPATH}}"
-export PRODUCT_HUB_URL="${PRODUCT_HUB_URL:-http://127.0.0.1:8765}"
+# Strip unresolved template placeholders (e.g. ${user_config.product_hub_url}) so
+# ProductHubClient can fall back cleanly to ~/.config/product-hub/config.json or default.
+if [[ "${PRODUCT_HUB_URL:-}" == *'${'*'}'* ]]; then
+  unset PRODUCT_HUB_URL
+fi
+if [[ -n "${PRODUCT_HUB_URL:-}" ]]; then
+  export PRODUCT_HUB_URL
+fi
 
 exec "${PYTHON_BIN}" -m product_hub_mcp.server

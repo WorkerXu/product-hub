@@ -7,6 +7,7 @@ import base64
 from contextlib import AsyncExitStack, suppress
 import json
 import random
+import shutil
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -183,6 +184,7 @@ class ActuatorRunner:
         human_checkpoints: dict[str, tuple[asyncio.Event, dict[str, Any]]] | None = None,
         auto_skip_human_checkpoint: bool = False,
         allow_output_delivery: bool = True,
+        dry_run: bool | None = None,
         emit_context: OutputEmitContext | None = None,
         proxy_context: Any = None,
     ) -> None:
@@ -202,7 +204,8 @@ class ActuatorRunner:
         self.node_manager = node_manager
         self.human_checkpoints = human_checkpoints
         self.auto_skip_human_checkpoint = auto_skip_human_checkpoint
-        self.allow_output_delivery = allow_output_delivery
+        self.dry_run = (not allow_output_delivery) if dry_run is None else bool(dry_run)
+        self.allow_output_delivery = False if self.dry_run else allow_output_delivery
         self.emit_context = emit_context
         self.proxy_context = proxy_context
         self.checkpoints: dict[str, StepCheckpoint] = {}
@@ -290,6 +293,65 @@ class ActuatorRunner:
         if asyncio.iscoroutine(res):
             await res
 
+    def _collect_dry_run_meta(self, traces: list[StepTrace]) -> dict[str, Any] | None:
+        if not self.dry_run:
+            return None
+        unverified: list[dict[str, Any]] = []
+        seen_unverified: set[str] = set()
+        simulated: list[dict[str, Any]] = []
+        seen_simulated: set[str] = set()
+
+        def _walk(items: list[StepTrace]) -> None:
+            for tr in items:
+                if tr.nodeType == "code.script":
+                    if tr.nodeId not in seen_unverified:
+                        seen_unverified.add(tr.nodeId)
+                        unverified.append({
+                            "nodeId": tr.nodeId,
+                            "slug": tr.slug,
+                            "nodeType": tr.nodeType,
+                            "label": tr.label,
+                            "reason": "Arbitrary user script code in code.script cannot be statically guaranteed side-effect-free during dry-run.",
+                        })
+                else:
+                    pkg = self.node_packages.get(tr.nodeType)
+                    if pkg is not None and getattr(pkg, "implementation", None) == "python_handler":
+                        if tr.nodeId not in seen_unverified:
+                            seen_unverified.add(tr.nodeId)
+                            unverified.append({
+                                "nodeId": tr.nodeId,
+                                "slug": tr.slug,
+                                "nodeType": tr.nodeType,
+                                "label": tr.label,
+                                "reason": "Custom Python handler code cannot be statically guaranteed side-effect-free during dry-run.",
+                            })
+                if isinstance(tr.output, dict) and tr.output.get("dryRunSimulated") is True:
+                    if tr.nodeId not in seen_simulated:
+                        seen_simulated.add(tr.nodeId)
+                        simulated.append({
+                            "nodeId": tr.nodeId,
+                            "slug": tr.slug,
+                            "nodeType": tr.nodeType,
+                            "blockedSideEffect": tr.output.get("blockedSideEffect") or tr.output.get("dryRunIsolatedBackend") or "simulated",
+                        })
+                if tr.children:
+                    _walk(tr.children)
+
+        _walk(traces)
+        return {
+            "dryRun": True,
+            "isolatedSinks": [
+                "output.emit",
+                "io.cache",
+                "io.file(writes)",
+                "io.database(writes)",
+                "net.notify",
+                "system.shell",
+            ],
+            "simulatedSideEffectNodes": simulated,
+            "unverifiedSideEffectNodes": unverified,
+        }
+
     async def run(
         self,
         workflow_raw: GFlowWorkflow | dict[str, Any],
@@ -317,19 +379,22 @@ class ActuatorRunner:
             )
 
         state_store = StateStore(workflow.stateSchema)
+        effective_dry_run = bool(self.dry_run or not self.allow_output_delivery)
         root_scope = ExecutionScope(
             inputs=inputs,
             input_schema=workflow.inputs,
             state_store=state_store,
             local_bindings={
                 "$workflow": {"id": workflow.id, "name": workflow.name},
-                "$dryRun": not self.allow_output_delivery,
+                "$dryRun": effective_dry_run,
                 "$runId": run_id,
             },
+            dry_run=effective_dry_run,
         )
         traces: list[StepTrace] = []
         datasets: dict[str, list[Any]] = {}
         node_outputs: dict[str, Any] = {}
+        run_succeeded = False
         t0 = time.perf_counter()
         if self.capture_step_frames:
             await active_session.start_preview(run_id)
@@ -371,6 +436,7 @@ class ActuatorRunner:
                 )
 
             status = "stopped" if self._stop_requested else "completed"
+            run_succeeded = status == "completed"
             duration_ms = round((time.perf_counter() - t0) * 1000, 1)
             shot = await active_session.capture_viewport_base64() if self.capture_step_frames else None
             await self._emit(
@@ -392,6 +458,7 @@ class ActuatorRunner:
                 nodeOutputs=node_outputs,
                 traces=traces,
                 artifacts=active_session.artifacts.records,
+                dryRunMeta=self._collect_dry_run_meta(traces),
             )
         except asyncio.CancelledError:
             if not self._stop_requested:
@@ -404,6 +471,7 @@ class ActuatorRunner:
                 runId=run_id, workflowId=workflow.id, status="stopped", durationMs=duration_ms,
                 datasets=datasets, state=state_store.snapshot(), nodeOutputs=node_outputs,
                 traces=traces, artifacts=active_session.artifacts.records,
+                dryRunMeta=self._collect_dry_run_meta(traces),
             )
         except Exception as exc:
             duration_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -427,9 +495,10 @@ class ActuatorRunner:
                 traces=traces,
                 artifacts=active_session.artifacts.records,
                 error=str(exc),
+                dryRunMeta=self._collect_dry_run_meta(traces),
             )
         finally:
-            if self.emit_context and self.emit_context.attach_cache_refs:
+            if run_succeeded and not effective_dry_run and self.emit_context and self.emit_context.attach_cache_refs:
                 try:
                     backfill = state_store.collect_post_emit_cache_refs()
                     if backfill:
@@ -442,6 +511,9 @@ class ActuatorRunner:
                 for suffix in ("", "-wal", "-shm"):
                     with suppress(OSError):
                         Path(f"{dry_path}{suffix}").unlink(missing_ok=True)
+            for sandbox_dir in getattr(state_store, "_dryrun_sandbox_dirs", ()):
+                with suppress(OSError):
+                    shutil.rmtree(sandbox_dir, ignore_errors=True)
             if owns_session:
                 await active_session.close()
 
@@ -468,7 +540,8 @@ class ActuatorRunner:
             inputs=history.inputs,
             input_schema=workflow.inputs,
             state_store=StateStore(workflow.stateSchema),
-            local_bindings={"$workflow": {"id": workflow.id, "name": workflow.name}},
+            local_bindings={"$workflow": {"id": workflow.id, "name": workflow.name}, "$dryRun": True},
+            dry_run=True,
         )
         entries: list[str] = []
         reused = False
@@ -508,7 +581,9 @@ class ActuatorRunner:
         run_id = f"step_{uuid.uuid4().hex[:8]}"
         await session.start_preview(run_id)
         prev_allow_delivery = self.allow_output_delivery
+        prev_dry_run = self.dry_run
         self.allow_output_delivery = False
+        self.dry_run = True
         try:
             await self._exec_chain(entries, compiled, session, scope, run_id, traces, {}, {})
         except StepReached:
@@ -518,6 +593,14 @@ class ActuatorRunner:
                 raise ValueError(str(exc)) from exc
         finally:
             self.allow_output_delivery = prev_allow_delivery
+            self.dry_run = prev_dry_run
+            for dry_path in getattr(scope.state_store, "_dryrun_cache_files", ()):
+                for suffix in ("", "-wal", "-shm"):
+                    with suppress(OSError):
+                        Path(f"{dry_path}{suffix}").unlink(missing_ok=True)
+            for sandbox_dir in getattr(scope.state_store, "_dryrun_sandbox_dirs", ()):
+                with suppress(OSError):
+                    shutil.rmtree(sandbox_dir, ignore_errors=True)
             session.set_browser_disabled(False)
             session.clear_preview_source(run_id)
 
@@ -578,12 +661,14 @@ class ActuatorRunner:
                 inputs=inputs,
                 input_schema=workflow.inputs,
                 state_store=StateStore(workflow.stateSchema),
-                local_bindings={"$workflow": {"id": workflow.id, "name": workflow.name}},
+                local_bindings={"$workflow": {"id": workflow.id, "name": workflow.name}, "$dryRun": True},
+                dry_run=True,
             )
             for k, v in (prior_outputs or {}).items():
                 scope.set_output(k, k, v)
         else:
             scope = replay_scope.copy_for_replay()
+            scope.dry_run = True
 
         traces: list[StepTrace] = []
         datasets: dict[str, list[Any]] = {}
@@ -592,7 +677,9 @@ class ActuatorRunner:
         if self.capture_step_frames:
             await session.start_preview(run_id)
         prev_allow_delivery = self.allow_output_delivery
+        prev_dry_run = self.dry_run
         self.allow_output_delivery = False
+        self.dry_run = True
         try:
             await self._exec_node_with_policy(
                 node=node,
@@ -610,6 +697,14 @@ class ActuatorRunner:
                 raise
         finally:
             self.allow_output_delivery = prev_allow_delivery
+            self.dry_run = prev_dry_run
+            for dry_path in getattr(scope.state_store, "_dryrun_cache_files", ()):
+                for suffix in ("", "-wal", "-shm"):
+                    with suppress(OSError):
+                        Path(f"{dry_path}{suffix}").unlink(missing_ok=True)
+            for sandbox_dir in getattr(scope.state_store, "_dryrun_sandbox_dirs", ()):
+                with suppress(OSError):
+                    shutil.rmtree(sandbox_dir, ignore_errors=True)
             session.clear_preview_source(run_id)
         return traces[-1]
 
@@ -621,11 +716,14 @@ class ActuatorRunner:
         checkpoint: StepCheckpoint,
     ) -> tuple[StepTrace, str]:
         prev_allow_delivery = self.allow_output_delivery
+        prev_dry_run = self.dry_run
         self.allow_output_delivery = False
+        self.dry_run = True
         try:
             return await self._replay_single_step_inner(workflow, node_id, session, checkpoint)
         finally:
             self.allow_output_delivery = prev_allow_delivery
+            self.dry_run = prev_dry_run
 
     async def _replay_single_step_inner(
         self,

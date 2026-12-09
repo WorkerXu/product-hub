@@ -38,7 +38,8 @@ def output_sources(run: dict[str, Any]) -> dict[tuple[str, str], list[Any]]:
 class OutputCheck(BaseModel):
     source: Literal["dataset", "node"]
     name: str = Field(min_length=1, max_length=160)
-    minRecords: int = Field(ge=1, le=10000)
+    minRecords: int = Field(ge=0, le=10000)
+    maxRecords: int | None = Field(default=None, ge=0, le=10000)
     requiredFields: list[str] = Field(default_factory=list, max_length=20)
     uniqueBy: str | None = None
     urlFields: list[str] = Field(default_factory=list, max_length=10)
@@ -72,6 +73,10 @@ def _record_issues(check: OutputCheck, rows: list[Any]) -> Iterable[str]:
     valid_count = sum(has_sample(row) for row in rows)
     if valid_count < check.minRecords:
         yield f"有效记录只有 {valid_count} 条，预期至少 {check.minRecords} 条。"
+    if check.maxRecords is not None and valid_count > check.maxRecords:
+        yield f"有效记录有 {valid_count} 条，超出预期上限 {check.maxRecords} 条。"
+    if check.minRecords == 0 and len(rows) == 0:
+        return
     if any(isinstance(row, dict) for row in rows) and not (
         check.requiredFields or check.uniqueBy or check.urlFields or check.minTextLengths
     ):
@@ -114,6 +119,11 @@ def review_output(review: OutputReview, run: dict[str, Any], expects_data: bool)
     sources = output_sources(run)
     errors = []
     checked_sources = []
+    run_status = run.get("status")
+    if run_status != "completed":
+        err_detail = str(run.get("error") or run.get("errorMessage") or "").strip()
+        suffix = f"（{err_detail}）" if err_detail else ""
+        errors.append(f"运行状态为 {run_status!r}，未完成成功，无法通过输出验收{suffix}。")
     if not review.reason.strip():
         errors.append("请说明样本与用户目标匹配或不匹配的理由。")
     if expects_data and not review.checks:
@@ -124,8 +134,11 @@ def review_output(review: OutputReview, run: dict[str, Any], expects_data: bool)
     for check in review.checks:
         rows = sources.get((check.source, check.name))
         if rows is None:
-            errors.append(f"试跑中没有找到 {check.source} {check.name!r}。")
-            continue
+            if check.minRecords == 0 and check.source == "dataset":
+                rows = []
+            else:
+                errors.append(f"试跑中没有找到 {check.source} {check.name!r}。")
+                continue
         checked_sources.append({"source": check.source, "name": check.name, "totalCount": len(rows)})
         errors.extend(f"{check.name}: {issue}" for issue in _record_issues(check, rows))
 

@@ -244,6 +244,13 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
   );
   const rulesRef = useRef(rules);
   rulesRef.current = rules;
+  const ruleVersionsRef = useRef<Map<string, number>>(
+    new Map(
+      ((initialBootstrap?.rules as DesktopRuleRecord[] | undefined) ?? [])
+        .filter((r) => typeof r.version === "number")
+        .map((r) => [r.id, r.version as number]),
+    ),
+  );
   const [taskResult, setTaskResult] = useState<DesktopTaskPage>(() => ({
     tasks: initialBootstrap?.tasks ?? [], stats: initialBootstrap?.taskStats ?? EMPTY_TASK_STATS,
     total: initialBootstrap?.taskTotal ?? 0, page: 1, pageSize: TASK_PAGE_SIZE,
@@ -425,7 +432,16 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
       const fromCache = resp.headers.get("X-Geefox-Source") === "cache";
       if (fromCache) return false;
       const data = await resp.json();
-      if (epoch === ruleWriteEpoch.current) setRules(data.rules ?? []);
+      if (epoch === ruleWriteEpoch.current) {
+        const nextRules: DesktopRuleRecord[] = data.rules ?? [];
+        setRules(nextRules);
+        const editingId = navTabRef.current === "studio-edit" ? useWorkflowStore.getState().workflow.id : null;
+        for (const r of nextRules) {
+          if (typeof r.version === "number" && (r.id !== editingId || !ruleVersionsRef.current.has(r.id))) {
+            ruleVersionsRef.current.set(r.id, r.version);
+          }
+        }
+      }
       if (data.taskStats) setTaskResult((current) => ({
         ...current, stats: data.taskStats,
         ...(Array.isArray(data.pendingCheckpoints) ? { pendingCheckpoints: data.pendingCheckpoints } : {}),
@@ -566,6 +582,9 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
   const openRuleInEditor = (rule: DesktopRuleRecord) => {
     const state = useWorkflowStore.getState();
     const fromTaskView = navTab === "studio-readonly" || state.sessionId.startsWith("task_");
+    if (typeof rule.version === "number") {
+      ruleVersionsRef.current.set(rule.id, rule.version);
+    }
     if (state.workflow.id !== rule.id || fromTaskView) {
       state.loadWorkflow(rule.workflow, false);
     }
@@ -586,14 +605,39 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
   };
 
   const writeRule = useCallback((workflow: GFlowWorkflow) => {
-    const body = JSON.stringify({ workflow });
     const pending = ruleWrites.current.then(async () => {
       try {
+        const expectedVersion = ruleVersionsRef.current.get(workflow.id);
+        const payload: { workflow: GFlowWorkflow; expectedVersion?: number } = expectedVersion !== undefined
+          ? { workflow, expectedVersion }
+          : { workflow };
         const response = await fetch(`/api/actuator/desktop/rules/${encodeURIComponent(workflow.id)}`, {
-          method: "PUT", headers: { "Content-Type": "application/json" }, body,
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
         });
+        if (response.status === 409) {
+          let detail = t("该流程已在其他位置更新，请重新打开最新版本后再保存。");
+          try {
+            const conflict = await response.json();
+            if (typeof conflict?.detail === "string" && conflict.detail.trim()) {
+              detail = conflict.detail;
+            }
+            if (typeof conflict?.currentVersion === "number") {
+              ruleVersionsRef.current.set(workflow.id, conflict.currentVersion);
+            }
+          } catch {
+            // keep default message
+          }
+          setOperationNotice({ state: "error", title: t("流程版本冲突"), detail });
+          void fetchBootstrap();
+          return false;
+        }
         if (!response.ok) return false;
         const saved: DesktopRuleRecord = await response.json();
+        if (typeof saved.version === "number") {
+          ruleVersionsRef.current.set(saved.id, saved.version);
+        }
         ruleWriteEpoch.current += 1;
         setRules((current) => [saved, ...current.filter(({ id }) => id !== saved.id)]);
         return true;
@@ -603,7 +647,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     });
     ruleWrites.current = pending;
     return pending;
-  }, []);
+  }, [fetchBootstrap, t]);
 
   useEffect(() => {
     const pendingMap = new Map<string, { wf: GFlowWorkflow; timer: number }>();
@@ -657,6 +701,9 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
       });
       await requireSuccess(response, t("导入流程失败"));
       const saved: DesktopRuleRecord = await response.json();
+      if (typeof saved.version === "number") {
+        ruleVersionsRef.current.set(saved.id, saved.version);
+      }
       ruleWriteEpoch.current += 1;
       setRules((current) => [saved, ...current.filter(({ id }) => id !== saved.id)]);
       setOperationNotice({ state: "success", title: t("已导入「{name}」。", { name: wf.name }) });

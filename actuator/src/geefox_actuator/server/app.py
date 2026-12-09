@@ -239,6 +239,7 @@ class WorkflowRunRequest(BaseModel):
     maxIterationsCap: int | None = Field(default=None, ge=1)
     sampleLimit: int | None = Field(default=None, ge=1, le=50)
     allowOutputDelivery: bool | None = None
+    dryRun: bool | None = None
     requestId: str | None = Field(default=None, min_length=1, max_length=80)
     autoSkipHumanCheckpoints: bool = False
 
@@ -600,6 +601,7 @@ def create_actuator_app(
                 node_packages=test_packages,
                 node_manager=node_manager,
                 allow_output_delivery=False,
+                dry_run=True,
             )
             report = await runner.run(workflow, session=sess)
             return {
@@ -737,6 +739,7 @@ def create_actuator_app(
                 artifact_dir=artifact_dir, capture_step_inputs=True, max_iterations_cap=3,
                 preview_limit=5, node_packages=packages, node_manager=node_manager,
                 allow_output_delivery=False,
+                dry_run=True,
             )
             return (await runner.run(workflow, session=sess)).model_dump()
 
@@ -1114,6 +1117,7 @@ def create_actuator_app(
             node_manager=node_manager,
             human_checkpoints=hub.human_checkpoints,
             allow_output_delivery=False,
+            dry_run=True,
             proxy_context=_build_proxy_context(),
         )
         try:
@@ -1159,6 +1163,9 @@ def create_actuator_app(
         workflow = GFlowWorkflow.model_validate(req.workflow)
         is_full_run = req.sampleLimit is None
         deliver_outputs = is_full_run if req.allowOutputDelivery is None else bool(req.allowOutputDelivery)
+        is_dry_run = (not deliver_outputs) if req.dryRun is None else bool(req.dryRun)
+        if is_dry_run:
+            deliver_outputs = False
         emit_ctx = emit_context_factory(workflow, "studio") if (deliver_outputs and emit_context_factory) else None
 
         runner = ActuatorRunner(
@@ -1175,6 +1182,7 @@ def create_actuator_app(
             human_checkpoints=hub.human_checkpoints,
             auto_skip_human_checkpoint=req.autoSkipHumanCheckpoints,
             allow_output_delivery=deliver_outputs,
+            dry_run=is_dry_run,
             emit_context=emit_ctx,
             proxy_context=_build_proxy_context(),
         )
@@ -1235,6 +1243,7 @@ def create_actuator_app(
             artifact_dir=artifact_dir, node_packages=registry.packages,
             node_manager=node_manager, human_checkpoints=hub.human_checkpoints,
             allow_output_delivery=False,
+            dry_run=True,
             proxy_context=_build_proxy_context(),
         )
         try:

@@ -5,6 +5,8 @@
   "author": {
     "name": "Product Hub"
   },
+  "homepage": "https://product-hub.xtmzb127896.space",
+  "repository": "https://github.com/WorkerXu/product-hub",
   "license": "GeeFox Non-Commercial Source License v1.0",
   "keywords": [
     "dataflow",
@@ -32,8 +34,8 @@
       "Dry-run my Product Hub workflow, verify output quality, run it in Task Center, and inspect Data Center records.",
       "Create a daily incremental schedule for an existing Product Hub workflow."
     ],
-    "logo": "./assets/logo.svg",
-    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/icon.png",
+    "composerIcon": "./assets/icon.png",
     "screenshots": [],
     "brandColor": "#2563EB"
   }

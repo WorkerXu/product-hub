@@ -332,10 +332,12 @@ class ExecutionScope:
         parent: ExecutionScope | None = None,
         local_bindings: dict[str, Any] | None = None,
         loop_element: Locator | None = None,
+        dry_run: bool | None = None,
     ) -> None:
         self.parent = parent
         self.state_store = state_store or (parent.state_store if parent else StateStore())
         self._loop_element = loop_element if loop_element is not None else (parent.loop_element if parent else None)
+        self.dry_run = bool(parent.dry_run) if (dry_run is None and parent is not None) else bool(dry_run)
 
         if parent is None:
             resolved_inputs: dict[str, Any] = {}
@@ -354,6 +356,17 @@ class ExecutionScope:
     def loop_element(self) -> Locator | None:
         return self._loop_element
 
+    @property
+    def is_dry_run(self) -> bool:
+        if self.dry_run:
+            return True
+        cur: ExecutionScope | None = self
+        while cur is not None:
+            if cur.dry_run or cur._locals.get("$dryRun"):
+                return True
+            cur = cur.parent
+        return False
+
     def fork(
         self,
         bindings: dict[str, Any] | None = None,
@@ -364,6 +377,7 @@ class ExecutionScope:
             parent=self,
             local_bindings=bindings,
             loop_element=loop_element,
+            dry_run=self.dry_run,
         )
 
     def set_output(self, slug: str, node_id: str, value: Any) -> None:
@@ -379,7 +393,11 @@ class ExecutionScope:
         bindings.pop("input")
         bindings.pop("state")
         return ExecutionScope(
-            inputs=inputs, state_store=state_store, local_bindings=bindings, loop_element=self.loop_element
+            inputs=inputs,
+            state_store=state_store,
+            local_bindings=bindings,
+            loop_element=self.loop_element,
+            dry_run=self.is_dry_run,
         )
 
     def to_eval_dict(self) -> dict[str, Any]:

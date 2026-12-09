@@ -39,7 +39,7 @@ for src_dir in (
         sys.path.insert(0, str(src_dir))
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response, WebSocket
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from sse_starlette.sse import EventSourceResponse
@@ -68,7 +68,7 @@ from backend.scheduler import (
     compute_preview_runs,
     normalize_schedule_config,
 )
-from backend.store import DesktopStore, MAX_TASK_PARALLELISM
+from backend.store import DesktopStore, MAX_TASK_PARALLELISM, RuleVersionConflictError
 from backend.task_queue import DesktopTaskQueue, TaskExecution, own_task_queue
 from geefox_actuator.browser.fingerprint import reset_profile_seed
 from geefox_actuator.browser.geoip import GeoIpDbManager
@@ -97,6 +97,7 @@ from geefox_actuator.server.sessions import SessionActivity, SessionHub
 class RuleSaveRequest(BaseModel):
     workflow: dict[str, Any]
     runtimeId: str | None = None
+    expectedVersion: int | None = Field(default=None, ge=0)
 
 
 class TaskTriggerRequest(BaseModel):
@@ -184,6 +185,7 @@ class ScheduleUpsertRequest(BaseModel):
     proxyMode: Literal["inherit", "default", "profile", "direct"] = "inherit"
     proxyId: str | None = None
     createdBy: str = "user"
+    idempotencyKey: str | None = Field(default=None, max_length=191)
 
 
 class ProxySaveRequest(BaseModel):
@@ -353,8 +355,9 @@ def _make_emit_context(
     trigger_source: str = "manual",
     pi_service: ProductIntelService | None = None,
 ) -> OutputEmitContext:
-    def _persist_records_with_hook(**kwargs: Any) -> list[str]:
-        record_ids = store.insert_emitted_records(**kwargs)
+    def _persist_records_with_hook(**kwargs: Any) -> dict[str, Any]:
+        res = store.record_emitted_items(**kwargs)
+        record_ids = list(res.get("recordIds") or [])
         if pi_service is not None and record_ids:
             try:
                 pi_service.on_records_persisted(
@@ -365,7 +368,7 @@ def _make_emit_context(
                 )
             except Exception:
                 pass
-        return record_ids
+        return res
 
     return OutputEmitContext(
         run_id=run_id,
@@ -677,6 +680,7 @@ async def execute_desktop_task(
         node_manager=node_manager,
         human_checkpoints=hub.human_checkpoints,
         allow_output_delivery=True,
+        dry_run=False,
         emit_context=_make_emit_context(
             store,
             run_id=run_id,
@@ -868,14 +872,19 @@ def create_desktop_router(
 
     @router.post("/rules")
     async def create_or_save_rule(req: RuleSaveRequest) -> dict[str, Any]:
-        return save_workflow(req.workflow, req.runtimeId)
+        return save_workflow(req.workflow, req.runtimeId, expected_version=req.expectedVersion)
 
     @router.put("/rules/{rule_id}")
     async def update_rule(rule_id: str, req: RuleSaveRequest) -> dict[str, Any]:
         wf = {**req.workflow, "id": rule_id}
-        return save_workflow(wf, req.runtimeId)
+        return save_workflow(wf, req.runtimeId, expected_version=req.expectedVersion)
 
-    def save_workflow(workflow: dict[str, Any], runtime_id: str | None) -> dict[str, Any]:
+    def save_workflow(
+        workflow: dict[str, Any],
+        runtime_id: str | None,
+        *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
         try:
             normalized = GFlowWorkflow.model_validate(workflow).model_dump(mode="json")
             if normalized["version"] != "1.0":
@@ -883,7 +892,7 @@ def create_desktop_router(
             for key in ("id", "name"):
                 if key not in workflow:
                     normalized.pop(key)
-            return store.save_rule(normalized, runtime_id=runtime_id)
+            return store.save_rule(normalized, runtime_id=runtime_id, expected_version=expected_version)
         except ValidationError as exc:
             first = exc.errors(include_input=False)[0]
             field = ".".join(map(str, first["loc"]))
@@ -1199,14 +1208,26 @@ def create_desktop_router(
             raise HTTPException(status_code=404, detail="找不到指定的计划任务。") from exc
 
     @router.post("/schedules", status_code=201)
-    async def create_schedule(req: ScheduleUpsertRequest) -> dict[str, Any]:
+    async def create_schedule(req: ScheduleUpsertRequest, response: Response) -> dict[str, Any]:
+        clean_ikey = (req.idempotencyKey or "").strip() or None
+        if clean_ikey is not None:
+            existing = store.get_schedule_by_idempotency_key(clean_ikey)
+            if existing is not None:
+                response.status_code = 200
+                return {**existing, "deduplicated": True}
         prepared = _prepare_schedule_payload(req)
         preview_runs = prepared.pop("previewRuns")
+        if clean_ikey is not None:
+            prepared["idempotency_key"] = clean_ikey
         created = store.create_schedule(**prepared)
+        deduplicated = bool(created.get("deduplicated"))
+        if deduplicated:
+            response.status_code = 200
+            return {**created, "deduplicated": True}
         if scheduler is not None:
             scheduler.notify()
         events.publish("schedules", "created", entity_id=created["id"])
-        return {**created, "previewRuns": preview_runs}
+        return {**created, "deduplicated": False, "previewRuns": preview_runs}
 
     @router.put("/schedules/{schedule_id}")
     async def update_schedule(schedule_id: str, req: ScheduleUpsertRequest) -> dict[str, Any]:
@@ -2236,6 +2257,18 @@ def create_desktop_app(
     )
     core_app.include_router(desktop_router)
     core_app.include_router(create_product_intel_router(pi_service, desktop_store=store))
+
+    @core_app.exception_handler(RuleVersionConflictError)
+    async def _handle_rule_version_conflict(_request: Request, exc: RuleVersionConflictError) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "ruleId": exc.rule_id,
+                "currentVersion": exc.current_version,
+                "expectedVersion": exc.expected_version,
+            },
+        )
     core_app.state.desktop_store = store
     core_app.state.desktop_scheduler = scheduler
     core_app.state.extension_hub = extension_hub

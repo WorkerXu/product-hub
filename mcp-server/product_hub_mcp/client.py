@@ -2,13 +2,52 @@
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
+import re
 from typing import Any
 
 import httpx
 
 
 DEFAULT_BACKEND_URL = "http://127.0.0.1:8765"
+_UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\$\{[^}]*\}")
+
+
+def _clean_configured_url(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or _UNRESOLVED_PLACEHOLDER_RE.search(val):
+        return None
+    return val.rstrip("/")
+
+
+def _load_shared_config() -> dict[str, Any]:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    cfg_path = base / "product-hub" / "config.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def resolve_backend_url(explicit_url: str | None = None) -> str:
+    """Resolve Product Hub backend URL: explicit > valid env PRODUCT_HUB_URL > config.json 'url' > default."""
+    for candidate in (
+        explicit_url,
+        os.environ.get("PRODUCT_HUB_URL"),
+        _load_shared_config().get("url"),
+    ):
+        cleaned = _clean_configured_url(candidate if isinstance(candidate, str) else None)
+        if cleaned:
+            return cleaned
+    return DEFAULT_BACKEND_URL
 
 
 class ProductHubApiError(RuntimeError):
@@ -31,15 +70,13 @@ class ProductHubClient:
         timeout: float = 60.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._explicit_base_url = base_url.rstrip("/") if base_url else None
+        self._explicit_base_url = _clean_configured_url(base_url)
         self.timeout = timeout
         self._transport = transport
 
     @property
     def base_url(self) -> str:
-        if self._explicit_base_url:
-            return self._explicit_base_url
-        return os.environ.get("PRODUCT_HUB_URL", DEFAULT_BACKEND_URL).rstrip("/")
+        return resolve_backend_url(self._explicit_base_url)
 
     def _make_client(self, timeout: float | None = None) -> httpx.AsyncClient:
         kwargs: dict[str, Any] = {

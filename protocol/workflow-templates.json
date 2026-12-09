@@ -1765,7 +1765,7 @@
       "adaptationChecklist": [
         "先调用 `probe_http_api` 探测目标接口的返回结构与数组路径。",
         "根据实测响应修改 `fetch_api.config.url` / `queryParams` 以及 `parse_records.config.code` 中的字段映射。",
-        "按业务需要调整 `inputs` 参数和 `emit_data.config.datasetName` / `dedupeKey`。"
+        "保持 `emit_data.config.dedupeKey` 对齐唯一业务主键（如 `record_key`），确保重复全量运行在数据中心严格幂等、零重复行。"
       ],
       "pitfalls": [
         "`flow.start` 必须设置 `browserMode=\"none\"`，确保无 Chrome/Edge 的无头 Linux 环境可直接运行。",
@@ -1877,12 +1877,13 @@
       ],
       "adaptationChecklist": [
         "在 `inputs` 保留 `syncMode`（`full` | `incremental`）以及业务参数（如 `symbol`、`limit`、`startDate`）。",
-        "将 `dedup_cache.config.itemKeyExpr` 与 `dedup_cache.config.namespace` 对齐到唯一业务主键（如 `record_key` 或 `date`）。",
-        "首次全量执行后，`dedup_cache`（`claimNx`）与 `save_watermark` 会自动记录已采集主键及最新水位线；再次执行 `incremental` 只会输出新增记录。"
+        "将 `check_incremental.config.itemKeyExpr`、`commit_*_cache.config.itemKeyExpr` 与 `emit_*.config.dedupeKey` 统一对齐到唯一业务主键（如 `record_key`）。",
+        "增量分支采用「先只读探测 (`checkNew`) → 幂等入库 (`output.emit`) → 成功后提交去重键 (`commitKeys`) → 单调推进水位线 (`advanceWatermark`)」，入库失败时绝不提前污染缓存。"
       ],
       "pitfalls": [
-        "全量与增量均经过 `dedup_cache`（或在全量分支同步写 `setBatch`），否则全量入库后首次增量会重复输出已有记录。",
-        "增量模式下若无新增数据（`freshCount == 0`），`output.emit` 收到空数组会安全输出 0 条且不报错，不会污染数据中心。"
+        "严禁在 `output.emit` 入库成功前提前写入去重键或水位线，否则数据库写入失败会导致后续重试静默丢数。",
+        "全量与增量均使用带 `dedupeKey=\"record_key\"` 的幂等入库路径；重复全量同步会在数据中心原位更新，不产生重复行。",
+        "增量模式下若无新增数据（`freshCount == 0`），`output.emit` 收到空数组会安全输出 0 条且不报错，`advanceWatermark` 仅在新水位线严格大于旧值时推进。"
       ],
       "inputs": [
         {
@@ -2014,27 +2015,11 @@
           }
         },
         {
-          "id": "mark_full_cache",
-          "type": "io.cache",
-          "label": "全量模式登记去重键",
-          "connectFromId": "mode_branch",
-          "connectFromHandle": "if_true",
-          "config": {
-            "operation": "setBatch",
-            "namespace": "dedup_{{ $workflow.id }}",
-            "items": {
-              "$kind": "ref",
-              "path": "normalize_and_filter.items"
-            },
-            "itemKeyExpr": "record_key",
-            "ttlSeconds": "0"
-          }
-        },
-        {
           "id": "emit_full",
           "type": "output.emit",
-          "label": "全量写入数据中心",
-          "connectFromId": "mark_full_cache",
+          "label": "全量幂等写入数据中心",
+          "connectFromId": "mode_branch",
+          "connectFromHandle": "if_true",
           "config": {
             "source": {
               "$kind": "ref",
@@ -2048,12 +2033,28 @@
           }
         },
         {
-          "id": "save_watermark_full",
+          "id": "commit_full_cache",
           "type": "io.cache",
-          "label": "更新全量水位线",
+          "label": "全量入库后提交去重键",
           "connectFromId": "emit_full",
           "config": {
-            "operation": "set",
+            "operation": "commitKeys",
+            "namespace": "dedup_{{ $workflow.id }}",
+            "items": {
+              "$kind": "ref",
+              "path": "normalize_and_filter.items"
+            },
+            "itemKeyExpr": "record_key",
+            "ttlSeconds": "0"
+          }
+        },
+        {
+          "id": "save_watermark_full",
+          "type": "io.cache",
+          "label": "单调推进全量水位线",
+          "connectFromId": "commit_full_cache",
+          "config": {
+            "operation": "advanceWatermark",
             "namespace": "watermark_{{ $workflow.id }}",
             "key": "{{ $input.symbol }}",
             "hashKey": false,
@@ -2065,32 +2066,30 @@
           }
         },
         {
-          "id": "dedup_incremental",
+          "id": "check_incremental",
           "type": "io.cache",
-          "label": "增量去重并占位",
+          "label": "只读检测未入库增量项",
           "connectFromId": "mode_branch",
           "connectFromHandle": "else",
           "config": {
-            "operation": "filterNew",
+            "operation": "checkNew",
             "namespace": "dedup_{{ $workflow.id }}",
             "items": {
               "$kind": "ref",
               "path": "normalize_and_filter.items"
             },
-            "itemKeyExpr": "record_key",
-            "writeMode": "claimNx",
-            "ttlSeconds": "0"
+            "itemKeyExpr": "record_key"
           }
         },
         {
           "id": "emit_incremental",
           "type": "output.emit",
-          "label": "增量写入数据中心",
-          "connectFromId": "dedup_incremental",
+          "label": "增量幂等写入数据中心",
+          "connectFromId": "check_incremental",
           "config": {
             "source": {
               "$kind": "ref",
-              "path": "dedup_incremental.freshItems"
+              "path": "check_incremental.freshItems"
             },
             "datasetName": "synced_records",
             "dedupeKey": "record_key",
@@ -2100,12 +2099,28 @@
           }
         },
         {
-          "id": "save_watermark_inc",
+          "id": "commit_incremental_cache",
           "type": "io.cache",
-          "label": "更新增量水位线",
+          "label": "增量入库后提交去重键",
           "connectFromId": "emit_incremental",
           "config": {
-            "operation": "set",
+            "operation": "commitKeys",
+            "namespace": "dedup_{{ $workflow.id }}",
+            "items": {
+              "$kind": "ref",
+              "path": "check_incremental.freshItems"
+            },
+            "itemKeyExpr": "record_key",
+            "ttlSeconds": "0"
+          }
+        },
+        {
+          "id": "save_watermark_inc",
+          "type": "io.cache",
+          "label": "单调推进增量水位线",
+          "connectFromId": "commit_incremental_cache",
+          "config": {
+            "operation": "advanceWatermark",
             "namespace": "watermark_{{ $workflow.id }}",
             "key": "{{ $input.symbol }}",
             "hashKey": false,

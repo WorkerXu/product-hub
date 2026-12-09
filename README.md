@@ -1,6 +1,6 @@
 # Product Hub — Standalone Web Dataflow Platform + Codex & Claude Code Plugins
 
-Product Hub is a standalone, general-purpose, browser-optional visual dataflow platform with a shared Python stdio MCP server and native plugins for **Codex** and **Claude Code**.
+Product Hub is a standalone, general-purpose, browser-optional visual dataflow platform with a configurable Product Attribute Center (属性中心), a shared 54-tool Python stdio MCP server, and native plugins for **Codex** and **Claude Code**.
 
 Built by adapting the core workflow IR, execution kernel, backend storage/scheduler, and visual FlowGram canvas from **GeeFox** under the **GeeFox Dual License (Non-Commercial Source License v1.0)**.
 
@@ -12,24 +12,23 @@ Built by adapting the core workflow IR, execution kernel, backend storage/schedu
 - Preserved verbatim license files: [LICENSE](./LICENSE) and [LICENSE.zh-CN.md](./LICENSE.zh-CN.md).
 - **Non-Commercial Use Only**: This derivative work is governed by the GeeFox Non-Commercial Source License v1.0. Any commercial use requires a separate commercial license from the original GeeFox rights holders.
 - **Summary of Modifications (2026-12-09)**:
-  1. **Browser Decoupling for General-Purpose Data Acquisition** (`actuator/`, `backend/`):
+  1. **Browser Decoupling & Reliability for General-Purpose Data Acquisition** (`actuator/`, `backend/`):
      - Added `NoBrowserProvider` (`kind="none"`) and `workflow_requires_browser()` compiler inspection so `browserMode: "none"` and pure API/Python/Cache/Transform/Output workflows run on headless Linux without Chrome, Edge, or CloakBrowser.
      - Added virtual `rt_none` runtime across Task Center, Scheduler, and `/desktop/tasks/run` dispatch.
-     - Enabled built-in SQLite `io.cache` (`builtin.cache` + `prof_local_sqlite_default`) out of the box, added WAL-safe per-run isolated dry-run SQLite cache cloning so dry-runs never pollute production cache state, added `dedupeKey` support in `output.emit`, fixed `wait.until` delay mode to avoid browser startup, and fixed `net.http_request` so empty `queryParams` preserves inline URL query strings.
-  2. **Standalone Web Backend Extensions** (`backend/`):
+     - Enabled built-in SQLite `io.cache` (`builtin.cache` + `prof_local_sqlite_default`) with read-only `checkNew`, post-persist `commitKeys`, and monotonic `advanceWatermark`; added idempotent Data Center `business_key` deduplication on `(rule_id, dataset_name, business_key)` so repeated full runs create zero duplicates and failed DB writes never poison cache state.
+     - Added full dry-run side-effect isolation across `output.emit`, `io.cache` (including Redis/Memcached redirected to ephemeral SQLite), `io.file` writes (sandboxed temp dir), `io.database` writes, `net.notify`, and `system.shell`, plus `unverifiedSideEffectNodes` reporting for `code.script`.
+  2. **Standalone Web Backend Extensions** (`backend/`, `product_intel/`):
      - Removed Electron sidecar coupling, desktop auto-updater, and built-in LLM ReAct chat proxy (`/api/agent/*`).
-     - Added non-browser HTTP/JSON/JSONP/CSV/XML probe endpoint (`POST /desktop/probe/http` in `backend/http_probe.py`).
-     - Added thread-safe monotonic revision counter & SSE change broadcaster (`GET /desktop/revision`, `GET /desktop/events` in `backend/events.py`) for live Web UI synchronization when external MCP agents mutate rules, tasks, schedules, or Data Center records.
-     - Added `api_full_sync` and `api_incremental_sync` general-purpose API blueprints to `protocol/workflow-templates.json`.
+     - Added non-browser HTTP/JSON/JSONP/CSV/XML probe endpoint (`POST /desktop/probe/http`), optimistic concurrency (`version` + HTTP 409) on workflow saves, `idempotencyKey` deduplication on schedule creation, and SSE live sync (`GET /desktop/revision`, `GET /desktop/events`).
+     - Added configurable Product Attribute Center (`product_intel/`, `/desktop/product-intel/*`, `product.extract_and_group` node).
+     - Added post-persist idempotent `api_full_sync` and `api_incremental_sync` blueprints to `protocol/workflow-templates.json`.
   3. **Standalone Web Console** (`web/` → `dist-web/`):
-     - Merged `geefox-orchestrator` and `geefox-desktop/src` into a pure Vite + React + Arco Design + FlowGram Web SPA.
-     - Stripped built-in `AgentCopilotPanel`, Agent LLM settings tab, `/api/agent/*` polling, Electron window controls, updater dialogs, and `desktopBridge` dependencies.
-     - Wired SSE live sync (`/api/actuator/desktop/events`) into rules, tasks, schedules, and Data Center views without overwriting unsaved canvas edits.
+     - Merged `geefox-orchestrator` and `geefox-desktop/src` into a pure Vite + React + Arco Design + FlowGram Web SPA using relative `/api/actuator/*`, `/desktop/*`, and protocol-aware `ws:`/`wss:` paths compatible with HTTPS reverse proxies.
   4. **Reusable Flow Kit & Shared MCP Server** (`flow_kit/`, `mcp-server/`):
      - Extracted non-LLM orchestration modules (`CanvasGraphBuilder`, `quality.py`, `recipes.py`) into `flow_kit/`.
-     - Built a 40-tool Python stdio MCP server (`mcp-server/product_hub_mcp/`) exposing Discovery/Probing, Catalog/Environment, Workflow Management, Dry-Run/Quality Review, Task Center, Scheduler, and Data Center operations.
-  5. **Codex & Claude Code Plugins** (`plugins/codex/`, `plugins/claude/`, `.agents/plugins/marketplace.json`, `.claude-plugin/marketplace.json`):
-     - Packaged both plugins with portable MCP launchers (`launch-mcp.sh`), install helper scripts, and the distilled `product-hub-dataflow` skill.
+     - Built a 54-tool Python stdio MCP server (`mcp-server/product_hub_mcp/`) with accurate `ToolAnnotations` across all 8 tool categories.
+  5. **Unified Codex & Claude Code Plugins** (`plugins/shared/`, `plugins/codex/`, `plugins/claude/`):
+     - Single source of truth in `plugins/shared/` synced into both plugins via `scripts/sync-plugin-assets.sh`, configurable `PRODUCT_HUB_URL` (`userConfig` + `~/.config/product-hub/config.json` + env), durable root discovery, idempotent install scripts, and 512×512 PNG icons.
 
 ---
 
@@ -40,22 +39,25 @@ product-hub/
 ├── LICENSE / LICENSE.zh-CN.md      # Preserved GeeFox Non-Commercial License v1.0
 ├── pyproject.toml                  # Python environment & pytest config (uv)
 ├── protocol/                       # GFlow v1.0 schema, node specs, templates (+ full/incremental API recipes)
-├── actuator/                       # Browser-optional workflow compiler, kernel, built-in nodes, SQLite cache
+├── actuator/                       # Browser-optional workflow compiler, kernel, built-in nodes, isolated dry-run
 ├── backend/                        # Standalone FastAPI server (/desktop/*, /api/actuator/*, SSE, HTTP probe, static SPA)
+├── product_intel/                  # Configurable Product Attribute Center (属性中心)
 ├── flow_kit/                       # Non-LLM CanvasGraphBuilder, output quality reviewer, recipe loader
-├── mcp-server/product_hub_mcp/     # Shared 40-tool Python stdio MCP server
+├── mcp-server/product_hub_mcp/     # Shared 54-tool Python stdio MCP server
 ├── web/                            # Standalone React + FlowGram Web SPA source
 ├── dist-web/                       # Compiled Web SPA bundle served at /
 ├── plugins/
-│   ├── codex/                      # Codex plugin (.codex-plugin/plugin.json, .mcp.json, skill, launcher)
-│   └── claude/                     # Claude Code plugin (.claude-plugin/plugin.json, .mcp.json, skill, launcher)
+│   ├── shared/                     # Single source of truth for SKILL.md and launch-mcp.sh
+│   ├── codex/                      # Codex plugin (.codex-plugin/plugin.json, .mcp.json, assets/icon.png, README)
+│   └── claude/                     # Claude Code plugin (.claude-plugin/plugin.json, .mcp.json, assets/icon.png, README)
 ├── .agents/plugins/marketplace.json  # Local Codex marketplace manifest
 ├── .claude-plugin/marketplace.json   # Local Claude Code marketplace manifest
 ├── scripts/
 │   ├── start-web.sh                # Launch standalone Web server (default http://127.0.0.1:8765)
 │   ├── run-mcp.sh                  # Portable stdio MCP launcher
-│   ├── install-codex-plugin.sh     # Non-destructive Codex marketplace & plugin install
-│   └── install-claude-plugin.sh    # Non-destructive Claude Code marketplace & plugin install
+│   ├── sync-plugin-assets.sh       # Sync plugins/shared -> plugins/claude & plugins/codex
+│   ├── install-codex-plugin.sh     # Idempotent Codex plugin install (--url supported)
+│   └── install-claude-plugin.sh    # Idempotent Claude Code plugin install (--url supported)
 └── tests/                          # pytest unit & integration test suite
 ```
 
@@ -78,42 +80,63 @@ cd web && pnpm install && pnpm run build && cd ..
 # Optional overrides: PRODUCT_HUB_HOST, PRODUCT_HUB_PORT, PRODUCT_HUB_DATA_DIR, PRODUCT_HUB_DIST_DIR
 ```
 
-### 3. Install Codex Plugin
+### 3. Install Codex Plugin (One Command)
 ```bash
 ./scripts/install-codex-plugin.sh
-# Equivalent manual commands:
-# codex plugin marketplace add /abs/path/to/product-hub
-# codex plugin add product-hub@product-hub-local
+# Optional custom/remote backend URL:
+./scripts/install-codex-plugin.sh --url https://product-hub.xtmzb127896.space
 ```
 
-### 4. Install or Load Claude Code Plugin
+### 4. Install Claude Code Plugin (One Command)
 ```bash
 ./scripts/install-claude-plugin.sh
-# Or validate / load directly without marketplace install:
-claude plugin validate plugins/claude
-claude --plugin-dir plugins/claude
+# Optional custom/remote backend URL:
+./scripts/install-claude-plugin.sh --url https://product-hub.xtmzb127896.space
 ```
 
-Point either plugin to a custom server port anytime by setting `PRODUCT_HUB_URL=http://127.0.0.1:<port>`.
+Or install directly from the GitHub marketplace in Claude Code:
+```text
+/plugin install product-hub --marketplace WorkerXu/product-hub
+```
+
+### Manual Configuration (`PRODUCT_HUB_URL` & `PRODUCT_HUB_ROOT`)
+
+If installing manually (without the install scripts), configure `~/.config/product-hub/config.json` (or set `PRODUCT_HUB_ROOT` / `PRODUCT_HUB_URL` environment variables):
+
+```json
+{
+  "root": "/opt/product-hub",
+  "url": "http://127.0.0.1:8765"
+}
+```
+
+- **Backend URL precedence**: valid `PRODUCT_HUB_URL` env > `~/.config/product-hub/config.json` `"url"` > `http://127.0.0.1:8765`.
+  - In Claude Code, `plugin.json` also exposes `userConfig.product_hub_url`, wired into `PRODUCT_HUB_URL`.
+- **Repository root precedence**: valid `PRODUCT_HUB_ROOT` env > `../..` (if it contains `mcp-server/product_hub_mcp`) > `/opt/product-hub` > `~/.config/product-hub/config.json` `"root"` > `~/.config/product-hub/root`.
+
+See [plugins/claude/README.md](./plugins/claude/README.md) and [plugins/codex/README.md](./plugins/codex/README.md) for plugin-specific details.
 
 ---
 
-## MCP Tools Exposed (40 Tools)
+## MCP Tools Exposed (54 Tools)
 
-- **Discovery & Probing**: `probe_http_api`, `recon_page`, `inspect_dom`, `inspect_api`, `test_locator`
-- **Catalog & Environment**: `list_node_specs`, `describe_node`, `list_recipes`, `get_recipe`, `list_runtimes`, `list_proxies`, `list_output_targets`
-- **Workflow Management (流程管理)**: `list_workflows`, `get_workflow`, `create_workflow`, `save_workflow`, `upsert_nodes`, `remove_node`, `delete_workflow`
-- **Dry-Run & Quality Review**: `dry_run_workflow`, `inspect_step`, `review_output`
-- **Task Center (任务中心)**: `run_workflow_task`, `list_tasks`, `get_task`, `pause_task`, `resume_task`, `stop_task`
-- **Scheduler (计划任务)**: `preview_schedule`, `list_schedules`, `create_schedule`, `update_schedule`, `toggle_schedule`, `run_schedule_now`, `delete_schedule`
-- **Data Center (数据中心)**: `query_data_records`, `get_data_record`, `export_data_records`, `delete_data_records`, `redeliver_data_records`
+- **Discovery & Probing (5)**: `probe_http_api`, `recon_page`, `inspect_dom`, `inspect_api`, `test_locator`
+- **Catalog & Environment (7)**: `list_node_specs`, `describe_node`, `list_recipes`, `get_recipe`, `list_runtimes`, `list_proxies`, `list_output_targets`
+- **Workflow Management (7)**: `list_workflows`, `get_workflow`, `create_workflow`, `save_workflow`, `upsert_nodes`, `remove_node`, `delete_workflow`
+- **Dry-Run & Quality Review (3)**: `dry_run_workflow`, `inspect_step`, `review_output`
+- **Task Center (6)**: `run_workflow_task`, `list_tasks`, `get_task`, `pause_task`, `resume_task`, `stop_task`
+- **Scheduler (7)**: `preview_schedule`, `list_schedules`, `create_schedule`, `update_schedule`, `toggle_schedule`, `run_schedule_now`, `delete_schedule`
+- **Data Center (5)**: `query_data_records`, `get_data_record`, `export_data_records`, `delete_data_records`, `redeliver_data_records`
+- **Product Attribute Center (14)**: `pi_list_profiles`, `pi_create_profile`, `pi_upsert_attribute`, `pi_delete_attribute`, `pi_run_single`, `pi_list_groups`, `pi_merge_groups`, `pi_approve_group`, `pi_list_discoveries`, `pi_adopt_discovery`, `pi_ignore_discovery`, `pi_run_dataset_batch`, `pi_get_model_settings`, `pi_update_model_settings`
 
 ---
 
-## Running Tests
+## Running Tests & Validation
 
 ```bash
-PYTHONPATH=. .venv/bin/pytest -v
+./scripts/sync-plugin-assets.sh
+uv run --extra dev pytest -v
 claude plugin validate --strict plugins/claude
+claude plugin validate --strict .
 cd web && pnpm run build
 ```

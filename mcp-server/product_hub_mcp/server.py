@@ -64,12 +64,13 @@ _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped"})
 _SERVER_INSTRUCTIONS = (
     "Product Hub is a general-purpose visual dataflow platform (browser-optional) with a fully "
     "configurable Product Attribute Center (属性中心). "
-    "For HTTP/REST/JSON/CSV APIs, prefer browserMode='none' with net.http_request, "
-    "data.transform, code.script (purePython), io.cache (SQLite dedup/watermark), "
-    "product.extract_and_group, and output.emit. "
-    "Standard dataflow discipline: probe_http_api -> list_recipes / describe_node -> create_workflow / "
-    "upsert_nodes -> dry_run_workflow -> review_output -> run_workflow_task -> query_data_records -> "
-    "create_schedule. "
+    "Choose the lightest tool matching user intent: for ad-hoc one-off API checks or data lookups, "
+    "call probe_http_api or query_data_records directly without creating a workflow or schedule. "
+    "For reusable HTTP/REST/JSON/CSV pipelines, prefer browserMode='none' with net.http_request, "
+    "data.transform, code.script (purePython), io.cache (read-only checkNew -> output.emit with dedupeKey -> "
+    "commitKeys -> advanceWatermark), product.extract_and_group, and output.emit. "
+    "For workflow changes: probe_http_api -> list_recipes / describe_node -> create_workflow / "
+    "upsert_nodes -> dry_run_workflow -> review_output; run_workflow_task and create_schedule only when requested. "
     "For configurable attribute extraction/grouping/discovery, use pi_create_profile, pi_upsert_attribute, "
     "pi_run_single, pi_list_groups/pi_merge_groups/pi_approve_group, pi_list_discoveries/pi_adopt_discovery, "
     "and pi_run_dataset_batch."
@@ -190,11 +191,12 @@ def _normalize_schedule_args(mode: str, config: dict[str, Any]) -> tuple[str, di
     return mode, cfg
 
 
-_READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
-_READ_ONLY_NET = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
-_WRITE_IDEMPOTENT = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
-_WRITE_ACTION = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
-_DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
+_READ_ONLY_LOCAL = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+_READ_ONLY_NET = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+_EXEC_SANDBOXED = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+_WRITE_CREATE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+_WRITE_IDEMPOTENT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 
 
 def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
@@ -266,7 +268,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             report["sessionId"] = sid
         return report
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_NET)
     async def inspect_dom(
         sessionId: str,
         selector: str = "body",
@@ -287,7 +289,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         }
         return await hub.request_json("POST", f"/sessions/{sessionId}/inspect-dom", json_body=body)
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_NET)
     async def inspect_api(
         sessionId: str,
         urlPattern: str = "",
@@ -302,7 +304,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         }
         return await hub.request_json("POST", f"/sessions/{sessionId}/inspect-api", json_body=body)
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_NET)
     async def test_locator(
         sessionId: str,
         locator: dict[str, Any],
@@ -322,7 +324,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
     # 2. Catalog & Environment
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_node_specs(
         category: str | None = None,
         query: str | None = None,
@@ -361,7 +363,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         items.sort(key=lambda item: (str(item.get("category") or ""), str(item.get("type") or "")))
         return {"count": len(items), "nodes": items}
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def describe_node(nodeType: str) -> dict[str, Any]:
         """Return the complete schema, defaultConfig, parameters, outputSchema, and handles of a node type."""
         spec_map = await _fetch_all_node_specs(hub)
@@ -373,7 +375,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             }
         return {"found": True, "spec": spec}
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_recipes() -> dict[str, Any]:
         """List all built-in workflow blueprint recipes (including general-purpose full & incremental API sync)."""
         recipes = []
@@ -388,7 +390,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             })
         return {"count": len(recipes), "recipes": recipes}
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def get_recipe(pattern: str) -> dict[str, Any]:
         """Get the full blueprint (inputs, stateSchema, nodes, pitfalls, adaptationChecklist) for a recipe."""
         recipe = load_recipe_blueprint(pattern)
@@ -399,7 +401,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             }
         return {"found": True, "recipe": recipe}
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_runtimes() -> dict[str, Any]:
         """List configured execution runtimes (including virtual non-browser rt_none and optional browsers)."""
         data = await hub.request_json("GET", "/desktop/runtimes")
@@ -414,12 +416,12 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "browserRuntimes": runtimes,
         }
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_proxies() -> dict[str, Any]:
         """List configured HTTP/SOCKS proxy profiles."""
         return await hub.request_json("GET", "/desktop/proxies")
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_output_targets() -> dict[str, Any]:
         """List configured Data Center output targets (local SQLite plus optional webhook/Kafka/RabbitMQ/Redis)."""
         data = await hub.request_json("GET", "/desktop/output-targets")
@@ -437,17 +439,17 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
     # 3. Workflow Management (流程管理)
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_workflows() -> dict[str, Any]:
         """List all saved workflows (rules) in 流程管理."""
         return await hub.request_json("GET", "/desktop/rules")
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def get_workflow(ruleId: str) -> dict[str, Any]:
         """Fetch a single saved workflow rule by ID, including full GFlow IR and metadata."""
         return await hub.request_json("GET", f"/desktop/rules/{ruleId}")
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=_WRITE_CREATE)
     async def create_workflow(
         name: str,
         description: str = "",
@@ -498,22 +500,29 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         workflow: dict[str, Any],
         ruleId: str | None = None,
         runtimeId: str | None = None,
+        expectedVersion: int | None = None,
     ) -> dict[str, Any]:
-        """Save or overwrite a complete GFlow v1.0 workflow JSON in 流程管理."""
+        """Save or overwrite a complete GFlow v1.0 workflow JSON in 流程管理.
+
+        Optionally pass `expectedVersion` for optimistic concurrency control (returns HTTP 409 on conflict).
+        """
         normalized = GFlowWorkflow.model_validate(workflow).model_dump(mode="json")
         target_id = (ruleId or normalized.get("id") or "").strip()
+        body: dict[str, Any] = {"workflow": normalized, "runtimeId": runtimeId}
+        if expectedVersion is not None:
+            body["expectedVersion"] = expectedVersion
         if target_id:
             normalized["id"] = target_id
             saved = await hub.request_json(
                 "PUT",
                 f"/desktop/rules/{target_id}",
-                json_body={"workflow": normalized, "runtimeId": runtimeId},
+                json_body=body,
             )
         else:
             saved = await hub.request_json(
                 "POST",
                 "/desktop/rules",
-                json_body={"workflow": normalized, "runtimeId": runtimeId},
+                json_body=body,
             )
         wf_model = GFlowWorkflow.model_validate(saved["workflow"])
         return {
@@ -587,20 +596,27 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
                 "scopeIssues": [exc.issue] if isinstance(exc, ConnectionScopeError) else [],
             }
 
+        put_body: dict[str, Any] = {
+            "workflow": builder.snapshot_dict(),
+            "runtimeId": existing_rule.get("runtimeId"),
+        }
+        if existing_rule.get("version") is not None:
+            put_body["expectedVersion"] = existing_rule["version"]
         saved = await hub.request_json(
             "PUT",
             f"/desktop/rules/{ruleId}",
-            json_body={"workflow": builder.snapshot_dict(), "runtimeId": existing_rule.get("runtimeId")},
+            json_body=put_body,
         )
         return {
             "ok": True,
             "ruleId": saved["id"],
+            "version": saved.get("version"),
             "upsertedNodes": summaries,
             "topology": builder.topology_summary(),
             "requiresBrowser": workflow_requires_browser(builder.workflow),
         }
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=_DESTRUCTIVE)
     async def remove_node(ruleId: str, nodeId: str) -> dict[str, Any]:
         """Remove a node (and any nested children / incident edges) from a saved workflow."""
         existing_rule = await hub.request_json("GET", f"/desktop/rules/{ruleId}")
@@ -609,14 +625,21 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         patches = builder.remove_node(nodeId)
         if not patches:
             return {"ok": False, "error": f"Node {nodeId!r} not found in workflow {ruleId!r}."}
+        put_body: dict[str, Any] = {
+            "workflow": builder.snapshot_dict(),
+            "runtimeId": existing_rule.get("runtimeId"),
+        }
+        if existing_rule.get("version") is not None:
+            put_body["expectedVersion"] = existing_rule["version"]
         saved = await hub.request_json(
             "PUT",
             f"/desktop/rules/{ruleId}",
-            json_body={"workflow": builder.snapshot_dict(), "runtimeId": existing_rule.get("runtimeId")},
+            json_body=put_body,
         )
         return {
             "ok": True,
             "ruleId": saved["id"],
+            "version": saved.get("version"),
             "removedNodeId": nodeId,
             "topology": builder.topology_summary(),
         }
@@ -630,7 +653,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
     # 4. Dry-Run & Quality Verification
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY_NET)
+    @mcp.tool(annotations=_EXEC_SANDBOXED)
     async def dry_run_workflow(
         ruleId: str | None = None,
         workflow: dict[str, Any] | None = None,
@@ -639,11 +662,17 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         maxIterationsCap: int | None = 50,
         headless: bool = True,
     ) -> dict[str, Any]:
-        """Execute a workflow in isolated dry-run mode (no Data Center writes, isolated cache clone).
+        """Execute a workflow in sandboxed dry-run mode.
+
+        Built-in side-effect sinks are isolated: output.emit skips Data Center/external delivery,
+        io.cache uses an ephemeral isolated SQLite clone (even for Redis/Memcached profiles),
+        io.file writes go to a temporary sandbox directory, and io.database writes, net.notify,
+        and system.shell are blocked and return simulated previews. Any code.script nodes are
+        reported in `unverifiedSideEffectNodes` because arbitrary code cannot be statically verified.
 
         Provide either `ruleId` (loads saved workflow from 流程管理) or an inline `workflow` dict.
-        Returns runId, status, step trace summaries, datasets summary, and outputSamples for
-        follow-up `inspect_step` and `review_output` calls.
+        Returns runId, status, step trace summaries, datasets summary, dryRunIsolation metadata,
+        and outputSamples for follow-up `inspect_step` and `review_output` calls.
         """
         if workflow is None:
             if not ruleId:
@@ -664,6 +693,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "maxIterationsCap": maxIterationsCap,
             "autoSkipHumanCheckpoints": True,
             "allowOutputDelivery": False,
+            "dryRun": True,
         }
         result = await hub.request_json("POST", "/runs", json_body=run_req, timeout=180.0)
         run_id = str(result.get("runId") or f"dry_{uuid.uuid4().hex[:12]}")
@@ -676,6 +706,17 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             for tr in traces
             if tr.get("status") == "error"
         ]
+        dry_meta = result.get("dryRunMeta") or {}
+        simulated_nodes = list(dry_meta.get("simulatedSideEffectNodes") or [])
+        unverified_nodes = list(dry_meta.get("unverifiedSideEffectNodes") or [])
+        isolated_sinks = list(dry_meta.get("isolatedSinks") or [
+            "output.emit",
+            "io.cache",
+            "io.file(writes)",
+            "io.database(writes)",
+            "net.notify",
+            "system.shell",
+        ])
         return {
             "ok": result.get("status") == "completed",
             "runId": run_id,
@@ -686,10 +727,17 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "steps": [_summarize_trace(tr) for tr in traces],
             "datasets": _summarize_datasets(result.get("datasets")),
             "outputSamples": output_samples(result),
-            "stateSnapshot": sample_value(result.get("stateSnapshot") or {}),
+            "stateSnapshot": sample_value(result.get("state") or result.get("stateSnapshot") or {}),
+            "dryRunIsolation": {
+                "isolatedSinks": isolated_sinks,
+                "simulatedSideEffectNodes": simulated_nodes,
+                "unverifiedSideEffectNodes": unverified_nodes,
+            },
+            "simulatedSideEffectNodes": simulated_nodes,
+            "unverifiedSideEffectNodes": unverified_nodes,
         }
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def inspect_step(runId: str, nodeIdOrSlug: str) -> dict[str, Any]:
         """Inspect the full trace output, status, duration, and error of a specific node in a run."""
         run = dry_runs.get(runId)
@@ -729,7 +777,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             ],
         }
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def review_output(
         runId: str,
         decision: Literal["accept", "repair"],
@@ -737,8 +785,9 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         checks: list[dict[str, Any]] | None = None,
         expectsData: bool = True,
     ) -> dict[str, Any]:
-        """Run structured quality checks (minRecords, requiredFields, uniqueBy, urlFields, minTextLengths)
+        """Run structured quality checks (minRecords >= 0, optional maxRecords, requiredFields, uniqueBy, urlFields, minTextLengths)
         on a dry_run_workflow or Task Center runId using flow_kit.quality.review_output.
+        Rejects runs whose status != 'completed' even if partial rows were emitted.
         """
         run = dry_runs.get(runId)
         if run is None:
@@ -754,7 +803,13 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
                     for rec in rec_resp.get("records") or []:
                         ds_name = str(rec.get("datasetName") or "default")
                         datasets.setdefault(ds_name, []).append(rec.get("payload"))
-                run = {"runId": runId, "traces": task.get("traces") or [], "datasets": datasets}
+                run = {
+                    "runId": runId,
+                    "status": task.get("status"),
+                    "error": task.get("errorMessage"),
+                    "traces": task.get("traces") or [],
+                    "datasets": datasets,
+                }
             except ProductHubApiError:
                 return {
                     "ok": False,
@@ -775,7 +830,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
     # 5. Task Center (任务中心)
     # =========================================================================
 
-    @mcp.tool(annotations=_WRITE_ACTION)
+    @mcp.tool(annotations=_EXEC_SANDBOXED)
     async def run_workflow_task(
         ruleId: str,
         inputs: dict[str, Any] | None = None,
@@ -848,7 +903,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             },
         }
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_tasks(
         page: int = 1,
         pageSize: int = 20,
@@ -862,7 +917,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             params={"page": page, "pageSize": pageSize, "q": q, "status": status},
         )
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def get_task(runId: str) -> dict[str, Any]:
         """Get detailed status, traces, and dataset summary for a Task Center run."""
         detail = await hub.request_json("GET", f"/desktop/tasks/{runId}")
@@ -901,7 +956,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
     # 6. Scheduler (计划任务)
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def preview_schedule(
         mode: Literal["once", "interval", "window_interval", "cron", "daily", "weekly"],
         config: dict[str, Any],
@@ -916,12 +971,12 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             json_body={"mode": norm_mode, "config": norm_cfg, "timezone": timezone, "count": count},
         )
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def list_schedules() -> dict[str, Any]:
         """List all scheduled tasks in 计划任务."""
         return await hub.request_json("GET", "/desktop/schedules")
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=_WRITE_CREATE)
     async def create_schedule(
         ruleId: str,
         mode: Literal["once", "interval", "window_interval", "cron", "daily", "weekly"],
@@ -937,6 +992,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         misfireGraceSec: int = 1800,
         proxyMode: Literal["inherit", "default", "profile", "direct"] = "inherit",
         proxyId: str | None = None,
+        idempotencyKey: str | None = None,
     ) -> dict[str, Any]:
         """Create a recurring or one-shot schedule in 计划任务.
 
@@ -946,6 +1002,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
           - window_interval: {'every': 15, 'unit': 'minutes', 'timeWindows': [{'start': '09:30', 'end': '15:00'}], 'weekdays': [1,2,3,4,5]}
           - once: {'runAt': '2026-12-10T09:00:00'}
         Convenience aliases 'daily' ({'hour': 15, 'minute': 30}) and 'weekly' ({'daysOfWeek': [1,2,3,4,5], 'hour': 16, 'minute': 0}) are normalized to cron.
+        Optionally provide `idempotencyKey` to safely deduplicate retries without creating duplicate schedules.
         """
         norm_mode, norm_cfg = _normalize_schedule_args(mode, config)
         payload: dict[str, Any] = {
@@ -965,6 +1022,8 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "proxyId": proxyId,
             "createdBy": "mcp",
         }
+        if idempotencyKey is not None and idempotencyKey.strip():
+            payload["idempotencyKey"] = idempotencyKey.strip()
         return await hub.request_json("POST", "/desktop/schedules", json_body=payload)
 
     @mcp.tool(annotations=_WRITE_IDEMPOTENT)
@@ -1015,7 +1074,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             json_body={"enabled": enabled},
         )
 
-    @mcp.tool(annotations=_WRITE_ACTION)
+    @mcp.tool(annotations=_EXEC_SANDBOXED)
     async def run_schedule_now(scheduleId: str, waitForCompletion: bool = False) -> dict[str, Any]:
         """Trigger a schedule immediately and enqueue its task in 任务中心."""
         res = await hub.request_json("POST", f"/desktop/schedules/{scheduleId}/run-now")
@@ -1041,7 +1100,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
     # 7. Data Center (数据中心)
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def query_data_records(
         query: str = "",
         ruleId: str | None = None,
@@ -1072,12 +1131,12 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             },
         )
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def get_data_record(recordId: str) -> dict[str, Any]:
         """Fetch a single Data Center record (full payload and delivery status) by ID."""
         return await hub.request_json("GET", f"/desktop/data/records/{recordId}")
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_WRITE_CREATE)
     async def export_data_records(
         format: Literal["json", "jsonl", "csv", "xlsx"] = "json",
         outputPath: str | None = None,
@@ -1157,7 +1216,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         }
         return await hub.request_json("POST", "/desktop/data/records/delete", json_body=payload)
 
-    @mcp.tool(annotations=_WRITE_ACTION)
+    @mcp.tool(annotations=_EXEC_SANDBOXED)
     async def redeliver_data_records(
         targetId: str,
         ids: list[str] | None = None,
@@ -1195,7 +1254,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
     # 8. Product Attribute Center (属性中心)
     # =====================================================================
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def pi_list_profiles(includeAttributes: bool = True) -> dict[str, Any]:
         """List all configurable attribute profiles in 属性中心 (with their attribute definitions and stats)."""
         return await hub.request_json(
@@ -1204,7 +1263,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             params={"includeAttributes": includeAttributes},
         )
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=_WRITE_CREATE)
     async def pi_create_profile(
         name: str,
         description: str = "",
@@ -1273,7 +1332,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             f"/desktop/product-intel/profiles/{profileId}/attributes/{attributeIdOrCode}",
         )
 
-    @mcp.tool(annotations=_WRITE_ACTION)
+    @mcp.tool(annotations=_EXEC_SANDBOXED)
     async def pi_run_single(
         profileId: str,
         text: str = "",
@@ -1298,7 +1357,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             timeout=180.0,
         )
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def pi_list_groups(
         profileId: str | None = None,
         attrCode: str | None = None,
@@ -1338,7 +1397,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         """Approve a pending attribute group so it transitions to active status."""
         return await hub.request_json("POST", f"/desktop/product-intel/groups/{groupId}/approve")
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def pi_list_discoveries(
         profileId: str | None = None,
         status: Literal["all", "open", "adopted", "ignored"] | None = None,
@@ -1353,7 +1412,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             },
         )
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @mcp.tool(annotations=_WRITE_CREATE)
     async def pi_adopt_discovery(
         discoveryId: str,
         code: str | None = None,
@@ -1395,7 +1454,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         """Ignore a discovered attribute and add it to the profile's ignore blacklist."""
         return await hub.request_json("POST", f"/desktop/product-intel/discoveries/{discoveryId}/ignore")
 
-    @mcp.tool(annotations=_WRITE_ACTION)
+    @mcp.tool(annotations=_EXEC_SANDBOXED)
     async def pi_run_dataset_batch(
         profileId: str,
         datasetName: str,
@@ -1425,7 +1484,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             timeout=300.0,
         )
 
-    @mcp.tool(annotations=_READ_ONLY)
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     async def pi_get_model_settings() -> dict[str, Any]:
         """Get Product Attribute Center model, embedding, and image budget settings (API keys masked)."""
         return await hub.request_json("GET", "/desktop/product-intel/settings")

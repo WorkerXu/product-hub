@@ -391,6 +391,7 @@ class StepScriptContext:
     session: BrowserSession
     artifacts: Any = None
     http: Any = httpx
+    dry_run: bool = False
 
 
 async def _invoke_python_entrypoint(script_globals: dict[str, Any], ctx: StepScriptContext, page: Any = None) -> Any:
@@ -428,6 +429,7 @@ async def exec_code_script(
             session=session,
             artifacts=session.artifacts,
             http=httpx,
+            dry_run=scope.is_dry_run,
         )
         return await _invoke_python_entrypoint(script_globals, ctx)
 
@@ -460,6 +462,7 @@ async def exec_code_script(
         session=session,
         artifacts=session.artifacts,
         http=httpx,
+        dry_run=scope.is_dry_run,
     )
     return await _invoke_python_entrypoint(script_globals, ctx, page=page)
 
@@ -520,6 +523,8 @@ async def exec_output_emit(
             "exportFile": "",
             "deliveries": [],
             "persistedCount": 0,
+            "insertedCount": 0,
+            "dedupedCount": 0,
             "deliverySkipped": True,
             "deliverySkipReason": "sample_or_step_preview",
         }
@@ -539,6 +544,7 @@ async def exec_output_emit(
         export_path=export_path,
         webhook_url=webhook_url,
         cache_refs_per_item=cache_refs_per_item,
+        dedupe_key=dedup_key,
     )
     persisted_ids = dispatched.get("persistedIds") or []
     if persisted_ids:
@@ -551,5 +557,7 @@ async def exec_output_emit(
         "exportFile": dispatched["exportFile"],
         "deliveries": dispatched["deliveries"],
         "persistedCount": dispatched["persistedCount"],
+        "insertedCount": dispatched.get("insertedCount", 0),
+        "dedupedCount": dispatched.get("dedupedCount", 0),
         "deliverySkipped": False,
     }

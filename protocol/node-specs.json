@@ -1376,6 +1376,7 @@
       "defaultConfig": {
         "source": { "$kind": "ref", "path": "$state.items" },
         "datasetName": "default",
+        "dedupeKey": "",
         "outputTargets": ["local_db"],
         "onTargetError": "fail_task",
         "deliveryMode": "per_record",
@@ -1397,6 +1398,7 @@
       "params": [
         { "key": "source", "label": "输出数据源 (如 $state.items 或提取节点结果)", "kind": "any", "required": true },
         { "key": "datasetName", "label": "数据集名称", "kind": "string", "default": "default" },
+        { "key": "dedupeKey", "label": "幂等业务主键字段 (如 record_key / url，留空不去重)", "kind": "string", "default": "" },
         {
           "key": "outputTargets",
           "label": "输出目标",
@@ -1941,14 +1943,14 @@
       "category": "storage",
       "label": "缓存数据库读写与去重",
       "defaultSlug": "cache_ops",
-      "description": "支持 Redis / Valkey / Memcached 与本地 SQLite 持久化 TTL 缓存：支持批量增量过滤去重 (filterNew)、并发占位 (claimNx)、单条读写、过期控制与前缀清理。",
-      "keywords": ["redis", "cache", "缓存", "去重", "增量", "过期", "ttl", "sqlite", "dedupe", "memcached"],
+      "description": "支持 Redis / Valkey / Memcached 与本地 SQLite 持久化 TTL 缓存：支持只读增量过滤 (checkNew)、落库后提交去重键 (commitKeys)、单调递增水位线 (advanceWatermark)、以及单条读写与清理。",
+      "keywords": ["redis", "cache", "缓存", "去重", "增量", "水位线", "过期", "ttl", "sqlite", "dedupe", "memcached"],
       "isContainer": false,
       "hasInput": true,
       "outputHandles": [{ "id": "out", "label": "完成" }],
       "defaultConfig": {
         "profileId": "",
-        "operation": "filterNew",
+        "operation": "checkNew",
         "namespace": "{{ $workflow.id }}",
         "items": { "$kind": "ref", "path": "" },
         "itemKeyExpr": "url",
@@ -1970,7 +1972,10 @@
           "label": "缓存操作",
           "kind": "select",
           "options": [
-            { "label": "批量增量过滤去重 (filterNew - 爬虫去重首选)", "value": "filterNew" },
+            { "label": "只读增量检测未采集项 (checkNew - 推荐：落库前只读探测)", "value": "checkNew" },
+            { "label": "批量增量过滤去重 (filterNew)", "value": "filterNew" },
+            { "label": "落库后提交已采集去重键 (commitKeys - 推荐：output.emit 后执行)", "value": "commitKeys" },
+            { "label": "单调推进水位线 (advanceWatermark - 仅大于当前值时更新)", "value": "advanceWatermark" },
             { "label": "检查键是否存在 (exists)", "value": "exists" },
             { "label": "读取缓存值 (get)", "value": "get" },
             { "label": "写入缓存并设过期时间 (set)", "value": "set" },
@@ -1980,35 +1985,36 @@
           ]
         },
         { "key": "namespace", "label": "命名空间隔离 (如新闻域名或 {{ $workflow.id }})", "kind": "string", "default": "{{ $workflow.id }}" },
-        { "key": "items", "label": "待过滤/批量写入的记录数组", "kind": "any", "showWhen": { "operation": ["filterNew", "setBatch"] } },
-        { "key": "itemKeyExpr", "label": "单条记录去重键字段或模板 (如 url 或 {{ item.id }})", "kind": "string", "showWhen": { "operation": ["filterNew", "setBatch"] }, "default": "url" },
-        { "key": "itemValueExpr", "label": "写入值模板 (留空默认存整条记录)", "kind": "any", "showWhen": { "operation": ["filterNew", "setBatch"] } },
+        { "key": "items", "label": "待过滤/批量写入的记录数组", "kind": "any", "showWhen": { "operation": ["checkNew", "filterNew", "commitKeys", "setBatch"] } },
+        { "key": "itemKeyExpr", "label": "单条记录去重键字段或模板 (如 record_key / url)", "kind": "string", "showWhen": { "operation": ["checkNew", "filterNew", "commitKeys", "setBatch"] }, "default": "url" },
+        { "key": "itemValueExpr", "label": "写入值模板 (留空默认存整条记录)", "kind": "any", "showWhen": { "operation": ["filterNew", "commitKeys", "setBatch"] } },
         {
           "key": "writeMode",
           "label": "过滤时写入策略",
           "kind": "select",
           "showWhen": { "operation": ["filterNew"] },
           "options": [
-            { "label": "仅探测不写入 (等详情采完再用 set 标记 - 推荐)", "value": "none" },
+            { "label": "仅探测不写入 (等 output.emit 成功后用 commitKeys 标记 - 推荐)", "value": "none" },
             { "label": "立刻标记未命中项为已缓存 (markImmediately)", "value": "markImmediately" },
             { "label": "原子抢占锁定未命中项 (claimNx - 防并发重复抓)", "value": "claimNx" }
           ]
         },
-        { "key": "key", "label": "缓存键 Key (如 {{ loop.item.url }})", "kind": "string", "showWhen": { "operation": ["exists", "get", "set", "expire", "delete"] } },
+        { "key": "commitOnFilter", "label": "过滤时是否允许写入缓存 (false 强制只读)", "kind": "boolean", "showWhen": { "operation": ["filterNew"] }, "default": false },
+        { "key": "key", "label": "缓存键 Key (如 {{ $input.symbol }} 或 {{ loop.item.url }})", "kind": "string", "showWhen": { "operation": ["exists", "get", "set", "advanceWatermark", "expire", "delete"] } },
         { "key": "hashKey", "label": "对原始 Key 自动 SHA-256 哈希 (推荐用于长 URL)", "kind": "boolean", "default": true },
-        { "key": "value", "label": "写入内容 (字符串 / JSON 对象 / 布尔)", "kind": "any", "showWhen": { "operation": ["set"] } },
+        { "key": "value", "label": "写入内容 / 候选水位线值", "kind": "any", "showWhen": { "operation": ["set", "advanceWatermark"] } },
         {
           "key": "condition",
           "label": "写入条件",
           "kind": "select",
-          "showWhen": { "operation": ["set"] },
+          "showWhen": { "operation": ["set", "commitKeys", "setBatch"] },
           "options": [
             { "label": "总是覆盖写入 (always)", "value": "always" },
             { "label": "仅不存在时写入 (ifAbsent / NX)", "value": "ifAbsent" },
             { "label": "仅已存在时更新 (ifExists / XX)", "value": "ifExists" }
           ]
         },
-        { "key": "ttlSeconds", "label": "过期时间 TTL (秒，留空继承配置默认，0=永不过期)", "kind": "string", "showWhen": { "operation": ["filterNew", "set", "setBatch", "expire"] }, "placeholder": "例如 86400 (1天) 或 604800 (7天)" },
+        { "key": "ttlSeconds", "label": "过期时间 TTL (秒，留空继承配置默认，0=永不过期)", "kind": "string", "showWhen": { "operation": ["filterNew", "commitKeys", "advanceWatermark", "set", "setBatch", "expire"] }, "placeholder": "例如 86400 (1天) 或 604800 (7天)" },
         { "key": "slidingTtl", "label": "滑动过期 (get 命中时自动续期 TTL)", "kind": "boolean", "showWhen": { "operation": ["get"] }, "default": false },
         { "key": "defaultValue", "label": "未命中时默认返回值", "kind": "any", "showWhen": { "operation": ["get"] } },
         { "key": "deleteByPrefix", "label": "按前缀批量清理当前 Key/命名空间", "kind": "boolean", "showWhen": { "operation": ["delete"] }, "default": false }

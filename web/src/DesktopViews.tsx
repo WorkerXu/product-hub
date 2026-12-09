@@ -159,6 +159,7 @@ export interface DesktopRuleRecord {
   description: string;
   targetDomain: string;
   nodeCount: number;
+  version?: number;
   lastRunId: string | null;
   lastRunStatus: string;
   lastRunRows: number;

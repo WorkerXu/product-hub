@@ -5,6 +5,8 @@
   "author": {
     "name": "Product Hub"
   },
+  "homepage": "https://product-hub.xtmzb127896.space",
+  "repository": "https://github.com/WorkerXu/product-hub",
   "license": "GeeFox Non-Commercial Source License v1.0",
   "keywords": [
     "dataflow",
@@ -13,5 +15,14 @@
     "incremental-sync",
     "scheduler",
     "mcp"
-  ]
+  ],
+  "userConfig": {
+    "product_hub_url": {
+      "type": "string",
+      "title": "Product Hub URL",
+      "description": "Product Hub Web 后端地址（本地默认 http://127.0.0.1:8765，也可填公网域名）",
+      "default": "http://127.0.0.1:8765",
+      "required": false
+    }
+  }
 }

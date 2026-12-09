@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import tempfile
 import time
 from typing import Any
 
@@ -25,6 +26,52 @@ from geefox_actuator.models.ir import GFlowNode
 
 _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _WRITE_FILE_OPS = {"writeText", "appendText", "writeJson", "writeCsv", "fromArtifact"}
+_DB_WRITE_OPS = {"upsertBatch", "insert", "upsert", "update", "delete"}
+_SQL_WRITE_START_RE = re.compile(
+    r"^\s*(?:--[^\n]*\n\s*|/\*.*?\*/\s*)*(INSERT|UPDATE|DELETE|REPLACE|MERGE|UPSERT|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|ATTACH|DETACH|VACUUM|REINDEX|CALL|EXEC|EXECUTE)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_SQL_READ_ONLY_START_RE = re.compile(
+    r"^\s*(?:--[^\n]*\n\s*|/\*.*?\*/\s*)*(SELECT|WITH|EXPLAIN|SHOW|DESCRIBE|DESC)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_SQL_DANGEROUS_KEYWORD_RE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|REPLACE|MERGE|CREATE|ALTER|DROP|TRUNCATE|ATTACH|DETACH|VACUUM)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_sql_write_operation(op: str, sql: str) -> bool:
+    clean_op = str(op or "").strip()
+    if clean_op in _DB_WRITE_OPS or clean_op.lower() in {"upsertbatch", "insert", "upsert", "update", "delete"}:
+        return True
+    stripped = str(sql or "").strip()
+    if not stripped:
+        return clean_op.lower() != "query"
+    if _SQL_WRITE_START_RE.match(stripped):
+        return True
+    if ";" in stripped.rstrip(";"):
+        return True
+    if _SQL_DANGEROUS_KEYWORD_RE.search(stripped):
+        return True
+    if clean_op.lower() == "query":
+        return False
+    return not bool(_SQL_READ_ONLY_START_RE.match(stripped))
+
+
+def _get_dryrun_file_sandbox(scope: ExecutionScope) -> Path:
+    existing = getattr(scope.state_store, "_dryrun_file_sandbox", None)
+    if isinstance(existing, Path) and existing.exists():
+        return existing
+    run_id = str(scope.to_eval_dict().get("$runId") or "dryrun").strip() or "dryrun"
+    sandbox = Path(tempfile.mkdtemp(prefix=f"product_hub_dryrun_{run_id}_"))
+    setattr(scope.state_store, "_dryrun_file_sandbox", sandbox)
+    tracked = getattr(scope.state_store, "_dryrun_sandbox_dirs", None)
+    if tracked is None:
+        tracked = set()
+        setattr(scope.state_store, "_dryrun_sandbox_dirs", tracked)
+    tracked.add(sandbox)
+    return sandbox
 
 
 def _confine_path(root_dir: Path, raw_path: str, *, allow_empty: bool = False) -> Path:
@@ -65,9 +112,19 @@ async def exec_io_file(
     rel_path = str(resolve_value(cfg.get("path", ""), scope) or "")
     target = _confine_path(root_dir, rel_path, allow_empty=(op == "listDir"))
     encoding = str(resolve_value(cfg.get("encoding", "utf-8"), scope) or "utf-8")
+    is_dry_run = scope.is_dry_run
+    write_target = target
+    intended_path = str(target)
+    if is_dry_run and op in _WRITE_FILE_OPS:
+        sandbox_root = _get_dryrun_file_sandbox(scope)
+        rel_inside = target.relative_to(root_dir)
+        write_target = (sandbox_root / rel_inside).resolve()
+        if op == "appendText" and not write_target.exists() and target.is_file():
+            write_target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, write_target)
 
     out: dict[str, Any] = {
-        "path": str(target),
+        "path": str(write_target),
         "content": "",
         "items": [],
         "count": 0,
@@ -75,6 +132,11 @@ async def exec_io_file(
         "artifact": None,
         "sizeBytes": 0,
     }
+    if is_dry_run and op in _WRITE_FILE_OPS:
+        out["dryRunSimulated"] = True
+        out["blockedSideEffect"] = "file_write"
+        out["intendedPath"] = intended_path
+        out["sandboxPath"] = str(write_target)
 
     if op == "listDir":
         if not target.exists() or not target.is_dir():
@@ -139,16 +201,16 @@ async def exec_io_file(
 
     if op in ("writeText", "appendText"):
         txt = str(resolve_value(cfg.get("content", ""), scope) or "")
-        target.parent.mkdir(parents=True, exist_ok=True)
+        write_target.parent.mkdir(parents=True, exist_ok=True)
         if op == "appendText":
             def _append() -> None:
-                with target.open("a", encoding=encoding) as f:
+                with write_target.open("a", encoding=encoding) as f:
                     f.write(txt)
             await asyncio.to_thread(_append)
         else:
-            await asyncio.to_thread(target.write_text, txt, encoding=encoding)
+            await asyncio.to_thread(write_target.write_text, txt, encoding=encoding)
         out["content"] = txt
-        out["sizeBytes"] = target.stat().st_size
+        out["sizeBytes"] = write_target.stat().st_size
         return out
 
     if op == "writeJson":
@@ -159,11 +221,11 @@ async def exec_io_file(
             except ValueError:
                 pass
         dumped = json.dumps(data, ensure_ascii=False, indent=2, default=str)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(target.write_text, dumped, encoding=encoding)
+        write_target.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(write_target.write_text, dumped, encoding=encoding)
         out["content"] = dumped
         out["count"] = len(data) if isinstance(data, list) else (1 if data is not None else 0)
-        out["sizeBytes"] = target.stat().st_size
+        out["sizeBytes"] = write_target.stat().st_size
         return out
 
     if op == "writeCsv":
@@ -177,10 +239,10 @@ async def exec_io_file(
         for r in dict_rows:
             writer.writerow({k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v) for k, v in r.items()})
         csv_text = buf.getvalue()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(target.write_text, csv_text, encoding="utf-8-sig" if encoding.lower() == "utf-8" else encoding)
+        write_target.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(write_target.write_text, csv_text, encoding="utf-8-sig" if encoding.lower() == "utf-8" else encoding)
         out["count"] = len(dict_rows)
-        out["sizeBytes"] = target.stat().st_size
+        out["sizeBytes"] = write_target.stat().st_size
         return out
 
     if op == "toArtifact":
@@ -193,8 +255,8 @@ async def exec_io_file(
     if op == "fromArtifact":
         aid = str(resolve_value(cfg.get("artifactId", ""), scope) or "").strip()
         _, raw_bytes, _ = _load_artifact_or_file(aid, session.artifacts)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(target.write_bytes, raw_bytes)
+        write_target.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(write_target.write_bytes, raw_bytes)
         out["sizeBytes"] = len(raw_bytes)
         return out
 
@@ -290,7 +352,11 @@ async def exec_io_database(
         raw_items = _unwrap_items_if_envelope(resolve_value(cfg.get("items"), scope))
         items_list = [r for r in (raw_items if isinstance(raw_items, list) else []) if isinstance(r, dict)]
         if not items_list:
-            return {"rows": [], "rowCount": 0, "affected": 0, "columns": []}
+            res: dict[str, Any] = {"rows": [], "rowCount": 0, "affected": 0, "columns": []}
+            if scope.is_dry_run:
+                res["dryRunSimulated"] = True
+                res["blockedSideEffect"] = "database_write"
+            return res
         raw_conflicts = resolve_value(cfg.get("conflictKeys", []), scope) or []
         if isinstance(raw_conflicts, str):
             conflict_cols = [_validate_sql_ident(c, "冲突列") for c in raw_conflicts.split(",") if c.strip()]
@@ -298,6 +364,23 @@ async def exec_io_database(
             conflict_cols = [_validate_sql_ident(str(c), "冲突列") for c in raw_conflicts if str(c).strip()]
 
         cols = [_validate_sql_ident(c, "字段") for c in dict.fromkeys(k for row in items_list for k in row.keys())]
+        if scope.is_dry_run:
+            return {
+                "rows": [],
+                "rowCount": 0,
+                "affected": 0,
+                "columns": cols,
+                "dryRunSimulated": True,
+                "blockedSideEffect": "database_write",
+                "operation": op,
+                "driver": driver,
+                "preview": {
+                    "table": table,
+                    "conflictKeys": conflict_cols,
+                    "wouldAffect": len(items_list),
+                    "sampleItems": items_list[:3],
+                },
+            }
         q = "`" if driver == "mysql" else '"'
         quoted_cols = ", ".join(f"{q}{c}{q}" for c in cols)
         ph = "?" if driver == "sqlite" else "%s"
@@ -339,6 +422,18 @@ async def exec_io_database(
 
     if not sql:
         raise ValueError("SQL 语句不能为空。")
+    if scope.is_dry_run and _is_sql_write_operation(op, sql):
+        return {
+            "rows": [],
+            "rowCount": 0,
+            "affected": 0,
+            "columns": [],
+            "dryRunSimulated": True,
+            "blockedSideEffect": "database_write",
+            "operation": op,
+            "driver": driver,
+            "preview": {"sql": sql[:500]},
+        }
     prepared_sql, prepared_params = _prepare_sql_and_params(sql, raw_params, driver)
 
     def _exec_single() -> dict[str, Any]:
@@ -404,6 +499,20 @@ async def exec_system_shell(
     max_timeout = max(1, int(pvals.get("maxTimeoutSeconds") or 30))
     req_timeout = max(1, int(resolve_value(cfg.get("timeoutSeconds", 30), scope) or 30))
     timeout_s = min(max_timeout, req_timeout)
+
+    if scope.is_dry_run:
+        return {
+            "exitCode": 0,
+            "stdout": "",
+            "stderr": "",
+            "durationMs": 0.0,
+            "ok": True,
+            "dryRunSimulated": True,
+            "blockedSideEffect": "system_shell",
+            "command": raw_cmd,
+            "args": arg_list,
+            "cwd": cwd_path or "",
+        }
 
     t0 = time.perf_counter()
     proc = await asyncio.create_subprocess_exec(
