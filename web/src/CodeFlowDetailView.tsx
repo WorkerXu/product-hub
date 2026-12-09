@@ -722,6 +722,15 @@ export function CodeFlowDetailView({
   const handleDryRun = async () => {
     setExecError(null);
     setPollRetryNotice(null);
+    const requiredSecrets = Array.isArray(draft.requiredSecrets) ? draft.requiredSecrets.filter(Boolean) : [];
+    if (isDirty && requiredSecrets.length > 0) {
+      setTab("execute");
+      setExecError(
+        `当前代码流有未保存修改；为保护加密凭据安全，未保存草稿的试跑不会读取已存凭据（${requiredSecrets.join("、")}）。请先点击「保存」后再试跑。`
+      );
+      return;
+    }
+
     let parsedInputs: Record<string, unknown>;
     try {
       parsedInputs = parseCodeFlowInputs(draft.inputs, inputValues);
@@ -751,14 +760,17 @@ export function CodeFlowDetailView({
     });
 
     try {
-      const resp = await fetch("/api/actuator/desktop/code-flows/dry-run", {
+      const endpoint = isDirty
+        ? "/api/actuator/desktop/code-flows/dry-run"
+        : `/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}/dry-run`;
+      const payload = isDirty
+        ? { workflow: draft, inputs: parsedInputs }
+        : { inputs: parsedInputs };
+      const resp = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: ctrl.signal,
-        body: JSON.stringify({
-          workflow: draft,
-          inputs: parsedInputs,
-        }),
+        body: JSON.stringify(payload),
       });
       const body = await resp.json().catch(() => null);
       if (ctrl.signal.aborted || seq !== timelineSeqRef.current) return;
