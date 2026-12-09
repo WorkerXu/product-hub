@@ -26,6 +26,8 @@ def workflow_requires_browser(
     node_specs: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
     """Return True only when the workflow requires a browser runtime."""
+    if isinstance(workflow_raw, dict) and str(workflow_raw.get("kind") or "").strip() == "code_flow":
+        return False
     workflow = (
         workflow_raw
         if isinstance(workflow_raw, GFlowWorkflow)

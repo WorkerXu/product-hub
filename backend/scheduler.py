@@ -14,6 +14,7 @@ from typing import Any
 import uuid
 from zoneinfo import ZoneInfo
 
+from backend.code_flow_schema import is_code_flow_workflow, validate_code_flow_inputs
 from backend.runtime_providers import DesktopBrowserPool, create_provider_from_profile
 from backend.store import DesktopStore
 from backend.task_queue import DesktopTaskQueue
@@ -1283,24 +1284,29 @@ class DesktopScheduler:
         sch_proxy_id = sch.get("proxyId") or None
         sch_proxy_name: str | None = None
         try:
-            workflow = GFlowWorkflow.model_validate(workflow_snapshot)
-            for field in workflow.inputs:
-                value = inputs.get(field.name, field.default)
-                if field.required and isinstance(value, str) and not value.strip():
-                    value = None
-                validate_output(value, field, field.name)
-            needs_browser = workflow_requires_browser(workflow)
-            if needs_browser:
-                try:
-                    runtime = self.store.get_runtime(sch.get("runtimeId"))
-                except KeyError:
-                    runtime = self.store.get_runtime(None)
-                if sch.get("headless") is not None:
-                    runtime = {**runtime, "headless": bool(sch["headless"])}
-                provider = create_provider_from_profile(runtime, pool=self.browsers)
-                provider.validate()
-            else:
+            if is_code_flow_workflow(workflow_snapshot):
+                validate_code_flow_inputs(workflow_snapshot, inputs)
+                needs_browser = False
                 runtime = self.store.get_runtime("rt_none")
+            else:
+                workflow = GFlowWorkflow.model_validate(workflow_snapshot)
+                for field in workflow.inputs:
+                    value = inputs.get(field.name, field.default)
+                    if field.required and isinstance(value, str) and not value.strip():
+                        value = None
+                    validate_output(value, field, field.name)
+                needs_browser = workflow_requires_browser(workflow)
+                if needs_browser:
+                    try:
+                        runtime = self.store.get_runtime(sch.get("runtimeId"))
+                    except KeyError:
+                        runtime = self.store.get_runtime(None)
+                    if sch.get("headless") is not None:
+                        runtime = {**runtime, "headless": bool(sch["headless"])}
+                    provider = create_provider_from_profile(runtime, pool=self.browsers)
+                    provider.validate()
+                else:
+                    runtime = self.store.get_runtime("rt_none")
             if sch_proxy_mode == "direct":
                 sch_proxy_name = "强制直连"
             elif sch_proxy_mode == "default":
@@ -1331,6 +1337,13 @@ class DesktopScheduler:
             raise ValueError(err_msg) from exc
 
         run_id = f"run_{uuid.uuid4().hex[:16]}"
+        live_request = {
+            "inputs": inputs,
+            "headless": sch.get("headless"),
+            "proxyMode": sch_proxy_mode,
+            "proxyId": sch_proxy_id,
+        }
+        self.queue.register_runtime_request(run_id, live_request)
         task_record = self.store.create_task_run(
             run_id=run_id,
             rule_id=rule["id"],
@@ -1338,12 +1351,7 @@ class DesktopScheduler:
             runtime_id=runtime["id"],
             runtime_name=runtime["name"],
             workflow_snapshot=workflow_snapshot,
-            queued_request={
-                "inputs": inputs,
-                "headless": sch.get("headless"),
-                "proxyMode": sch_proxy_mode,
-                "proxyId": sch_proxy_id,
-            },
+            queued_request=live_request,
             trigger_source="schedule",
             schedule_id=sch["id"],
             schedule_name=sch["name"],

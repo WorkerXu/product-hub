@@ -7,16 +7,31 @@ from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
+import os
 from pathlib import Path
 import secrets
 import sqlite3
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 import uuid
 
 from geefox_actuator.models.events import utc_now_iso
 from geefox_actuator.models.ir import GFlowWorkflow
+from backend.code_flow_schema import (
+    detect_shared_module_references,
+    is_code_flow_workflow,
+    normalize_code_flow_workflow,
+    validate_python_syntax,
+    validate_secret_profile_name,
+    validate_shared_module_name,
+)
+from backend.code_flow_security import (
+    SecretBox,
+    is_masked_placeholder,
+    mask_secret_value,
+    redact_inputs,
+)
 from backend.db_adapter import (
     DEFAULT_STORAGE_CONFIG,
     DBConnection,
@@ -85,6 +100,7 @@ MIGRATION_TABLES: tuple[str, ...] = (
     "schema_meta",
     "runtime_profiles",
     "rules",
+    "rule_snapshots",
     "task_runs",
     "desktop_settings",
     "desktop_preferences",
@@ -94,6 +110,8 @@ MIGRATION_TABLES: tuple[str, ...] = (
     "output_target_profiles",
     "emitted_records",
     "proxy_profiles",
+    "secret_profiles",
+    "shared_modules",
 )
 DEFAULT_RUNTIME_PRIORITY = (
     ("rt_cloakbrowser", "cloakbrowser"),
@@ -123,6 +141,8 @@ def select_default_runtime_id(installations: dict[str, dict[str, Any]]) -> str:
 
 
 def extract_target_domain(workflow: dict[str, Any]) -> str:
+    if is_code_flow_workflow(workflow):
+        return "code.flow"
     for node_type in ("page.navigate", "net.http_request"):
         for node in workflow.get("nodes", []):
             if node.get("type") == node_type:
@@ -143,6 +163,8 @@ def extract_target_domain(workflow: dict[str, Any]) -> str:
 
 def read_workflow(raw: str) -> dict[str, Any]:
     workflow = json.loads(raw)
+    if is_code_flow_workflow(workflow):
+        return normalize_code_flow_workflow(workflow, validate_syntax=False)
     if any(key not in workflow for key in ("version", "inputs", "nodes", "edges", "stateSchema")) or any(
         "position" not in node or "config" not in node for node in workflow["nodes"]
     ):
@@ -437,6 +459,7 @@ class DesktopStore:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "desktop.db"
         self._lock = threading.RLock()
+        self._secret_box = SecretBox(self.data_dir)
         self._change_cb: Callable[[str, str, str | None, dict[str, Any] | None], None] | None = None
         self._browser_installations: dict[str, dict[str, Any]] = {}
         self.storage_warning: str | None = None
@@ -454,6 +477,7 @@ class DesktopStore:
             self.storage_warning = f"无法连接配置的 {describe_storage_engine(configured)}（{exc}），已临时回退至本地 SQLite。"
             self._db = DatabaseAdapter(self.data_dir, {**DEFAULT_STORAGE_CONFIG, "engine": "sqlite"})
             self._init_db()
+        self.materialize_shared_modules()
 
     def set_change_callback(
         self,
@@ -546,9 +570,25 @@ class DesktopStore:
                         last_run_rows INTEGER NOT NULL DEFAULT 0,
                         last_run_at {pk},
                         workflow_json {l_txt} NOT NULL,
+                        flow_kind {pk} NOT NULL DEFAULT 'graph',
                         version INTEGER NOT NULL DEFAULT 1,
                         created_at {pk} NOT NULL,
                         updated_at {pk} NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {t("rule_snapshots")} (
+                        id {pk} PRIMARY KEY,
+                        rule_id {pk} NOT NULL,
+                        version INTEGER NOT NULL,
+                        flow_kind {pk} NOT NULL DEFAULT 'code',
+                        name {s_str} NOT NULL,
+                        description {l_txt} NOT NULL,
+                        workflow_json {l_txt} NOT NULL,
+                        note {s_str} NOT NULL DEFAULT '',
+                        created_at {pk} NOT NULL
                     )
                     """
                 )
@@ -701,7 +741,35 @@ class DesktopStore:
                         has_delivery_error INTEGER NOT NULL DEFAULT 0,
                         emitted_at {pk} NOT NULL,
                         cache_refs_json {l_txt},
-                        business_key {pk}
+                        business_key {pk},
+                        dedup_scope_key {pk}
+                    )
+                    """
+                )
+
+                conn.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {t("secret_profiles")} (
+                        id {pk} PRIMARY KEY,
+                        name {pk} NOT NULL UNIQUE,
+                        description {l_txt} NOT NULL,
+                        encrypted_fields_json {l_txt} NOT NULL,
+                        field_names_json {l_txt} NOT NULL,
+                        created_at {pk} NOT NULL,
+                        updated_at {pk} NOT NULL
+                    )
+                    """
+                )
+
+                conn.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {t("shared_modules")} (
+                        name {pk} PRIMARY KEY,
+                        description {l_txt} NOT NULL,
+                        code {l_txt} NOT NULL,
+                        version INTEGER NOT NULL DEFAULT 1,
+                        created_at {pk} NOT NULL,
+                        updated_at {pk} NOT NULL
                     )
                     """
                 )
@@ -761,6 +829,8 @@ class DesktopStore:
                 rule_columns = adapter.table_columns(conn, "rules")
                 if "version" not in rule_columns:
                     conn.execute(f"ALTER TABLE {t('rules')} ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+                if "flow_kind" not in rule_columns:
+                    conn.execute(f"ALTER TABLE {t('rules')} ADD COLUMN flow_kind {pk} NOT NULL DEFAULT 'graph'")
 
                 sch_columns = adapter.table_columns(conn, "scheduled_jobs")
                 if "proxy_mode" not in sch_columns:
@@ -775,6 +845,8 @@ class DesktopStore:
                     conn.execute(f"ALTER TABLE {t('emitted_records')} ADD COLUMN cache_refs_json {l_txt}")
                 if "business_key" not in rec_columns:
                     conn.execute(f"ALTER TABLE {t('emitted_records')} ADD COLUMN business_key {pk}")
+                if "dedup_scope_key" not in rec_columns:
+                    conn.execute(f"ALTER TABLE {t('emitted_records')} ADD COLUMN dedup_scope_key {pk}")
 
                 # Indexes across all 3 engines
                 adapter.create_index_safe(conn, "task_runs_status_idx", "task_runs", "status")
@@ -793,6 +865,7 @@ class DesktopStore:
                 adapter.create_index_safe(conn, "idx_emitted_records_time", "emitted_records", "emitted_at")
                 adapter.create_index_safe(conn, "idx_emitted_records_rule_ds", "emitted_records", "rule_id, dataset_name, emitted_at")
                 adapter.create_index_safe(conn, "idx_emitted_records_run", "emitted_records", "run_id, record_index")
+                adapter.create_index_safe(conn, "idx_emitted_records_ds_bkey", "emitted_records", "dataset_name, business_key")
                 adapter.create_unique_index_safe(
                     conn,
                     "ux_emitted_records_rule_ds_bkey",
@@ -800,6 +873,20 @@ class DesktopStore:
                     "rule_id, dataset_name, business_key",
                     where_sql="business_key IS NOT NULL AND business_key != ''",
                 )
+                adapter.create_unique_index_safe(
+                    conn,
+                    "ux_emitted_records_scope_ds_bkey",
+                    "emitted_records",
+                    "dedup_scope_key, dataset_name, business_key",
+                    where_sql="dedup_scope_key IS NOT NULL AND dedup_scope_key != '' AND business_key IS NOT NULL AND business_key != ''",
+                )
+                adapter.create_unique_index_safe(
+                    conn,
+                    "ux_rule_snapshots_rule_version",
+                    "rule_snapshots",
+                    "rule_id, version",
+                )
+                adapter.create_index_safe(conn, "idx_rule_snapshots_rule", "rule_snapshots", "rule_id, version")
                 adapter.create_index_safe(conn, "idx_proxy_profiles_enabled_default", "proxy_profiles", "enabled, is_default")
                 adapter.create_index_safe(conn, "idx_proxy_profiles_group", "proxy_profiles", "group_name")
 
@@ -1311,22 +1398,31 @@ class DesktopStore:
         runtime_id: str | None = None,
         *,
         expected_version: int | None = None,
+        snapshot_note: str = "",
     ) -> dict[str, Any]:
         now = utc_now_iso()
+        is_code = is_code_flow_workflow(workflow)
+        flow_kind = "code" if is_code else "graph"
         rule_id = str(workflow.get("id") or "").strip() or f"rule_{uuid.uuid4().hex[:12]}"
         workflow["id"] = rule_id
         name = str(workflow.get("name") or "").strip() or "未命名流程"
         workflow["name"] = name
         desc = str(workflow.get("description") or "").strip()
         domain = extract_target_domain(workflow)
-        node_count = len(workflow.get("nodes", []))
-        default_rt = self.get_runtime(runtime_id)
+        node_count = 0 if is_code else len(workflow.get("nodes", []))
+        default_rt = self.get_runtime("rt_none" if (is_code and not runtime_id) else runtime_id)
         tbl_rules = self._db.t("rules")
+        tbl_snaps = self._db.t("rule_snapshots")
+        wf_json = json.dumps(workflow, ensure_ascii=False)
 
         with self._lock, closing(self._connect()) as conn, conn:
             conn.begin_immediate()
             existing = conn.execute(f"SELECT * FROM {tbl_rules} WHERE id = ?", (rule_id,)).fetchone()
-            effective_rt_id = runtime_id or (existing["runtime_id"] if existing else default_rt["id"])
+            effective_rt_id = (
+                "rt_none"
+                if is_code
+                else (runtime_id or (existing["runtime_id"] if existing else default_rt["id"]))
+            )
             if existing:
                 try:
                     current_version = int(existing["version"] if existing["version"] is not None else 1)
@@ -1339,7 +1435,7 @@ class DesktopStore:
                     f"""
                     UPDATE {tbl_rules}
                     SET name = ?, description = ?, target_domain = ?, runtime_id = ?,
-                        node_count = ?, workflow_json = ?, version = ?, updated_at = ?
+                        node_count = ?, workflow_json = ?, flow_kind = ?, version = ?, updated_at = ?
                     WHERE id = ? AND version = ?
                     """,
                     (
@@ -1348,7 +1444,8 @@ class DesktopStore:
                         domain,
                         effective_rt_id,
                         node_count,
-                        json.dumps(workflow, ensure_ascii=False),
+                        wf_json,
+                        flow_kind,
                         next_version,
                         now,
                         rule_id,
@@ -1363,6 +1460,7 @@ class DesktopStore:
                         fresh_ver,
                         expected_version if expected_version is not None else current_version,
                     )
+                saved_version = next_version
             else:
                 if expected_version is not None and expected_version != 0:
                     raise RuleVersionConflictError(rule_id, 0, expected_version)
@@ -1371,8 +1469,8 @@ class DesktopStore:
                     INSERT INTO {tbl_rules} (
                         id, name, description, target_domain, runtime_id, node_count,
                         last_run_id, last_run_status, last_run_rows, last_run_at,
-                        workflow_json, version, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'idle', 0, NULL, ?, 1, ?, ?)
+                        workflow_json, flow_kind, version, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'idle', 0, NULL, ?, ?, 1, ?, ?)
                     """,
                     (
                         rule_id,
@@ -1381,19 +1479,99 @@ class DesktopStore:
                         domain,
                         effective_rt_id,
                         node_count,
-                        json.dumps(workflow, ensure_ascii=False),
+                        wf_json,
+                        flow_kind,
                         now,
                         now,
                     ),
                 )
-        self._notify_change("rules", "saved", rule_id, {"name": name})
+                saved_version = 1
+
+            if is_code:
+                snap_id = f"snap_{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    f"""
+                    INSERT INTO {tbl_snaps} (
+                        id, rule_id, version, flow_kind, name, description,
+                        workflow_json, note, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        snap_id,
+                        rule_id,
+                        saved_version,
+                        flow_kind,
+                        name[:240],
+                        desc,
+                        wf_json,
+                        str(snapshot_note or "")[:240],
+                        now,
+                    ),
+                )
+        self._notify_change("rules", "saved", rule_id, {"name": name, "flowKind": flow_kind, "version": saved_version})
         return self.get_rule(rule_id)
+
+    def list_rule_snapshots(self, rule_id: str) -> list[dict[str, Any]]:
+        tbl_snaps = self._db.t("rule_snapshots")
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM {tbl_snaps}
+                WHERE rule_id = ?
+                ORDER BY version DESC
+                """,
+                (rule_id,),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "ruleId": r["rule_id"],
+                "version": int(r["version"]),
+                "flowKind": r["flow_kind"] or "code",
+                "name": r["name"],
+                "description": r["description"],
+                "note": r["note"] or "",
+                "workflow": read_workflow(r["workflow_json"]),
+                "createdAt": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def get_rule_snapshot(self, rule_id: str, version: int) -> dict[str, Any]:
+        tbl_snaps = self._db.t("rule_snapshots")
+        with self._lock, closing(self._connect()) as conn:
+            r = conn.execute(
+                f"SELECT * FROM {tbl_snaps} WHERE rule_id = ? AND version = ?",
+                (rule_id, int(version)),
+            ).fetchone()
+        if r is None:
+            raise KeyError(f"Snapshot v{version} for rule '{rule_id}' not found.")
+        return {
+            "id": r["id"],
+            "ruleId": r["rule_id"],
+            "version": int(r["version"]),
+            "flowKind": r["flow_kind"] or "code",
+            "name": r["name"],
+            "description": r["description"],
+            "note": r["note"] or "",
+            "workflow": read_workflow(r["workflow_json"]),
+            "createdAt": r["created_at"],
+        }
+
+    def rollback_rule_snapshot(self, rule_id: str, version: int) -> dict[str, Any]:
+        snapshot = self.get_rule_snapshot(rule_id, version)
+        wf = deepcopy(snapshot["workflow"])
+        wf["id"] = rule_id
+        if not wf.get("name"):
+            wf["name"] = snapshot["name"]
+        return self.save_rule(wf, runtime_id="rt_none", snapshot_note=f"回滚至 v{int(version)}")
 
     def delete_rule(self, rule_id: str) -> bool:
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(f"DELETE FROM {self._db.t('agent_conversations')} WHERE rule_id = ?", (rule_id,))
             conn.execute(f"DELETE FROM {self._db.t('missed_schedule_alerts')} WHERE rule_id = ?", (rule_id,))
             conn.execute(f"DELETE FROM {self._db.t('scheduled_jobs')} WHERE rule_id = ?", (rule_id,))
+            conn.execute(f"DELETE FROM {self._db.t('rule_snapshots')} WHERE rule_id = ?", (rule_id,))
             cur = conn.execute(f"DELETE FROM {self._db.t('rules')} WHERE id = ?", (rule_id,))
             deleted = cur.rowcount > 0
         if deleted:
@@ -1440,9 +1618,22 @@ class DesktopStore:
         default_rt: dict[str, Any] | None,
         schedule_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        rt = default_rt or runtimes.get(row["runtime_id"]) or {
-            "id": "rt_local_chrome", "name": RUNTIME_NAMES["rt_local_chrome"], "logoKey": "chrome",
-        }
+        workflow = read_workflow(row["workflow_json"])
+        try:
+            raw_flow_kind = str(row["flow_kind"] or "").strip()
+        except (KeyError, IndexError, TypeError):
+            raw_flow_kind = ""
+        flow_kind = "code" if (raw_flow_kind == "code" or is_code_flow_workflow(workflow)) else "graph"
+        if flow_kind == "code" or row["runtime_id"] == "rt_none":
+            rt = {
+                "id": "rt_none",
+                "name": "无浏览器引擎 (HTTP/Python)",
+                "logoKey": "none",
+            }
+        else:
+            rt = default_rt or runtimes.get(row["runtime_id"]) or {
+                "id": "rt_local_chrome", "name": RUNTIME_NAMES["rt_local_chrome"], "logoKey": "chrome",
+            }
         summary = schedule_summary or {}
         try:
             rule_version = int(row["version"] if row["version"] is not None else 1)
@@ -1453,6 +1644,7 @@ class DesktopStore:
             "name": row["name"],
             "description": row["description"],
             "targetDomain": row["target_domain"],
+            "flowKind": flow_kind,
             "runtimeId": rt["id"],
             "runtimeName": rt["name"],
             "runtimeLogoKey": rt.get("logoKey", "chrome"),
@@ -1466,7 +1658,7 @@ class DesktopStore:
             "totalScheduleCount": summary.get("totalScheduleCount", 0),
             "nextScheduledRunAt": summary.get("nextScheduledRunAt"),
             "nextScheduleSummary": summary.get("nextScheduleSummary"),
-            "workflow": read_workflow(row["workflow_json"]),
+            "workflow": workflow,
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
         }
@@ -1676,10 +1868,14 @@ class DesktopStore:
             ).fetchone()
             if not r:
                 raise KeyError(f"Task run '{run_id}' not found.")
-            return {
+            wf_snapshot = read_workflow(r["workflow_snapshot_json"])
+            is_code = is_code_flow_workflow(wf_snapshot)
+            traces = json.loads(r["traces_json"])
+            result_obj = {
                 "runId": r["run_id"],
                 "ruleId": r["rule_id"],
                 "ruleName": r["rule_name"],
+                "flowKind": "code" if is_code else "graph",
                 "runtimeId": r["runtime_id"],
                 "runtimeName": r["runtime_name"],
                 "status": r["status"],
@@ -1695,14 +1891,16 @@ class DesktopStore:
                 "proxyMode": r["proxy_mode"] or "inherit",
                 "proxyId": r["proxy_id"],
                 "proxyName": r["proxy_name"],
-                "workflowSnapshot": read_workflow(r["workflow_snapshot_json"]),
-                "traces": json.loads(r["traces_json"]),
+                "workflowSnapshot": wf_snapshot,
+                "traces": traces,
+                "stages": traces if is_code else [],
                 "datasets": json.loads(r["datasets_json"]),
                 "queuedAt": r["started_at"],
                 "startedAt": r["execution_started_at"],
                 "queuePosition": r["queue_position"],
                 "finishedAt": r["finished_at"],
             }
+            return result_obj
 
     def create_task_run(
         self,
@@ -1722,14 +1920,28 @@ class DesktopStore:
         proxy_name: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
-        total_steps = len([n for n in workflow_snapshot.get("nodes", []) if not n.get("disabled")])
+        is_code = is_code_flow_workflow(workflow_snapshot)
+        total_steps = 0 if is_code else len([n for n in workflow_snapshot.get("nodes", []) if not n.get("disabled")])
         queued = queued_request is not None
         status = "queued" if queued else "running"
+        persisted_request: dict[str, Any] | None = None
+        if queued and isinstance(queued_request, dict):
+            persisted_request = dict(queued_request)
+            if isinstance(persisted_request.get("inputs"), dict):
+                persisted_request["inputs"] = redact_inputs(
+                    persisted_request["inputs"],
+                    workflow_snapshot.get("inputs") if isinstance(workflow_snapshot, dict) else None,
+                )
         tbl_tasks = self._db.t("task_runs")
         tbl_rules = self._db.t("rules")
         with self._lock, closing(self._connect()) as conn, conn:
             seq_row = conn.execute(f"SELECT coalesce(max(queue_seq), 0) AS mx FROM {tbl_tasks}").fetchone()
             next_seq = int(seq_row["mx"] or 0) + 1
+            init_progress = (
+                "等待运行"
+                if queued
+                else ("正在初始化代码流程" if is_code else f"0 / {total_steps} 步 · 正在启动浏览器")
+            )
             conn.execute(
                 f"""
                 INSERT INTO {tbl_tasks} (
@@ -1748,12 +1960,12 @@ class DesktopStore:
                     runtime_id,
                     runtime_name,
                     status,
-                    "等待运行" if queued else f"0 / {total_steps} 步 · 正在启动浏览器",
+                    init_progress,
                     total_steps,
                     json.dumps(workflow_snapshot, ensure_ascii=False),
                     now,
                     None if queued else now,
-                    json.dumps(queued_request, ensure_ascii=False) if queued else None,
+                    json.dumps(persisted_request, ensure_ascii=False) if persisted_request is not None else None,
                     trigger_source or "manual",
                     schedule_id,
                     schedule_name,
@@ -1779,13 +1991,18 @@ class DesktopStore:
             if running >= limit:
                 return None
             row = conn.execute(
-                f"SELECT run_id, total_steps, request_json FROM {tbl_tasks} WHERE status = 'queued' ORDER BY queue_seq LIMIT 1",
+                f"SELECT run_id, total_steps, request_json, workflow_snapshot_json FROM {tbl_tasks} WHERE status = 'queued' ORDER BY queue_seq LIMIT 1",
             ).fetchone()
             if row is None:
                 return None
             run_id = row["run_id"]
             now = utc_now_iso()
-            progress = f"0 / {int(row['total_steps'] or 0)} 步 · 正在启动浏览器"
+            try:
+                wf_raw = json.loads(row["workflow_snapshot_json"] or "{}")
+            except Exception:
+                wf_raw = {}
+            is_code = is_code_flow_workflow(wf_raw)
+            progress = "正在初始化代码流程" if is_code else f"0 / {int(row['total_steps'] or 0)} 步 · 正在启动浏览器"
             conn.execute(
                 f"""UPDATE {tbl_tasks} SET status = 'running', execution_started_at = ?,
                    progress_text = ? WHERE run_id = ?""", (now, progress, run_id),
@@ -1859,18 +2076,19 @@ class DesktopStore:
         datasets: dict[str, list[Any]] | None = None,
     ) -> None:
         tbl_tasks = self._db.t("task_runs")
-        tbl_rules = self._db.t("rules")
-        completed_steps = min(completed_steps, total_steps)
-        progress = f"{completed_steps} / {total_steps} 步 · {current_label}"
+        effective_total = max(int(total_steps), int(completed_steps))
+        completed_steps = min(int(completed_steps), effective_total) if effective_total > 0 else 0
+        progress = f"{completed_steps} / {effective_total} 步 · {current_label}" if effective_total > 0 else current_label
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
                 f"""
                 UPDATE {tbl_tasks}
-                SET completed_steps = ?, progress_text = ?, total_rows = ?,
+                SET completed_steps = ?, total_steps = CASE WHEN ? > 0 THEN ? ELSE total_steps END,
+                    progress_text = ?, total_rows = ?,
                     traces_json = coalesce(?, traces_json), datasets_json = coalesce(?, datasets_json)
                 WHERE run_id = ? AND status IN ('running', 'pausing', 'paused')
                 """,
-                (completed_steps, progress, total_rows,
+                (completed_steps, effective_total, effective_total, progress, total_rows,
                  json.dumps(traces, ensure_ascii=False, default=str) if traces is not None else None,
                  json.dumps(datasets, ensure_ascii=False, default=str) if datasets is not None else None, run_id),
             )
@@ -1888,20 +2106,28 @@ class DesktopStore:
     ) -> dict[str, Any]:
         now = utc_now_iso()
         total_rows = sum(len(rows) for rows in datasets.values() if isinstance(rows, list))
-        completed_steps = len({t.get("nodeId") for t in traces if t.get("status") == "success"})
-        failed_step = next((t for t in traces if t.get("status") == "error"), None)
+        completed_steps = len({
+            t.get("nodeId") or t.get("id") or t.get("name")
+            for t in traces
+            if isinstance(t, dict) and t.get("status") in ("success", "completed")
+        })
+        failed_step = next(
+            (t for t in traces if isinstance(t, dict) and t.get("status") in ("error", "failed")),
+            None,
+        )
         tbl_tasks = self._db.t("task_runs")
         tbl_rules = self._db.t("rules")
         with self._lock, closing(self._connect()) as conn, conn:
             cur = conn.execute(f"SELECT total_steps FROM {tbl_tasks} WHERE run_id = ?", (run_id,)).fetchone()
-            total_steps = cur["total_steps"] if cur else completed_steps
-            completed_steps = min(completed_steps, total_steps)
+            stored_total = int(cur["total_steps"] or 0) if cur else 0
+            total_steps = max(stored_total, len(traces)) if stored_total == 0 else max(stored_total, completed_steps)
+            completed_steps = min(completed_steps, total_steps) if total_steps > 0 else completed_steps
             if status == "completed":
                 progress = f"{completed_steps} / {total_steps} 步 · 执行完成"
             elif status == "stopped":
                 progress = f"{completed_steps} / {total_steps} 步 · 已手动停止"
             else:
-                fail_label = failed_step.get("label") if failed_step else "执行异常"
+                fail_label = (failed_step.get("label") or failed_step.get("name")) if failed_step else "执行异常"
                 progress = f"{completed_steps} / {total_steps} 步 · {fail_label} 失败"
 
             finished = conn.execute(
@@ -3432,8 +3658,13 @@ class DesktopStore:
         cache_refs_per_item: list[list[dict[str, Any]]] | None = None,
         dedupe_key: str | None = None,
         business_keys: list[str | None] | None = None,
+        dedup_scope: Literal["rule", "dataset"] = "rule",
     ) -> dict[str, Any]:
-        """Idempotently persist emitted items into Data Center, deduping by (rule_id, dataset_name, business_key)."""
+        """Idempotently persist emitted items into Data Center.
+
+        - `dedup_scope="rule"` (default, legacy graph flows): dedupes by `(rule_id, dataset_name, business_key)`.
+        - `dedup_scope="dataset"` (Code Flows): dedupes across all workflows sharing `(dataset_name, business_key)`.
+        """
         if not items:
             return {
                 "recordIds": [],
@@ -3441,6 +3672,8 @@ class DesktopStore:
                 "dedupedCount": 0,
                 "persistedCount": 0,
             }
+        use_dataset_scope = str(dedup_scope or "rule").strip().lower() == "dataset"
+        scope_key_val: str | None = "__dataset__" if use_dataset_scope else None
         ts = emitted_at or utc_now_iso()
         deliveries_list = [d for d in (deliveries or []) if isinstance(d, dict)]
         has_err = self._compute_has_delivery_error(deliveries_list)
@@ -3481,28 +3714,45 @@ class DesktopStore:
                 payload_raw = json.dumps(item, ensure_ascii=False, default=str)
                 preview_text = self._summarize_record_payload(item)
                 if bkey is not None:
-                    existing = conn.execute(
-                        f"SELECT id, cache_refs_json FROM {t_rec} "
-                        f"WHERE rule_id = ? AND dataset_name = ? AND business_key = ?",
-                        (rule_id, clean_ds, bkey),
-                    ).fetchone()
+                    if use_dataset_scope:
+                        existing = conn.execute(
+                            f"SELECT id, rule_id, cache_refs_json FROM {t_rec} "
+                            f"WHERE dataset_name = ? AND business_key = ? "
+                            f"ORDER BY CASE WHEN dedup_scope_key = '__dataset__' THEN 0 WHEN rule_id = ? THEN 1 ELSE 2 END, emitted_at DESC LIMIT 1",
+                            (clean_ds, bkey, rule_id),
+                        ).fetchone()
+                    else:
+                        existing = conn.execute(
+                            f"SELECT id, rule_id, cache_refs_json FROM {t_rec} "
+                            f"WHERE rule_id = ? AND dataset_name = ? AND business_key = ?",
+                            (rule_id, clean_ds, bkey),
+                        ).fetchone()
                     if existing is not None:
                         existing_id = str(existing["id"])
                         merged_refs = self._merge_cache_refs(
                             self._parse_cache_refs(existing["cache_refs_json"]),
                             refs_clean,
                         )
+                        next_rule_id = str(existing["rule_id"])
+                        if use_dataset_scope and next_rule_id != rule_id:
+                            collision = conn.execute(
+                                f"SELECT 1 FROM {t_rec} WHERE rule_id = ? AND dataset_name = ? AND business_key = ? AND id != ? LIMIT 1",
+                                (rule_id, clean_ds, bkey, existing_id),
+                            ).fetchone()
+                            if collision is None:
+                                next_rule_id = rule_id
                         conn.execute(
                             f"""
                             UPDATE {t_rec}
-                            SET run_id = ?, rule_name = ?, schedule_id = ?, trigger_source = ?,
+                            SET run_id = ?, rule_id = ?, rule_name = ?, schedule_id = ?, trigger_source = ?,
                                 node_id = ?, record_index = ?, payload_json = ?, preview_text = ?,
                                 deliveries_json = ?, has_delivery_error = ?, emitted_at = ?,
-                                cache_refs_json = ?
+                                cache_refs_json = ?, dedup_scope_key = coalesce(?, dedup_scope_key)
                             WHERE id = ?
                             """,
                             (
                                 run_id,
+                                next_rule_id,
                                 clean_rule,
                                 schedule_id,
                                 clean_src,
@@ -3514,6 +3764,7 @@ class DesktopStore:
                                 has_err,
                                 ts,
                                 json.dumps(merged_refs, ensure_ascii=False, default=str),
+                                scope_key_val,
                                 existing_id,
                             ),
                         )
@@ -3529,8 +3780,9 @@ class DesktopStore:
                             INSERT INTO {t_rec} (
                                 id, run_id, rule_id, rule_name, schedule_id, trigger_source,
                                 node_id, dataset_name, record_index, payload_json, preview_text,
-                                deliveries_json, has_delivery_error, emitted_at, cache_refs_json, business_key
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                deliveries_json, has_delivery_error, emitted_at, cache_refs_json,
+                                business_key, dedup_scope_key
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON DUPLICATE KEY UPDATE
                                 run_id = VALUES(run_id), rule_name = VALUES(rule_name),
                                 schedule_id = VALUES(schedule_id), trigger_source = VALUES(trigger_source),
@@ -3538,12 +3790,39 @@ class DesktopStore:
                                 payload_json = VALUES(payload_json), preview_text = VALUES(preview_text),
                                 deliveries_json = VALUES(deliveries_json),
                                 has_delivery_error = VALUES(has_delivery_error),
-                                emitted_at = VALUES(emitted_at), cache_refs_json = VALUES(cache_refs_json)
+                                emitted_at = VALUES(emitted_at), cache_refs_json = VALUES(cache_refs_json),
+                                dedup_scope_key = coalesce(VALUES(dedup_scope_key), dedup_scope_key)
                             """,
                             (
                                 rec_id, run_id, rule_id, clean_rule, schedule_id, clean_src,
                                 node_id, clean_ds, idx, payload_raw, preview_text,
-                                deliveries_raw, has_err, ts, refs_raw, bkey,
+                                deliveries_raw, has_err, ts, refs_raw, bkey, scope_key_val,
+                            ),
+                        )
+                    elif use_dataset_scope:
+                        conn.execute(
+                            f"""
+                            INSERT INTO {t_rec} (
+                                id, run_id, rule_id, rule_name, schedule_id, trigger_source,
+                                node_id, dataset_name, record_index, payload_json, preview_text,
+                                deliveries_json, has_delivery_error, emitted_at, cache_refs_json,
+                                business_key, dedup_scope_key
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(dedup_scope_key, dataset_name, business_key)
+                            WHERE dedup_scope_key IS NOT NULL AND dedup_scope_key != '' AND business_key IS NOT NULL AND business_key != ''
+                            DO UPDATE SET
+                                run_id = excluded.run_id, rule_name = excluded.rule_name,
+                                schedule_id = excluded.schedule_id, trigger_source = excluded.trigger_source,
+                                node_id = excluded.node_id, record_index = excluded.record_index,
+                                payload_json = excluded.payload_json, preview_text = excluded.preview_text,
+                                deliveries_json = excluded.deliveries_json,
+                                has_delivery_error = excluded.has_delivery_error,
+                                emitted_at = excluded.emitted_at, cache_refs_json = excluded.cache_refs_json
+                            """,
+                            (
+                                rec_id, run_id, rule_id, clean_rule, schedule_id, clean_src,
+                                node_id, clean_ds, idx, payload_raw, preview_text,
+                                deliveries_raw, has_err, ts, refs_raw, bkey, scope_key_val,
                             ),
                         )
                     else:
@@ -3552,8 +3831,9 @@ class DesktopStore:
                             INSERT INTO {t_rec} (
                                 id, run_id, rule_id, rule_name, schedule_id, trigger_source,
                                 node_id, dataset_name, record_index, payload_json, preview_text,
-                                deliveries_json, has_delivery_error, emitted_at, cache_refs_json, business_key
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                deliveries_json, has_delivery_error, emitted_at, cache_refs_json,
+                                business_key, dedup_scope_key
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                             ON CONFLICT(rule_id, dataset_name, business_key)
                             WHERE business_key IS NOT NULL AND business_key != ''
                             DO UPDATE SET
@@ -3571,10 +3851,16 @@ class DesktopStore:
                                 deliveries_raw, has_err, ts, refs_raw, bkey,
                             ),
                         )
-                    actual = conn.execute(
-                        f"SELECT id FROM {t_rec} WHERE rule_id = ? AND dataset_name = ? AND business_key = ?",
-                        (rule_id, clean_ds, bkey),
-                    ).fetchone()
+                    if use_dataset_scope:
+                        actual = conn.execute(
+                            f"SELECT id FROM {t_rec} WHERE dedup_scope_key = ? AND dataset_name = ? AND business_key = ?",
+                            (scope_key_val, clean_ds, bkey),
+                        ).fetchone()
+                    else:
+                        actual = conn.execute(
+                            f"SELECT id FROM {t_rec} WHERE rule_id = ? AND dataset_name = ? AND business_key = ?",
+                            (rule_id, clean_ds, bkey),
+                        ).fetchone()
                     final_id = str(actual["id"]) if actual is not None else rec_id
                     record_ids.append(final_id)
                     if final_id == rec_id:
@@ -3588,8 +3874,9 @@ class DesktopStore:
                         INSERT INTO {t_rec} (
                             id, run_id, rule_id, rule_name, schedule_id, trigger_source,
                             node_id, dataset_name, record_index, payload_json, preview_text,
-                            deliveries_json, has_delivery_error, emitted_at, cache_refs_json, business_key
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                            deliveries_json, has_delivery_error, emitted_at, cache_refs_json,
+                            business_key, dedup_scope_key
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
                         """,
                         (
                             rec_id,
@@ -3622,6 +3909,7 @@ class DesktopStore:
                 "count": len(record_ids),
                 "insertedCount": inserted_count,
                 "dedupedCount": deduped_count,
+                "dedupScope": "dataset" if use_dataset_scope else "rule",
             },
         )
         return {
@@ -3647,6 +3935,7 @@ class DesktopStore:
         cache_refs_per_item: list[list[dict[str, Any]]] | None = None,
         dedupe_key: str | None = None,
         business_keys: list[str | None] | None = None,
+        dedup_scope: Literal["rule", "dataset"] = "rule",
     ) -> list[str]:
         res = self.record_emitted_items(
             run_id=run_id,
@@ -3662,6 +3951,7 @@ class DesktopStore:
             cache_refs_per_item=cache_refs_per_item,
             dedupe_key=dedupe_key,
             business_keys=business_keys,
+            dedup_scope=dedup_scope,
         )
         return list(res["recordIds"])
 
@@ -3989,6 +4279,356 @@ class DesktopStore:
             )
         return self.get_emitted_record(record_id)
 
+    # ── Generic Encrypted API Secret Profiles ────────────────────────────────
+
+    def _row_to_secret_profile_masked(self, row: Any) -> dict[str, Any]:
+        try:
+            encrypted = json.loads(row["encrypted_fields_json"] or "{}")
+            if not isinstance(encrypted, dict):
+                encrypted = {}
+        except Exception:
+            encrypted = {}
+        try:
+            field_names = json.loads(row["field_names_json"] or "[]")
+            if not isinstance(field_names, list):
+                field_names = list(encrypted.keys())
+        except Exception:
+            field_names = list(encrypted.keys())
+        ordered_names = list(dict.fromkeys([str(k) for k in field_names if str(k)] + [str(k) for k in encrypted.keys()]))
+        masked_fields: dict[str, str] = {}
+        configured_fields: list[str] = []
+        for fname in ordered_names:
+            enc_val = str(encrypted.get(fname) or "")
+            if not enc_val:
+                masked_fields[fname] = ""
+                continue
+            try:
+                plain = self._secret_box.decrypt(enc_val)
+                masked_fields[fname] = mask_secret_value(plain)
+                if plain.strip():
+                    configured_fields.append(fname)
+            except ValueError:
+                masked_fields[fname] = "****(需重填)"
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "description": row["description"] or "",
+            "fieldNames": ordered_names,
+            "maskedFields": masked_fields,
+            "configuredFields": configured_fields,
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def list_secret_profiles(self) -> list[dict[str, Any]]:
+        t_sec = self._db.t("secret_profiles")
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(f"SELECT * FROM {t_sec} ORDER BY name ASC").fetchall()
+        return [self._row_to_secret_profile_masked(r) for r in rows]
+
+    def get_secret_profile(self, name_or_id: str) -> dict[str, Any]:
+        key = str(name_or_id or "").strip()
+        t_sec = self._db.t("secret_profiles")
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                f"SELECT * FROM {t_sec} WHERE name = ? OR id = ? LIMIT 1",
+                (key, key),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Secret profile '{key}' not found.")
+        return self._row_to_secret_profile_masked(row)
+
+    def resolve_secret_profile(self, name_or_id: str) -> dict[str, str]:
+        """Internal-only decrypted lookup for execution workers. NEVER expose over REST/MCP."""
+        key = str(name_or_id or "").strip()
+        t_sec = self._db.t("secret_profiles")
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                f"SELECT encrypted_fields_json, field_names_json FROM {t_sec} WHERE name = ? OR id = ? LIMIT 1",
+                (key, key),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Secret profile '{key}' not found.")
+        encrypted = json.loads(row["encrypted_fields_json"] or "{}")
+        field_names = json.loads(row["field_names_json"] or "[]")
+        out: dict[str, str] = {}
+        for fname in list(dict.fromkeys([*(field_names if isinstance(field_names, list) else []), *(encrypted.keys() if isinstance(encrypted, dict) else [])])):
+            enc_val = str((encrypted or {}).get(fname) or "")
+            out[str(fname)] = self._secret_box.decrypt(enc_val) if enc_val else ""
+        return out
+
+    def save_secret_profile(
+        self,
+        name: str,
+        *,
+        description: str | None = None,
+        fields: dict[str, Any] | None = None,
+        delete_fields: list[str] | None = None,
+        lookup_key: str | None = None,
+    ) -> dict[str, Any]:
+        clean_name = validate_secret_profile_name(name)
+        now = utc_now_iso()
+        t_sec = self._db.t("secret_profiles")
+        search_key = str(lookup_key or clean_name).strip()
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            existing = conn.execute(
+                f"SELECT * FROM {t_sec} WHERE name = ? OR id = ? LIMIT 1",
+                (search_key, search_key),
+            ).fetchone()
+            if existing is None and search_key != clean_name:
+                existing = conn.execute(
+                    f"SELECT * FROM {t_sec} WHERE name = ? LIMIT 1",
+                    (clean_name,),
+                ).fetchone()
+
+            if existing is not None:
+                if existing["name"] != clean_name:
+                    conflict = conn.execute(
+                        f"SELECT 1 FROM {t_sec} WHERE name = ? AND id != ? LIMIT 1",
+                        (clean_name, existing["id"]),
+                    ).fetchone()
+                    if conflict is not None:
+                        raise ValueError(f"凭据配置名 '{clean_name}' 已存在。")
+                pid = str(existing["id"])
+                created_at = str(existing["created_at"])
+                next_desc = str(existing["description"] or "") if description is None else str(description).strip()
+                try:
+                    encrypted = json.loads(existing["encrypted_fields_json"] or "{}")
+                    if not isinstance(encrypted, dict):
+                        encrypted = {}
+                except Exception:
+                    encrypted = {}
+                try:
+                    existing_names = json.loads(existing["field_names_json"] or "[]")
+                    if not isinstance(existing_names, list):
+                        existing_names = []
+                except Exception:
+                    existing_names = []
+            else:
+                pid = f"sec_{uuid.uuid4().hex[:12]}"
+                created_at = now
+                next_desc = str(description or "").strip()
+                encrypted = {}
+                existing_names = []
+
+            field_order: list[str] = [str(k) for k in existing_names if str(k)]
+            for k in encrypted.keys():
+                if str(k) not in field_order:
+                    field_order.append(str(k))
+
+            for del_k in delete_fields or ():
+                dk = str(del_k or "").strip()
+                if not dk:
+                    continue
+                encrypted.pop(dk, None)
+                field_order = [k for k in field_order if k != dk]
+
+            for raw_k, raw_v in (fields or {}).items():
+                k = str(raw_k or "").strip()
+                if not k:
+                    continue
+                if k not in field_order:
+                    field_order.append(k)
+                if raw_v is None:
+                    # Preserve existing value if omitted/None
+                    encrypted.setdefault(k, "")
+                    continue
+                val_str = str(raw_v)
+                if val_str == "" or is_masked_placeholder(val_str):
+                    # Preserve existing stored secret unless explicitly cleared via delete_fields
+                    encrypted.setdefault(k, "")
+                else:
+                    encrypted[k] = self._secret_box.encrypt(val_str)
+
+            self._db.upsert(
+                conn,
+                "secret_profiles",
+                ("id",),
+                {
+                    "id": pid,
+                    "name": clean_name,
+                    "description": next_desc,
+                    "encrypted_fields_json": json.dumps(encrypted, ensure_ascii=False),
+                    "field_names_json": json.dumps(field_order, ensure_ascii=False),
+                    "created_at": created_at,
+                    "updated_at": now,
+                },
+                update_cols=("name", "description", "encrypted_fields_json", "field_names_json", "updated_at"),
+            )
+        self._notify_change("secrets", "saved", pid, {"name": clean_name})
+        return self.get_secret_profile(pid)
+
+    def delete_secret_profile(self, name_or_id: str) -> dict[str, Any] | None:
+        key = str(name_or_id or "").strip()
+        t_sec = self._db.t("secret_profiles")
+        with self._lock, closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                f"SELECT id, name FROM {t_sec} WHERE name = ? OR id = ? LIMIT 1",
+                (key, key),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(f"DELETE FROM {t_sec} WHERE id = ?", (row["id"],))
+            deleted = {"id": row["id"], "name": row["name"]}
+        self._notify_change("secrets", "deleted", deleted["id"], {"name": deleted["name"]})
+        return deleted
+
+    # ── Shared Python Modules (shared_modules) ───────────────────────────────
+
+    @property
+    def code_modules_dir(self) -> Path:
+        return self.data_dir / "code_modules"
+
+    def materialize_shared_modules(self) -> Path:
+        """Atomically write all shared modules into `<data_dir>/code_modules/shared/<name>.py`."""
+        pkg_dir = self.code_modules_dir / "shared"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        init_file = pkg_dir / "__init__.py"
+        if not init_file.exists():
+            init_tmp = pkg_dir / f".__init__.py.tmp.{os.getpid()}"
+            init_tmp.write_text('"""Product Hub shared Python modules."""\n', encoding="utf-8")
+            os.replace(init_tmp, init_file)
+
+        t_mod = self._db.t("shared_modules")
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(f"SELECT name, code FROM {t_mod} ORDER BY name ASC").fetchall()
+
+        active_files: set[str] = {"__init__.py"}
+        for row in rows:
+            mod_name = str(row["name"] or "").strip()
+            if not mod_name:
+                continue
+            try:
+                validate_shared_module_name(mod_name)
+            except ValueError:
+                continue
+            fname = f"{mod_name}.py"
+            active_files.add(fname)
+            target = pkg_dir / fname
+            code_text = str(row["code"] or "")
+            if not code_text.endswith("\n"):
+                code_text += "\n"
+            tmp = pkg_dir / f".{fname}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+            try:
+                tmp.write_text(code_text, encoding="utf-8")
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+        for existing_py in pkg_dir.glob("*.py"):
+            if existing_py.name not in active_files and not existing_py.name.startswith("."):
+                existing_py.unlink(missing_ok=True)
+        return self.code_modules_dir
+
+    def _shared_module_references(self, conn: DBConnection) -> dict[str, list[dict[str, str]]]:
+        t_rules = self._db.t("rules")
+        rows = conn.execute(f"SELECT id, name, flow_kind, workflow_json FROM {t_rules}").fetchall()
+        refs: dict[str, list[dict[str, str]]] = {}
+        for row in rows:
+            try:
+                wf = json.loads(row["workflow_json"] or "{}")
+            except Exception:
+                continue
+            if not is_code_flow_workflow(wf):
+                continue
+            for mod_name in detect_shared_module_references(wf):
+                refs.setdefault(mod_name, []).append({"ruleId": str(row["id"]), "ruleName": str(row["name"])})
+        return refs
+
+    def list_shared_modules(self) -> list[dict[str, Any]]:
+        t_mod = self._db.t("shared_modules")
+        with self._lock, closing(self._connect()) as conn:
+            refs = self._shared_module_references(conn)
+            rows = conn.execute(f"SELECT * FROM {t_mod} ORDER BY name ASC").fetchall()
+        return [
+            {
+                "name": r["name"],
+                "description": r["description"] or "",
+                "code": r["code"] or "",
+                "version": int(r["version"] or 1),
+                "referencedBy": refs.get(str(r["name"]), []),
+                "createdAt": r["created_at"],
+                "updatedAt": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def get_shared_module(self, name: str) -> dict[str, Any]:
+        clean = validate_shared_module_name(name)
+        t_mod = self._db.t("shared_modules")
+        with self._lock, closing(self._connect()) as conn:
+            refs = self._shared_module_references(conn)
+            r = conn.execute(f"SELECT * FROM {t_mod} WHERE name = ?", (clean,)).fetchone()
+        if r is None:
+            raise KeyError(f"Shared module '{clean}' not found.")
+        return {
+            "name": r["name"],
+            "description": r["description"] or "",
+            "code": r["code"] or "",
+            "version": int(r["version"] or 1),
+            "referencedBy": refs.get(clean, []),
+            "createdAt": r["created_at"],
+            "updatedAt": r["updated_at"],
+        }
+
+    def save_shared_module(
+        self,
+        name: str,
+        *,
+        code: str,
+        description: str | None = None,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        clean_name = validate_shared_module_name(name)
+        validate_python_syntax(code, filename=f"shared/{clean_name}.py", require_run_fn=False)
+        now = utc_now_iso()
+        t_mod = self._db.t("shared_modules")
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.begin_immediate()
+            existing = conn.execute(f"SELECT * FROM {t_mod} WHERE name = ?", (clean_name,)).fetchone()
+            if existing is not None:
+                cur_ver = int(existing["version"] or 1)
+                if expected_version is not None and cur_ver != expected_version:
+                    raise RuleVersionConflictError(clean_name, cur_ver, expected_version)
+                next_ver = cur_ver + 1
+                next_desc = str(existing["description"] or "") if description is None else str(description).strip()
+                created_at = str(existing["created_at"])
+            else:
+                if expected_version is not None and expected_version != 0:
+                    raise RuleVersionConflictError(clean_name, 0, expected_version)
+                next_ver = 1
+                next_desc = str(description or "").strip()
+                created_at = now
+            self._db.upsert(
+                conn,
+                "shared_modules",
+                ("name",),
+                {
+                    "name": clean_name,
+                    "description": next_desc,
+                    "code": code,
+                    "version": next_ver,
+                    "created_at": created_at,
+                    "updated_at": now,
+                },
+                update_cols=("description", "code", "version", "updated_at"),
+            )
+        self.materialize_shared_modules()
+        self._notify_change("shared_modules", "saved", clean_name, {"version": next_ver})
+        return self.get_shared_module(clean_name)
+
+    def delete_shared_module(self, name: str) -> bool:
+        clean_name = validate_shared_module_name(name)
+        t_mod = self._db.t("shared_modules")
+        with self._lock, closing(self._connect()) as conn, conn:
+            cur = conn.execute(f"DELETE FROM {t_mod} WHERE name = ?", (clean_name,))
+            deleted = int(cur.rowcount or 0) > 0
+        if deleted:
+            self.materialize_shared_modules()
+            self._notify_change("shared_modules", "deleted", clean_name)
+        return deleted
+
     # ── Storage Engine Configuration & Migration ─────────────────────────────
 
     def storage_status(self) -> dict[str, Any]:
@@ -4018,6 +4658,7 @@ class DesktopStore:
             "schema_meta": ("meta_key",),
             "runtime_profiles": ("id",),
             "rules": ("id",),
+            "rule_snapshots": ("id",),
             "task_runs": ("run_id",),
             "desktop_settings": ("key",),
             "desktop_preferences": ("key",),
@@ -4027,6 +4668,8 @@ class DesktopStore:
             "output_target_profiles": ("id",),
             "emitted_records": ("id",),
             "proxy_profiles": ("id",),
+            "secret_profiles": ("id",),
+            "shared_modules": ("name",),
         }
 
         existing = load_storage_config(self.data_dir)

@@ -1,11 +1,11 @@
 ---
 name: product-hub-dataflow
-description: Build, probe, dry-run, quality-check, run, inspect, and schedule general-purpose visual dataflow pipelines in Product Hub using the product-hub MCP tools. Use whenever the user asks to inspect or fetch API/web/file/stock/market data, design full + incremental deduplicated sync workflows, manage tasks in Task Center, inspect/export Data Center records, configure recurring schedules, or manage Product Attribute Center profiles.
+description: Build, probe, dry-run, quality-check, run, inspect, and schedule code-first and visual dataflow pipelines in Product Hub using the product-hub MCP tools. Use whenever the user asks to inspect or fetch API/web/file/stock/market data, design full + incremental deduplicated sync workflows, manage shared Python modules and encrypted secret profiles, manage tasks in Task Center, inspect/export Data Center records, or configure recurring schedules.
 ---
 
 # Product Hub Dataflow Orchestration
 
-Use the `product-hub` MCP server to probe sources, query stored datasets, or design, verify, persist, execute, and schedule reusable GFlow v1.0 dataflows on the standalone Product Hub Web platform.
+Use the `product-hub` MCP server to probe sources, query stored datasets, or design, verify, persist, execute, and schedule reusable dataflows on the standalone Product Hub Web platform.
 
 ## 1. Choose the Right Path by User Intent
 
@@ -16,107 +16,92 @@ Match the workflow depth to what the user actually asked for — never force ext
    - To inspect or export data already stored in Product Hub: call `query_data_records` / `get_data_record` / `export_data_records` directly.
    - **Do NOT** create a saved workflow, run a Task Center job, or create a schedule unless the user asked for a reusable pipeline or recurring sync.
 
-2. **Build or edit a reusable workflow**
-   - Probe the real endpoint first (`probe_http_api`, or `recon_page` only when browser rendering is truly required).
-   - Check recipes (`list_recipes`, `get_recipe("api_full_sync")` / `get_recipe("api_incremental_sync")`) and node schemas (`describe_node`) when needed.
-   - Create or update the graph with `create_workflow` + `upsert_nodes` (note: `upsert_nodes` and `remove_node` enforce optimistic concurrency via workflow `version`; on HTTP 409 conflict, reload with `get_workflow` before re-applying edits).
-   - Run `dry_run_workflow` -> inspect failures via `inspect_step` -> run `review_output` until `ok: true`.
+2. **Reusable API / Sync / Cleaning / ETL Pipeline -> DEFAULT to Code Flow**
+   - Probe the real endpoint first (`probe_http_api`).
+   - Put reusable API clients, signing/AES decryption, pagination helpers, and record normalizers into a **Shared Python Module** (`save_shared_module`), imported in Code Flows via `from shared.<module> import ...`.
+   - Store API tokens/keys in **Encrypted Secret Profiles** (`save_secret_profile`), accessed inside Code Flows via `ctx.secrets.get("<profile>")`. Raw secret values are encrypted at rest, NEVER returned by REST/MCP, and automatically redacted from logs/traces/errors.
+   - Create or update a first-class **Code Flow** (`create_code_flow` / `update_code_flow`, `flowKind: "code"`). Every save creates an immutable version snapshot (`list_flow_snapshots` / `rollback_flow_snapshot`).
+   - Run `dry_run_code_flow` -> inspect stages via `inspect_step` -> run `review_output` until `ok: true`.
 
-3. **Production execution & scheduling (ONLY when requested)**
+3. **Browser RPA / DOM Scraping / Interactive Login / Human Takeover -> Use Visual Graph Flow**
+   - Reserve visual Graph Flows (`create_workflow` + `upsert_nodes` with `browserMode: "auto"` / `"always"`) for pipelines that genuinely need Playwright browser rendering, DOM extraction (`extract.structured`), page interaction, or `control.human_checkpoint` human takeover.
+   - Note: `upsert_nodes`, `remove_node`, and `update_code_flow` enforce optimistic concurrency via `expectedVersion` (HTTP 409 on conflict -> reload with `get_workflow` first).
+
+4. **Production execution & scheduling (ONLY when requested)**
    - Run `run_workflow_task(ruleId=..., inputs={...})` to persist into Data Center and production cache.
-     - For short runs, `waitForCompletion=true` returns final status and `dataCenterRecordsForRun`.
+     - For short runs, `waitForCompletion=true` returns final status, stages, and `dataCenterRecordsForRun`.
      - For long historical backfills, prefer `waitForCompletion=false` and poll `get_task(runId=...)`.
    - Verify persisted rows with `query_data_records(ruleId=..., datasetName=...)`.
    - Create schedules (`preview_schedule` -> `create_schedule`) **only when the user asks for recurring or scheduled execution**. Pass a deterministic `idempotencyKey` on `create_schedule` so retries never create duplicate schedules.
 
-## 2. Engine Selection: Prefer Non-Browser First
+## 2. First-Class Code Flow Platform SDK (`ctx.*`)
 
-- **Default to `browserMode: "none"`** for REST, JSON, JSONP, CSV, XML, database, file, document, and Python pipelines. Non-browser workflows run on `rt_none` without requiring Chrome, Edge, or CloakBrowser.
-- Core non-browser building blocks:
-  - `net.http_request` — HTTP GET/POST/PUT requests with `queryParams`, `headers`, JSON/form body, auto JSON parsing, JMESPath extraction.
-  - `code.script` (`runtime: "purePython"`) — Python data parsing, normalization, watermark filtering, enrichment, or multi-request pagination using `def run(ctx):`.
-  - `data.transform` — state updates (`upsertState`, `appendState`, `setState`) and field projection.
-  - `io.cache` — built-in local SQLite persistent cache (enabled by default; leave `profileId: ""`) supporting read-only `checkNew`, post-persist `commitKeys`, and monotonic `advanceWatermark` (plus `get` / `set` / `filterNew`).
-  - `control.branch` / `control.loop` / `control.try_catch` — conditional branching (`if_true` / `else`), loops, and error isolation.
-  - `output.emit` — idempotent structured persistence into Data Center (`outputTargets: ["local_db"]`, `dedupeKey: "record_key"`) and optional external sinks.
-- Switch to `browserMode: "auto"` + `recon_page` / `page.*` / `extract.*` **only** when JavaScript rendering, DOM interaction, or interactive login is genuinely required.
+Code Flows run in an isolated child Python subprocess (never blocking the server event loop) with hard wall-clock timeouts (`timeoutSeconds`) and communicate with host capabilities over an authenticated loopback RPC bridge.
 
-## 3. Dry-Run Side-Effect Isolation Guarantees
+Entry code must define a top-level `def run(ctx):` (or `async def run(ctx):`):
 
-`dry_run_workflow` runs with `dryRun=true` and `allowOutputDelivery=false`:
+- **Metadata**: `ctx.inputs`, `ctx.dry_run`, `ctx.run_id`, `ctx.flow_id`, `ctx.mode`
+- **Encrypted Secrets**: `creds = ctx.secrets.get("my_api")`
+  - Declare the profile in `requiredSecrets: ["my_api"]` so unauthorized profiles are blocked.
+  - All returned secret strings are automatically registered with the log/trace/error redactor.
+- **Observable Stages**:
+  ```python
+  with ctx.stage("sync_items", "同步商品") as st:
+      res = ctx.emit("my_dataset", items, business_key="record_key", mode=mode)
+      st.metric("inserted", res["inserted"])
+  ```
+  Each stage records `status` (`running` / `completed` / `failed` / `skipped`), `durationMs`, `metrics`, `datasets`, `logs`, and `error`, and streams live updates over SSE.
+- **Structured Logging**: `ctx.log("fetched page", level="info", page=1, count=50)` (auto-redacted).
+- **HTTP Client**: `ctx.http.get(url, params=..., headers=..., timeout=30, retries=2)` / `.post(...)` / `.client(...)` with request counters (`ctx.http.stats`) and optional proxy profile resolution.
+- **Persistent KV & Checkpoints** (isolated overlay during `dry_run=True`):
+  - `ctx.kv.get(namespace, key, default=None)` / `ctx.kv.set(namespace, key, value, ttl_seconds=None)`
+  - `ctx.checkpoint.get(name, default=None, namespace=None)` / `ctx.checkpoint.set(name, value, namespace=None)`
+- **Deduplication** (isolated overlay during `dry_run=True`):
+  - `ctx.dedupe.check_new(namespace, keys)` / `ctx.dedupe.commit(namespace, keys)`
+- **Atomic Data Center Emit (`ctx.emit`)**:
+  ```python
+  ctx.emit(
+      dataset="lxa_market_products",
+      items=batch_items,
+      business_key="record_key",  # field path or callable
+      mode="incremental",         # "full" | "incremental"
+      dedupe_namespace="dataset:lxa_market_products",  # defaults to f"dataset:{dataset}"
+  )
+  ```
+  - Uses **dataset-scoped deduplication** (`dedupScope="dataset"`): multiple Code Flows writing to the same `dataset` with the same `business_key` share ONE dedup namespace and never create duplicate business rows across `rule_id`s.
+  - Strictly enforces **post-persist commit**: in `incremental` mode it checks unseen keys read-only -> persists fresh items idempotently to Data Center -> commits dedupe keys **ONLY AFTER** persistence succeeds.
+  - In `dry_run=True`, never writes to Data Center or real dedupe cache and returns simulated counts + preview sample.
+- **Managed Node Proxies** (run on host over RPC so raw DB/LLM/OCR/file credentials never enter the worker):
+  - `ctx.db.query(sql, params=None, profile=None)` / `ctx.db.upsert_batch(table, rows, conflict_keys, profile=None)`
+  - `ctx.llm.complete(prompt, system=None, json_mode=False, temperature=None, model=None, profile=None)`
+  - `ctx.ocr.recognize(image_bytes_or_b64, language=None, profile=None)`
+  - `ctx.file.read_text(rel_path, profile=None)` / `ctx.file.write_text(rel_path, content, profile=None)`
+- **Upstream Auto-Trigger**: Set `dependsOn: ["wf_upstream"]` and `autoTriggerOnUpstream: true` on a downstream Code Flow to enqueue it automatically whenever the upstream rule succeeds on a non-dry-run execution (with cycle protection).
 
-- **Isolated built-in sinks**:
-  - `output.emit`: skips Data Center writes and external target deliveries (Kafka/RabbitMQ/Redis Stream/Webhook/local file).
-  - `io.cache`: clones local SQLite cache into a temporary per-run DB cleaned up on exit; external `redis` and `memcached` profiles are routed to an isolated ephemeral temp SQLite dry-run cache and NEVER touch live Redis/Memcached.
-  - `io.file` write operations (`writeText`, `appendText`, `writeJson`, `writeCsv`, `fromArtifact`): redirected into an isolated temporary sandbox directory (`dryRunSimulated: true`, `blockedSideEffect: "file_write"`) and cleaned up after the run; live disk paths are untouched.
-  - `io.database` write operations (`upsertBatch`, `insert`, `upsert`, `update`, `delete`, non-SELECT `execute`): blocked from live databases and return simulated previews (`dryRunSimulated: true`, `blockedSideEffect: "database_write"`).
-  - `net.notify` and `system.shell`: blocked from sending live alerts or spawning shell processes; return simulated receipts (`dryRunSimulated: true`, `blockedSideEffect: "net_notify" | "system_shell"`).
-- **Unverified arbitrary code (`unverifiedSideEffectNodes`)**:
-  - `code.script` (and custom `python_handler` nodes) run user-supplied code whose side effects cannot be statically guaranteed.
-  - `dry_run_workflow` reports every executed script node in `unverifiedSideEffectNodes` (with `nodeId`, `slug`, and `reason`) and sets `ctx.dry_run = True` so script code can guard custom external mutations. Keep `code.script` pure (transform/parse/filter only) whenever possible.
+## 3. Recommended Full + Incremental Code Flow Pattern
 
-## 4. Post-Persist Idempotent Full + Incremental Sync Pattern
+1. Put API signing, decryption, retry/rate-limit handling, and record normalization into a shared module (`save_shared_module("my_client", ...)`).
+2. Store API credentials in a secret profile (`save_secret_profile("my_api", fields={...})`) and declare `requiredSecrets: ["my_api"]`.
+3. Split work into explicit `ctx.stage(...)` blocks so partial failures show exact stage status and row counts.
+4. For multi-batch/paginated pipelines, call `ctx.emit(dataset, batch, business_key="record_key", mode=mode)` **per batch** and call `ctx.checkpoint.set(...)` **only after** `ctx.emit` succeeds — guaranteeing zero data loss and zero duplicate rows across mid-run failures and retries.
+5. Verify with `dry_run_code_flow` -> `inspect_step` -> `review_output` (`minRecords >= 1` on data runs; `minRecords: 0, maxRecords: 0` on incremental no-change runs).
 
-Design a single reusable workflow that supports **both** full historical backfill (`syncMode: "full"`) and deduplicated, watermarked incremental sync (`syncMode: "incremental"`) with **zero data loss on DB failure** and **zero duplicates on repeated runs**:
+## 4. Dry-Run Side-Effect Isolation Guarantees
 
-### Recommended `workflow.inputs`
-- `syncMode` (`string`, default `"incremental"`): `"full"` or `"incremental"`.
-- Target resource params (e.g. `symbol`, `limit`, `startDate`, `endDate`).
+- **Code Flows (`dry_run_code_flow`)**:
+  - `ctx.emit` does not write to Data Center, does not trigger Product Intel ingestion, and does not commit real dedupe keys.
+  - `ctx.kv.set`, `ctx.checkpoint.set`, and `ctx.dedupe.commit` write only to an ephemeral per-run in-memory overlay (reads still inspect real persisted state read-only).
+  - `ctx.db.upsert_batch` and write SQL are blocked with simulated previews; `ctx.file.write_text` writes to a temporary sandbox cleaned up on exit.
+- **Visual Graph Flows (`dry_run_workflow`)**:
+  - `output.emit`, `io.cache`, `io.file` writes, `io.database` writes, `net.notify`, and `system.shell` are isolated/blocked identically, and `code.script` (`purePython`) runs in an isolated subprocess with `ctx.dry_run = True`.
 
-### Recommended Node Topology (Post-Persist Commit Order)
-1. `flow.start` (`start`, `browserMode: "none"`)
-2. `io.cache` (`read_watermark`, `operation: "get"`):
-   - `namespace`: `"watermark_{{ $workflow.id }}"`, `key`: `"{{ $input.symbol }}"`, `hashKey`: `false`, `defaultValue`: `""`.
-3. `net.http_request` (`fetch_api`):
-   - Fetches upstream API with `inheritBrowserSession: false`.
-4. `code.script` (`parse_rows`, `runtime: "purePython"`):
-   - Normalizes each row into a flat dict with a deterministic composite key (`record_key`, e.g. `f"{symbol}:{trade_date}"`).
-   - Computes `latestWatermark` (max date/cursor across parsed rows, falling back to prior watermark).
-   - In `"incremental"` mode, optionally filters out rows older than watermark (keep boundary `>=` or `>` as appropriate).
-   - Returns `{"items": rows, "count": len(rows), "latestWatermark": latest_wm}`.
-5. `io.cache` (`check_new`, `operation: "checkNew"` — **READ-ONLY**, writes 0 keys before persistence!):
-   - In incremental mode, checks unseen items against `namespace: "dedup_{{ $workflow.id }}"`, `items: {"$kind": "ref", "path": "parse_rows.items"}`, `itemKeyExpr: "record_key"`.
-   - Outputs `freshItems`, `freshCount`, `cachedCount` without mutating cache.
-6. `output.emit` (`emit_records`):
-   - Both full and incremental share the **same idempotent Data Center persistence path**:
-     - `source`: `parse_rows.items` (full) or `check_new.freshItems` (incremental).
-     - `datasetName`: clear dataset name (e.g. `"synced_records"`).
-     - `dedupeKey`: `"record_key"` — enforces uniqueness on `(rule_id, dataset_name, business_key)` inside a transaction; repeated full runs update/dedup in place with zero duplicate rows.
-     - `outputTargets`: `["local_db"]`.
-   - If Data Center persistence fails, `output.emit` **immediately fails the step** and downstream cache/watermark commits are skipped (zero silent data loss on retry!).
-7. `io.cache` (`commit_keys`, `operation: "commitKeys"` — runs **ONLY AFTER** `output.emit` succeeds!):
-   - `namespace`: `"dedup_{{ $workflow.id }}"`, `items`: persisted items (`parse_rows.items` or `check_new.freshItems`), `itemKeyExpr`: `"record_key"`, `ttlSeconds`: `"0"`.
-8. `io.cache` (`save_watermark`, `operation: "advanceWatermark"` — **MONOTONIC**, runs **ONLY AFTER** `commit_keys`!):
-   - `namespace`: `"watermark_{{ $workflow.id }}"`, `key`: `"{{ $input.symbol }}"`, `hashKey`: `false`, `value`: `{"$kind": "ref", "path": "parse_rows.latestWatermark"}`, `ttlSeconds`: `"0"`.
-   - Only updates stored watermark when the candidate value is non-empty and strictly greater than the existing watermark.
+## 5. Exact Visual Graph Flow Rules (When Using Graph Flows)
 
-### Quality Gate (`review_output`)
-- `review_output` checks `run.status == "completed"` **first** and rejects failed/stopped runs even if partial records were emitted.
-- For normal runs, assert `minRecords >= 1`, `requiredFields`, and `uniqueBy: "record_key"`.
-- For incremental no-change verification runs, assert `minRecords: 0, maxRecords: 0` (per-row field checks are skipped cleanly when 0 rows are returned).
-
-## 5. Exact GFlow Node Config Rules (Avoid Common Mistakes)
-
-- **Expressions**: Reference upstream node outputs directly by node `slug` or `id` — e.g. `{{ fetch_api.json }}`, `{{ parse_rows.items }}`, `{{ check_new.freshItems }}`. **Do NOT use `$node.` prefix.**
-  - Inputs: `{{ $input.syncMode }}` (or `ctx.vars["input"]["syncMode"]` in Python).
-  - State: `{{ $state.items }}`.
-  - Ref binding object (preferred for lists/dicts): `{"$kind": "ref", "path": "check_new.freshItems"}`.
-- **`code.script` (`purePython`)**:
-  - Set `"runtime": "purePython"` (NOT `"mode"`).
-  - `"args"` is a list of `{"key": "...", "value": "..."}` objects.
-  - Code MUST define `def run(ctx):` (or `async def run(ctx):`). Access `ctx.args`, `ctx.vars`, `ctx.state`, `ctx.http`, `ctx.dry_run`. Return a JSON-serializable dict or list.
-- **`net.http_request`**:
-  - `"queryParams"` and `"headers"` are lists of `{"key": "...", "value": "..."}` objects.
-  - Set `"inheritBrowserSession": false` for non-browser workflows.
-  - Output keys: `status`, `ok`, `url`, `headers`, `text`, `json`, `data`.
-- **`io.cache`**:
-  - Leave `"profileId": ""` to use the built-in local SQLite cache automatically.
-  - Prefer `checkNew` (before `output.emit`) -> `commitKeys` (after `output.emit`) -> `advanceWatermark` (monotonic, after `commitKeys`).
-- **`output.emit`**:
-  - Use `"source"` (NOT `"items"`), e.g. `{"$kind": "ref", "path": "check_new.freshItems"}`.
-  - Always include `"outputTargets": ["local_db"]`, an explicit `"datasetName"`, and `"dedupeKey"` for idempotent persistence.
-- **`control.branch`**:
-  - Output handles are `"if_true"` and `"else"` (pass via `connectFromHandle`).
+- **Expressions**: Reference upstream node outputs directly by node `slug` or `id` — e.g. `{{ fetch_api.json }}`, `{{ check_new.freshItems }}`. **Do NOT use `$node.` prefix.**
+  - Inputs: `{{ $input.syncMode }}`; State: `{{ $state.items }}`; Ref binding: `{"$kind": "ref", "path": "check_new.freshItems"}`.
+- **`code.script`**: `"runtime": "purePython"` (runs in isolated subprocess) or `"browserJs"` / `"playwrightPython"`; `"args"` is a list of `{"key": "...", "value": "..."}`.
+- **`output.emit`**: Use `"source"` (NOT `"items"`), `"outputTargets": ["local_db"]`, explicit `"datasetName"`, and `"dedupeKey"`.
+- **`control.branch`**: Output handles are `"if_true"` and `"else"`.
 - **Schedules (`create_schedule`)**:
   - `cron`: `{"expression": "30 15 * * 1-5", "jitterSec": 0}`
   - `interval`: `{"every": 30, "unit": "minutes", "jitterSec": 0}`
@@ -126,4 +111,4 @@ Design a single reusable workflow that supports **both** full historical backfil
 
 ## 6. Product Attribute Center Scope
 
-Attribute profiles, field definitions, single-item testing, group governance, discovery adoption, dataset batch runs, and WeMM model settings are managed in the Product Hub Web console («属性中心» and «设置 → 模型服务») rather than via MCP tools. When orchestrating a workflow that needs attribute extraction, reference an existing `profileId` inside a `product.extract_and_group` node (non-browser, `requiresPage: false`).
+Attribute profiles, field definitions, single-item testing, group governance, discovery adoption, dataset batch runs, and WeMM model settings are managed in the Product Hub Web console («属性中心» and «设置 → 模型服务») rather than via MCP tools.

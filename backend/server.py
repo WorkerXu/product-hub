@@ -49,6 +49,13 @@ from sse_starlette.sse import EventSourceResponse
 import uvicorn
 
 from backend.cloakbrowser_installer import CloakBrowserInstaller
+from backend.code_flow_runner import CodeFlowRunner
+from backend.code_flow_schema import (
+    is_code_flow_workflow,
+    normalize_code_flow_workflow,
+    validate_code_flow_inputs,
+)
+from backend.code_flow_security import SecretRedactor, collect_secret_values_from_inputs
 from backend.db_adapter import DatabaseAdapter
 from backend.events import ChangeBroadcaster
 from backend.extension_bridge import ExtensionBridgeHub, _resolve_wake_lang
@@ -118,6 +125,37 @@ class TaskTriggerRequest(BaseModel):
     headless: bool | None = None
     proxyMode: Literal["inherit", "default", "profile", "direct"] = "inherit"
     proxyId: str | None = None
+    dryRun: bool = False
+
+
+class SecretProfileCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    description: str = ""
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+
+class SecretProfileUpdateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    fields: dict[str, Any] = Field(default_factory=dict)
+    deleteFields: list[str] = Field(default_factory=list)
+
+
+class SharedModuleUpsertRequest(BaseModel):
+    description: str | None = None
+    code: str
+    expectedVersion: int | None = Field(default=None, ge=0)
+
+
+class RuleDryRunRequest(BaseModel):
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    timeoutSeconds: float | None = Field(default=None, ge=1, le=86400)
+
+
+class InlineCodeFlowDryRunRequest(BaseModel):
+    workflow: dict[str, Any]
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    timeoutSeconds: float | None = Field(default=None, ge=1, le=86400)
 
 
 class RuntimeUpdateRequest(BaseModel):
@@ -538,19 +576,172 @@ class DesktopTaskRunner(ActuatorRunner):
         await super()._exec_chain(entry_ids, compiled, session, scope, run_id, traces, datasets, node_outputs)
 
 
+def _enqueue_downstream_code_flows(
+    *,
+    store: DesktopStore,
+    queue: DesktopTaskQueue | None,
+    upstream_rule_id: str,
+    upstream_run_id: str,
+    upstream_chain: list[str],
+) -> list[str]:
+    if queue is None or not queue.accepting:
+        return []
+    chain_set = set(upstream_chain)
+    enqueued_run_ids: list[str] = []
+    for candidate in store.list_rules():
+        if candidate.get("flowKind") != "code":
+            continue
+        down_id = str(candidate.get("id") or "")
+        if not down_id or down_id in chain_set:
+            continue
+        wf = candidate.get("workflow") if isinstance(candidate.get("workflow"), dict) else {}
+        if not bool(wf.get("autoTriggerOnUpstream")):
+            continue
+        deps = [str(d).strip() for d in (wf.get("dependsOn") or []) if str(d).strip()]
+        if upstream_rule_id not in deps:
+            continue
+        down_run_id = f"run_{uuid.uuid4().hex[:16]}"
+        down_req = {
+            "inputs": {},
+            "proxyMode": "inherit",
+            "proxyId": None,
+            "dryRun": False,
+            "upstreamChain": [*upstream_chain, down_id],
+            "triggeredByRuleId": upstream_rule_id,
+            "triggeredByRunId": upstream_run_id,
+        }
+        queue.register_runtime_request(down_run_id, down_req)
+        rt = store.get_runtime("rt_none")
+        store.create_task_run(
+            run_id=down_run_id,
+            rule_id=down_id,
+            rule_name=str(candidate.get("name") or down_id),
+            runtime_id=rt["id"],
+            runtime_name=rt["name"],
+            workflow_snapshot=wf,
+            queued_request=down_req,
+            trigger_source="upstream",
+        )
+        enqueued_run_ids.append(down_run_id)
+    if enqueued_run_ids:
+        queue.kick()
+    return enqueued_run_ids
+
+
 async def execute_desktop_task(
     execution: TaskExecution, store: DesktopStore, hub: SessionHub,
     registry: NodeRegistry, browsers: DesktopBrowserPool,
     node_manager: Any = None,
     extension_hub: ExtensionBridgeHub | None = None,
     pi_service: ProductIntelService | None = None,
+    broadcaster: ChangeBroadcaster | None = None,
+    queue: DesktopTaskQueue | None = None,
+    emit_hook_getter: Callable[[], Any] | None = None,
 ) -> None:
     record = execution.record
     run_id = record["runId"]
     started = time.perf_counter()
     await execution.wait_until_running()
     workflow_snapshot = record["workflowSnapshot"]
+    shutdown_reason = "服务关闭，任务已中断。"
+
+    if is_code_flow_workflow(workflow_snapshot):
+        is_dry_run = bool(execution.request.get("dryRun", False))
+
+        async def _on_code_progress(stages: list[dict[str, Any]], datasets: dict[str, list[Any]], label: str) -> None:
+            done_cnt = sum(1 for s in stages if s.get("status") == "completed")
+            row_cnt = sum(len(v) for v in datasets.values() if isinstance(v, list))
+            store.update_task_progress(
+                run_id,
+                completed_steps=done_cnt,
+                total_steps=max(len(stages), done_cnt),
+                current_label=label,
+                total_rows=row_cnt,
+                traces=stages,
+                datasets=datasets,
+            )
+
+        code_runner = CodeFlowRunner(
+            store=store,
+            node_manager=node_manager,
+            pi_service=pi_service,
+            broadcaster=broadcaster,
+            proxy_context=_make_proxy_context(store, execution.request),
+            on_progress=_on_code_progress,
+            emit_hook_after_persist=emit_hook_getter() if callable(emit_hook_getter) else None,
+        )
+        execution.session_id = f"code_{run_id}"
+        execution.runner = code_runner
+        execution.stop_browser_run = code_runner.request_stop
+        try:
+            res = await code_runner.run(
+                workflow_snapshot,
+                inputs=execution.request.get("inputs", {}),
+                run_id=run_id,
+                rule_id=record["ruleId"],
+                rule_name=record["ruleName"],
+                dry_run=is_dry_run,
+                trigger_source=record.get("triggerSource") or "manual",
+                schedule_id=record.get("scheduleId"),
+            )
+            interrupted = execution.interrupted and res.status == "stopped"
+            final_status = "failed" if interrupted else res.status
+            store.finalize_task_run(
+                run_id,
+                rule_id=record["ruleId"],
+                status=final_status,
+                duration_ms=res.durationMs,
+                traces=res.stages,
+                datasets=res.datasets,
+                error_message=shutdown_reason if interrupted else res.error,
+            )
+            if not is_dry_run and final_status == "completed":
+                chain = list(execution.request.get("upstreamChain") or [record["ruleId"]])
+                _enqueue_downstream_code_flows(
+                    store=store,
+                    queue=queue,
+                    upstream_rule_id=record["ruleId"],
+                    upstream_run_id=run_id,
+                    upstream_chain=chain,
+                )
+        except asyncio.CancelledError:
+            store.finalize_task_run(
+                run_id,
+                rule_id=record["ruleId"],
+                status="failed" if execution.interrupted else "stopped",
+                duration_ms=(time.perf_counter() - started) * 1000,
+                traces=list(code_runner.live_stages or []),
+                datasets=dict(code_runner.live_datasets or {}),
+                error_message=shutdown_reason if execution.interrupted else None,
+            )
+            raise
+        except Exception as exc:
+            redactor = SecretRedactor(
+                collect_secret_values_from_inputs(
+                    execution.request.get("inputs"),
+                    workflow_snapshot.get("inputs"),
+                )
+            )
+            store.finalize_task_run(
+                run_id,
+                rule_id=record["ruleId"],
+                status="failed",
+                duration_ms=(time.perf_counter() - started) * 1000,
+                traces=list(code_runner.live_stages or []),
+                datasets=dict(code_runner.live_datasets or {}),
+                error_message=redactor.redact_text(str(exc)),
+            )
+        finally:
+            execution.runner = None
+        return
+
     workflow = GFlowWorkflow.model_validate(workflow_snapshot)
+    graph_redactor = SecretRedactor(
+        collect_secret_values_from_inputs(
+            execution.request.get("inputs"),
+            workflow_snapshot.get("inputs") if isinstance(workflow_snapshot, dict) else None,
+        )
+    )
     needs_browser = workflow_requires_browser(workflow)
     if needs_browser:
         runtime = store.get_runtime(record["runtimeId"])
@@ -572,7 +763,6 @@ async def execute_desktop_task(
         current_label = "正在初始化数据流程"
     enabled_nodes = {node.id for node in workflow.nodes if not node.disabled}
     total_steps = len(enabled_nodes)
-    shutdown_reason = "服务关闭，任务已中断。"
 
     completed_nodes: set[str] = set()
     emitted_rows = 0
@@ -690,8 +880,8 @@ async def execute_desktop_task(
         node_packages=registry.packages,
         node_manager=node_manager,
         human_checkpoints=hub.human_checkpoints,
-        allow_output_delivery=True,
-        dry_run=False,
+        allow_output_delivery=not bool(execution.request.get("dryRun", False)),
+        dry_run=bool(execution.request.get("dryRun", False)),
         emit_context=_make_emit_context(
             store,
             run_id=run_id,
@@ -715,24 +905,41 @@ async def execute_desktop_task(
         async with session.execution_lock:
             res = await runner.run(workflow_snapshot, inputs=execution.request.get("inputs", {}), session=session)
         interrupted = execution.interrupted and res.status == "stopped"
-        store.finalize_task_run(
-            run_id, rule_id=record["ruleId"], status="failed" if interrupted else res.status,
-            duration_ms=res.durationMs, traces=[t.model_dump() for t in res.traces], datasets=res.datasets,
-            error_message=shutdown_reason if interrupted else res.error,
+        final_status = "failed" if interrupted else res.status
+        redacted_traces = graph_redactor.redact_obj([t.model_dump() for t in res.traces])
+        redacted_err = (
+            shutdown_reason
+            if interrupted
+            else (graph_redactor.redact_text(str(res.error)) if res.error else None)
         )
+        store.finalize_task_run(
+            run_id, rule_id=record["ruleId"], status=final_status,
+            duration_ms=res.durationMs, traces=redacted_traces, datasets=res.datasets,
+            error_message=redacted_err,
+        )
+        if not bool(execution.request.get("dryRun", False)) and final_status == "completed":
+            chain = list(execution.request.get("upstreamChain") or [record["ruleId"]])
+            _enqueue_downstream_code_flows(
+                store=store,
+                queue=queue,
+                upstream_rule_id=record["ruleId"],
+                upstream_run_id=run_id,
+                upstream_chain=chain,
+            )
     except asyncio.CancelledError:
         store.finalize_task_run(
             run_id, rule_id=record["ruleId"], status="failed" if execution.interrupted else "stopped",
             duration_ms=(time.perf_counter() - started) * 1000,
-            traces=[trace.model_dump() for trace in runner.live_traces or []],
+            traces=graph_redactor.redact_obj([trace.model_dump() for trace in runner.live_traces or []]),
             datasets=runner.live_datasets or {}, error_message=shutdown_reason if execution.interrupted else None,
         )
         raise
     except Exception as exc:
         store.finalize_task_run(
             run_id, rule_id=record["ruleId"], status="failed", duration_ms=0.0,
-            traces=[trace.model_dump() for trace in runner.live_traces or []], datasets=runner.live_datasets or {},
-            error_message=str(exc),
+            traces=graph_redactor.redact_obj([trace.model_dump() for trace in runner.live_traces or []]),
+            datasets=runner.live_datasets or {},
+            error_message=graph_redactor.redact_text(str(exc)),
         )
     finally:
         if checkpoint_timer is not None:
@@ -835,6 +1042,8 @@ def create_desktop_router(
         detail["liveState"] = live["liveState"]
         if live["traces"]:
             detail["traces"] = live["traces"]
+        if live.get("stages") is not None:
+            detail["stages"] = live["stages"]
         if live["datasets"] is not None:
             detail["datasets"] = live["datasets"]
             detail["totalRows"] = sum(len(rows) for rows in live["datasets"].values() if isinstance(rows, list))
@@ -852,6 +1061,8 @@ def create_desktop_router(
             "revision": events.revision,
             "dataDir": str(store.data_dir),
             "rules": store.list_rules(),
+            "sharedModules": store.list_shared_modules(),
+            "secretProfiles": store.list_secret_profiles(),
             "tasks": task_page["tasks"],
             "taskStats": task_page["stats"],
             "taskTotal": task_page["total"],
@@ -869,6 +1080,88 @@ def create_desktop_router(
             "runtimes": runtimes,
             "activeRuntime": active_rt,
         }
+
+    # ── Generic Encrypted Secret Profiles ────────────────────────────────────
+
+    @router.get("/secrets")
+    async def list_secret_profiles() -> dict[str, Any]:
+        return {"secrets": store.list_secret_profiles()}
+
+    @router.get("/secrets/{name_or_id}")
+    async def get_secret_profile(name_or_id: str) -> dict[str, Any]:
+        try:
+            return store.get_secret_profile(name_or_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到指定的凭据配置。") from exc
+
+    @router.post("/secrets", status_code=201)
+    async def create_secret_profile(req: SecretProfileCreateRequest) -> dict[str, Any]:
+        try:
+            return store.save_secret_profile(
+                req.name,
+                description=req.description,
+                fields=req.fields,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.put("/secrets/{name_or_id}")
+    async def upsert_secret_profile(name_or_id: str, req: SecretProfileUpdateRequest) -> dict[str, Any]:
+        try:
+            target_name = req.name if (req.name is not None and req.name.strip()) else name_or_id
+            return store.save_secret_profile(
+                target_name,
+                description=req.description,
+                fields=req.fields,
+                delete_fields=req.deleteFields,
+                lookup_key=name_or_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.delete("/secrets/{name_or_id}")
+    async def delete_secret_profile(name_or_id: str) -> dict[str, Any]:
+        deleted = store.delete_secret_profile(name_or_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="找不到要删除的凭据配置。")
+        return {"deleted": True, **deleted}
+
+    # ── Shared Python Modules ────────────────────────────────────────────────
+
+    @router.get("/shared-modules")
+    async def list_shared_modules() -> dict[str, Any]:
+        return {"modules": store.list_shared_modules()}
+
+    @router.get("/shared-modules/{name}")
+    async def get_shared_module(name: str) -> dict[str, Any]:
+        try:
+            return store.get_shared_module(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"找不到共享模块 '{name}'。") from exc
+
+    @router.put("/shared-modules/{name}")
+    async def save_shared_module(name: str, req: SharedModuleUpsertRequest) -> dict[str, Any]:
+        try:
+            return store.save_shared_module(
+                name,
+                code=req.code,
+                description=req.description,
+                expected_version=req.expectedVersion,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.delete("/shared-modules/{name}")
+    async def delete_shared_module(name: str) -> dict[str, Any]:
+        try:
+            deleted = store.delete_shared_module(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"找不到要删除的共享模块 '{name}'。")
+        return {"deleted": True, "name": name}
 
     @router.get("/rules")
     async def list_rules() -> dict[str, Any]:
@@ -897,6 +1190,9 @@ def create_desktop_router(
         expected_version: int | None = None,
     ) -> dict[str, Any]:
         try:
+            if is_code_flow_workflow(workflow):
+                normalized = normalize_code_flow_workflow(workflow, validate_syntax=True)
+                return store.save_rule(normalized, runtime_id="rt_none", expected_version=expected_version)
             normalized = GFlowWorkflow.model_validate(workflow).model_dump(mode="json")
             if normalized["version"] != "1.0":
                 raise HTTPException(status_code=422, detail="流程文件需要使用 GeeFox 1.0 格式。")
@@ -908,8 +1204,110 @@ def create_desktop_router(
             first = exc.errors(include_input=False)[0]
             field = ".".join(map(str, first["loc"]))
             raise HTTPException(status_code=422, detail=f"流程文件的数据格式不正确（{field}）。") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="所选浏览器运行环境不存在。") from exc
+
+    @router.get("/rules/{rule_id}/snapshots")
+    async def list_rule_snapshots(rule_id: str) -> dict[str, Any]:
+        try:
+            store.get_rule(rule_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到指定的流程。") from exc
+        return {"ruleId": rule_id, "snapshots": store.list_rule_snapshots(rule_id)}
+
+    @router.post("/rules/{rule_id}/snapshots/{version}/rollback")
+    async def rollback_rule_snapshot(rule_id: str, version: int) -> dict[str, Any]:
+        try:
+            return store.rollback_rule_snapshot(rule_id, version)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"找不到流程 '{rule_id}' 的 v{version} 快照。") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/rules/{rule_id}/dry-run")
+    async def dry_run_rule(rule_id: str, req: RuleDryRunRequest | None = None) -> dict[str, Any]:
+        body = req or RuleDryRunRequest()
+        try:
+            rule = store.get_rule(rule_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到指定的流程。") from exc
+        wf = rule["workflow"]
+        if is_code_flow_workflow(wf):
+            try:
+                validate_code_flow_inputs(wf, body.inputs)
+            except (ValidationError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            code_runner = CodeFlowRunner(
+                store=store,
+                node_manager=node_manager,
+                pi_service=None,
+                broadcaster=events,
+                proxy_context=_make_proxy_context(store, None),
+            )
+            res = await code_runner.run(
+                wf,
+                inputs=body.inputs,
+                rule_id=rule["id"],
+                rule_name=rule["name"],
+                dry_run=True,
+                mode="dry_run",
+                timeout_seconds=body.timeoutSeconds,
+            )
+            return res.to_dict()
+
+        # Graph flow dry-run fallback
+        try:
+            gflow = GFlowWorkflow.model_validate(wf)
+            for field in gflow.inputs:
+                value = body.inputs.get(field.name, field.default)
+                if field.required and isinstance(value, str) and not value.strip():
+                    value = None
+                validate_output(value, field, field.name)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        runner = ActuatorRunner(
+            headless=True,
+            artifact_dir=str(store.data_dir / "artifacts"),
+            node_manager=node_manager,
+            auto_skip_human_checkpoint=True,
+            allow_output_delivery=False,
+            dry_run=True,
+            proxy_context=_make_proxy_context(store, None),
+        )
+        run_res = await runner.run(gflow, inputs=body.inputs)
+        dumped = run_res.model_dump()
+        dumped["ok"] = run_res.status == "completed"
+        dumped["ruleId"] = rule["id"]
+        dumped["flowKind"] = "graph"
+        dumped["dryRun"] = True
+        return dumped
+
+    @router.post("/code-flows/dry-run")
+    async def dry_run_inline_code_flow(req: InlineCodeFlowDryRunRequest) -> dict[str, Any]:
+        try:
+            wf = normalize_code_flow_workflow(req.workflow, validate_syntax=True)
+            validate_code_flow_inputs(wf, req.inputs)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        code_runner = CodeFlowRunner(
+            store=store,
+            node_manager=node_manager,
+            pi_service=None,
+            broadcaster=events,
+            proxy_context=_make_proxy_context(store, None),
+        )
+        res = await code_runner.run(
+            wf,
+            inputs=req.inputs,
+            rule_id=str(wf.get("id") or "inline_code_flow"),
+            rule_name=str(wf.get("name") or "Inline Code Flow"),
+            dry_run=True,
+            mode="dry_run",
+            timeout_seconds=req.timeoutSeconds,
+        )
+        return res.to_dict()
 
     @router.delete("/rules/{rule_id}")
     async def delete_rule(rule_id: str) -> dict[str, Any]:
@@ -995,25 +1393,29 @@ def create_desktop_router(
 
         workflow_snapshot = rule["workflow"]
         try:
-            workflow = GFlowWorkflow.model_validate(workflow_snapshot)
-            for field in workflow.inputs:
-                value = req.inputs.get(field.name, field.default)
-                if field.required and isinstance(value, str) and not value.strip():
-                    value = None
-                validate_output(value, field, field.name)
-            needs_browser = workflow_requires_browser(workflow)
-            if needs_browser:
-                try:
-                    runtime = store.get_runtime(req.runtimeId)
-                except KeyError as exc:
-                    raise HTTPException(status_code=404, detail="所选浏览器运行环境不存在。") from exc
-                if req.headless is not None:
-                    runtime = {**runtime, "headless": req.headless}
-                provider = create_provider_from_profile(runtime, pool=browsers, data_dir=store.data_dir)
-                ensure_cloak_engine(workflow, provider.kind, node_manager=node_manager)
-                provider.validate()
-            else:
+            if is_code_flow_workflow(workflow_snapshot):
+                validate_code_flow_inputs(workflow_snapshot, req.inputs)
                 runtime = store.get_runtime("rt_none")
+            else:
+                workflow = GFlowWorkflow.model_validate(workflow_snapshot)
+                for field in workflow.inputs:
+                    value = req.inputs.get(field.name, field.default)
+                    if field.required and isinstance(value, str) and not value.strip():
+                        value = None
+                    validate_output(value, field, field.name)
+                needs_browser = workflow_requires_browser(workflow)
+                if needs_browser:
+                    try:
+                        runtime = store.get_runtime(req.runtimeId)
+                    except KeyError as exc:
+                        raise HTTPException(status_code=404, detail="所选浏览器运行环境不存在。") from exc
+                    if req.headless is not None:
+                        runtime = {**runtime, "headless": req.headless}
+                    provider = create_provider_from_profile(runtime, pool=browsers, data_dir=store.data_dir)
+                    ensure_cloak_engine(workflow, provider.kind, node_manager=node_manager)
+                    provider.validate()
+                else:
+                    runtime = store.get_runtime("rt_none")
             pm, pid, pname = _resolve_dispatch_proxy(store, req.proxyMode, req.proxyId)
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail="流程结构无效，请在编排器检查后再运行。") from exc
@@ -1021,15 +1423,18 @@ def create_desktop_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         run_id = f"run_{uuid.uuid4().hex[:16]}"
+        live_request = {
+            "inputs": req.inputs,
+            "headless": req.headless,
+            "proxyMode": pm,
+            "proxyId": pid,
+            "dryRun": bool(req.dryRun),
+        }
+        queue.register_runtime_request(run_id, live_request)
         task_record = store.create_task_run(
             run_id=run_id, rule_id=rule["id"], rule_name=rule["name"],
             runtime_id=runtime["id"], runtime_name=runtime["name"], workflow_snapshot=workflow_snapshot,
-            queued_request={
-                "inputs": req.inputs,
-                "headless": req.headless,
-                "proxyMode": pm,
-                "proxyId": pid,
-            },
+            queued_request=live_request,
             proxy_mode=pm,
             proxy_id=pid,
             proxy_name=pname,
@@ -1143,12 +1548,15 @@ def create_desktop_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         try:
-            workflow = GFlowWorkflow.model_validate(rule["workflow"])
-            for field in workflow.inputs:
-                value = req.inputs.get(field.name, field.default)
-                if field.required and isinstance(value, str) and not value.strip():
-                    value = None
-                validate_output(value, field, field.name)
+            if is_code_flow_workflow(rule["workflow"]):
+                validate_code_flow_inputs(rule["workflow"], req.inputs)
+            else:
+                workflow = GFlowWorkflow.model_validate(rule["workflow"])
+                for field in workflow.inputs:
+                    value = req.inputs.get(field.name, field.default)
+                    if field.required and isinstance(value, str) and not value.strip():
+                        value = None
+                    validate_output(value, field, field.name)
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail="流程结构无效，请在编排器检查后再配置计划。") from exc
         except ValueError as exc:
@@ -2212,6 +2620,7 @@ def create_desktop_app(
         }
 
     node_manager.set_runtime_status_provider(_runtime_status_for_node_manager)
+    queue_ref: list[DesktopTaskQueue] = []
     queue = DesktopTaskQueue(
         store,
         lambda execution: execute_desktop_task(
@@ -2223,8 +2632,12 @@ def create_desktop_app(
             node_manager=node_manager,
             extension_hub=extension_hub,
             pi_service=pi_service,
+            broadcaster=broadcaster,
+            queue=queue_ref[0] if queue_ref else None,
+            emit_hook_getter=lambda: getattr(core_app.state, "code_flow_emit_hook", None),
         ),
     )
+    queue_ref.append(queue)
     scheduler = DesktopScheduler(store, queue, browsers)
     mcp_client = ProductHubClient(
         base_url="http://product-hub.internal",
@@ -2295,6 +2708,7 @@ def create_desktop_app(
             },
         )
     core_app.state.desktop_store = store
+    core_app.state.code_flow_emit_hook = None
     core_app.state.desktop_scheduler = scheduler
     core_app.state.extension_hub = extension_hub
     core_app.state.change_broadcaster = broadcaster

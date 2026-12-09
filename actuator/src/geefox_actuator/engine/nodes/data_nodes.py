@@ -418,20 +418,24 @@ async def exec_code_script(
         return None
 
     if runtime == "purePython":
-        script_globals: dict[str, Any] = {"__builtins__": __builtins__}
-        exec(code, script_globals)  # noqa: S102
-        ctx = StepScriptContext(
-            page=None,
-            context=session.context if session.is_started else None,
+        from geefox_actuator.engine.python_subprocess import exec_pure_python_subprocess  # noqa: PLC0415
+
+        code_modules_dir: Path | None = None
+        if getattr(session, "artifacts", None) is not None and getattr(session.artifacts, "root_dir", None):
+            candidate = Path(session.artifacts.root_dir).resolve().parent / "code_modules"
+            if candidate.is_dir():
+                code_modules_dir = candidate
+        result, state_after, _logs = await exec_pure_python_subprocess(
+            code=code,
             args=bound_args,
-            vars=scope.to_eval_dict(),
-            state=scope.state_store,
-            session=session,
-            artifacts=session.artifacts,
-            http=httpx,
+            vars_dict=scope.to_eval_dict(),
+            state_raw=dict(scope.state_store.raw),
             dry_run=scope.is_dry_run,
+            code_modules_dir=code_modules_dir,
         )
-        return await _invoke_python_entrypoint(script_globals, ctx)
+        if isinstance(state_after, dict) and state_after != scope.state_store.raw:
+            scope.state_store.raw.update(state_after)
+        return result
 
     page = await session.ensure_started()
     if runtime == "browserJs":

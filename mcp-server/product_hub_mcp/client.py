@@ -151,3 +151,92 @@ class ProductHubClient:
                 detail = resp.text[:500]
             raise ProductHubApiError(resp.status_code, detail or resp.reason_phrase, str(resp.url))
         return resp.content, dict(resp.headers)
+
+    # ── Shared Modules, Secret Profiles & Code Flows ─────────────────────────
+
+    async def list_shared_modules(self) -> dict[str, Any]:
+        return await self.request_json("GET", "/desktop/shared-modules")
+
+    async def get_shared_module(self, name: str) -> dict[str, Any]:
+        return await self.request_json("GET", f"/desktop/shared-modules/{name}")
+
+    async def save_shared_module(
+        self,
+        name: str,
+        *,
+        code: str,
+        description: str | None = None,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"code": code}
+        if description is not None:
+            body["description"] = description
+        if expected_version is not None:
+            body["expectedVersion"] = expected_version
+        return await self.request_json("PUT", f"/desktop/shared-modules/{name}", json_body=body)
+
+    async def delete_shared_module(self, name: str) -> dict[str, Any]:
+        return await self.request_json("DELETE", f"/desktop/shared-modules/{name}")
+
+    async def list_secret_profiles(self) -> dict[str, Any]:
+        return await self.request_json("GET", "/desktop/secrets")
+
+    async def save_secret_profile(
+        self,
+        name: str,
+        *,
+        description: str | None = None,
+        fields: dict[str, Any] | None = None,
+        delete_fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "name": name,
+            "fields": fields or {},
+            "deleteFields": delete_fields or [],
+        }
+        if description is not None:
+            body["description"] = description
+        return await self.request_json("PUT", f"/desktop/secrets/{name}", json_body=body)
+
+    async def delete_secret_profile(self, name_or_id: str) -> dict[str, Any]:
+        return await self.request_json("DELETE", f"/desktop/secrets/{name_or_id}")
+
+    async def dry_run_rule(
+        self,
+        rule_id: str,
+        *,
+        inputs: dict[str, Any] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"inputs": inputs or {}}
+        if timeout_seconds is not None:
+            body["timeoutSeconds"] = timeout_seconds
+        return await self.request_json(
+            "POST",
+            f"/desktop/rules/{rule_id}/dry-run",
+            json_body=body,
+            timeout=max(180.0, (timeout_seconds or 180.0) + 15.0),
+        )
+
+    async def dry_run_inline_code_flow(
+        self,
+        workflow: dict[str, Any],
+        *,
+        inputs: dict[str, Any] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"workflow": workflow, "inputs": inputs or {}}
+        if timeout_seconds is not None:
+            body["timeoutSeconds"] = timeout_seconds
+        return await self.request_json(
+            "POST",
+            "/desktop/code-flows/dry-run",
+            json_body=body,
+            timeout=max(180.0, (timeout_seconds or 180.0) + 15.0),
+        )
+
+    async def list_flow_snapshots(self, rule_id: str) -> dict[str, Any]:
+        return await self.request_json("GET", f"/desktop/rules/{rule_id}/snapshots")
+
+    async def rollback_flow_snapshot(self, rule_id: str, version: int) -> dict[str, Any]:
+        return await self.request_json("POST", f"/desktop/rules/{rule_id}/snapshots/{int(version)}/rollback")

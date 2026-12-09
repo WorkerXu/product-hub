@@ -1090,6 +1090,18 @@ class ActuatorRunner:
         )
         raise last_err
 
+    async def _run_with_node_timeout(self, node: GFlowNode, coro: Awaitable[Any]) -> Any:
+        timeout_ms = int(getattr(node.policy, "timeoutMs", 0) or 0)
+        if timeout_ms <= 0:
+            return await coro
+        try:
+            async with asyncio.timeout(timeout_ms / 1000.0):
+                return await coro
+        except TimeoutError:
+            raise TimeoutError(
+                f"节点「{node.label}」({node.type}) 执行超时（超过 {timeout_ms}ms）。"
+            ) from None
+
     async def _dispatch_node(
         self,
         node: GFlowNode,
@@ -1108,12 +1120,14 @@ class ActuatorRunner:
         if package := self.node_packages.get(nt):
             impl = getattr(package, "implementation", "composite")
             if impl == "http_template" and isinstance(package, InstalledCustomNode):
-                return await exec_http_template_node(
-                    node, package, session, scope, node_manager=self.node_manager
+                return await self._run_with_node_timeout(
+                    node,
+                    exec_http_template_node(node, package, session, scope, node_manager=self.node_manager),
                 ), "out"
             if impl == "python_handler" and isinstance(package, InstalledCustomNode):
-                out, logs = await exec_python_handler_node(
-                    node, package, session, scope, node_manager=self.node_manager
+                out, logs = await self._run_with_node_timeout(
+                    node,
+                    exec_python_handler_node(node, package, session, scope, node_manager=self.node_manager),
                 )
                 if step_logs is not None and logs:
                     step_logs.extend(logs)
@@ -1121,24 +1135,36 @@ class ActuatorRunner:
             return await self._exec_composite(node, package, session, scope, run_id,
                                               child_traces if child_traces is not None else []), "out"
         if nt == "extract.structured" and self.preview_limit is not None:
-            return await exec_extract_structured(node, session, scope, preview_limit=self.preview_limit), "out"
+            return await self._run_with_node_timeout(
+                node,
+                exec_extract_structured(node, session, scope, preview_limit=self.preview_limit),
+            ), "out"
         if nt == "flow.start":
-            return await exec_flow_start(node, session, scope, proxy_context=self.proxy_context), "out"
+            return await self._run_with_node_timeout(
+                node,
+                exec_flow_start(node, session, scope, proxy_context=self.proxy_context),
+            ), "out"
         if nt in ("net.http_request", "net.proxy", "cloak.identity_switch", "cloak.fingerprint_probe", "cloak.human_action"):
             mgr_executor = _MANAGER_EXECUTORS[nt]
-            return await mgr_executor(
+            return await self._run_with_node_timeout(
                 node,
-                session,
-                scope,
-                node_manager=self.node_manager,
-                proxy_context=self.proxy_context,
+                mgr_executor(
+                    node,
+                    session,
+                    scope,
+                    node_manager=self.node_manager,
+                    proxy_context=self.proxy_context,
+                ),
             ), "out"
         executor = _LINEAR_EXECUTORS.get(nt)
         if executor:
-            return await executor(node, session, scope), "out"
+            return await self._run_with_node_timeout(node, executor(node, session, scope)), "out"
         mgr_executor = _MANAGER_EXECUTORS.get(nt)
         if mgr_executor:
-            return await mgr_executor(node, session, scope, node_manager=self.node_manager), "out"
+            return await self._run_with_node_timeout(
+                node,
+                mgr_executor(node, session, scope, node_manager=self.node_manager),
+            ), "out"
         if nt == "control.human_checkpoint":
             return await self._exec_human_checkpoint(node, session, scope, run_id), "out"
         if nt == "page.tab_scope":

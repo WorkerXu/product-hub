@@ -79,7 +79,12 @@ class DesktopTaskQueue:
         self.execute = execute
         self.accepting = False
         self._active: dict[str, tuple[TaskExecution, asyncio.Task[None]]] = {}
+        self._runtime_requests: dict[str, dict[str, Any]] = {}
         self._retry: asyncio.TimerHandle | None = None
+
+    def register_runtime_request(self, run_id: str, request: dict[str, Any]) -> None:
+        """Hold live unmasked runtime request payload in memory (never written raw to DB)."""
+        self._runtime_requests[run_id] = dict(request)
 
     def start(self) -> None:
         self.accepting = True
@@ -97,8 +102,11 @@ class DesktopTaskQueue:
                 claimed = self.store.claim_next_task(limit)
                 if claimed is None:
                     break
-                execution = TaskExecution(*claimed)
-                run_id = execution.record["runId"]
+                rec, db_req = claimed
+                run_id = rec["runId"]
+                live_req = self._runtime_requests.pop(run_id, None)
+                effective_req = {**db_req, **live_req} if isinstance(live_req, dict) else db_req
+                execution = TaskExecution(rec, effective_req)
                 execution.on_pause_reached = lambda key=run_id: self.store.set_task_state(key, ("pausing",), "paused")
                 task = asyncio.create_task(self.execute(execution))
                 self._active[run_id] = (execution, task)
@@ -127,6 +135,7 @@ class DesktopTaskQueue:
         self.kick()
 
     def stop(self, run_id: str) -> bool:
+        self._runtime_requests.pop(run_id, None)
         if self.store.cancel_queued_task(run_id):
             self.kick()
             return True
@@ -169,6 +178,19 @@ class DesktopTaskQueue:
         if current is None:
             return None
         execution, _ = current
+        live_stages = getattr(execution.runner, "live_stages", None)
+        if isinstance(live_stages, list):
+            datasets = getattr(execution.runner, "live_datasets", None)
+            return {
+                "sessionId": execution.session_id or None,
+                "activeCheckpoint": None,
+                "liveState": {
+                    "stages": [dict(s) for s in live_stages],
+                },
+                "traces": [dict(s) for s in live_stages],
+                "stages": [dict(s) for s in live_stages],
+                "datasets": {k: list(v) for k, v in datasets.items()} if isinstance(datasets, dict) else None,
+            }
         completed_traces = [
             trace.model_dump() if hasattr(trace, "model_dump") else dict(trace)
             for trace in (getattr(execution.runner, "live_traces", None) or ())

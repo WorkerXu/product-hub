@@ -1,16 +1,21 @@
 """Shared MCP server (Streamable HTTP + stdio) for the standalone Product Hub dataflow platform.
 
-Exposes all 7 dataflow tool categories (40 tools):
+Exposes 8 dataflow tool categories (52 tools):
 1. Discovery & Probing: probe_http_api, recon_page, inspect_dom, inspect_api, test_locator
 2. Catalog & Environment: list_node_specs, describe_node, list_recipes, get_recipe,
    list_runtimes, list_proxies, list_output_targets
-3. Workflow Management: list_workflows, get_workflow, create_workflow, save_workflow,
+3. Code Flows, Shared Modules & Secret Profiles:
+   list_shared_modules, get_shared_module, save_shared_module, delete_shared_module,
+   list_secret_profiles, save_secret_profile, delete_secret_profile,
+   create_code_flow, update_code_flow, dry_run_code_flow,
+   list_flow_snapshots, rollback_flow_snapshot
+4. Workflow Management: list_workflows, get_workflow, create_workflow, save_workflow,
    upsert_nodes, remove_node, delete_workflow
-4. Dry-Run & Quality Verification: dry_run_workflow, inspect_step, review_output
-5. Task Center: run_workflow_task, list_tasks, get_task, pause_task, resume_task, stop_task
-6. Scheduler: preview_schedule, list_schedules, create_schedule, update_schedule,
+5. Dry-Run & Quality Verification: dry_run_workflow, inspect_step, review_output
+6. Task Center: run_workflow_task, list_tasks, get_task, pause_task, resume_task, stop_task
+7. Scheduler: preview_schedule, list_schedules, create_schedule, update_schedule,
    toggle_schedule, run_schedule_now, delete_schedule
-7. Data Center: query_data_records, get_data_record, export_data_records,
+8. Data Center: query_data_records, get_data_record, export_data_records,
    delete_data_records, redeliver_data_records
 
 Product Attribute Center (属性中心) profile/attribute management, group governance, discovery
@@ -61,14 +66,16 @@ _MAX_DRY_RUN_CACHE = 40
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped"})
 
 _SERVER_INSTRUCTIONS = (
-    "Product Hub is a general-purpose visual dataflow platform (browser-optional). "
+    "Product Hub is a code-first, browser-optional dataflow platform. "
     "Choose the lightest tool matching user intent: for ad-hoc one-off API checks or data lookups, "
     "call probe_http_api or query_data_records directly without creating a workflow or schedule. "
-    "For reusable HTTP/REST/JSON/CSV pipelines, prefer browserMode='none' with net.http_request, "
-    "data.transform, code.script (purePython), io.cache (read-only checkNew -> output.emit with dedupeKey -> "
-    "commitKeys -> advanceWatermark), product.extract_and_group, and output.emit. "
-    "For workflow changes: probe_http_api -> list_recipes / describe_node -> create_workflow / "
-    "upsert_nodes -> dry_run_workflow -> review_output; run_workflow_task and create_schedule only when requested."
+    "For reusable API sync, scraping, cleaning, pagination, signing/decryption, or database/LLM/OCR pipelines, "
+    "DEFAULT to first-class Code Flows (create_code_flow / update_code_flow) + Shared Modules "
+    "(save_shared_module, imported via `from shared.<name> import ...`) + Encrypted Secret Profiles "
+    "(save_secret_profile, accessed via `ctx.secrets.get(...)`) + Platform `ctx.*` SDK "
+    "(`ctx.stage`, `ctx.emit`, `ctx.kv`, `ctx.checkpoint`, `ctx.dedupe`, `ctx.http`, `ctx.db`, `ctx.llm`, `ctx.ocr`, `ctx.file`). "
+    "Reserve visual Graph Flows (create_workflow / upsert_nodes) for browser RPA, DOM extraction, or human takeover. "
+    "Always verify with dry_run_code_flow (or dry_run_workflow) -> inspect_step -> review_output before running production tasks."
 )
 
 
@@ -93,8 +100,23 @@ class _DryRunStore:
 
 
 def _summarize_trace(trace: dict[str, Any]) -> dict[str, Any]:
+    if "name" in trace and "nodeType" not in trace:
+        summary: dict[str, Any] = {
+            "id": trace.get("id"),
+            "name": trace.get("name"),
+            "label": trace.get("label"),
+            "status": trace.get("status"),
+            "durationMs": trace.get("durationMs"),
+        }
+        if trace.get("error"):
+            summary["error"] = trace.get("error")
+        if trace.get("metrics"):
+            summary["metrics"] = trace.get("metrics")
+        if trace.get("datasets"):
+            summary["datasets"] = trace.get("datasets")
+        return summary
     out_val = trace.get("output")
-    summary: dict[str, Any] = {
+    summary = {
         "nodeId": trace.get("nodeId"),
         "slug": trace.get("slug"),
         "nodeType": trace.get("nodeType"),
@@ -431,7 +453,236 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         }
 
     # =========================================================================
-    # 3. Workflow Management (流程管理)
+    # 3. Code Flows, Shared Modules & Encrypted Secret Profiles
+    # =========================================================================
+
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    async def list_shared_modules() -> dict[str, Any]:
+        """List all saved shared Python modules (`from shared.<name> import ...`) and referencing Code Flows."""
+        return await hub.list_shared_modules()
+
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    async def get_shared_module(name: str) -> dict[str, Any]:
+        """Get full source code, version, and referencing Code Flows for a shared Python module."""
+        return await hub.get_shared_module(name)
+
+    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    async def save_shared_module(
+        name: str,
+        code: str,
+        description: str | None = None,
+        expectedVersion: int | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a syntax-checked shared Python module materialized at `shared/<name>.py`."""
+        return await hub.save_shared_module(
+            name,
+            code=code,
+            description=description,
+            expected_version=expectedVersion,
+        )
+
+    @mcp.tool(annotations=_DESTRUCTIVE)
+    async def delete_shared_module(name: str) -> dict[str, Any]:
+        """Delete a shared Python module from Product Hub."""
+        return await hub.delete_shared_module(name)
+
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    async def list_secret_profiles() -> dict[str, Any]:
+        """List saved encrypted API credential profiles (masked previews ONLY; raw secret values are NEVER returned)."""
+        return await hub.list_secret_profiles()
+
+    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    async def save_secret_profile(
+        name: str,
+        fields: dict[str, Any] | None = None,
+        description: str | None = None,
+        deleteFields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create or update an encrypted secret profile (omitted/empty fields preserve existing values; raw values are NEVER returned)."""
+        return await hub.save_secret_profile(
+            name,
+            description=description,
+            fields=fields,
+            delete_fields=deleteFields,
+        )
+
+    @mcp.tool(annotations=_DESTRUCTIVE)
+    async def delete_secret_profile(nameOrId: str) -> dict[str, Any]:
+        """Delete a saved secret profile by name or ID."""
+        return await hub.delete_secret_profile(nameOrId)
+
+    @mcp.tool(annotations=_WRITE_CREATE)
+    async def create_code_flow(
+        name: str,
+        entryCode: str,
+        description: str = "",
+        inputs: list[dict[str, Any]] | None = None,
+        outputs: list[dict[str, Any]] | None = None,
+        requiredSecrets: list[str] | None = None,
+        sharedModules: list[str] | None = None,
+        dependsOn: list[str] | None = None,
+        autoTriggerOnUpstream: bool = False,
+        timeoutSeconds: int = 1800,
+        ruleId: str | None = None,
+    ) -> dict[str, Any]:
+        """Create and persist a first-class Code Flow (`flowKind='code'`, subprocess-isolated, `ctx.*` SDK).
+
+        Default choice for API sync, pagination, signing/decryption, data cleaning, and DB/LLM/OCR flows.
+        Entry code must define `def run(ctx):` (or `async def run(ctx):`).
+        """
+        wf_id = (ruleId or "").strip() or f"wf_{uuid.uuid4().hex[:12]}"
+        wf_payload: dict[str, Any] = {
+            "kind": "code_flow",
+            "version": "1.0",
+            "id": wf_id,
+            "name": name.strip() or "Untitled Code Flow",
+            "description": description.strip(),
+            "entryCode": entryCode,
+            "inputs": list(inputs or []),
+            "outputs": list(outputs or []),
+            "requiredSecrets": list(requiredSecrets or []),
+            "sharedModules": list(sharedModules or []),
+            "dependsOn": list(dependsOn or []),
+            "autoTriggerOnUpstream": bool(autoTriggerOnUpstream),
+            "timeoutSeconds": int(timeoutSeconds),
+            "browserMode": "none",
+        }
+        saved = await hub.request_json(
+            "POST",
+            "/desktop/rules",
+            json_body={"workflow": wf_payload, "runtimeId": "rt_none"},
+        )
+        return {"ok": True, "rule": saved, "flowKind": "code", "requiresBrowser": False}
+
+    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    async def update_code_flow(
+        ruleId: str,
+        entryCode: str | None = None,
+        name: str | None = None,
+        description: str | None = None,
+        inputs: list[dict[str, Any]] | None = None,
+        outputs: list[dict[str, Any]] | None = None,
+        requiredSecrets: list[str] | None = None,
+        sharedModules: list[str] | None = None,
+        dependsOn: list[str] | None = None,
+        autoTriggerOnUpstream: bool | None = None,
+        timeoutSeconds: int | None = None,
+        expectedVersion: int | None = None,
+    ) -> dict[str, Any]:
+        """Update an existing Code Flow (creating an immutable snapshot). Supports optimistic concurrency via `expectedVersion`."""
+        existing_rule = await hub.request_json("GET", f"/desktop/rules/{ruleId}")
+        cur_wf = dict(existing_rule.get("workflow") or {})
+        if cur_wf.get("kind") != "code_flow":
+            if entryCode is None:
+                raise ValueError(f"Rule '{ruleId}' is not a Code Flow; pass `entryCode` to convert it.")
+            cur_wf = {
+                "kind": "code_flow",
+                "version": "1.0",
+                "id": ruleId,
+                "name": existing_rule.get("name") or ruleId,
+                "description": existing_rule.get("description") or "",
+                "entryCode": entryCode,
+                "inputs": [],
+                "outputs": [],
+                "requiredSecrets": [],
+                "sharedModules": [],
+                "dependsOn": [],
+                "autoTriggerOnUpstream": False,
+                "timeoutSeconds": 1800,
+                "browserMode": "none",
+            }
+        if entryCode is not None:
+            cur_wf["entryCode"] = entryCode
+        if name is not None:
+            cur_wf["name"] = name.strip()
+        if description is not None:
+            cur_wf["description"] = description.strip()
+        if inputs is not None:
+            cur_wf["inputs"] = list(inputs)
+        if outputs is not None:
+            cur_wf["outputs"] = list(outputs)
+        if requiredSecrets is not None:
+            cur_wf["requiredSecrets"] = list(requiredSecrets)
+        if sharedModules is not None:
+            cur_wf["sharedModules"] = list(sharedModules)
+        if dependsOn is not None:
+            cur_wf["dependsOn"] = list(dependsOn)
+        if autoTriggerOnUpstream is not None:
+            cur_wf["autoTriggerOnUpstream"] = bool(autoTriggerOnUpstream)
+        if timeoutSeconds is not None:
+            cur_wf["timeoutSeconds"] = int(timeoutSeconds)
+        cur_wf["id"] = ruleId
+        cur_wf["kind"] = "code_flow"
+        cur_wf["browserMode"] = "none"
+
+        body: dict[str, Any] = {"workflow": cur_wf, "runtimeId": "rt_none"}
+        eff_ver = expectedVersion if expectedVersion is not None else existing_rule.get("version")
+        if eff_ver is not None:
+            body["expectedVersion"] = eff_ver
+        saved = await hub.request_json("PUT", f"/desktop/rules/{ruleId}", json_body=body)
+        return {"ok": True, "rule": saved, "flowKind": "code", "requiresBrowser": False}
+
+    @mcp.tool(annotations=_EXEC_SANDBOXED)
+    async def dry_run_code_flow(
+        ruleId: str | None = None,
+        workflow: dict[str, Any] | None = None,
+        inputs: dict[str, Any] | None = None,
+        timeoutSeconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Dry-run a Code Flow in an isolated subprocess with zero real DB/KV/checkpoint/dedupe side effects.
+
+        Provide either `ruleId` (saved Code Flow) or inline `workflow` dict (`kind: 'code_flow'`).
+        Caches results for follow-up `inspect_step` and `review_output` calls.
+        """
+        if workflow is not None:
+            result = await hub.dry_run_inline_code_flow(
+                workflow,
+                inputs=inputs or {},
+                timeout_seconds=timeoutSeconds,
+            )
+        elif ruleId:
+            result = await hub.dry_run_rule(
+                ruleId,
+                inputs=inputs or {},
+                timeout_seconds=timeoutSeconds,
+            )
+        else:
+            return {"ok": False, "error": "Provide either ruleId or workflow."}
+
+        run_id = str(result.get("runId") or f"dry_{uuid.uuid4().hex[:12]}")
+        result["runId"] = run_id
+        dry_runs.put(run_id, result)
+        stages = result.get("stages") or result.get("traces") or []
+        return {
+            "ok": result.get("status") == "completed",
+            "runId": run_id,
+            "ruleId": result.get("ruleId") or ruleId,
+            "flowKind": "code",
+            "status": result.get("status"),
+            "durationMs": result.get("durationMs"),
+            "error": result.get("error"),
+            "result": sample_value(result.get("result")),
+            "stages": stages,
+            "steps": [_summarize_trace(s) for s in stages],
+            "datasets": _summarize_datasets(result.get("datasets")),
+            "outputSamples": output_samples(result),
+            "logs": (result.get("logs") or [])[-50:],
+            "dryRun": True,
+        }
+
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    async def list_flow_snapshots(ruleId: str) -> dict[str, Any]:
+        """List immutable saved version snapshots for a Code Flow."""
+        return await hub.list_flow_snapshots(ruleId)
+
+    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    async def rollback_flow_snapshot(ruleId: str, version: int) -> dict[str, Any]:
+        """Roll back a Code Flow to a previous immutable snapshot version (creates a new version)."""
+        rolled = await hub.rollback_flow_snapshot(ruleId, version)
+        return {"ok": True, "rule": rolled, "rolledBackToVersion": int(version)}
+
+    # =========================================================================
+    # 4. Workflow Management (流程管理)
     # =========================================================================
 
     @mcp.tool(annotations=_READ_ONLY_LOCAL)
@@ -677,6 +928,13 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
         else:
             wf_payload = workflow
 
+        if isinstance(wf_payload, dict) and wf_payload.get("kind") == "code_flow":
+            return await dry_run_code_flow(
+                ruleId=ruleId if workflow is None else None,
+                workflow=wf_payload if workflow is not None else None,
+                inputs=inputs,
+            )
+
         run_req: dict[str, Any] = {
             "workflow": wf_payload,
             "inputs": inputs or {},
@@ -742,13 +1000,19 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             except ProductHubApiError:
                 return {"found": False, "error": f"Run {runId!r} not found in dry-run cache or Task Center."}
 
-        traces = run.get("traces") or []
+        traces = run.get("stages") or run.get("traces") or []
         matches = [
             tr for tr in traces
-            if tr.get("nodeId") == nodeIdOrSlug or tr.get("slug") == nodeIdOrSlug
+            if tr.get("nodeId") == nodeIdOrSlug
+            or tr.get("slug") == nodeIdOrSlug
+            or tr.get("id") == nodeIdOrSlug
+            or tr.get("name") == nodeIdOrSlug
         ]
         if not matches:
-            available = sorted({str(tr.get("slug") or tr.get("nodeId")) for tr in traces})
+            available = sorted({
+                str(tr.get("slug") or tr.get("nodeId") or tr.get("name") or tr.get("id"))
+                for tr in traces
+            })
             return {
                 "found": False,
                 "runId": runId,
@@ -760,13 +1024,19 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "matchCount": len(matches),
             "traces": [
                 {
-                    "nodeId": tr.get("nodeId"),
-                    "slug": tr.get("slug"),
-                    "nodeType": tr.get("nodeType"),
+                    "id": tr.get("id") or tr.get("nodeId"),
+                    "name": tr.get("name") or tr.get("slug"),
+                    "nodeId": tr.get("nodeId") or tr.get("id"),
+                    "slug": tr.get("slug") or tr.get("name"),
+                    "nodeType": tr.get("nodeType") or "code.stage",
+                    "label": tr.get("label"),
                     "status": tr.get("status"),
                     "durationMs": tr.get("durationMs"),
                     "error": tr.get("error"),
-                    "output": sample_value(tr.get("output")),
+                    "metrics": tr.get("metrics"),
+                    "datasets": tr.get("datasets"),
+                    "logs": (tr.get("logs") or [])[-30:] if isinstance(tr.get("logs"), list) else None,
+                    "output": sample_value(tr.get("output")) if "output" in tr else None,
                 }
                 for tr in matches[-5:]
             ],
@@ -878,11 +1148,13 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "status": detail.get("status"),
             "ruleId": detail.get("ruleId"),
             "ruleName": detail.get("ruleName"),
+            "flowKind": detail.get("flowKind") or "graph",
             "runtimeId": detail.get("runtimeId"),
             "durationMs": detail.get("durationMs"),
             "totalRows": detail.get("totalRows"),
             "errorMessage": detail.get("errorMessage"),
             "datasets": _summarize_datasets(detail.get("datasets")),
+            "stages": detail.get("stages") or [],
             "steps": [_summarize_trace(tr) for tr in (detail.get("traces") or [])],
             "dataCenterRecordsForRun": {
                 "total": records_info.get("total", 0),
@@ -920,6 +1192,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "runId": detail.get("runId"),
             "ruleId": detail.get("ruleId"),
             "ruleName": detail.get("ruleName"),
+            "flowKind": detail.get("flowKind") or "graph",
             "runtimeId": detail.get("runtimeId"),
             "runtimeName": detail.get("runtimeName"),
             "status": detail.get("status"),
@@ -929,6 +1202,7 @@ def create_mcp_server(client: ProductHubClient | None = None) -> MCPServer:
             "totalRows": detail.get("totalRows"),
             "errorMessage": detail.get("errorMessage"),
             "datasets": _summarize_datasets(detail.get("datasets")),
+            "stages": detail.get("stages") or [],
             "steps": [_summarize_trace(tr) for tr in (detail.get("traces") or [])],
         }
 
