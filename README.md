@@ -118,13 +118,13 @@ See [plugins/claude/README.md](./plugins/claude/README.md) and [plugins/codex/RE
 
 ---
 
-## MCP Tools Exposed (40 Tools)
+## MCP Tools Exposed (38 Tools)
 
-- **Discovery & Probing (5)**: `probe_http_api`, `recon_page`, `inspect_dom`, `inspect_api`, `test_locator`
-- **Catalog & Environment (7)**: `list_node_specs`, `describe_node`, `list_recipes`, `get_recipe`, `list_runtimes`, `list_proxies`, `list_output_targets`
-- **Workflow Management (7)**: `list_workflows`, `get_workflow`, `create_workflow`, `save_workflow`, `upsert_nodes`, `remove_node`, `delete_workflow`
-- **Dry-Run & Quality Review (3)**: `dry_run_workflow`, `inspect_step`, `review_output`
-- **Task Center (6)**: `run_workflow_task`, `list_tasks`, `get_task`, `pause_task`, `resume_task`, `stop_task`
+- **Discovery & Capabilities (5)**: `probe_http_api`, `list_capabilities`, `list_runtimes`, `list_proxies`, `list_output_targets`
+- **Shared Modules & Secret Profiles (7)**: `list_shared_modules`, `get_shared_module`, `save_shared_module`, `delete_shared_module`, `list_secret_profiles`, `save_secret_profile`, `delete_secret_profile`
+- **Code Flows & Snapshots (8)**: `list_workflows`, `get_workflow`, `create_code_flow`, `update_code_flow`, `dry_run_code_flow`, `list_flow_snapshots`, `rollback_flow_snapshot`, `delete_workflow`
+- **Dry-Run & Stage Verification (2)**: `inspect_step`, `review_output`
+- **Task Center (4)**: `run_workflow_task`, `list_tasks`, `get_task`, `stop_task`
 - **Scheduler (7)**: `preview_schedule`, `list_schedules`, `create_schedule`, `update_schedule`, `toggle_schedule`, `run_schedule_now`, `delete_schedule`
 - **Data Center (5)**: `query_data_records`, `get_data_record`, `export_data_records`, `delete_data_records`, `redeliver_data_records`
 - **Product Attribute Center (Web Console / REST only)**: profile & attribute management, single-item debug, group/alias governance, open-schema discovery adoption, dataset batch runs, and WeMM model settings are kept strictly in the Web console and `/desktop/product-intel/*` REST APIs (not exposed as MCP tools).

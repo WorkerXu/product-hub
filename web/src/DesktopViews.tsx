@@ -1,14 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Switch } from "@arco-design/web-react";
 import {
-  Activity, Blocks, CalendarClock, Check, CheckCircle2, CircleAlert, Clock, Copy, Database, Download, ExternalLink, Eye,
-  FilePlus2, FolderOpen, Globe, Link2, Loader2, Pause, Pencil, Play, RefreshCw, Search, ShieldAlert, Sparkles, Square, Trash2, Unplug, Upload, Wrench, X, XCircle,
+  Activity, CalendarClock, Check, CheckCircle2, CircleAlert, Clock, Code2, Copy, Database, Download, ExternalLink, Eye,
+  FilePlus2, FolderOpen, Globe, KeyRound, Link2, Loader2, Pause, Play, RefreshCw, Search, ShieldAlert, SlidersHorizontal, Square, Trash2, Unplug, Wrench, X, XCircle,
 } from "lucide-react";
 import { StudioButton } from "@/components/ui/StudioButton";
 import { StudioSelect } from "@/components/ui/StudioSelect";
 import { StudioPagination } from "@/components/ui/StudioPagination";
 import { BrowserLogo } from "./BrowserLogos";
-import { DesktopRuleThumbnail } from "./DesktopRuleThumbnail";
 import { DesktopPageHeading } from "./DesktopPageHeading";
 import { GeoIpAcceleratorCard } from "./GeoIpAcceleratorCard";
 import { SETTINGS_SAVED_TITLE, type OperationNotice } from "./DesktopNotice";
@@ -17,6 +16,7 @@ import { formatScheduleTimeShort } from "./scheduleTypes";
 import { t as translateGlobal, useI18n } from "@/i18n";
 import type { GFlowWorkflow, HumanCheckpointPrompt, StepTrace } from "@/protocol/types";
 import type { NodeExecStatus } from "@/store/useWorkflowStore";
+import { isCodeFlowWorkflow, type CodeFlowOutputSchema, type CodeFlowStage } from "./codeFlowTypes";
 
 export interface CloakFingerprintConfig {
   seedMode: "random_per_run" | "profile_persistent" | "fixed";
@@ -158,6 +158,7 @@ export interface DesktopRuleRecord {
   name: string;
   description: string;
   targetDomain: string;
+  flowKind?: "code" | "graph";
   nodeCount: number;
   version?: number;
   lastRunId: string | null;
@@ -168,7 +169,16 @@ export interface DesktopRuleRecord {
   totalScheduleCount?: number;
   nextScheduledRunAt?: string | null;
   nextScheduleSummary?: string | null;
-  workflow: GFlowWorkflow;
+  workflow: GFlowWorkflow & {
+    kind?: string;
+    entryCode?: string;
+    outputs?: CodeFlowOutputSchema[];
+    requiredSecrets?: string[];
+    sharedModules?: string[];
+    dependsOn?: string[];
+    autoTriggerOnUpstream?: boolean;
+    timeoutSeconds?: number;
+  };
   createdAt: string;
   updatedAt: string;
 }
@@ -213,6 +223,7 @@ export interface DesktopTaskSummary {
   runId: string;
   ruleId: string;
   ruleName: string;
+  flowKind?: "code" | "graph";
   runtimeId: string;
   runtimeName: string;
   status: DesktopTaskStatus;
@@ -239,6 +250,7 @@ export interface DesktopTaskSummary {
 export interface DesktopTaskDetail extends DesktopTaskSummary {
   workflowSnapshot: GFlowWorkflow;
   traces: StepTrace[];
+  stages?: CodeFlowStage[];
   datasets: Record<string, any[]>;
   liveState?: DesktopTaskLiveState | null;
 }
@@ -308,37 +320,47 @@ export const EMPTY_TASK_STATS: DesktopTaskStats = { total: 0, running: 0, paused
 
 export function RulesManagerView({
   rules,
-  activeAgentWorkflowIds,
-  onEditRule,
+  sharedModuleCount = 0,
+  secretProfileCount = 0,
+  onOpenRule,
   onRunRule,
   onScheduleRule,
-  onCreateRule,
-  onImportRule,
-  onDuplicateRule,
+  onCreateCodeFlow,
   onDeleteRule,
-  onOpenNodeManager,
-  onNotice,
+  onOpenCapabilities,
+  onOpenSharedModules,
 }: {
   rules: DesktopRuleRecord[];
-  activeAgentWorkflowIds?: Readonly<Record<string, boolean>>;
-  onEditRule: (rule: DesktopRuleRecord) => void;
+  sharedModuleCount?: number;
+  secretProfileCount?: number;
+  onOpenRule: (rule: DesktopRuleRecord) => void;
   onRunRule: (rule: DesktopRuleRecord) => void;
   onScheduleRule: (rule: DesktopRuleRecord) => void;
-  onCreateRule: () => void;
-  onImportRule: (file: File) => void;
-  onDuplicateRule: (rule: DesktopRuleRecord) => void;
+  onCreateCodeFlow: () => void;
   onDeleteRule: (rule: DesktopRuleRecord) => void;
-  onOpenNodeManager: () => void;
-  onNotice: (notice: OperationNotice) => void;
+  onOpenCapabilities: () => void;
+  onOpenSharedModules: () => void;
 }) {
   const { t, formatTime, translateRuntimeMessage } = useI18n();
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
-  const fileInput = useRef<HTMLInputElement>(null);
   const rulesScroll = useRef<HTMLDivElement>(null);
 
   const q = query.trim().toLowerCase();
-  const filtered = rules.filter((rule) => rule.name.toLowerCase().includes(q) || rule.targetDomain.toLowerCase().includes(q));
+  const filtered = rules.filter((rule) => {
+    if (!q) return true;
+    const mods = (rule.workflow?.sharedModules ?? []).join(" ").toLowerCase();
+    const secs = (rule.workflow?.requiredSecrets ?? []).join(" ").toLowerCase();
+    const outs = (rule.workflow?.outputs ?? []).map((o) => o.datasetName).join(" ").toLowerCase();
+    return (
+      rule.name.toLowerCase().includes(q)
+      || (rule.description || "").toLowerCase().includes(q)
+      || (rule.targetDomain || "").toLowerCase().includes(q)
+      || mods.includes(q)
+      || secs.includes(q)
+      || outs.includes(q)
+    );
+  });
   const pageSize = 12;
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const visiblePage = Math.min(page, pages);
@@ -348,72 +370,59 @@ export function RulesManagerView({
     if (rulesScroll.current) rulesScroll.current.scrollTop = 0;
   }, [visiblePage, query]);
 
-  const exportRuleJson = (rule: DesktopRuleRecord) => {
-    const url = URL.createObjectURL(new Blob([JSON.stringify(rule.workflow, null, 2)], { type: "application/json" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${rule.id}.gflow.json`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    onNotice({ state: "success", title: t("已发起「{name}」的导出。", { name: rule.name }) });
-  };
-
   return (
     <section className="desktop-page-view desktop-rules-view" aria-label={t("流程管理")}>
-      <DesktopPageHeading title={t("流程管理")} description={t("新建、导入和编辑采集流程，或选择一个流程发起任务。")} />
+      <DesktopPageHeading title={t("流程管理")} description={t("管理代码流、共享模块与 API 凭据，试跑验证并下发执行任务。")} />
       <div className="desktop-surface-card desktop-rules-panel">
         <div className="desktop-panel-toolbar">
           <div className="desktop-search-box">
             <Search size={14} />
             <input
               type="text"
-              placeholder={t("搜索流程名称或目标域名...")}
+              placeholder={t("搜索流程、模块或数据集…")}
               aria-label={t("搜索流程")}
               value={query}
               onChange={(e) => { setQuery(e.target.value); setPage(1); }}
             />
           </div>
 
-          <div className="flex items-center gap-2">
-            <StudioButton className="studio-button" onClick={onOpenNodeManager}>
-              <Blocks size={14} />
-              <span>{t("节点管理器")}</span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <StudioButton className="studio-button" onClick={onOpenCapabilities}>
+              <SlidersHorizontal size={14} />
+              <span>{t("能力与凭据")}</span>
+              {secretProfileCount > 0 && <span className="cf-btn-count tabular-nums">{secretProfileCount}</span>}
             </StudioButton>
-            <input
-              ref={fileInput}
-              hidden
-              type="file"
-              accept=".json,application/json"
-              onChange={(e) => {
-                const f = e.currentTarget.files?.[0];
-                e.currentTarget.value = "";
-                if (f) onImportRule(f);
-              }}
-            />
-            <StudioButton className="studio-button" onClick={() => fileInput.current?.click()}>
-              <Upload size={14} />
-              <span>{t("导入流程")}</span>
+            <StudioButton className="studio-button" onClick={onOpenSharedModules}>
+              <Code2 size={14} />
+              <span>{t("共享模块")}</span>
+              {sharedModuleCount > 0 && <span className="cf-btn-count tabular-nums">{sharedModuleCount}</span>}
             </StudioButton>
-            <StudioButton className="studio-button primary-button" onClick={onCreateRule}>
+            <StudioButton className="studio-button primary-button" onClick={onCreateCodeFlow}>
               <FilePlus2 size={15} />
-              <span>{t("新建流程")}</span>
+              <span>{t("新建代码流")}</span>
             </StudioButton>
           </div>
         </div>
 
-        <div className="desktop-rules-grid" ref={rulesScroll} tabIndex={0} role="region" aria-label={t("流程列表")}>
-          {visibleRules.length === 0 && <p className="desktop-rules-empty" role="status">
-            {rules.length ? t("没有匹配的流程。") : t("暂无流程，您可以新建流程或导入流程。")}
-          </p>}
+        <div className="cf-rules-grid" ref={rulesScroll} tabIndex={0} role="region" aria-label={t("流程列表")}>
+          {visibleRules.length === 0 && (
+            <p className="desktop-rules-empty" role="status">
+              {rules.length ? t("没有匹配的流程。") : t("暂无流程，点击「新建代码流」创建第一条数据流。")}
+            </p>
+          )}
           {visibleRules.map((rule) => {
+            const isCode = rule.flowKind === "code" || isCodeFlowWorkflow(rule.workflow);
+            const sharedMods = Array.isArray(rule.workflow?.sharedModules) ? rule.workflow.sharedModules : [];
+            const reqSecrets = Array.isArray(rule.workflow?.requiredSecrets) ? rule.workflow.requiredSecrets : [];
+            const outputs = Array.isArray(rule.workflow?.outputs) ? rule.workflow.outputs : [];
+            const hasSchedule = (rule.activeScheduleCount ?? 0) > 0;
+
             const statusBadge =
               rule.lastRunStatus === "completed" ? (
                 <span className="desktop-badge desktop-badge-success">
                   <CheckCircle2 size={11} />
                   <span>{t("{count} 条", { count: rule.lastRunRows })}</span>
                 </span>
-              ) : rule.lastRunStatus === "pausing" || rule.lastRunStatus === "paused" ? (
-                <span className="desktop-badge desktop-badge-warning"><Pause size={11} />{rule.lastRunStatus === "paused" ? t("已暂停") : t("正在暂停")}</span>
               ) : rule.lastRunStatus === "running" ? (
                 <span className="desktop-badge desktop-badge-accent">
                   <Loader2 size={11} className="animate-spin" />
@@ -432,108 +441,106 @@ export function RulesManagerView({
                 <span className="desktop-badge desktop-badge-neutral">{t("待运行")}</span>
               );
 
-            const isAgentActive = Boolean(activeAgentWorkflowIds?.[rule.id]);
-            const hasSchedule = (rule.activeScheduleCount ?? 0) > 0;
-
             return (
-              <article key={rule.id} className="desktop-rule-card">
-                <div className="desktop-rule-preview">
-                  <StudioButton className="desktop-rule-preview-link" aria-label={t("打开流程 {name}", { name: rule.name })} onClick={() => onEditRule(rule)}>
-                    <DesktopRuleThumbnail workflow={rule.workflow} />
-                  </StudioButton>
-                  {(isAgentActive || hasSchedule) && (
-                    <div className="desktop-rule-badges-left">
-                      {isAgentActive && (
-                        <span className="desktop-badge desktop-badge-agent" role="status">
-                          <Sparkles size={11} className="desktop-agent-badge-icon" aria-hidden="true" />
-                          <span>{t("Agent编排中")}</span>
+              <article key={rule.id} className="cf-flow-card">
+                <div className="cf-flow-card-head">
+                  <div className="cf-flow-card-badges">
+                    <span className={`desktop-badge ${isCode ? "desktop-badge-accent" : "desktop-badge-warning"}`}>
+                      {isCode ? t("代码流") : t("旧版流")}
+                    </span>
+                    <span className="cf-chip-muted tabular-nums">v{rule.version ?? 1}</span>
+                    {hasSchedule && (
+                      <button
+                        type="button"
+                        className="desktop-badge desktop-badge-schedule desktop-rule-schedule-pill"
+                        title={rule.nextScheduleSummary ? translateRuntimeMessage(rule.nextScheduleSummary) : t("管理计划任务")}
+                        onClick={() => onScheduleRule(rule)}
+                      >
+                        <CalendarClock size={11} />
+                        <span>
+                          {t("计划中")}{rule.nextScheduledRunAt ? ` · ${formatScheduleTimeShort(rule.nextScheduledRunAt)}` : ""}
                         </span>
-                      )}
-                      {hasSchedule && (
-                        <button
-                          type="button"
-                          className="desktop-badge desktop-badge-schedule desktop-rule-schedule-pill"
-                          title={rule.nextScheduleSummary ? translateRuntimeMessage(rule.nextScheduleSummary) : t("管理计划任务")}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onScheduleRule(rule);
-                          }}
-                        >
-                          <CalendarClock size={11} />
-                          <span>
-                            {t("计划中")}{rule.nextScheduledRunAt ? ` · ${formatScheduleTimeShort(rule.nextScheduledRunAt)}` : ""}
-                          </span>
-                        </button>
-                      )}
+                      </button>
+                    )}
+                  </div>
+                  <div className="shrink-0">{statusBadge}</div>
+                </div>
+
+                <div className="cf-flow-card-body">
+                  <h3
+                    className="cf-flow-card-title"
+                    title={rule.name}
+                    onClick={() => onOpenRule(rule)}
+                  >
+                    {rule.name}
+                  </h3>
+                  {rule.description && (
+                    <p className="cf-flow-card-desc" title={rule.description}>{rule.description}</p>
+                  )}
+
+                  {(sharedMods.length > 0 || reqSecrets.length > 0 || outputs.length > 0) && (
+                    <div className="cf-flow-card-chips">
+                      {sharedMods.map((m) => (
+                        <span key={`mod:${m}`} className="cf-meta-chip font-mono" title={`共享模块 shared.${m}`}>
+                          <Code2 size={10} />
+                          <span>{m}</span>
+                        </span>
+                      ))}
+                      {reqSecrets.map((s) => (
+                        <span key={`sec:${s}`} className="cf-meta-chip" title={`API 凭据 ${s}`}>
+                          <KeyRound size={10} />
+                          <span>{s}</span>
+                        </span>
+                      ))}
+                      {outputs.map((o) => (
+                        <span key={`out:${o.datasetName}`} className="cf-meta-chip cf-meta-chip-ds font-mono" title={`输出数据集 ${o.datasetName}`}>
+                          <Database size={10} />
+                          <span>{o.datasetName}</span>
+                        </span>
+                      ))}
                     </div>
                   )}
-                  <div className="desktop-rule-badges-right">{statusBadge}</div>
-                  <div className="desktop-rule-preview-actions">
-                    <StudioButton className="studio-button primary-button" aria-label={t("编辑流程 {name}", { name: rule.name })} onClick={() => onEditRule(rule)}>
-                      <Pencil size={13} />
-                      <span>{t("编辑流程")}</span>
+                </div>
+
+                <div className="cf-flow-card-footer">
+                  <div className="cf-flow-card-times tabular-nums">
+                    <span>{rule.lastRunAt ? t("最近执行: {time}", { time: formatTime(rule.lastRunAt) }) : t("尚未执行")}</span>
+                    <time>{t("更新于 {time}", { time: formatTime(rule.updatedAt) })}</time>
+                  </div>
+                  <div className="cf-flow-card-actions">
+                    <StudioButton
+                      className="studio-button !min-h-7 !px-2.5"
+                      aria-label={t("查看详情 {name}", { name: rule.name })}
+                      onClick={() => onOpenRule(rule)}
+                    >
+                      <Eye size={13} />
+                      <span>{t("详情")}</span>
                     </StudioButton>
-                    <StudioButton className="studio-button" aria-label={t("运行 {name}", { name: rule.name })} onClick={() => onRunRule(rule)}>
+                    <StudioButton
+                      className="studio-button primary-button !min-h-7 !px-2.5"
+                      aria-label={t("运行 {name}", { name: rule.name })}
+                      onClick={() => onRunRule(rule)}
+                    >
                       <Play size={13} />
                       <span>{t("运行")}</span>
                     </StudioButton>
-                  </div>
-                </div>
-
-                <div className="desktop-rule-body">
-                  <div>
-                    <div className="flex items-start justify-between gap-2">
-                      <h3 className="desktop-rule-title" data-tooltip={rule.name} onClick={() => onEditRule(rule)}>
-                        {rule.name}
-                      </h3>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <StudioButton
-                          className="studio-icon-button !w-7 !h-7 desktop-rule-schedule-btn"
-                          data-scheduled={(rule.activeScheduleCount ?? 0) > 0 ? "true" : undefined}
-                          title={(rule.totalScheduleCount ?? 0) > 0 ? t("管理计划任务 ({count} 生效中)", { count: rule.activeScheduleCount ?? 0 }) : t("设置计划任务")}
-                          aria-label={t("设置计划任务 {name}", { name: rule.name })}
-                          onClick={() => onScheduleRule(rule)}
-                        >
-                          <CalendarClock size={13} />
-                        </StudioButton>
-                        <StudioButton
-                          className="studio-icon-button !w-7 !h-7"
-                          title={t("复制流程")}
-                          aria-label={t("复制流程")}
-                          onClick={() => onDuplicateRule(rule)}
-                        >
-                          <Copy size={13} />
-                        </StudioButton>
-                        <StudioButton
-                          className="studio-icon-button !w-7 !h-7"
-                          title={t("导出流程")}
-                          aria-label={t("导出流程")}
-                          onClick={() => exportRuleJson(rule)}
-                        >
-                          <Download size={13} />
-                        </StudioButton>
-                        <StudioButton
-                          className="studio-icon-button !w-7 !h-7 hover:!text-[var(--danger)]"
-                          title={isAgentActive ? t("Agent 正在编排中，暂不可删除") : t("删除流程")}
-                          aria-label={t("删除流程")}
-                          disabled={isAgentActive}
-                          onClick={() => onDeleteRule(rule)}
-                        >
-                          <Trash2 size={13} />
-                        </StudioButton>
-                      </div>
-                    </div>
-                    <div className="desktop-rule-meta">
-                      <Globe size={12} />
-                      <span>{rule.targetDomain}</span>
-                      <span>·</span>
-                      <span>{t("{count} 个节点", { count: rule.nodeCount })}</span>
-                    </div>
-                  </div>
-
-                  <div className="desktop-rule-footer">
-                    <span>{rule.lastRunAt ? t("最近执行: {time}", { time: formatTime(rule.lastRunAt) }) : t("尚未执行")}</span>
-                    <time>{t("更新于 {time}", { time: formatTime(rule.updatedAt) })}</time>
+                    <StudioButton
+                      className="studio-icon-button !w-7 !h-7 desktop-rule-schedule-btn"
+                      data-scheduled={hasSchedule ? "true" : undefined}
+                      title={hasSchedule ? t("管理计划任务 ({count} 生效中)", { count: rule.activeScheduleCount ?? 0 }) : t("设置计划任务")}
+                      aria-label={t("设置计划任务 {name}", { name: rule.name })}
+                      onClick={() => onScheduleRule(rule)}
+                    >
+                      <CalendarClock size={13} />
+                    </StudioButton>
+                    <StudioButton
+                      className="studio-icon-button !w-7 !h-7 hover:!text-[var(--danger)]"
+                      title={t("删除流程")}
+                      aria-label={t("删除流程 {name}", { name: rule.name })}
+                      onClick={() => onDeleteRule(rule)}
+                    >
+                      <Trash2 size={13} />
+                    </StudioButton>
                   </div>
                 </div>
               </article>
@@ -731,6 +738,12 @@ export function TaskCenterView({
                       <div className="desktop-task-title" title={task.ruleName}>{task.ruleName}</div>
                       <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
                         <span className="tabular-nums text-[11px] text-[var(--muted-quiet)]">#{task.runId}</span>
+                        {task.flowKind === "code" && (
+                          <span className="desktop-badge desktop-badge-accent">
+                            <Code2 size={10} />
+                            <span>{t("代码流")}</span>
+                          </span>
+                        )}
                         {task.triggerSource === "schedule" && (
                           <span className="desktop-badge desktop-badge-schedule" title={task.scheduleName || t("由计划任务自动触发")}>
                             <CalendarClock size={10} />
@@ -773,7 +786,7 @@ export function TaskCenterView({
                             <ShieldAlert size={14} />
                           </StudioButton>
                         )}
-                        {(task.status === "running" || paused) && (
+                        {task.flowKind !== "code" && (task.status === "running" || paused) && (
                           <StudioButton
                             className="studio-icon-button"
                             title={paused ? t("继续运行") : t("暂停运行")}

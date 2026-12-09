@@ -1782,8 +1782,17 @@ class DesktopStore:
             )
         return cleaned
 
-    def task_page(self, *, page: int = 1, page_size: int = 30, query: str = "", status: str | None = None) -> dict[str, Any]:
+    def task_page(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 30,
+        query: str = "",
+        status: str | None = None,
+        rule_id: str | None = None,
+    ) -> dict[str, Any]:
         query = query.strip().lower()
+        clean_rule_id = str(rule_id or "").strip()
         tbl_tasks = self._db.t("task_runs")
         criteria: list[str] = []
         parameters: list[str] = []
@@ -1798,6 +1807,9 @@ class DesktopStore:
         if status is not None:
             criteria.append("status = ?")
             parameters.append(status)
+        if clean_rule_id:
+            criteria.append("rule_id = ?")
+            parameters.append(clean_rule_id)
         where = f"WHERE {' AND '.join(criteria)}" if criteria else ""
         with self._lock, closing(self._connect()) as conn, conn:
             stats = conn.execute(
@@ -1819,6 +1831,9 @@ class DesktopStore:
                        progress_text, total_steps, completed_steps, total_rows,
                        duration_ms, error_message, started_at, execution_started_at, finished_at,
                        trigger_source, schedule_id, schedule_name, proxy_mode, proxy_id, proxy_name,
+                       CASE WHEN workflow_snapshot_json LIKE '%"kind": "code_flow"%'
+                              OR workflow_snapshot_json LIKE '%"kind":"code_flow"%'
+                            THEN 'code' ELSE 'graph' END AS flow_kind,
                        CASE WHEN status = 'queued' THEN (SELECT count(*) FROM {tbl_tasks} AS earlier
                            WHERE earlier.status = 'queued' AND earlier.queue_seq <= {tbl_tasks}.queue_seq) END AS queue_position
                 FROM {tbl_tasks} {where}
@@ -1833,6 +1848,7 @@ class DesktopStore:
                     "runId": r["run_id"],
                     "ruleId": r["rule_id"],
                     "ruleName": r["rule_name"],
+                    "flowKind": r["flow_kind"] or "graph",
                     "runtimeId": r["runtime_id"],
                     "runtimeName": r["runtime_name"],
                     "status": r["status"],

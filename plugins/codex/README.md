@@ -1,6 +1,6 @@
 # Product Hub Plugin for Codex
 
-Connects Codex to a standalone Product Hub Web dataflow server via Streamable HTTP MCP (`product-hub`, 40 dataflow tools at `/mcp`) and includes the `product-hub-dataflow` orchestration skill. No local Python or `uv` environment is required on the client machine.
+Connects Codex to a standalone Product Hub Web dataflow server via Streamable HTTP MCP (`product-hub`, 38 Code-First dataflow tools at `/mcp`) and includes the `product-hub-dataflow` orchestration skill. No local Python or `uv` environment is required on the client machine.
 
 ## Official Install (Recommended)
 

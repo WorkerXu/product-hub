@@ -240,3 +240,6 @@ class ProductHubClient:
 
     async def rollback_flow_snapshot(self, rule_id: str, version: int) -> dict[str, Any]:
         return await self.request_json("POST", f"/desktop/rules/{rule_id}/snapshots/{int(version)}/rollback")
+
+    async def list_node_manager_packages(self) -> dict[str, Any]:
+        return await self.request_json("GET", "/node-manager/packages")

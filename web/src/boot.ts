@@ -17,11 +17,14 @@ import type {
 } from "./scheduleTypes";
 import type { DataCenterStats, OutputTargetProfile, StorageStatus } from "./dataCenterTypes";
 import type { DesktopProxyProfile } from "./proxyTypes";
+import type { SecretProfileRecord, SharedModuleRecord } from "./codeFlowTypes";
 
 export interface InitialBootstrapPayload {
   revision?: number;
   dataDir?: string;
   rules?: unknown[];
+  sharedModules?: SharedModuleRecord[];
+  secretProfiles?: SecretProfileRecord[];
   tasks?: DesktopTaskSummary[];
   taskStats?: DesktopTaskStats;
   taskTotal?: number;

@@ -17,7 +17,6 @@ import "@arco-design/web-react/es/Table/style/css.js";
 import "@arco-design/web-react/es/Tabs/style/css.js";
 import "@arco-design/web-react/es/Tag/style/css.js";
 import "@arco-design/web-react/es/TimePicker/style/css.js";
-import "@flowgram.ai/free-layout-editor/index.css";
 import "./desktop.css";
 import { DesktopApp } from "./DesktopApp";
 import { refreshNodeCatalog } from "@/engine/nodePackages";

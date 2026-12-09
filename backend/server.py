@@ -1343,10 +1343,14 @@ def create_desktop_router(
         return {"deleted": thread_id if deleted else None, "ruleId": rule_id}
 
     @router.get("/tasks")
-    async def list_tasks(page: int = Query(1, ge=1), pageSize: int = Query(30, ge=1, le=100),
-                         q: str = Query("", max_length=200),
-                         status: Literal["queued", "running", "pausing", "paused", "completed", "failed", "stopped"] | None = None) -> dict[str, Any]:
-        return _enrich_task_page(store.task_page(page=page, page_size=pageSize, query=q, status=status))
+    async def list_tasks(
+        page: int = Query(1, ge=1),
+        pageSize: int = Query(30, ge=1, le=100),
+        q: str = Query("", max_length=200),
+        status: Literal["queued", "running", "pausing", "paused", "completed", "failed", "stopped"] | None = None,
+        ruleId: str | None = Query(None, max_length=120),
+    ) -> dict[str, Any]:
+        return _enrich_task_page(store.task_page(page=page, page_size=pageSize, query=q, status=status, rule_id=ruleId))
 
     @router.put("/tasks/settings")
     async def update_task_settings(req: TaskSettingsRequest) -> dict[str, Any]:

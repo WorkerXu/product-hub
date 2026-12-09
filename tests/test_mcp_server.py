@@ -1,4 +1,4 @@
-"""End-to-end tests for all 7 MCP tool categories and the stdio launcher."""
+"""End-to-end tests for the pruned 38-tool Code-First MCP server and stdio launcher."""
 
 from __future__ import annotations
 
@@ -26,6 +26,73 @@ from backend.server import create_desktop_app
 from flow_kit.quality import OutputCheck, OutputReview, review_output as evaluate_output_review
 from product_hub_mcp.client import ProductHubClient, resolve_backend_url
 from product_hub_mcp.server import create_mcp_server
+
+
+RETIRED_LEGACY_TOOLS = frozenset({
+    "list_node_specs",
+    "describe_node",
+    "list_recipes",
+    "get_recipe",
+    "create_workflow",
+    "save_workflow",
+    "upsert_nodes",
+    "remove_node",
+    "dry_run_workflow",
+    "recon_page",
+    "inspect_dom",
+    "inspect_api",
+    "test_locator",
+    "pause_task",
+    "resume_task",
+})
+
+EXPECTED_CODE_FIRST_TOOLS = frozenset({
+    # 1. Discovery & Capabilities (5)
+    "probe_http_api",
+    "list_capabilities",
+    "list_runtimes",
+    "list_proxies",
+    "list_output_targets",
+    # 2. Shared Modules & Encrypted Secret Profiles (7)
+    "list_shared_modules",
+    "get_shared_module",
+    "save_shared_module",
+    "delete_shared_module",
+    "list_secret_profiles",
+    "save_secret_profile",
+    "delete_secret_profile",
+    # 3. Code Flows & Snapshots (8)
+    "list_workflows",
+    "get_workflow",
+    "create_code_flow",
+    "update_code_flow",
+    "dry_run_code_flow",
+    "list_flow_snapshots",
+    "rollback_flow_snapshot",
+    "delete_workflow",
+    # 4. Dry-Run & Stage Verification (2)
+    "inspect_step",
+    "review_output",
+    # 5. Task Center (4)
+    "run_workflow_task",
+    "list_tasks",
+    "get_task",
+    "stop_task",
+    # 6. Scheduler (7)
+    "preview_schedule",
+    "list_schedules",
+    "create_schedule",
+    "update_schedule",
+    "toggle_schedule",
+    "run_schedule_now",
+    "delete_schedule",
+    # 7. Data Center (5)
+    "query_data_records",
+    "get_data_record",
+    "export_data_records",
+    "delete_data_records",
+    "redeliver_data_records",
+})
 
 
 class _TestClientTransport(httpx.AsyncBaseTransport):
@@ -112,164 +179,155 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
 
         tools = await mcp.list_tools()
         tool_names = {t.name for t in tools}
-        assert len(tool_names) == 52
+        assert len(tool_names) == 38
+        assert tool_names == EXPECTED_CODE_FIRST_TOOLS
+        assert tool_names.isdisjoint(RETIRED_LEGACY_TOOLS)
         assert not any(name.startswith("pi_") for name in tool_names)
-        for required in (
-            "probe_http_api",
-            "list_node_specs",
-            "describe_node",
-            "list_recipes",
-            "get_recipe",
-            "list_runtimes",
-            "list_proxies",
-            "list_output_targets",
-            "list_shared_modules",
-            "get_shared_module",
-            "save_shared_module",
-            "delete_shared_module",
-            "list_secret_profiles",
-            "save_secret_profile",
-            "delete_secret_profile",
-            "create_code_flow",
-            "update_code_flow",
-            "dry_run_code_flow",
-            "list_flow_snapshots",
-            "rollback_flow_snapshot",
-            "create_workflow",
-            "upsert_nodes",
-            "dry_run_workflow",
-            "inspect_step",
-            "review_output",
-            "run_workflow_task",
-            "list_tasks",
-            "get_task",
-            "preview_schedule",
-            "create_schedule",
-            "toggle_schedule",
-            "delete_schedule",
-            "query_data_records",
-            "get_data_record",
-            "export_data_records",
-            "delete_data_records",
-        ):
-            assert required in tool_names
 
-        # 1. Discovery & Catalog
+        # 1. Discovery & Capabilities (including masked secret/capability checks)
         probe = await _call(mcp, "probe_http_api", {"url": api_url})
         assert probe["ok"] is True
         assert any(a["path"] == "items" and a["length"] == 2 for a in probe["detectedListPaths"])
 
-        specs = await _call(mcp, "list_node_specs", {"includeBrowserNodes": False})
-        assert specs["count"] >= 5
-        assert all(not n["requiresPage"] for n in specs["nodes"])
+        secret_raw = "mcp-super-secret-value-9988"
+        saved_sec = await _call(mcp, "save_secret_profile", {
+            "name": "mcp_demo_api",
+            "description": "MCP test secret",
+            "fields": {"apiKey": secret_raw, "tenant": "demo-tenant"},
+        })
+        assert saved_sec["name"] == "mcp_demo_api"
+        assert secret_raw not in json.dumps(saved_sec)
+        listed_sec = await _call(mcp, "list_secret_profiles")
+        assert secret_raw not in json.dumps(listed_sec)
+        assert any(p["name"] == "mcp_demo_api" for p in listed_sec["secrets"])
 
-        desc = await _call(mcp, "describe_node", {"nodeType": "io.cache"})
-        assert desc["found"] is True
+        saved_mod = await _call(mcp, "save_shared_module", {
+            "name": "mcp_helper",
+            "description": "MCP helper",
+            "code": "def tag_item(item, prefix):\n    return {**item, 'tag': prefix}\n",
+        })
+        assert saved_mod["name"] == "mcp_helper"
+        assert saved_mod["version"] == 1
+        got_mod = await _call(mcp, "get_shared_module", {"name": "mcp_helper"})
+        assert "def tag_item" in got_mod["code"]
+        listed_mods = await _call(mcp, "list_shared_modules")
+        assert any(m["name"] == "mcp_helper" for m in listed_mods["modules"])
 
-        recipes = await _call(mcp, "list_recipes")
-        assert any(r["pattern"] == "api_incremental_sync" for r in recipes["recipes"])
-        rec = await _call(mcp, "get_recipe", {"pattern": "api_incremental_sync"})
-        assert rec["found"] is True
+        # Seed a masked capability secret in Node Manager (e.g., ai.llm) and verify list_capabilities masks it
+        llm_secret_raw = "sk-live-never-leak-to-mcp-123456"
+        nm_resp = tc.put(
+            "/node-manager/configs/ai.llm/profiles/new",
+            json={
+                "name": "Test LLM",
+                "values": {
+                    "mode": "custom",
+                    "baseUrl": "https://api.example.test/v1",
+                    "apiKey": llm_secret_raw,
+                    "model": "gpt-4o-mini",
+                },
+                "isDefault": True,
+                "enableAfterSave": False,
+            },
+        )
+        assert nm_resp.status_code == 200
+
+        caps = await _call(mcp, "list_capabilities")
+        caps_dump = json.dumps(caps)
+        assert secret_raw not in caps_dump
+        assert llm_secret_raw not in caps_dump
+        for cap_key in ("ai.llm", "doc.ocr", "io.database", "io.file", "io.cache", "net.notify"):
+            assert cap_key in caps["capabilities"], f"Missing capability {cap_key}"
+        assert caps["capabilities"]["ai.llm"]["profiles"][0]["name"] == "Test LLM"
+        assert "apiKey" in caps["capabilities"]["ai.llm"]["profiles"][0]["maskedSecrets"]
+        assert "apiKey" not in caps["capabilities"]["ai.llm"]["profiles"][0]["config"]
+        assert any(p["name"] == "mcp_demo_api" for p in caps["secretProfiles"])
+        assert any(m["name"] == "mcp_helper" for m in caps["sharedModules"])
+        assert caps["runtimes"]["nonBrowserRuntime"]["id"] == "rt_none"
+        assert caps["outputTargets"]["builtInTarget"]["id"] == "local_db"
 
         runtimes = await _call(mcp, "list_runtimes")
         assert runtimes["nonBrowserRuntime"]["id"] == "rt_none"
         assert "proxies" in await _call(mcp, "list_proxies")
         assert (await _call(mcp, "list_output_targets"))["builtInTarget"]["id"] == "local_db"
 
-        # 2. Workflow Management (create + upsert_nodes + remove_node)
-        created = await _call(mcp, "create_workflow", {
-            "name": "MCP Full+Inc Flow",
-            "description": "Test flow built via MCP",
-            "browserMode": "none",
-            "inputs": [{"name": "syncMode", "type": "string", "default": "full"}],
+        # 2. Code Flow Creation + Dry-Run + Stage Inspection + Quality Review
+        cf_code_v1 = (
+            "from shared.mcp_helper import tag_item\n"
+            "def run(ctx):\n"
+            "    mode = ctx.inputs.get('syncMode') or 'full'\n"
+            "    sec = ctx.secrets.get('mcp_demo_api')\n"
+            "    with ctx.stage('fetch', '拉取数据') as st:\n"
+            "        ctx.log('using secret ' + sec['apiKey'])\n"
+            f"        resp = ctx.http.get({api_url!r})\n"
+            "        raw_items = resp.json().get('items', [])\n"
+            "        rows = [tag_item(r, 'v1') for r in raw_items]\n"
+            "        res = ctx.emit('mcp_cf_items', rows, business_key='id', mode=mode)\n"
+            "        st.metric('inserted', res['inserted'])\n"
+            "    return {'v': 1, 'mode': mode, 'inserted': res['inserted']}\n"
+        )
+        cf_created = await _call(mcp, "create_code_flow", {
+            "name": "MCP Full+Inc Code Flow",
+            "description": "End-to-end Code Flow built via MCP",
+            "entryCode": cf_code_v1,
+            "inputs": [{"name": "syncMode", "type": "string", "default": "full", "options": ["full", "incremental"]}],
+            "outputs": [{"datasetName": "mcp_cf_items", "businessKeyField": "id"}],
+            "requiredSecrets": ["mcp_demo_api"],
+            "sharedModules": ["mcp_helper"],
         })
-        assert created["ok"] is True
-        rule_id = created["rule"]["id"]
+        assert cf_created["ok"] is True
+        assert cf_created["flowKind"] == "code"
+        rule_id = cf_created["rule"]["id"]
 
-        upserted = await _call(mcp, "upsert_nodes", {
-            "ruleId": rule_id,
-            "nodes": [
-                {
-                    "id": "fetch_api",
-                    "type": "net.http_request",
-                    "label": "Fetch Items",
-                    "connectFromId": "start",
-                    "config": {"method": "GET", "url": api_url, "inheritBrowserSession": False},
-                },
-                {
-                    "id": "dedup",
-                    "type": "io.cache",
-                    "label": "Dedup Items",
-                    "connectFromId": "fetch_api",
-                    "config": {
-                        "operation": "filterNew",
-                        "namespace": "mcp_test_items",
-                        "items": {"$kind": "ref", "path": "fetch_api.json.items"},
-                        "itemKeyExpr": "id",
-                        "writeMode": "markImmediately",
-                        "ttlSeconds": "0",
-                    },
-                },
-                {
-                    "id": "emit",
-                    "type": "output.emit",
-                    "label": "Emit Items",
-                    "connectFromId": "dedup",
-                    "config": {
-                        "source": {"$kind": "ref", "path": "dedup.freshItems"},
-                        "datasetName": "mcp_items",
-                        "outputTargets": ["local_db"],
-                        "dedupeKey": "id",
-                    },
-                },
-                {
-                    "id": "temp_node",
-                    "type": "data.transform",
-                    "label": "Temp",
-                    "connectFromId": "emit",
-                    "config": {"operation": "setState", "stateKey": "items", "inputValue": []},
-                },
-            ],
-        })
-        assert upserted["ok"] is True
-        assert upserted["requiresBrowser"] is False
-        assert upserted["version"] == 2
+        listed_wf = await _call(mcp, "list_workflows")
+        assert any(r["id"] == rule_id and r["flowKind"] == "code" for r in listed_wf["rules"])
+        got_wf = await _call(mcp, "get_workflow", {"ruleId": rule_id})
+        assert got_wf["id"] == rule_id
 
-        removed = await _call(mcp, "remove_node", {"ruleId": rule_id, "nodeId": "temp_node"})
-        assert removed["ok"] is True
-        assert removed["version"] == 3
-        assert removed["topology"]["nodeCount"] == 4
+        cf_dry = await _call(mcp, "dry_run_code_flow", {"ruleId": rule_id, "inputs": {"syncMode": "full"}})
+        assert cf_dry["ok"] is True
+        assert cf_dry["datasets"]["mcp_cf_items"]["count"] == 2
+        assert secret_raw not in json.dumps(cf_dry)
 
-        # 3. Dry-Run, Inspect Step & Review Output
-        dry = await _call(mcp, "dry_run_workflow", {"ruleId": rule_id, "inputs": {"syncMode": "full"}})
-        assert dry["ok"] is True
-        assert dry["datasets"]["mcp_items"]["count"] == 2
-        assert "io.cache" in dry["dryRunIsolation"]["isolatedSinks"]
-        assert dry["unverifiedSideEffectNodes"] == []
-
-        step = await _call(mcp, "inspect_step", {"runId": dry["runId"], "nodeIdOrSlug": "fetch_api"})
-        assert step["found"] is True
+        cf_step = await _call(mcp, "inspect_step", {"runId": cf_dry["runId"], "nodeIdOrSlug": "fetch"})
+        assert cf_step["found"] is True
+        assert secret_raw not in json.dumps(cf_step)
 
         review = await _call(mcp, "review_output", {
-            "runId": dry["runId"],
+            "runId": cf_dry["runId"],
             "decision": "accept",
-            "reason": "2 valid unique rows with id, date, price",
+            "reason": "2 valid unique rows with id, date, price, tag",
             "checks": [
                 {
                     "source": "dataset",
-                    "name": "mcp_items",
+                    "name": "mcp_cf_items",
                     "minRecords": 2,
-                    "requiredFields": ["id", "date", "price"],
+                    "requiredFields": ["id", "date", "price", "tag"],
                     "uniqueBy": "id",
                 }
             ],
         })
         assert review["ok"] is True
 
+        # 3. Update + Immutable Snapshots + Rollback
+        cf_code_v2 = cf_code_v1.replace("'v1'", "'v2'").replace("'v': 1", "'v': 2")
+        cf_updated = await _call(mcp, "update_code_flow", {"ruleId": rule_id, "entryCode": cf_code_v2})
+        assert cf_updated["ok"] is True
+        assert cf_updated["rule"]["version"] == 2
+
+        snaps = await _call(mcp, "list_flow_snapshots", {"ruleId": rule_id})
+        assert len(snaps["snapshots"]) >= 2
+
+        rolled = await _call(mcp, "rollback_flow_snapshot", {"ruleId": rule_id, "version": 1})
+        assert rolled["ok"] is True
+        assert "'v1'" in rolled["rule"]["workflow"]["entryCode"]
+
         # 4. Task Center (Full run -> Incremental 0-dup -> Incremental +1 delta)
         full_task = await _call(mcp, "run_workflow_task", {"ruleId": rule_id, "inputs": {"syncMode": "full"}})
         assert full_task["ok"] is True
+        assert full_task["flowKind"] == "code"
         assert full_task["dataCenterRecordsForRun"]["total"] == 2
+        assert len(full_task["stages"]) == 1
+        assert secret_raw not in json.dumps(full_task)
 
         inc_noop = await _call(mcp, "run_workflow_task", {"ruleId": rule_id, "inputs": {"syncMode": "incremental"}})
         assert inc_noop["ok"] is True
@@ -281,7 +339,7 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
             "checks": [
                 {
                     "source": "dataset",
-                    "name": "mcp_items",
+                    "name": "mcp_cf_items",
                     "minRecords": 0,
                     "maxRecords": 0,
                     "requiredFields": ["id"],
@@ -299,12 +357,14 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
         assert tasks["total"] == 3
         task_detail = await _call(mcp, "get_task", {"runId": inc_delta["runId"]})
         assert task_detail["status"] == "completed"
+        assert task_detail["flowKind"] == "code"
+        assert len(task_detail["stages"]) == 1
 
         # 5. Data Center query + export + delete
-        queried = await _call(mcp, "query_data_records", {"ruleId": rule_id, "datasetName": "mcp_items"})
+        queried = await _call(mcp, "query_data_records", {"ruleId": rule_id, "datasetName": "mcp_cf_items"})
         assert queried["total"] == 3
         rec_detail = await _call(mcp, "get_data_record", {"recordId": queried["records"][0]["id"]})
-        assert rec_detail["record"]["datasetName"] == "mcp_items"
+        assert rec_detail["record"]["datasetName"] == "mcp_cf_items"
 
         export_file = tmp_path / "exported.csv"
         exported = await _call(mcp, "export_data_records", {
@@ -343,81 +403,12 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
         assert (await _call(mcp, "toggle_schedule", {"scheduleId": sched_id, "enabled": False}))["enabled"] is False
         assert (await _call(mcp, "delete_schedule", {"scheduleId": sched_id}))["deleted"] == sched_id
 
-        # 7. Code Flow + Shared Modules + Secret Profiles + Snapshots/Rollback via MCP
-        secret_raw = "mcp-super-secret-value-9988"
-        saved_sec = await _call(mcp, "save_secret_profile", {
-            "name": "mcp_demo_api",
-            "description": "MCP test secret",
-            "fields": {"apiKey": secret_raw, "tenant": "demo-tenant"},
-        })
-        assert saved_sec["name"] == "mcp_demo_api"
-        assert secret_raw not in json.dumps(saved_sec)
-        listed_sec = await _call(mcp, "list_secret_profiles")
-        assert secret_raw not in json.dumps(listed_sec)
-        assert any(p["name"] == "mcp_demo_api" for p in listed_sec["secrets"])
-
-        saved_mod = await _call(mcp, "save_shared_module", {
-            "name": "mcp_helper",
-            "description": "MCP helper",
-            "code": "def tag_item(item, prefix):\n    return {**item, 'tag': prefix}\n",
-        })
-        assert saved_mod["name"] == "mcp_helper"
-        assert saved_mod["version"] == 1
-        got_mod = await _call(mcp, "get_shared_module", {"name": "mcp_helper"})
-        assert "def tag_item" in got_mod["code"]
-        listed_mods = await _call(mcp, "list_shared_modules")
-        assert any(m["name"] == "mcp_helper" for m in listed_mods["modules"])
-
-        cf_code_v1 = (
-            "from shared.mcp_helper import tag_item\n"
-            "def run(ctx):\n"
-            "    sec = ctx.secrets.get('mcp_demo_api')\n"
-            "    with ctx.stage('fetch', 'Fetch') as st:\n"
-            "        ctx.log('using secret ' + sec['apiKey'])\n"
-            "        rows = [tag_item({'id': 'm1', 'v': 1}, 'v1')]\n"
-            "        ctx.emit('mcp_cf_items', rows, business_key='id', mode='full')\n"
-            "        st.metric('count', len(rows))\n"
-            "    return {'v': 1}\n"
-        )
-        cf_created = await _call(mcp, "create_code_flow", {
-            "name": "MCP Code Flow",
-            "entryCode": cf_code_v1,
-            "requiredSecrets": ["mcp_demo_api"],
-            "sharedModules": ["mcp_helper"],
-            "outputs": [{"datasetName": "mcp_cf_items", "businessKeyField": "id"}],
-        })
-        assert cf_created["ok"] is True
-        assert cf_created["flowKind"] == "code"
-        cf_id = cf_created["rule"]["id"]
-
-        cf_dry = await _call(mcp, "dry_run_code_flow", {"ruleId": cf_id})
-        assert cf_dry["ok"] is True
-        assert cf_dry["datasets"]["mcp_cf_items"]["count"] == 1
-        assert secret_raw not in json.dumps(cf_dry)
-        cf_step = await _call(mcp, "inspect_step", {"runId": cf_dry["runId"], "nodeIdOrSlug": "fetch"})
-        assert cf_step["found"] is True
-        assert secret_raw not in json.dumps(cf_step)
-
-        cf_code_v2 = cf_code_v1.replace("'v1'", "'v2'").replace("{'v': 1}", "{'v': 2}")
-        cf_updated = await _call(mcp, "update_code_flow", {"ruleId": cf_id, "entryCode": cf_code_v2})
-        assert cf_updated["ok"] is True
-        assert cf_updated["rule"]["version"] == 2
-
-        snaps = await _call(mcp, "list_flow_snapshots", {"ruleId": cf_id})
-        assert len(snaps["snapshots"]) >= 2
-
-        rolled = await _call(mcp, "rollback_flow_snapshot", {"ruleId": cf_id, "version": 1})
-        assert rolled["ok"] is True
-        assert "'v1'" in rolled["rule"]["workflow"]["entryCode"]
-
-        await _call(mcp, "delete_workflow", {"ruleId": cf_id})
-        await _call(mcp, "delete_shared_module", {"name": "mcp_helper"})
-        await _call(mcp, "delete_secret_profile", {"nameOrId": "mcp_demo_api"})
-
-        # 8. Cleanup
+        # 7. Cleanup
         await _call(mcp, "delete_data_records", {"ruleId": rule_id, "deleteCache": True})
         assert (await _call(mcp, "query_data_records", {"ruleId": rule_id}))["total"] == 0
         await _call(mcp, "delete_workflow", {"ruleId": rule_id})
+        await _call(mcp, "delete_shared_module", {"name": "mcp_helper"})
+        await _call(mcp, "delete_secret_profile", {"nameOrId": "mcp_demo_api"})
 
 
 @pytest.mark.asyncio
@@ -429,47 +420,46 @@ async def test_mcp_stdio_launcher_handshake():
             assert init.server_info.name == "product-hub"
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            assert len(names) == 52
+            assert len(names) == 38
+            assert names == EXPECTED_CODE_FIRST_TOOLS
+            assert names.isdisjoint(RETIRED_LEGACY_TOOLS)
             assert not any(n.startswith("pi_") for n in names)
-            assert "probe_http_api" in names
-            assert "dry_run_workflow" in names
-            assert "create_code_flow" in names
-            assert "save_shared_module" in names
-            assert "save_secret_profile" in names
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_annotations_across_all_52_tools():
+async def test_mcp_tool_annotations_across_all_38_tools():
     mcp = create_mcp_server()
     tools = await mcp.list_tools()
-    assert len(tools) == 52
+    assert len(tools) == 38
+    tool_names = {t.name for t in tools}
+    assert tool_names == EXPECTED_CODE_FIRST_TOOLS
+    assert tool_names.isdisjoint(RETIRED_LEGACY_TOOLS)
     assert not any(t.name.startswith("pi_") for t in tools)
 
     by_name = {t.name: t.annotations.model_dump(by_alias=True) for t in tools}
 
-    # Explicit checks called out in plugin review
-    for name in ("dry_run_workflow", "dry_run_code_flow", "export_data_records", "create_workflow", "create_code_flow", "create_schedule"):
+    for name in ("dry_run_code_flow", "export_data_records", "create_code_flow", "create_schedule"):
         assert by_name[name]["readOnlyHint"] is False, f"{name} must not be readOnlyHint=True"
         assert by_name[name]["idempotentHint"] is False, f"{name} must not be idempotentHint=True"
         assert by_name[name]["destructiveHint"] is False
 
-    read_only_net = {"probe_http_api", "recon_page", "inspect_dom", "inspect_api", "test_locator"}
+    read_only_net = {"probe_http_api"}
     exec_sandboxed = {
-        "dry_run_workflow", "dry_run_code_flow",
+        "dry_run_code_flow",
         "run_workflow_task", "run_schedule_now", "redeliver_data_records",
     }
     write_create = {
-        "create_workflow", "create_code_flow", "create_schedule", "export_data_records",
+        "create_code_flow", "create_schedule", "export_data_records",
     }
     write_idempotent = {
-        "save_workflow", "upsert_nodes", "update_code_flow", "rollback_flow_snapshot",
+        "update_code_flow", "rollback_flow_snapshot",
         "save_shared_module", "save_secret_profile",
         "update_schedule", "toggle_schedule",
-        "pause_task", "resume_task", "stop_task",
+        "stop_task",
     }
     destructive = {
         "delete_workflow", "delete_schedule", "delete_data_records",
-        "remove_node", "delete_shared_module", "delete_secret_profile",
+        "delete_shared_module", "delete_secret_profile",
     }
 
     for name, ann in by_name.items():
@@ -484,12 +474,11 @@ async def test_mcp_tool_annotations_across_all_52_tools():
         elif name in destructive:
             assert (ann["readOnlyHint"], ann["destructiveHint"], ann["idempotentHint"], ann["openWorldHint"]) == (False, True, False, False), name
         else:
-            # All remaining tools are local read-only lookups
+            # All remaining tools are local read-only lookups (including list_capabilities)
             assert (ann["readOnlyHint"], ann["destructiveHint"], ann["idempotentHint"], ann["openWorldHint"]) == (True, False, True, False), name
 
 
 def test_review_output_rejects_failed_run_and_supports_zero_record_checks():
-    # Failed run MUST be rejected even if partial records were emitted
     failed_run = {
         "runId": "run_partial_fail",
         "status": "failed",
@@ -510,7 +499,6 @@ def test_review_output_rejects_failed_run_and_supports_zero_record_checks():
     assert rev_fail["ok"] is False
     assert rev_fail["status"] == "needs_repair"
 
-    # Completed incremental no-change run with 0 rows passes minRecords=0, maxRecords=0 cleanly
     noop_run = {
         "runId": "run_inc_noop",
         "status": "completed",
@@ -538,7 +526,6 @@ def test_review_output_rejects_failed_run_and_supports_zero_record_checks():
     )
     assert rev_noop["ok"] is True
 
-    # Exceeding maxRecords fails review
     unexpected_rows_run = {
         "runId": "run_too_many",
         "status": "completed",
@@ -567,22 +554,18 @@ def test_resolve_backend_url_precedence_and_placeholder_guard(tmp_path: Path, mo
     )
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
 
-    # Unresolved Claude userConfig placeholder must be ignored in favor of config.json
     monkeypatch.setenv("PRODUCT_HUB_URL", "${user_config.product_hub_url}")
     assert resolve_backend_url() == "https://hub.example.test"
 
-    # Valid env overrides config.json
     monkeypatch.setenv("PRODUCT_HUB_URL", "http://127.0.0.1:9999/")
     assert resolve_backend_url() == "http://127.0.0.1:9999"
 
-    # Explicit base_url overrides env
     assert resolve_backend_url("https://explicit.example.test/") == "https://explicit.example.test"
 
 
 @pytest.mark.asyncio
 async def test_isolated_codex_cache_dir_launch_and_tool_call(tmp_path: Path):
     """Simulate Codex copying plugins/codex into an isolated cache dir outside the repo."""
-    # Start a lightweight HTTP mock backend on an ephemeral localhost port
     hits: list[str] = []
 
     class MockHubHandler(BaseHTTPRequestHandler):
@@ -609,13 +592,11 @@ async def test_isolated_codex_cache_dir_launch_and_tool_call(tmp_path: Path):
     thread.start()
 
     try:
-        # Copy plugins/codex into an isolated cache path (../.. cannot find repo!)
         isolated_plugin = tmp_path / "codex_cache" / "product-hub-local" / "product-hub" / "0.1.0"
         shutil.copytree(REPO_ROOT / "plugins" / "codex", isolated_plugin)
         launcher = isolated_plugin / "scripts" / "launch-mcp.sh"
         assert launcher.is_file()
 
-        # Write XDG config.json with repo root + mock backend URL
         xdg_dir = tmp_path / "xdg_config"
         cfg_dir = xdg_dir / "product-hub"
         cfg_dir.mkdir(parents=True)
@@ -624,7 +605,6 @@ async def test_isolated_codex_cache_dir_launch_and_tool_call(tmp_path: Path):
             encoding="utf-8",
         )
 
-        # Build clean env: unset PRODUCT_HUB_ROOT, pass unresolved placeholder for PRODUCT_HUB_URL
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(tmp_path / "home"),
@@ -639,10 +619,12 @@ async def test_isolated_codex_cache_dir_launch_and_tool_call(tmp_path: Path):
                 init = await session.initialize()
                 assert init.server_info.name == "product-hub"
                 tools = await session.list_tools()
-                assert len(tools.tools) == 52
-                assert not any(t.name.startswith("pi_") for t in tools.tools)
+                names = {t.name for t in tools.tools}
+                assert len(names) == 38
+                assert names == EXPECTED_CODE_FIRST_TOOLS
+                assert names.isdisjoint(RETIRED_LEGACY_TOOLS)
+                assert not any(n.startswith("pi_") for n in names)
 
-                # Execute a real read-only tool call and prove it hit mock_url from config.json
                 res = await session.call_tool("list_workflows", {})
                 if getattr(res, "structuredContent", None):
                     payload = res.structuredContent

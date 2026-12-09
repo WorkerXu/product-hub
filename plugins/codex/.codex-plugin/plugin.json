@@ -20,8 +20,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Product Hub",
-    "shortDescription": "Visual dataflow & API sync",
-    "longDescription": "Orchestrate general-purpose API, Python, SQLite-cached incremental sync, and optional browser dataflows on Product Hub: probe HTTP endpoints, design validated GFlow graphs, dry-run with quality checks, run tasks in Task Center, query Data Center, and manage recurring schedules.",
+    "shortDescription": "Code-First dataflow & API sync",
+    "longDescription": "Orchestrate general-purpose Code-First Python dataflows on Product Hub: probe HTTP endpoints, discover platform capabilities, manage shared modules & encrypted secret profiles, dry-run with stage timelines & quality checks, run tasks in Task Center, query Data Center, and manage recurring schedules.",
     "developerName": "Product Hub",
     "category": "Productivity",
     "capabilities": [

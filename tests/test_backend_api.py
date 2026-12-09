@@ -443,7 +443,12 @@ def test_streamable_http_mcp_endpoint_handshake_and_tools(tmp_path: Path):
         )
         assert list_resp.status_code == 200, list_resp.text
         tools = list_resp.json()["result"]["tools"]
-        assert len(tools) == 52
+        tool_names = {t["name"] for t in tools}
+        assert len(tools) == 38
+        assert "list_capabilities" in tool_names
+        assert "create_code_flow" in tool_names
+        assert "list_node_specs" not in tool_names
+        assert "upsert_nodes" not in tool_names
         assert not any(t["name"].startswith("pi_") for t in tools)
 
         call_resp = client.post(

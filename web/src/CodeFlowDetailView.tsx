@@ -1,0 +1,1488 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Switch } from "@arco-design/web-react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowLeft,
+  CalendarClock,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Code2,
+  Database,
+  Eye,
+  EyeOff,
+  FlaskConical,
+  GitBranch,
+  History,
+  KeyRound,
+  Loader2,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Trash2,
+  X,
+} from "lucide-react";
+import { StudioButton } from "@/components/ui/StudioButton";
+import { StudioSelect } from "@/components/ui/StudioSelect";
+import { useI18n } from "@/i18n";
+import type { OperationNotice } from "./DesktopNotice";
+import {
+  DesktopTaskStatusBadge,
+  isActiveTaskStatus,
+  type DesktopRuleRecord,
+  type DesktopTaskDetail,
+  type DesktopTaskSummary,
+} from "./DesktopViews";
+import {
+  isCodeFlowWorkflow,
+  type CodeFlowInputSchema,
+  type CodeFlowOutputSchema,
+  type CodeFlowRunPayload,
+  type CodeFlowSnapshot,
+  type CodeFlowWorkflow,
+  type SecretProfileRecord,
+  type SharedModuleRecord,
+} from "./codeFlowTypes";
+import { formatDuration } from "./formatDuration";
+import { StageTimeline } from "./StageTimeline";
+
+type DetailTab = "execute" | "source" | "history";
+
+function initInputValues(inputs: CodeFlowInputSchema[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const field of inputs) {
+    if (field.default === undefined || field.default === null) {
+      out[field.name] = field.type === "boolean" ? "false" : "";
+    } else if (field.type === "object" || field.type === "array" || field.type === "any") {
+      out[field.name] = typeof field.default === "string" ? field.default : JSON.stringify(field.default);
+    } else {
+      out[field.name] = String(field.default);
+    }
+  }
+  return out;
+}
+
+function parseCodeFlowInputs(
+  schemas: CodeFlowInputSchema[],
+  values: Record<string, string>,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const field of schemas) {
+    const raw = values[field.name] ?? "";
+    if (!raw.trim()) {
+      if (field.required && (field.default === undefined || field.default === null)) {
+        throw new Error(`请填写必填参数「${field.label || field.name}」。`);
+      }
+      continue;
+    }
+    if (field.type === "boolean") {
+      result[field.name] = raw === "true";
+    } else if (field.type === "number") {
+      const n = Number(raw);
+      if (!Number.isFinite(n)) throw new Error(`参数「${field.label || field.name}」必须为有效数值。`);
+      result[field.name] = n;
+    } else if (field.type === "object" || field.type === "array" || field.type === "any") {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (field.type === "array" && !Array.isArray(parsed)) throw new Error();
+        if (field.type === "object" && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) throw new Error();
+        result[field.name] = parsed;
+      } catch {
+        throw new Error(`参数「${field.label || field.name}」格式需为有效 JSON。`);
+      }
+    } else {
+      result[field.name] = raw;
+    }
+  }
+  return result;
+}
+
+function computeSimpleDiffSummary(prevCode: string, curCode: string): string {
+  const a = prevCode.split("\n");
+  const b = curCode.split("\n");
+  const aSet = new Set(a);
+  const bSet = new Set(b);
+  let added = 0;
+  let removed = 0;
+  for (const line of b) if (!aSet.has(line)) added += 1;
+  for (const line of a) if (!bSet.has(line)) removed += 1;
+  if (added === 0 && removed === 0 && prevCode === curCode) return "与当前源码一致";
+  return `相对当前：+${removed} / -${added} 行变动`;
+}
+
+function normalizeDraft(rule: DesktopRuleRecord): CodeFlowWorkflow {
+  const wf = rule.workflow as unknown as Partial<CodeFlowWorkflow>;
+  return {
+    kind: "code_flow",
+    version: wf.version || "1.0",
+    id: rule.id,
+    name: rule.name || wf.name || "未命名代码流",
+    description: rule.description ?? wf.description ?? "",
+    entryCode: typeof wf.entryCode === "string" ? wf.entryCode : "",
+    inputs: Array.isArray(wf.inputs) ? wf.inputs : [],
+    outputs: Array.isArray(wf.outputs) ? wf.outputs : [],
+    requiredSecrets: Array.isArray(wf.requiredSecrets) ? wf.requiredSecrets : [],
+    sharedModules: Array.isArray(wf.sharedModules) ? wf.sharedModules : [],
+    dependsOn: Array.isArray(wf.dependsOn) ? wf.dependsOn : [],
+    autoTriggerOnUpstream: Boolean(wf.autoTriggerOnUpstream),
+    timeoutSeconds: typeof wf.timeoutSeconds === "number" ? wf.timeoutSeconds : 1800,
+    browserMode: "none",
+  };
+}
+
+export function CodeFlowDetailView({
+  rule,
+  allRules,
+  sharedModules,
+  secretProfiles,
+  onBack,
+  onRuleSaved,
+  onRunLegacyRule,
+  onScheduleRule,
+  onDeleteRule,
+  onOpenSharedModules,
+  onOpenCapabilities,
+  onOpenTaskDetail,
+  onRefreshBootstrap,
+  onNotice,
+}: {
+  rule: DesktopRuleRecord;
+  allRules: DesktopRuleRecord[];
+  sharedModules: SharedModuleRecord[];
+  secretProfiles: SecretProfileRecord[];
+  onBack: () => void;
+  onRuleSaved: (saved: DesktopRuleRecord) => void;
+  onRunLegacyRule: (rule: DesktopRuleRecord) => void;
+  onScheduleRule: (rule: DesktopRuleRecord) => void;
+  onDeleteRule: (rule: DesktopRuleRecord) => void;
+  onOpenSharedModules: (moduleName?: string) => void;
+  onOpenCapabilities: (tab?: "secrets" | "capabilities") => void;
+  onOpenTaskDetail: (runId: string) => void;
+  onRefreshBootstrap: () => Promise<boolean>;
+  onNotice: (notice: OperationNotice) => void;
+}) {
+  const { formatDateTime } = useI18n();
+  const isCodeFlow = rule.flowKind === "code" || isCodeFlowWorkflow(rule.workflow);
+
+  const [tab, setTab] = useState<DetailTab>("execute");
+  const [draft, setDraft] = useState<CodeFlowWorkflow>(() => normalizeDraft(rule));
+  const [savedSnapshotJson, setSavedSnapshotJson] = useState<string>(() => JSON.stringify(normalizeDraft(rule)));
+  const [loadedVersion, setLoadedVersion] = useState<number>(rule.version ?? 1);
+
+  const [inputValues, setInputValues] = useState<Record<string, string>>(() =>
+    initInputValues(normalizeDraft(rule).inputs),
+  );
+  const [revealedInputKeys, setRevealedInputKeys] = useState<Record<string, boolean>>({});
+
+  // Save state
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [conflictVersion, setConflictVersion] = useState<number | null>(null);
+
+  // Execution & Stage timeline state
+  const [runLoading, setRunLoading] = useState(false);
+  const [dryRunning, setDryRunning] = useState(false);
+  const [submittingTask, setSubmittingTask] = useState(false);
+  const [activeRun, setActiveRun] = useState<CodeFlowRunPayload | null>(null);
+  const [pollingTaskId, setPollingTaskId] = useState<string | null>(null);
+  const [execError, setExecError] = useState<string | null>(null);
+
+  // Contract collapsible panels
+  const [contractOpen, setContractOpen] = useState<Record<string, boolean>>({
+    deps: true,
+    inputs: false,
+    outputs: false,
+  });
+
+  // Snapshots & recent runs state
+  const [snapshots, setSnapshots] = useState<CodeFlowSnapshot[]>([]);
+  const [snapshotsLoading, setSnapshotsLoading] = useState(false);
+  const [expandedSnapVer, setExpandedSnapVer] = useState<number | null>(null);
+  const [rollbackTarget, setRollbackTarget] = useState<CodeFlowSnapshot | null>(null);
+  const [rollingBack, setRollingBack] = useState(false);
+
+  const [recentRuns, setRecentRuns] = useState<DesktopTaskSummary[]>([]);
+  const [recentRunsLoading, setRecentRunsLoading] = useState(false);
+
+  const dryRunCtrlRef = useRef<AbortController | null>(null);
+  const dryRunSeqRef = useRef(0);
+  const historySeqRef = useRef(0);
+  const runDetailSeqRef = useRef(0);
+  const prevRuleIdRef = useRef(rule.id);
+
+  // Reset local editor when switching to a different rule ID
+  useEffect(() => {
+    if (prevRuleIdRef.current === rule.id) return;
+    prevRuleIdRef.current = rule.id;
+    dryRunCtrlRef.current?.abort();
+    const fresh = normalizeDraft(rule);
+    setDraft(fresh);
+    setSavedSnapshotJson(JSON.stringify(fresh));
+    setLoadedVersion(rule.version ?? 1);
+    setInputValues(initInputValues(fresh.inputs));
+    setSaveError(null);
+    setConflictVersion(null);
+    setExecError(null);
+    setActiveRun(null);
+    setPollingTaskId(null);
+    setTab("execute");
+  }, [rule]);
+
+  // Abort in-flight dry-run on unmount
+  useEffect(() => {
+    return () => {
+      dryRunCtrlRef.current?.abort();
+    };
+  }, []);
+
+  const isDirty = useMemo(() => JSON.stringify(draft) !== savedSnapshotJson, [draft, savedSnapshotJson]);
+
+  const loadTaskIntoTimeline = useCallback(async (runId: string, signal?: AbortSignal) => {
+    const seq = ++runDetailSeqRef.current;
+    setRunLoading(true);
+    setExecError(null);
+    try {
+      const resp = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(runId)}`, {
+        cache: "no-store",
+        signal,
+      });
+      if (!resp.ok) throw new Error(`读取运行详情失败（HTTP ${resp.status}）`);
+      const detail: DesktopTaskDetail = await resp.json();
+      if (signal?.aborted || seq !== runDetailSeqRef.current) return;
+      setActiveRun({
+        ok: detail.status === "completed",
+        runId: detail.runId,
+        ruleId: detail.ruleId,
+        status: detail.status,
+        durationMs: detail.durationMs,
+        error: detail.errorMessage,
+        stages: detail.stages ?? [],
+        datasets: detail.datasets ?? {},
+        dryRun: false,
+        startedAt: detail.startedAt,
+        finishedAt: detail.finishedAt,
+      });
+      if (isActiveTaskStatus(detail.status)) {
+        setPollingTaskId(detail.runId);
+      }
+    } catch (err) {
+      if (signal?.aborted || seq !== runDetailSeqRef.current) return;
+      setExecError(err instanceof Error ? err.message : "读取运行详情失败");
+    } finally {
+      if (seq === runDetailSeqRef.current && !signal?.aborted) {
+        setRunLoading(false);
+      }
+    }
+  }, []);
+
+  // Load latest persisted task run once when entering a Code Flow that has history
+  useEffect(() => {
+    if (!isCodeFlow || !rule.lastRunId) return;
+    const ctrl = new AbortController();
+    void loadTaskIntoTimeline(rule.lastRunId, ctrl.signal);
+    return () => ctrl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rule.id, isCodeFlow]);
+
+  const fetchHistoryData = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++historySeqRef.current;
+    setSnapshotsLoading(true);
+    setRecentRunsLoading(true);
+    try {
+      const [snapRes, taskRes] = await Promise.all([
+        fetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}/snapshots`, { cache: "no-store", signal }),
+        fetch(`/api/actuator/desktop/tasks?page=1&pageSize=15&ruleId=${encodeURIComponent(rule.id)}`, { cache: "no-store", signal }),
+      ]);
+      if (signal?.aborted || seq !== historySeqRef.current) return;
+      if (snapRes.ok) {
+        const snapData = await snapRes.json();
+        if (!signal?.aborted && seq === historySeqRef.current) {
+          setSnapshots(Array.isArray(snapData?.snapshots) ? snapData.snapshots : []);
+        }
+      }
+      if (taskRes.ok) {
+        const taskData = await taskRes.json();
+        if (!signal?.aborted && seq === historySeqRef.current) {
+          setRecentRuns(Array.isArray(taskData?.tasks) ? taskData.tasks : []);
+        }
+      }
+    } catch {
+      // ignore transient abort/error
+    } finally {
+      if (!signal?.aborted && seq === historySeqRef.current) {
+        setSnapshotsLoading(false);
+        setRecentRunsLoading(false);
+      }
+    }
+  }, [rule.id]);
+
+  useEffect(() => {
+    if (!isCodeFlow || tab !== "history") return;
+    const ctrl = new AbortController();
+    void fetchHistoryData(ctrl.signal);
+    return () => ctrl.abort();
+  }, [isCodeFlow, tab, fetchHistoryData]);
+
+  // Poll active live task run cleanly without aborting final completion refresh
+  useEffect(() => {
+    if (!pollingTaskId) return;
+    let stopped = false;
+    let timer: number | undefined;
+
+    const poll = async () => {
+      try {
+        const resp = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(pollingTaskId)}`, {
+          cache: "no-store",
+        });
+        if (!resp.ok || stopped) return;
+        const detail: DesktopTaskDetail = await resp.json();
+        if (stopped) return;
+        setActiveRun({
+          ok: detail.status === "completed",
+          runId: detail.runId,
+          ruleId: detail.ruleId,
+          status: detail.status,
+          durationMs: detail.durationMs,
+          error: detail.errorMessage,
+          stages: detail.stages ?? [],
+          datasets: detail.datasets ?? {},
+          dryRun: false,
+          startedAt: detail.startedAt,
+          finishedAt: detail.finishedAt,
+        });
+        if (!isActiveTaskStatus(detail.status)) {
+          setPollingTaskId(null);
+          // Final completion refresh must not be aborted by clearing pollingTaskId
+          void onRefreshBootstrap();
+          void fetchHistoryData();
+          return;
+        }
+      } catch {
+        // retry on next tick
+      }
+      if (!stopped) {
+        timer = window.setTimeout(() => void poll(), 900);
+      }
+    };
+
+    timer = window.setTimeout(() => void poll(), 600);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [pollingTaskId, onRefreshBootstrap, fetchHistoryData]);
+
+  const reloadLatestRule = async () => {
+    try {
+      const resp = await fetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}`, { cache: "no-store" });
+      if (!resp.ok) throw new Error(`加载失败（HTTP ${resp.status}）`);
+      const freshRule: DesktopRuleRecord = await resp.json();
+      const next = normalizeDraft(freshRule);
+      setDraft(next);
+      setSavedSnapshotJson(JSON.stringify(next));
+      setLoadedVersion(freshRule.version ?? 1);
+      setSaveError(null);
+      setConflictVersion(null);
+      onRuleSaved(freshRule);
+      onNotice({ state: "success", title: `已加载最新版本 v${freshRule.version ?? 1}。` });
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "重新加载失败。");
+    }
+  };
+
+  const handleSave = async (): Promise<boolean> => {
+    if (saving) return false;
+    setSaving(true);
+    setSaveError(null);
+    setConflictVersion(null);
+    try {
+      const resp = await fetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workflow: draft,
+          runtimeId: "rt_none",
+          expectedVersion: loadedVersion,
+        }),
+      });
+      if (resp.status === 409) {
+        const body = await resp.json().catch(() => null);
+        setConflictVersion(typeof body?.currentVersion === "number" ? body.currentVersion : loadedVersion + 1);
+        setSaveError(typeof body?.detail === "string" ? body.detail : "流程版本冲突，请先加载最新版本。");
+        return false;
+      }
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => null);
+        const msg = typeof body?.detail === "string" ? body.detail : `保存失败（HTTP ${resp.status}）`;
+        setSaveError(msg);
+        return false;
+      }
+      const saved: DesktopRuleRecord = await resp.json();
+      const nextDraft = normalizeDraft(saved);
+      setDraft(nextDraft);
+      setSavedSnapshotJson(JSON.stringify(nextDraft));
+      setLoadedVersion(saved.version ?? loadedVersion + 1);
+      onRuleSaved(saved);
+      onNotice({ state: "success", title: `已保存「${saved.name}」(v${saved.version ?? 1})。` });
+      return true;
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "保存失败。");
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDryRun = async () => {
+    setExecError(null);
+    let parsedInputs: Record<string, unknown>;
+    try {
+      parsedInputs = parseCodeFlowInputs(draft.inputs, inputValues);
+    } catch (err) {
+      setTab("execute");
+      setExecError(err instanceof Error ? err.message : "输入参数无效。");
+      return;
+    }
+
+    dryRunCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    dryRunCtrlRef.current = ctrl;
+    const seq = ++dryRunSeqRef.current;
+
+    setTab("execute");
+    setPollingTaskId(null);
+    setDryRunning(true);
+    setActiveRun({
+      runId: "dry_pending",
+      ruleId: rule.id,
+      status: "running",
+      stages: [],
+      datasets: {},
+      dryRun: true,
+    });
+
+    try {
+      const resp = await fetch("/api/actuator/desktop/code-flows/dry-run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          workflow: draft,
+          inputs: parsedInputs,
+        }),
+      });
+      const body = await resp.json().catch(() => null);
+      if (ctrl.signal.aborted || seq !== dryRunSeqRef.current) return;
+      if (!resp.ok) {
+        const msg = typeof body?.detail === "string" ? body.detail : `试跑失败（HTTP ${resp.status}）`;
+        setExecError(msg);
+        setActiveRun(null);
+        return;
+      }
+      setActiveRun({
+        ok: Boolean(body?.ok ?? body?.status === "completed"),
+        runId: String(body?.runId || "dry"),
+        ruleId: rule.id,
+        status: String(body?.status || "completed"),
+        durationMs: typeof body?.durationMs === "number" ? body.durationMs : undefined,
+        error: body?.error ?? null,
+        result: body?.result,
+        stages: Array.isArray(body?.stages) ? body.stages : [],
+        datasets: body?.datasets ?? {},
+        logs: Array.isArray(body?.logs) ? body.logs : [],
+        dryRun: true,
+        httpStats: body?.httpStats ?? undefined,
+      });
+    } catch (err) {
+      if (ctrl.signal.aborted || seq !== dryRunSeqRef.current) return;
+      setExecError(err instanceof Error ? err.message : "试跑请求失败。");
+      setActiveRun(null);
+    } finally {
+      if (seq === dryRunSeqRef.current) {
+        setDryRunning(false);
+      }
+    }
+  };
+
+  const handleRunProductionTask = async () => {
+    if (submittingTask) return;
+    setExecError(null);
+    if (isDirty) {
+      const savedOk = await handleSave();
+      if (!savedOk) return;
+    }
+    let parsedInputs: Record<string, unknown>;
+    try {
+      parsedInputs = parseCodeFlowInputs(draft.inputs, inputValues);
+    } catch (err) {
+      setTab("execute");
+      setExecError(err instanceof Error ? err.message : "输入参数无效。");
+      return;
+    }
+
+    setTab("execute");
+    setSubmittingTask(true);
+    try {
+      const resp = await fetch("/api/actuator/desktop/tasks/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ruleId: rule.id,
+          runtimeId: "rt_none",
+          inputs: parsedInputs,
+          proxyMode: "inherit",
+        }),
+      });
+      const body = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        throw new Error(typeof body?.detail === "string" ? body.detail : `任务发起失败（HTTP ${resp.status}）`);
+      }
+      const runId = String(body?.runId || "");
+      if (runId) {
+        setActiveRun({
+          runId,
+          ruleId: rule.id,
+          status: String(body?.status || "queued"),
+          stages: [],
+          datasets: {},
+          dryRun: false,
+        });
+        setPollingTaskId(runId);
+      }
+      onNotice({ state: "success", title: "任务已提交，正在跟踪执行阶段。" });
+    } catch (err) {
+      setExecError(err instanceof Error ? err.message : "任务发起失败。");
+    } finally {
+      setSubmittingTask(false);
+    }
+  };
+
+  const handleConfirmRollback = async () => {
+    if (!rollbackTarget || rollingBack) return;
+    setRollingBack(true);
+    setSaveError(null);
+    try {
+      const resp = await fetch(
+        `/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}/snapshots/${rollbackTarget.version}/rollback`,
+        { method: "POST" },
+      );
+      const body = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        throw new Error(typeof body?.detail === "string" ? body.detail : `回滚失败（HTTP ${resp.status}）`);
+      }
+      const rolled: DesktopRuleRecord = body;
+      const next = normalizeDraft(rolled);
+      setDraft(next);
+      setSavedSnapshotJson(JSON.stringify(next));
+      setLoadedVersion(rolled.version ?? loadedVersion + 1);
+      setRollbackTarget(null);
+      onRuleSaved(rolled);
+      void fetchHistoryData();
+      onNotice({
+        state: "success",
+        title: `已回滚至 v${rollbackTarget.version}（新版本 v${rolled.version ?? ""}）。`,
+      });
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "回滚版本失败。");
+    } finally {
+      setRollingBack(false);
+    }
+  };
+
+  const toggleStringArray = (key: "requiredSecrets" | "sharedModules" | "dependsOn", value: string) => {
+    setDraft((prev) => {
+      const current = prev[key];
+      const next = current.includes(value) ? current.filter((v) => v !== value) : [...current, value];
+      return { ...prev, [key]: next };
+    });
+  };
+
+  const handleCodeKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const target = e.currentTarget;
+      const start = target.selectionStart;
+      const end = target.selectionEnd;
+      const next = draft.entryCode.slice(0, start) + "    " + draft.entryCode.slice(end);
+      setDraft((prev) => ({ ...prev, entryCode: next }));
+      window.requestAnimationFrame(() => {
+        target.selectionStart = target.selectionEnd = start + 4;
+      });
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (isDirty && !saving) void handleSave();
+    }
+  };
+
+  // Legacy "graph" rule read-only summary view (zero crash, zero canvas!)
+  if (!isCodeFlow) {
+    return (
+      <section className="desktop-page-view cf-detail-view" aria-label={rule.name}>
+        <header className="cf-detail-header">
+          <div className="cf-detail-header-left">
+            <StudioButton type="button" className="studio-button" onClick={onBack}>
+              <ArrowLeft size={14} />
+              <span>返回</span>
+            </StudioButton>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-[16px] font-bold truncate m-0">{rule.name}</h2>
+                <span className="desktop-badge desktop-badge-warning">旧版流</span>
+                <span className="cf-chip-muted tabular-nums">v{rule.version ?? 1}</span>
+              </div>
+              {rule.description && <p className="cf-meta-text mt-0.5 truncate">{rule.description}</p>}
+            </div>
+          </div>
+          <div className="cf-detail-header-actions">
+            <StudioButton type="button" className="studio-button" onClick={() => onScheduleRule(rule)}>
+              <CalendarClock size={14} />
+              <span>计划</span>
+            </StudioButton>
+            <StudioButton type="button" className="studio-button primary-button" onClick={() => onRunLegacyRule(rule)}>
+              <Play size={14} />
+              <span>运行任务</span>
+            </StudioButton>
+            <StudioButton type="button" className="studio-button !text-[var(--danger)]" onClick={() => onDeleteRule(rule)}>
+              <Trash2 size={14} />
+              <span>删除</span>
+            </StudioButton>
+          </div>
+        </header>
+
+        <div className="cf-legacy-banner" role="status">
+          <AlertTriangle size={18} className="shrink-0 text-[var(--warning)] mt-0.5" />
+          <div className="min-w-0 flex-1 space-y-1">
+            <strong>该流程为旧版节点流，请迁移为代码流</strong>
+            <p>旧版可视化节点画布已下线。您仍可直接运行、查看历史任务记录或删除此流程，或通过 MCP 工具将其迁移为 Code Flow。</p>
+          </div>
+        </div>
+
+        <div className="desktop-surface-card p-5 grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+          <div>
+            <div className="cf-meta-text">目标域</div>
+            <div className="font-semibold mt-1">{rule.targetDomain || "—"}</div>
+          </div>
+          <div>
+            <div className="cf-meta-text">节点数量</div>
+            <div className="font-semibold mt-1 tabular-nums">{rule.nodeCount}</div>
+          </div>
+          <div>
+            <div className="cf-meta-text">最近执行</div>
+            <div className="font-semibold mt-1">{rule.lastRunAt ? formatDateTime(rule.lastRunAt) : "尚未执行"}</div>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  const isRunningNow = dryRunning || Boolean(pollingTaskId);
+  const upstreamCandidates = allRules.filter((r) => r.id !== rule.id);
+
+  return (
+    <section className="desktop-page-view cf-detail-view" aria-label={`代码流 ${draft.name}`}>
+      <header className="cf-detail-header">
+        <div className="cf-detail-header-left">
+          <StudioButton type="button" className="studio-button shrink-0" onClick={onBack}>
+            <ArrowLeft size={14} />
+            <span>返回</span>
+          </StudioButton>
+          <div className="cf-detail-title-edit">
+            <div className="cf-detail-title-row">
+              <input
+                type="text"
+                className="cf-title-input"
+                aria-label="代码流名称"
+                value={draft.name}
+                placeholder="输入流程名称"
+                onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+              />
+              <span className="desktop-badge desktop-badge-accent shrink-0">代码流</span>
+              <span className="cf-chip-muted tabular-nums shrink-0">v{loadedVersion}</span>
+              {isDirty && <span className="cf-pill cf-pill-warning shrink-0">未保存</span>}
+            </div>
+            <input
+              type="text"
+              className="cf-desc-input"
+              aria-label="代码流简介"
+              value={draft.description}
+              placeholder="添加流程简介…"
+              onChange={(e) => setDraft((prev) => ({ ...prev, description: e.target.value }))}
+            />
+          </div>
+        </div>
+
+        <div className="cf-detail-header-actions">
+          <StudioButton
+            type="button"
+            className="studio-button"
+            disabled={dryRunning}
+            onClick={() => void handleDryRun()}
+          >
+            {dryRunning ? <Loader2 size={14} className="animate-spin" /> : <FlaskConical size={14} />}
+            <span>{dryRunning ? "试跑中…" : "试跑"}</span>
+          </StudioButton>
+          <StudioButton
+            type="button"
+            className="studio-button primary-button"
+            disabled={submittingTask || dryRunning}
+            onClick={() => void handleRunProductionTask()}
+          >
+            {submittingTask ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+            <span>运行任务</span>
+          </StudioButton>
+          <StudioButton
+            type="button"
+            className={`studio-button ${isDirty ? "primary-button" : ""}`}
+            disabled={!isDirty || saving}
+            onClick={() => void handleSave()}
+          >
+            {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+            <span>{saving ? "保存中…" : "保存"}</span>
+          </StudioButton>
+        </div>
+      </header>
+
+      {saveError && (
+        <div className="cf-alert-bar is-error" role="alert">
+          <AlertCircle size={14} className="shrink-0" />
+          <span className="flex-1 min-w-0 whitespace-pre-wrap">{saveError}</span>
+          {conflictVersion !== null && (
+            <StudioButton type="button" className="studio-button !min-h-7 !px-2.5 shrink-0" onClick={() => void reloadLatestRule()}>
+              <RefreshCw size={12} />
+              <span>加载 v{conflictVersion}</span>
+            </StudioButton>
+          )}
+        </div>
+      )}
+
+      <div className="cf-detail-tabs-bar" role="tablist" aria-label="代码流视图切换">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "execute"}
+          className="cf-tab-btn"
+          data-active={tab === "execute"}
+          onClick={() => setTab("execute")}
+        >
+          <Play size={13} />
+          <span>执行与阶段</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "source"}
+          className="cf-tab-btn"
+          data-active={tab === "source"}
+          onClick={() => setTab("source")}
+        >
+          <Code2 size={13} />
+          <span>源码与契约</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "history"}
+          className="cf-tab-btn"
+          data-active={tab === "history"}
+          onClick={() => setTab("history")}
+        >
+          <History size={13} />
+          <span>版本与记录</span>
+        </button>
+      </div>
+
+      {/* TAB 1: 执行与阶段 */}
+      {tab === "execute" && (
+        <div className="cf-exec-layout">
+          <aside className="desktop-surface-card cf-exec-inputs-card">
+            <div className="cf-card-head">
+              <h3>运行参数</h3>
+              {draft.requiredSecrets.length > 0 && (
+                <span className="cf-chip-muted">
+                  <KeyRound size={11} /> {draft.requiredSecrets.length} 凭据
+                </span>
+              )}
+            </div>
+
+            {draft.inputs.length === 0 ? (
+              <p className="cf-meta-text my-2">该流程无需运行参数，可直接试跑或运行。</p>
+            ) : (
+              <div className="space-y-3 mt-3">
+                {draft.inputs.map((field, idx) => {
+                  const id = `cf-input-${idx}`;
+                  const val = inputValues[field.name] ?? "";
+                  const setVal = (next: string) => setInputValues((prev) => ({ ...prev, [field.name]: next }));
+                  const options = Array.isArray(field.options) && field.options.length > 0 ? field.options : null;
+
+                  return (
+                    <div key={field.name || idx} className="cf-field">
+                      <label htmlFor={id}>
+                        {field.label || field.name}
+                        {field.required && <span className="text-[var(--danger)]"> *</span>}
+                      </label>
+                      {field.description && <p className="cf-meta-text">{field.description}</p>}
+
+                      {field.type === "boolean" ? (
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            size="small"
+                            checked={val === "true"}
+                            disabled={isRunningNow}
+                            onChange={(checked) => setVal(checked ? "true" : "false")}
+                          />
+                          <span className="cf-meta-text">{val === "true" ? "是" : "否"}</span>
+                        </div>
+                      ) : options ? (
+                        <StudioSelect
+                          id={id}
+                          value={val}
+                          disabled={isRunningNow}
+                          style={{ width: "100%" }}
+                          onChange={setVal}
+                        >
+                          {options.map((opt) => (
+                            <StudioSelect.Option key={String(opt)} value={String(opt)}>
+                              {String(opt)}
+                            </StudioSelect.Option>
+                          ))}
+                        </StudioSelect>
+                      ) : field.secret ? (
+                        <div className="cf-secret-input-wrap">
+                          <input
+                            id={id}
+                            type={revealedInputKeys[field.name] ? "text" : "password"}
+                            className="desktop-field-input font-mono"
+                            value={val}
+                            disabled={isRunningNow}
+                            placeholder="输入敏感参数"
+                            onChange={(e) => setVal(e.target.value)}
+                          />
+                          <StudioButton
+                            type="button"
+                            className="studio-icon-button !w-7 !h-7"
+                            aria-label="显示/隐藏"
+                            onClick={() =>
+                              setRevealedInputKeys((prev) => ({ ...prev, [field.name]: !prev[field.name] }))
+                            }
+                          >
+                            {revealedInputKeys[field.name] ? <EyeOff size={13} /> : <Eye size={13} />}
+                          </StudioButton>
+                        </div>
+                      ) : ["object", "array", "any"].includes(field.type) ? (
+                        <textarea
+                          id={id}
+                          rows={2}
+                          className="desktop-field-input font-mono !h-auto py-1.5"
+                          value={val}
+                          disabled={isRunningNow}
+                          placeholder="输入 JSON"
+                          onChange={(e) => setVal(e.target.value)}
+                        />
+                      ) : (
+                        <input
+                          id={id}
+                          type={field.type === "number" ? "number" : "text"}
+                          step="any"
+                          className="desktop-field-input"
+                          value={val}
+                          disabled={isRunningNow}
+                          placeholder={field.default != null ? String(field.default) : ""}
+                          onChange={(e) => setVal(e.target.value)}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </aside>
+
+          <div className="desktop-surface-card cf-exec-timeline-card">
+            <div className="cf-card-head">
+              <div className="flex items-center gap-2 min-w-0">
+                <h3>业务阶段时间线</h3>
+                {activeRun?.runId && activeRun.runId !== "dry_pending" && (
+                  <code className="cf-chip-muted">#{activeRun.runId}</code>
+                )}
+              </div>
+              {activeRun && !activeRun.dryRun && activeRun.runId && activeRun.runId !== "dry_pending" && (
+                <StudioButton
+                  type="button"
+                  className="studio-button !min-h-7 !px-2.5"
+                  onClick={() => onOpenTaskDetail(activeRun.runId)}
+                >
+                  <span>在任务中心打开</span>
+                </StudioButton>
+              )}
+            </div>
+
+            {execError && (
+              <div className="cf-alert-bar is-error mt-3" role="alert">
+                <AlertCircle size={14} />
+                <span className="whitespace-pre-wrap">{execError}</span>
+              </div>
+            )}
+
+            <div className="mt-3">
+              <StageTimeline
+                stages={activeRun?.stages ?? []}
+                running={isRunningNow}
+                loading={runLoading}
+                dryRun={Boolean(activeRun?.dryRun)}
+                status={activeRun?.status}
+                durationMs={activeRun?.durationMs}
+                error={activeRun?.error}
+                httpStats={activeRun?.httpStats}
+                datasets={activeRun?.datasets}
+                runLogs={activeRun?.logs}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: 源码与契约 */}
+      {tab === "source" && (
+        <div className="cf-source-layout">
+          <div className="desktop-surface-card cf-source-editor-card">
+            <div className="cf-card-head">
+              <div className="flex items-center gap-2">
+                <Code2 size={14} className="text-[var(--accent-ink)]" />
+                <h3>入口源码</h3>
+                <code className="cf-chip-muted">def run(ctx):</code>
+              </div>
+              <span className="cf-meta-text tabular-nums">{draft.entryCode.split("\n").length} 行 · Ctrl+S 保存</span>
+            </div>
+            <textarea
+              aria-label="Code Flow Python 源码"
+              className="cf-code-editor cf-code-editor-main"
+              spellCheck={false}
+              value={draft.entryCode}
+              onKeyDown={handleCodeKeyDown}
+              onChange={(e) => setDraft((prev) => ({ ...prev, entryCode: e.target.value }))}
+            />
+          </div>
+
+          <aside className="desktop-surface-card cf-contract-card" aria-label="契约配置">
+            <div className="cf-card-head">
+              <h3>契约配置</h3>
+            </div>
+
+            <div className="cf-contract-scroll">
+              {/* Required Secrets & Shared Modules */}
+              <div className="cf-contract-group">
+                <div className="cf-contract-group-head">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-xs">
+                    <KeyRound size={12} /> 所需 API 凭据
+                  </span>
+                  <button type="button" className="cf-link-btn" onClick={() => onOpenCapabilities("secrets")}>
+                    管理凭据
+                  </button>
+                </div>
+                {secretProfiles.length === 0 ? (
+                  <p className="cf-meta-text">暂无已存凭据。</p>
+                ) : (
+                  <div className="cf-picker-chips">
+                    {secretProfiles.map((sp) => {
+                      const active = draft.requiredSecrets.includes(sp.name);
+                      return (
+                        <button
+                          key={sp.id}
+                          type="button"
+                          className="cf-toggle-chip"
+                          data-active={active}
+                          onClick={() => toggleStringArray("requiredSecrets", sp.name)}
+                        >
+                          {sp.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="cf-contract-group">
+                <div className="cf-contract-group-head">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-xs">
+                    <Code2 size={12} /> 共享模块
+                  </span>
+                  <button type="button" className="cf-link-btn" onClick={() => onOpenSharedModules()}>
+                    管理模块
+                  </button>
+                </div>
+                {sharedModules.length === 0 ? (
+                  <p className="cf-meta-text">暂无共享模块。</p>
+                ) : (
+                  <div className="cf-picker-chips">
+                    {sharedModules.map((mod) => {
+                      const active = draft.sharedModules.includes(mod.name);
+                      return (
+                        <button
+                          key={mod.name}
+                          type="button"
+                          className="cf-toggle-chip font-mono"
+                          data-active={active}
+                          onClick={() => toggleStringArray("sharedModules", mod.name)}
+                        >
+                          {mod.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Upstream Dependencies & Timeout */}
+              <div className="cf-contract-group">
+                <button
+                  type="button"
+                  className="cf-disclosure-btn w-full justify-between"
+                  aria-expanded={contractOpen.deps}
+                  onClick={() => setContractOpen((p) => ({ ...p, deps: !p.deps }))}
+                >
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-xs">
+                    {contractOpen.deps ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <GitBranch size={12} /> 上游依赖与超时
+                  </span>
+                  <span className="cf-meta-text tabular-nums">{draft.timeoutSeconds}s</span>
+                </button>
+                {contractOpen.deps && (
+                  <div className="space-y-3 mt-2">
+                    <div className="cf-field">
+                      <label htmlFor="cf-timeout-sec">超时时间（秒）</label>
+                      <input
+                        id="cf-timeout-sec"
+                        type="number"
+                        min={1}
+                        max={86400}
+                        className="desktop-field-input"
+                        value={draft.timeoutSeconds}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            timeoutSeconds: Math.max(1, Math.min(86400, Number(e.target.value) || 1800)),
+                          }))
+                        }
+                      />
+                    </div>
+                    <div className="cf-field">
+                      <label>上游流程</label>
+                      {upstreamCandidates.length === 0 ? (
+                        <p className="cf-meta-text">无其他可选流程。</p>
+                      ) : (
+                        <div className="cf-picker-chips">
+                          {upstreamCandidates.map((cand) => {
+                            const active = draft.dependsOn.includes(cand.id);
+                            return (
+                              <button
+                                key={cand.id}
+                                type="button"
+                                className="cf-toggle-chip"
+                                data-active={active}
+                                onClick={() => toggleStringArray("dependsOn", cand.id)}
+                              >
+                                {cand.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-[var(--fg)]">上游成功后自动触发</span>
+                      <Switch
+                        size="small"
+                        checked={draft.autoTriggerOnUpstream}
+                        onChange={(checked) => setDraft((prev) => ({ ...prev, autoTriggerOnUpstream: checked }))}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Declared Inputs */}
+              <div className="cf-contract-group">
+                <button
+                  type="button"
+                  className="cf-disclosure-btn w-full justify-between"
+                  aria-expanded={contractOpen.inputs}
+                  onClick={() => setContractOpen((p) => ({ ...p, inputs: !p.inputs }))}
+                >
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-xs">
+                    {contractOpen.inputs ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span>输入参数定义 ({draft.inputs.length})</span>
+                  </span>
+                </button>
+                {contractOpen.inputs && (
+                  <div className="space-y-2 mt-2">
+                    {draft.inputs.map((inp, idx) => (
+                      <div key={idx} className="cf-schema-row">
+                        <div className="cf-form-grid-2">
+                          <input
+                            type="text"
+                            className="desktop-field-input font-mono"
+                            placeholder="参数名"
+                            value={inp.name}
+                            onChange={(e) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, name: e.target.value } : it)),
+                              }))
+                            }
+                          />
+                          <StudioSelect
+                            size="small"
+                            value={inp.type}
+                            style={{ width: "100%" }}
+                            onChange={(val) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, type: val as CodeFlowInputSchema["type"] } : it)),
+                              }))
+                            }
+                          >
+                            {["string", "number", "boolean", "url", "array", "object"].map((tp) => (
+                              <StudioSelect.Option key={tp} value={tp}>{tp}</StudioSelect.Option>
+                            ))}
+                          </StudioSelect>
+                        </div>
+                        <div className="cf-form-grid-2 mt-1.5">
+                          <input
+                            type="text"
+                            className="desktop-field-input"
+                            placeholder="显示名（可选）"
+                            value={inp.label ?? ""}
+                            onChange={(e) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, label: e.target.value } : it)),
+                              }))
+                            }
+                          />
+                          <input
+                            type="text"
+                            className="desktop-field-input"
+                            placeholder="默认值"
+                            value={inp.default == null ? "" : String(inp.default)}
+                            onChange={(e) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, default: e.target.value } : it)),
+                              }))
+                            }
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 mt-1.5">
+                          <div className="flex items-center gap-3 text-[11px] text-[var(--muted)]">
+                            <label className="inline-flex items-center gap-1">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(inp.required)}
+                                onChange={(e) =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, required: e.target.checked } : it)),
+                                  }))
+                                }
+                              />
+                              必填
+                            </label>
+                            <label className="inline-flex items-center gap-1">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(inp.secret)}
+                                onChange={(e) =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    inputs: prev.inputs.map((it, i) => (i === idx ? { ...it, secret: e.target.checked } : it)),
+                                  }))
+                                }
+                              />
+                              脱敏
+                            </label>
+                          </div>
+                          <StudioButton
+                            type="button"
+                            className="studio-icon-button !w-6 !h-6 hover:!text-[var(--danger)]"
+                            aria-label="删除输入参数"
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                inputs: prev.inputs.filter((_, i) => i !== idx),
+                              }))
+                            }
+                          >
+                            <Trash2 size={12} />
+                          </StudioButton>
+                        </div>
+                      </div>
+                    ))}
+                    <StudioButton
+                      type="button"
+                      className="studio-button !min-h-7 !px-2.5"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          inputs: [...prev.inputs, { name: "", label: "", type: "string", required: false, secret: false }],
+                        }))
+                      }
+                    >
+                      <Plus size={12} />
+                      <span>添加参数</span>
+                    </StudioButton>
+                  </div>
+                )}
+              </div>
+
+              {/* Declared Outputs */}
+              <div className="cf-contract-group">
+                <button
+                  type="button"
+                  className="cf-disclosure-btn w-full justify-between"
+                  aria-expanded={contractOpen.outputs}
+                  onClick={() => setContractOpen((p) => ({ ...p, outputs: !p.outputs }))}
+                >
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-xs">
+                    {contractOpen.outputs ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <Database size={12} /> 输出数据集 ({draft.outputs.length})
+                  </span>
+                </button>
+                {contractOpen.outputs && (
+                  <div className="space-y-2 mt-2">
+                    {draft.outputs.map((outItem: CodeFlowOutputSchema, idx: number) => (
+                      <div key={idx} className="cf-schema-row">
+                        <div className="cf-form-grid-2">
+                          <input
+                            type="text"
+                            className="desktop-field-input font-mono"
+                            placeholder="数据集名"
+                            value={outItem.datasetName}
+                            onChange={(e) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                outputs: prev.outputs.map((it, i) => (i === idx ? { ...it, datasetName: e.target.value } : it)),
+                              }))
+                            }
+                          />
+                          <input
+                            type="text"
+                            className="desktop-field-input font-mono"
+                            placeholder="业务主键字段"
+                            value={outItem.businessKeyField ?? ""}
+                            onChange={(e) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                outputs: prev.outputs.map((it, i) => (i === idx ? { ...it, businessKeyField: e.target.value } : it)),
+                              }))
+                            }
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 mt-1.5">
+                          <input
+                            type="text"
+                            className="desktop-field-input flex-1"
+                            placeholder="中文说明（可选）"
+                            value={outItem.label ?? ""}
+                            onChange={(e) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                outputs: prev.outputs.map((it, i) => (i === idx ? { ...it, label: e.target.value } : it)),
+                              }))
+                            }
+                          />
+                          <StudioButton
+                            type="button"
+                            className="studio-icon-button !w-7 !h-7 hover:!text-[var(--danger)]"
+                            aria-label="删除输出数据集"
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                outputs: prev.outputs.filter((_, i) => i !== idx),
+                              }))
+                            }
+                          >
+                            <Trash2 size={12} />
+                          </StudioButton>
+                        </div>
+                      </div>
+                    ))}
+                    <StudioButton
+                      type="button"
+                      className="studio-button !min-h-7 !px-2.5"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          outputs: [...prev.outputs, { datasetName: "", businessKeyField: "record_key", label: "" }],
+                        }))
+                      }
+                    >
+                      <Plus size={12} />
+                      <span>添加数据集</span>
+                    </StudioButton>
+                  </div>
+                )}
+              </div>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* TAB 3: 版本与记录 */}
+      {tab === "history" && (
+        <div className="cf-history-layout">
+          <div className="desktop-surface-card cf-history-card">
+            <div className="cf-card-head">
+              <h3>版本快照 ({snapshots.length})</h3>
+              <StudioButton type="button" className="studio-icon-button !w-7 !h-7" aria-label="刷新快照" onClick={() => void fetchHistoryData()}>
+                <RefreshCw size={13} />
+              </StudioButton>
+            </div>
+
+            {snapshotsLoading && snapshots.length === 0 ? (
+              <div className="cf-inline-state mt-3" role="status">
+                <Loader2 size={14} className="animate-spin" />
+                <span>读取版本快照…</span>
+              </div>
+            ) : snapshots.length === 0 ? (
+              <div className="cf-inline-empty mt-3">暂无版本快照。</div>
+            ) : (
+              <div className="cf-history-list mt-3">
+                {snapshots.map((snap) => {
+                  const open = expandedSnapVer === snap.version;
+                  const isCurrent = snap.version === loadedVersion;
+                  const snapCode = snap.workflow?.entryCode || "";
+                  return (
+                    <div key={snap.id} className="cf-snapshot-item">
+                      <div className="cf-snapshot-head">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                          <span className="cf-chip-accent tabular-nums">v{snap.version}</span>
+                          {isCurrent && <span className="desktop-badge desktop-badge-success">当前</span>}
+                          <span className="cf-meta-text tabular-nums">{formatDateTime(snap.createdAt)}</span>
+                          {snap.note && <span className="cf-meta-text truncate">{snap.note}</span>}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <StudioButton
+                            type="button"
+                            className="studio-button !min-h-7 !px-2"
+                            onClick={() => setExpandedSnapVer(open ? null : snap.version)}
+                          >
+                            <span>{open ? "收起源码" : "查看源码"}</span>
+                          </StudioButton>
+                          {!isCurrent && (
+                            <StudioButton
+                              type="button"
+                              className="studio-button !min-h-7 !px-2"
+                              onClick={() => setRollbackTarget(snap)}
+                            >
+                              <RotateCcw size={12} />
+                              <span>回滚此版本</span>
+                            </StudioButton>
+                          )}
+                        </div>
+                      </div>
+                      {open && (
+                        <div className="mt-2 space-y-1.5">
+                          <div className="cf-meta-text">{computeSimpleDiffSummary(snapCode, draft.entryCode)}</div>
+                          <pre className="cf-stage-log-pre">{snapCode}</pre>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="desktop-surface-card cf-history-card">
+            <div className="cf-card-head">
+              <h3>近期执行记录 ({recentRuns.length})</h3>
+            </div>
+
+            {recentRunsLoading && recentRuns.length === 0 ? (
+              <div className="cf-inline-state mt-3" role="status">
+                <Loader2 size={14} className="animate-spin" />
+                <span>读取执行记录…</span>
+              </div>
+            ) : recentRuns.length === 0 ? (
+              <div className="cf-inline-empty mt-3">暂无执行记录。</div>
+            ) : (
+              <div className="cf-history-list mt-3">
+                {recentRuns.map((run) => (
+                  <button
+                    key={run.runId}
+                    type="button"
+                    className="cf-run-row"
+                    onClick={() => {
+                      setTab("execute");
+                      void loadTaskIntoTimeline(run.runId);
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <DesktopTaskStatusBadge task={run} />
+                        <code className="cf-meta-text truncate">#{run.runId}</code>
+                      </div>
+                      <span className="text-xs font-semibold tabular-nums">{run.totalRows} 条</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 mt-1.5 cf-meta-text tabular-nums">
+                      <span className="inline-flex items-center gap-1">
+                        <Clock size={11} />
+                        {run.queuedAt ? formatDateTime(run.queuedAt) : "—"}
+                      </span>
+                      <span>{run.durationMs > 0 ? formatDuration(run.durationMs) : "—"}</span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Rollback Confirmation Modal (Portal-mounted) */}
+      {rollbackTarget && createPortal(
+        <div
+          className="cf-portal-backdrop"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !rollingBack) setRollbackTarget(null);
+          }}
+        >
+          <div className="cf-portal-modal cf-portal-modal-sm" role="dialog" aria-modal="true" aria-label="确认回滚版本">
+            <header className="cf-portal-header">
+              <div className="cf-portal-title">
+                <span className="cf-portal-icon"><RotateCcw size={16} /></span>
+                <h2>回滚版本</h2>
+              </div>
+              <StudioButton
+                type="button"
+                className="studio-icon-button"
+                disabled={rollingBack}
+                aria-label="取消"
+                onClick={() => setRollbackTarget(null)}
+              >
+                <X size={15} />
+              </StudioButton>
+            </header>
+            <div className="p-4 text-[13px] leading-relaxed text-[var(--fg)]">
+              确认将「{draft.name}」回滚至 <strong>v{rollbackTarget.version}</strong>？系统会基于该快照创建一个新的版本号，历史快照不会丢失。
+            </div>
+            <footer className="cf-portal-footer">
+              <StudioButton type="button" className="studio-button" disabled={rollingBack} onClick={() => setRollbackTarget(null)}>
+                取消
+              </StudioButton>
+              <StudioButton type="button" className="studio-button primary-button" disabled={rollingBack} onClick={() => void handleConfirmRollback()}>
+                {rollingBack ? "回滚中…" : "确认回滚"}
+              </StudioButton>
+            </footer>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </section>
+  );
+}

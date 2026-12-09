@@ -268,7 +268,7 @@ export function PluginConnectSettingsPanel({
                 {target === "codex" ? "Codex 插件" : "Claude Code 插件"}{" "}
                 <span className="desktop-badge desktop-badge-accent">v{version}</span>
               </strong>
-              <p>含 40 个数据流 MCP 工具与编排技能；离线包已预填当前 MCP 地址，无需 Python/uv</p>
+              <p>含 38 个代码流 MCP 工具与编排技能；离线包已预填当前 MCP 地址，无需 Python/uv</p>
             </div>
             <a className="studio-button primary-button settings-download-link" href={downloadHref} download>
               <Download size={14} />
