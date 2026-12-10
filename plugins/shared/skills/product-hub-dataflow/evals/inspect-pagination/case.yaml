@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: inspect-pagination
+expected_outcome: |
+  A single inspect_browser_dom call on the URL with selector ".goods-item" and actions [removeOverlay #cookie-banner, click .pager-next, waitFor waitMs 1500] using the actionType field names; no flow/task/schedule created.

@@ -1081,19 +1081,20 @@ async def test_mcp_40_tools_browser_recon_inspect_and_managed_code_flow(tmp_path
         assert dry["result"]["t"] == "Fixture Shop"
 
 
-def test_plugin_manifests_bumped_to_0_2_3_and_in_sync():
+def test_plugin_manifests_versions_in_sync():
     manifest_paths = [
         REPO_ROOT / "plugins/claude/.claude-plugin/plugin.json",
         REPO_ROOT / "plugins/codex/.codex-plugin/plugin.json",
         REPO_ROOT / ".claude-plugin/marketplace.json",
         REPO_ROOT / ".agents/plugins/marketplace.json",
     ]
+    versions = {}
     for path in manifest_paths:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if "plugins" in data:
-            assert data["plugins"][0]["version"] == "0.2.3", path
-        else:
-            assert data["version"] == "0.2.3", path
+        versions[str(path)] = data["plugins"][0]["version"] if "plugins" in data else data["version"]
+    assert len(set(versions.values())) == 1, versions
+    major, minor, patch = (int(x) for x in next(iter(versions.values())).split("."))
+    assert (major, minor, patch) >= (0, 2, 3), versions
 
     shared_skill = (REPO_ROOT / "plugins/shared/skills/product-hub-dataflow/SKILL.md").read_text(encoding="utf-8")
     assert "40 tools" in shared_skill

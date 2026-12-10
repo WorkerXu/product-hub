@@ -1,7 +1,7 @@
 {
   "name": "product-hub",
   "description": "Orchestrate Code-First Python dataflows (HTTP & managed browser), shared modules, encrypted secret profiles, dry-runs, Task Center runs, Data Center queries, and schedules on Product Hub via 40 MCP tools.",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "author": {
     "name": "Product Hub"
   },

@@ -1,6 +1,6 @@
 ---
 name: product-hub-dataflow
-description: Build, probe, dry-run, quality-check, run, inspect, and schedule Code-First dataflow pipelines in Product Hub through the product-hub MCP tools. Use it whenever the user mentions Product Hub, 数据流 / 代码流 / Code Flow, 任务中心, 计划任务 / 定时 / 调度, 数据中心, full or incremental (全量 / 增量) sync, backfills, timeouts, shared modules or encrypted secret profiles — and also when they only ask whether some setting "can be changed", why a run stopped, or how to plan a long-running job, even if they never name a tool.
+description: Build, probe, dry-run, quality-check, run, inspect, and schedule Code-First dataflow pipelines in Product Hub through the product-hub MCP tools. Use it whenever the user mentions Product Hub, 数据流 / 代码流 / Code Flow, 任务中心, 计划任务 / 定时 / 调度, 数据中心, full or incremental (全量 / 增量) sync, backfills, timeouts, shared modules or encrypted secret profiles, browser scraping (网页抓取 / 浏览器 / 反爬 / 登录态 / 人工介入), or proxies (代理 / 动态代理池 / 换 IP) — and also when they only ask whether some setting "can be changed", why a run stopped, or how to plan a long-running job, even if they never name a tool.
 ---
 
 # Product Hub Code-First Dataflow
@@ -22,7 +22,7 @@ These come from real mistakes made with this server.
 | User intent | Do this | Don't |
 |---|---|---|
 | Look at a live API once | `probe_http_api` and answer | save a flow |
-| Inspect a JS-rendered / anti-bot / logged-in page | `recon_browser_page` → `inspect_browser_dom` | guess CSS selectors blindly |
+| Inspect a JS-rendered / anti-bot / logged-in page | `recon_browser_page` → `inspect_browser_dom` | guess CSS selectors blindly, or build a browser flow before checking `apiCandidates` |
 | Look at or export stored data | `query_data_records` / `get_data_record` / `export_data_records` | run a task |
 | See what's configured | `list_capabilities` (one call covers capabilities, secret profiles, shared modules, runtimes, proxies, output targets) | call the 5 narrower list tools one by one |
 | Build a reusable sync / ETL | section 2 workflow | skip the dry-run review |
@@ -37,6 +37,7 @@ These come from real mistakes made with this server.
    - If the target needs JS rendering, anti-bot fingerprints, or a logged-in session, call `recon_browser_page(url, runtimeId=...)` (read-only ephemeral snapshot; zero profile mutation; returns `finalUrl`, `title`, `antiBotHints`, `listCandidates`, `apiCandidates`, `cookiesCount`).
    - If `recon_browser_page` reveals a clean XHR/JSON endpoint in `apiCandidates`, still prefer a fast `browserMode="none"` HTTP Code Flow.
    - Otherwise, verify CSS selectors and pagination DOM with `inspect_browser_dom(url, selector=..., actions=[...])`, then author a `browserMode="managed"` Code Flow using `ctx.browser.*`.
+   - `inspect_browser_dom` actions run in order before the selector probe (max 10). Each is `{"actionType": ..., "selector": "...", ...}` with `actionType` one of `click`, `fill` (+`text`, optional `pressEnter`), `press` (+`text` as the key), `hover`, `scrollBottom`, `goto` (+`url`), `goBack`, `removeOverlay` (deletes every element matching `selector`, e.g. a cookie banner), `waitFor` (waits for `selector` to be visible, or sleeps `waitMs` if no selector; max 15000). A failed action doesn't abort the call; check `ok` in each `actionResults` entry. Optional: `hasText` to narrow a match, `frameChain` (list of iframe selectors). Example: `[{"actionType": "click", "selector": "button.next"}, {"actionType": "waitFor", "waitMs": 1500}]`.
 3. Put reusable logic (API client, signing, decryption, pagination, normalizers) in a **shared module**: `save_shared_module(name, code)`. Flows import it with `from shared.<name> import ...` and list it in `sharedModules`.
 4. Put credentials in a **secret profile**: `save_secret_profile(name, fields={...})`. Declare it in the flow's `requiredSecrets`; read it with `ctx.secrets.get("<name>")`. Raw values are encrypted at rest, never returned by MCP, and redacted from logs. Never put secrets in flow input defaults or schedule `inputs`.
 5. `create_code_flow(...)`. Set `timeoutSeconds` on purpose (section 4) rather than leaving the 1800 default on a long job. For browser flows, pass `browserMode="managed"` and optional `runtimeId` (`rt_cloakbrowser`, `rt_local_chrome`, `rt_local_edge`, or `rt_extension_bridge`); only set `browserCdpEnabled=true` if raw Playwright CDP is strictly required (not supported on `rt_extension_bridge` or external `connect` CDP runtimes).
@@ -92,7 +93,10 @@ The host owns the `BrowserSession` (lazy-started on the first `ctx.browser.*` ca
 - **Network capture & cookies**: `cap = ctx.browser.start_capture(url_pattern, methods=None, json_only=True)` (call before `goto`/click), `read_captured(cap, clear=True, limit=100)` (strips auth/cookie headers, keeps JSON `body`), `stop_capture(cap)`, `wait_response(url_pattern, timeout_ms=15000, json_only=True)`, `cookies(urls=None)` (high-risk auth cookies auto-redacted from logs/datasets), `set_cookies(cookies)`.
 - **Screenshots & human checkpoints**: `screenshot(full_page=False, selector=None, label="")`, `wait_for_human(title, instructions="", input_fields=None, timeout_seconds=300)` — in MCP/headless dry-runs it auto-skips immediately (`{"skipped": True, "reason": "dry_run_auto_skip"}`); in Web UI interactive dry-runs and Task Center runs it pauses for live browser takeover + checkpoint resolution.
 - **Anti-bot & proxies**: `block_resources(["image", "media", "font"])`, `switch_proxy(profile=None)`, `rotate_identity(proxy_profile=None)` (CloakBrowser only). Passing a dynamic proxy pool profile to `switch_proxy` or `rotate_identity` evicts the session's previous lease and acquires a fresh IP.
+- **Which proxy a `proxy_profile` / `profile` argument means**: a proxy id or name from `list_proxies` (enabled ones only), `"__default__"` for the default proxy, `"direct"` for no proxy, or a raw `scheme://host:port` URL. In `list_proxies`, `sourceType: "dynamic_pool"` marks a rotating pool and `poolStatus` shows its lease state; static proxies have `sourceType: "static"`.
 - **Opt-in CDP escape hatch (`browserCdpEnabled=true`, host-launched Chromium/CloakBrowser only)**: `with ctx.browser.playwright() as (browser, context, page):` (sync) or `async with ctx.browser.async_playwright() as (browser, context, page):` (for `async def run(ctx)`), or `ctx.browser.cdp_endpoint()`. Shares the host's context/cookies/preview; exiting disconnects only the worker client. Calling `switch_proxy()` or `rotate_identity()` restarts the browser so re-enter `playwright()` afterward.
+
+**Login state and `wait_for_human` in real runs.** Task Center runs (manual or scheduled) use the runtime's persistent browser profile, so cookies from a login survive into later runs. Dry runs never write back to it, so logging in during a dry run doesn't help. In a real run, `wait_for_human` blocks until someone resolves it in the Web UI live preview, or until `timeout_seconds` (5–3600) passes, and then the task **fails**. For scheduled flows: have the user log in once through a manual Task Center run (or the runtime profile in the Web UI), make the code check whether it's logged in, and call `wait_for_human` only as a fallback. Don't plan an unattended overnight schedule that needs a human every run.
 
 **Dry-run isolation:** `ctx.emit` doesn't write to Data Center. `kv.set`, `checkpoint.set` and `dedupe.commit` go to a throwaway overlay; reads still see real state. DB writes are blocked and file writes go to a temporary sandbox. Saved-rule managed browser dry-runs use an ephemeral profile initialized from a read-only storage snapshot (never written back on close); inline unsaved dry-runs use a clean ephemeral profile.
 
@@ -116,6 +120,8 @@ The host owns the `BrowserSession` (lazy-started on the first `ctx.browser.*` ca
 | `query_data_records.limit` | 50 | 1–200 | tool argument; page with `offset` | — |
 | `run_workflow_task.pollTimeoutSec` | 120 | — | tool argument | Only how long the **tool waits**. The task keeps running. Poll `get_task`. |
 | `export_data_records` inline content | — | 64 KB | pass `outputPath` (relative; saved under the server's exports dir) for more or for xlsx | — |
+| `recon_browser_page` / `inspect_browser_dom` | — | 45 s per call; `settleMs` 0–15000; `inspect_browser_dom(limit=)` 1–50 (default 10); ≤ 10 actions | tool arguments | Probe only. For longer interactions, dry-run a managed flow. |
+| `ctx.browser.wait_for_human(timeout_seconds=)` | 300 | 5–3600 | code | Per call. Times out → task fails. Auto-skipped in MCP dry runs. |
 
 To size a long job, estimate requests × (latency + rate-limit sleep), then set `timeoutSeconds` to roughly 1.5–2× that. For example, 12k requests at about 1.3 s each is about 4.3 h, so set 28800. Raising the timeout of a flow shared by several schedules is usually harmless, because short runs still end early.
 
@@ -147,9 +153,10 @@ To size a long job, estimate requests × (latency + rate-limit sleep), then set 
 
 ### Editing schedules
 
-- `update_schedule(scheduleId, ruleId, mode, config, ...)` **replaces the whole schedule.** Any field you omit resets to its default: `inputs` becomes `{}`, `enabled` becomes `true`, policies become `skip`, `timezone` becomes `"local"`. Call `list_schedules` first and resend every existing field you are not changing. To only pause or resume, use `toggle_schedule`.
+- `update_schedule(scheduleId, ruleId, mode, config, ...)` **replaces the whole schedule.** Any field you omit resets to its default: `inputs` becomes `{}`, `enabled` becomes `true`, policies become `skip`, `timezone` becomes `"local"`, `runtimeId` / `headless` are cleared (the flow's runtime and the runtime's headless setting apply again). Call `list_schedules` first and resend every existing field you are not changing. To only pause or resume, use `toggle_schedule`.
 - Pass a deterministic `idempotencyKey` to `create_schedule` so a retry never creates a duplicate.
 - Schedule `inputs` override the flow's input defaults for that schedule only. Timeout, secrets and code belong to the flow.
+- For a `browserMode="managed"` flow, `create_schedule` / `update_schedule` also take `runtimeId` and `headless` to override the flow's browser runtime for that schedule only. Leave them out to use the flow's runtime.
 
 ## 6. Running and checking results
 
@@ -166,5 +173,7 @@ Use the Web console for these and point the user to the page:
 
 - 属性中心 (attribute profiles, groups, dataset batch extraction) and the 设置 → 模型服务 model settings
 - Platform capability profiles (DB, cache/Redis, LLM, OCR, notify) under 能力与凭据 → 平台能力. MCP can only list them.
+- Proxy and dynamic proxy pool setup (代理管理) and browser runtime settings (browser path, profile directory, connection mode). MCP can only list them (`list_proxies`, `list_runtimes`).
+- Taking over a live browser or resolving a `wait_for_human` checkpoint (Web live preview on the task)
 - Kafka / RabbitMQ / webhook connectors under 设置 → 数据存储
 - Task parallelism
