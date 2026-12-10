@@ -648,8 +648,9 @@ export function RulesManagerView({
   );
 }
 
-function formatTaskCount(value: number, locale: string): string {
-  const safe = Number.isFinite(value) ? value : 0;
+function formatTaskCount(value: number | string | null | undefined, locale: string): string {
+  const num = typeof value === "number" ? value : Number(value);
+  const safe = Number.isFinite(num) ? num : 0;
   try {
     return new Intl.NumberFormat(locale).format(safe);
   } catch {

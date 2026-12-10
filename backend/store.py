@@ -2171,7 +2171,16 @@ class DesktopStore:
                     coalesce(sum(total_rows), 0) AS totalRows FROM {tbl_tasks}
                 """
             ).fetchone()
-            total = conn.execute(f"SELECT count(*) FROM {tbl_tasks} {where}", parameters).fetchone()[0] if criteria else stats["total"]
+            stats_dict = {
+                "total": int(stats["total"] or 0),
+                "running": int(stats["running"] or 0),
+                "paused": int(stats["paused"] or 0),
+                "queued": int(stats["queued"] or 0),
+                "completed": int(stats["completed"] or 0),
+                "failed": int(stats["failed"] or 0),
+                "totalRows": int(stats["totalRows"] or 0),
+            }
+            total = int(conn.execute(f"SELECT count(*) FROM {tbl_tasks} {where}", parameters).fetchone()[0] or 0) if criteria else stats_dict["total"]
             page = min(page, max(1, (total + page_size - 1) // page_size))
             rows = conn.execute(
                 f"""
@@ -2216,7 +2225,7 @@ class DesktopStore:
                 }
                 for r in rows
             ]
-            return {"tasks": tasks, "page": page, "pageSize": page_size, "total": total, "stats": dict(stats),
+            return {"tasks": tasks, "page": page, "pageSize": page_size, "total": total, "stats": stats_dict,
                     "maxParallel": self.max_parallel_tasks(), "captureStepScreenshots": self.capture_step_screenshots()}
 
     def get_task(self, run_id: str) -> dict[str, Any]:

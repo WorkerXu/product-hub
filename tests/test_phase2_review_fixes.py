@@ -806,3 +806,32 @@ async def test_p1_6_p1_8_and_p2_mcp_hardening(tmp_path: Path):
                 "decision": "accept",
                 "reason": "test",
             })
+
+
+def test_dbrow_normalizes_mysql_decimal_and_task_page_returns_int_stats(tmp_path: Path) -> None:
+    """Regression: MySQL SUM() returns Decimal -> FastAPI JSON string, which broke Task Center stats."""
+    from decimal import Decimal
+    from backend.db_adapter import DBRow
+    from backend.store import DesktopStore
+
+    row = DBRow(
+        ["total", "running", "completed", "totalRows", "avgMs"],
+        [30, Decimal("0"), Decimal("28"), Decimal("365387"), Decimal("12.5")],
+    )
+    as_dict = dict(row)
+    assert as_dict == {
+        "total": 30,
+        "running": 0,
+        "completed": 28,
+        "totalRows": 365387,
+        "avgMs": 12.5,
+    }
+    assert type(as_dict["completed"]) is int
+    assert type(as_dict["totalRows"]) is int
+    assert type(as_dict["avgMs"]) is float
+
+    store = DesktopStore(data_dir=tmp_path / "task_stats_int")
+    page = store.task_page(page=1, page_size=10)
+    for key in ("total", "running", "paused", "queued", "completed", "failed", "totalRows"):
+        assert type(page["stats"][key]) is int
+

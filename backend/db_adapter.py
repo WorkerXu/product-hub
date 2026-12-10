@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import json
 import logging
 import os
@@ -210,6 +211,14 @@ def translate_placeholders(sql: str, engine: str) -> str:
     return "".join(out)
 
 
+def _normalize_db_scalar(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        if value.is_finite() and value == value.to_integral_value():
+            return int(value)
+        return float(value)
+    return value
+
+
 class DBRow:
     """sqlite3.Row-compatible mapping supporting string keys, integer indices, `tuple(row)`, and `dict(row)`."""
 
@@ -217,7 +226,7 @@ class DBRow:
 
     def __init__(self, columns: list[str], values: tuple[Any, ...] | list[Any]) -> None:
         self._cols = columns
-        self._vals = tuple(values)
+        self._vals = tuple(_normalize_db_scalar(v) for v in values)
         self._map = dict(zip(columns, self._vals))
         self._lower = {str(c).lower(): v for c, v in zip(columns, self._vals)}
 
