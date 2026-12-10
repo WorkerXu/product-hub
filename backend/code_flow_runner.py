@@ -2364,5 +2364,10 @@ class CodeFlowRunner:
                 with suppress(Exception):
                     await br.close()
             relay_bridges.clear()
+            if self.dynamic_proxy_pool is not None:
+                with suppress(Exception):
+                    self.dynamic_proxy_pool.release_sessions_by_prefixes(
+                        (f"browser:{effective_run_id}", f"http:{effective_run_id}:")
+                    )
             with suppress(Exception):
                 await proxy_session.close()

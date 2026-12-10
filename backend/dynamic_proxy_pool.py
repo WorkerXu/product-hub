@@ -631,7 +631,9 @@ class DynamicProxyPoolManager:
                             if entry.endpoint == bound_ep:
                                 return entry.spec
 
-                # 2. Force-rotate evicts the session's previous lease immediately
+                # 2. Force-rotate evicts the session's previous lease immediately.
+                # For a brand-new named session (prev_ep is None), never evict another
+                # active session's live lease — allocate an unbound lease or fetch 1 on demand.
                 avoid_endpoint: str | None = None
                 if force_rotate:
                     prev_ep = state.session_bindings.pop(skey, None) if skey else None
@@ -644,7 +646,7 @@ class DynamicProxyPoolManager:
                         stale_keys = [k for k, ep in state.session_bindings.items() if ep == prev_ep]
                         for k in stale_keys:
                             state.session_bindings.pop(k, None)
-                    elif state.entries and (not skey or len(state.entries) == 1):
+                    elif not skey and state.entries:
                         evicted = state.entries.pop(0)
                         avoid_endpoint = evicted.endpoint
                         state.evicted_count += 1
@@ -653,10 +655,22 @@ class DynamicProxyPoolManager:
                             state.session_bindings.pop(k, None)
 
                 live_count = len(state.entries)
+                candidates_now = [e for e in state.entries if e.endpoint != avoid_endpoint]
                 if min_fetch_count is not None:
-                    need = max(0, int(min_fetch_count) - live_count)
-                else:
+                    need = max(0, int(min_fetch_count) - len(candidates_now))
+                elif rotation_policy == "per_request":
                     need = max(0, pool_size - live_count)
+                else:
+                    # On-demand quota-preserving refill for sticky_session / per_task:
+                    # only fetch 1 IP when no unbound live lease is available and pool_size allows it.
+                    if not candidates_now:
+                        need = 1
+                    elif skey is not None:
+                        bound_eps = set(state.session_bindings.values())
+                        has_unbound = any(e.endpoint not in bound_eps for e in candidates_now)
+                        need = 1 if (not has_unbound and live_count < pool_size) else 0
+                    else:
+                        need = 0
 
             # 3. Single-flight refill when pool is empty or below target size
             if need > 0:
@@ -825,6 +839,24 @@ class DynamicProxyPoolManager:
                 (reason or "failure")[:160],
             )
         return evicted
+
+    def release_sessions_by_prefixes(self, prefixes: tuple[str, ...] | list[str]) -> int:
+        """Unbind session_keys matching any prefix without evicting healthy leases so future runs can reuse remaining TTL."""
+        cleaned = tuple(str(p).strip() for p in prefixes if str(p).strip())
+        if not cleaned:
+            return 0
+        released = 0
+        with self._meta_lock:
+            for state in self._states.values():
+                to_drop = [
+                    sk
+                    for sk in state.session_bindings
+                    if any(sk == prefix or sk.startswith(prefix) for prefix in cleaned)
+                ]
+                for sk in to_drop:
+                    state.session_bindings.pop(sk, None)
+                    released += 1
+        return released
 
     def clear_pool(
         self,

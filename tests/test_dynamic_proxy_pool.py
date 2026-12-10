@@ -349,26 +349,28 @@ async def test_single_flight_refill_ttl_expiry_eviction_and_rotation_policies() 
         "providerSecrets": {"secretId": "demo_sid_1", "secretKey": "demo_skey_1"},
     }
 
-    # 1. Single-flight refill: 12 concurrent acquires trigger ONLY ONE upstream fetch for poolSize=4
+    # 1. On-demand refill: 12 concurrent acquires across 4 distinct sticky sessions fetch
+    #    1 IP per distinct session (4 total, zero idle over-fetch) and reuse sticky bindings.
     specs = await asyncio.gather(
         *[mgr.acquire(profile, session_key=f"sess_{i % 4}") for i in range(12)]
     )
-    assert len(fetch_calls) == 1
-    assert fetch_calls[0] == 4
+    assert fetch_calls == [1, 1, 1, 1]
     assert len(specs) == 12
+    assert len({f"{s.host}:{s.port}" for s in specs}) == 4
 
     # 2. Sticky session returns identical endpoint for same session_key without refetch
     s0_a = await mgr.acquire(profile, session_key="sess_0")
     s0_b = await mgr.acquire(profile, session_key="sess_0")
     assert f"{s0_a.host}:{s0_a.port}" == f"{s0_b.host}:{s0_b.port}"
-    assert len(fetch_calls) == 1
+    assert len(fetch_calls) == 4
 
-    # 3. Force-rotate evicts sess_0's old IP and fetches replacement
+    # 3. Force-rotate evicts sess_0's old IP and fetches strictly 1 replacement
     s0_rotated = await mgr.acquire(profile, session_key="sess_0", force_rotate=True)
     assert f"{s0_rotated.host}:{s0_rotated.port}" != f"{s0_a.host}:{s0_a.port}"
+    assert fetch_calls[-1] == 1
     st_after_rot = mgr.get_pool_status("px_pool_1", pool_config=profile["poolConfig"])
     assert st_after_rot["evictedCount"] == 1
-    assert st_after_rot["orderLeftCount"] == 70
+    assert st_after_rot["orderLeftCount"] == 0
     assert st_after_rot["lowQuotaWarning"] is True
 
     # 4. Active failure eviction via full URL drops the lease immediately
@@ -401,6 +403,88 @@ async def test_single_flight_refill_ttl_expiry_eviction_and_rotation_policies() 
         for s in [await mgr.acquire(per_req_profile, session_key="same_key") for _ in range(3)]
     ]
     assert len(set(rr_eps)) == 3
+
+
+@pytest.mark.asyncio
+async def test_on_demand_quota_saving_no_cross_session_eviction_and_release_reuse() -> None:
+    """Verify sticky_session fetches 1 IP at a time, never evicts another active session on new force_rotate, and reuses released leases."""
+    clock = _FakeClock()
+    fetch_calls: list[int] = []
+    seq = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        qs = parse_qs(urlsplit(str(request.url)).query)
+        num = int(qs.get("num", ["1"])[0])
+        fetch_calls.append(num)
+        ips = []
+        for _ in range(num):
+            seq["n"] += 1
+            ips.append(f"198.51.100.{seq['n']}:{35000 + seq['n']}")
+        return httpx.Response(
+            200,
+            json={"code": 0, "msg": "ok", "data": {"proxy_list": ips, "order_left_count": 500 - seq["n"]}},
+        )
+
+    mgr = DynamicProxyPoolManager(
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+    )
+    profile = {
+        "id": "px_ondemand",
+        "name": "On-Demand Pool",
+        "sourceType": "dynamic_pool",
+        "providerKind": "kdl_dps",
+        "protocol": "socks5",
+        "username": "u",
+        "password": "p",
+        "bypass": "",
+        "poolConfig": {
+            "baseUrl": "https://dps.kdlapi.com",
+            "poolSize": 5,
+            "ttlSeconds": 1800,
+            "refreshBufferSeconds": 60,
+            "rotationPolicy": "sticky_session",
+            "quotaWarnThreshold": 100,
+            "kdlPt": 2,
+        },
+        "providerSecrets": {"secretId": "sid", "secretKey": "skey"},
+    }
+
+    # 1. Single task on poolSize=5 fetches strictly 1 IP (zero idle waste)
+    s1 = await mgr.acquire(profile, session_key="browser:run_1", force_rotate=True)
+    assert fetch_calls == [1]
+    assert mgr.get_pool_status("px_ondemand", pool_config=profile["poolConfig"])["activeCount"] == 1
+
+    # 2. Second brand-new task with force_rotate=True does NOT evict run_1's lease; fetches 1 distinct IP
+    s2 = await mgr.acquire(profile, session_key="browser:run_2", force_rotate=True)
+    assert fetch_calls == [1, 1]
+    assert f"{s2.host}:{s2.port}" != f"{s1.host}:{s1.port}"
+    st2 = mgr.get_pool_status("px_ondemand", pool_config=profile["poolConfig"])
+    assert st2["activeCount"] == 2
+    assert st2["evictedCount"] == 0
+
+    # 3. Release run_1 on completion -> its healthy lease stays in pool and is reused by run_3 with 0 fetches
+    released = mgr.release_sessions_by_prefixes(("browser:run_1", "http:run_1:"))
+    assert released == 1
+    s3 = await mgr.acquire(profile, session_key="browser:run_3", force_rotate=True)
+    assert fetch_calls == [1, 1]
+    assert f"{s3.host}:{s3.port}" == f"{s1.host}:{s1.port}"
+
+    # 4. Five concurrent active tasks occupy all 5 slots with strictly 5 total IPs fetched
+    s4 = await mgr.acquire(profile, session_key="browser:run_4", force_rotate=True)
+    s5 = await mgr.acquire(profile, session_key="browser:run_5", force_rotate=True)
+    s6 = await mgr.acquire(profile, session_key="browser:run_6", force_rotate=True)
+    assert fetch_calls == [1, 1, 1, 1, 1]
+    assert len({f"{s.host}:{s.port}" for s in (s2, s3, s4, s5, s6)}) == 5
+
+    # 5. Mid-run rotation on run_3 evicts ONLY run_3's IP and fetches strictly 1 replacement
+    s3_new = await mgr.acquire(profile, session_key="browser:run_3", force_rotate=True)
+    assert fetch_calls == [1, 1, 1, 1, 1, 1]
+    assert f"{s3_new.host}:{s3_new.port}" != f"{s3.host}:{s3.port}"
+    st_final = mgr.get_pool_status("px_ondemand", pool_config=profile["poolConfig"])
+    assert st_final["evictedCount"] == 1
+    assert st_final["activeCount"] == 5
 
 
 def test_encrypted_secret_persistence_preservation_and_schema_migration(tmp_path: Path) -> None:
