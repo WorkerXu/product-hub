@@ -8,6 +8,7 @@ export type ProxyRotationPolicy = "sticky_session" | "per_task" | "per_request";
 
 export interface DynamicProxyPoolConfig {
   baseUrl?: string;
+  relayProxyUrl?: string;
   poolSize?: number;
   ttlSeconds?: number;
   refreshBufferSeconds?: number;

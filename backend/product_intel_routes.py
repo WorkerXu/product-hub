@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -15,6 +16,7 @@ from product_intel.schemas import (
     DatasetBindingUpdateRequest,
     DatasetBindingUpsertRequest,
     DiscoveryAdoptRequest,
+    GroupBatchDeleteRequest,
     GroupCreateRequest,
     GroupMergeRequest,
     GroupUpdateRequest,
@@ -25,6 +27,23 @@ from product_intel.schemas import (
     RunSingleRequest,
 )
 from product_intel.service import ProductIntelService
+
+_IMAGE_FIELD_NAME_RE = re.compile(
+    r"(?:^|_|-)(?:image|images|img|imgs|pic|pics|photo|photos|thumb|thumbnail|cover|gallery|banner|avatar|poster)(?:$|_|s\b|\d|url|urls)",
+    re.IGNORECASE,
+)
+_IMAGE_URL_VALUE_RE = re.compile(
+    r"^https?://.+\.(?:jpe?g|png|webp|gif|bmp|avif)(?:[?#].*)?$",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_image_value(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(_IMAGE_URL_VALUE_RE.match(value.strip()))
+    if isinstance(value, list):
+        return any(isinstance(v, str) and bool(_IMAGE_URL_VALUE_RE.match(v.strip())) for v in value[:5])
+    return False
 
 
 def create_product_intel_router(
@@ -185,6 +204,11 @@ def create_product_intel_router(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @router.post("/groups/batch-delete")
+    async def batch_delete_groups(req: GroupBatchDeleteRequest) -> dict[str, Any]:
+        deleted_ids = store.delete_groups(req.groupIds)
+        return {"deleted": deleted_ids, "deletedCount": len(deleted_ids)}
+
     @router.put("/groups/{group_id}")
     async def update_group(group_id: str, req: GroupUpdateRequest) -> dict[str, Any]:
         try:
@@ -314,6 +338,56 @@ def create_product_intel_router(
             return {"datasets": []}
         res = await asyncio.to_thread(desktop_store.emitted_data_summary)
         return {"datasets": res.get("datasetOptions") or []}
+
+    @router.get("/datasets/{dataset_name}/fields")
+    async def list_dataset_fields(
+        dataset_name: str,
+        ruleId: str | None = None,
+    ) -> dict[str, Any]:
+        clean_name = dataset_name.strip()
+        if desktop_store is None or not clean_name:
+            return {
+                "datasetName": clean_name,
+                "fields": [],
+                "imageFieldSuggestions": [],
+                "sampleCount": 0,
+                "totalRecords": 0,
+            }
+        res = await asyncio.to_thread(
+            desktop_store.query_emitted_records,
+            dataset_name=clean_name,
+            rule_id=ruleId or None,
+            limit=20,
+            offset=0,
+        )
+        records = res.get("records") or []
+        fields: list[str] = []
+        seen_fields: set[str] = set()
+        image_suggestions: list[str] = []
+        seen_images: set[str] = set()
+        for rec in records:
+            payload = rec.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            for key, val in payload.items():
+                key_str = str(key).strip()
+                if not key_str:
+                    continue
+                if key_str not in seen_fields and len(fields) < 200:
+                    seen_fields.add(key_str)
+                    fields.append(key_str)
+                if key_str not in seen_images and (
+                    _IMAGE_FIELD_NAME_RE.search(key_str) or _looks_like_image_value(val)
+                ):
+                    seen_images.add(key_str)
+                    image_suggestions.append(key_str)
+        return {
+            "datasetName": clean_name,
+            "fields": fields,
+            "imageFieldSuggestions": image_suggestions,
+            "sampleCount": len(records),
+            "totalRecords": int(res.get("total") or 0),
+        }
 
     @router.get("/bindings")
     async def list_bindings(

@@ -60,6 +60,8 @@ export const DESKTOP_PROXY_SCHEDULE_EN_US: Record<string, string> = {
   "动态代理提供商 *": "Provider *",
   "例如：快代理私密池": "e.g., KDL DPS Pool",
   "API 地址": "API Base URL",
+  "前置中转代理（可选）": "Pre-Relay Proxy (optional)",
+  "例如：socks5h://127.0.0.1:18081（海外服务器经境内中转访问代理商与节点）": "e.g., socks5h://127.0.0.1:18081 (chain extraction API & proxy nodes via a domestic relay)",
   "清空": "Clear",
   "已保存 {mask}（留空保留）": "Saved {mask} (leave blank to keep)",
   "输入 Secret ID": "Enter Secret ID",

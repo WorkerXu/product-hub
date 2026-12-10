@@ -21,6 +21,11 @@ import socksio.socks5 as s5
 VALID_PROXY_PROTOCOLS: tuple[str, ...] = ("http", "https", "socks5", "socks5h", "socks4")
 
 IPV4_CHECK_URL = "https://api.ipify.org?format=json"
+IPV4_FALLBACK_URLS: tuple[str, ...] = (
+    "https://api.ipify.org?format=json",
+    "https://myip.ipip.net/json",
+    "http://ip.3322.net",
+)
 IPV6_CHECK_URL = "https://api6.ipify.org?format=json"
 GEO_CHECK_TEMPLATE = "https://ipwho.is/{}?fields=ip,success,country_code,region,city,timezone.id"
 
@@ -35,6 +40,7 @@ class ProxySpec:
     username: str = ""
     password: str = ""
     bypass: str = ""
+    relay_url: str = ""
     id: str | None = None
     name: str = ""
     country_code: str = ""
@@ -44,6 +50,8 @@ class ProxySpec:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProxySpec:
         last_test = data.get("lastTest") if isinstance(data.get("lastTest"), dict) else {}
+        pool_cfg = data.get("poolConfig") if isinstance(data.get("poolConfig"), dict) else {}
+        relay_url = str(data.get("relayUrl") or pool_cfg.get("relayProxyUrl") or "").strip()
         return cls(
             id=str(data.get("id") or "") or None,
             name=str(data.get("name") or ""),
@@ -53,6 +61,7 @@ class ProxySpec:
             username=str(data.get("username") or ""),
             password=str(data.get("password") or ""),
             bypass=str(data.get("bypass") or "").strip(),
+            relay_url=relay_url,
             country_code=str(data.get("countryCode") or last_test.get("countryCode") or ""),
             timezone=str(data.get("timezone") or last_test.get("timezone") or ""),
             exit_ip=str(data.get("exitIp") or last_test.get("ipv4") or last_test.get("ipv6") or ""),
@@ -259,19 +268,75 @@ def proxy_spec_to_playwright_dict(spec: ProxySpec) -> dict[str, str]:
 
 
 def needs_local_socks_bridge(spec: ProxySpec) -> bool:
-    """Chromium does not support username/password auth on SOCKS5; bridge via local HTTP CONNECT."""
+    """Chromium does not support username/password auth on SOCKS5 or chained relay hops; bridge via local HTTP CONNECT."""
+    if spec.relay_url:
+        return True
     if spec.protocol == "socks4":
         return True
     return spec.protocol in ("socks5", "socks5h") and bool(spec.username or spec.password)
 
 
 def needs_local_proxy_bridge_for_cdp(spec: ProxySpec) -> bool:
-    """Direct Chromium `--proxy-server` flags cannot carry credentials safely; route through loopback bridge."""
+    """Direct Chromium `--proxy-server` flags cannot carry credentials or relay hops safely; route through loopback bridge."""
     if needs_local_socks_bridge(spec):
         return True
     if spec.protocol == "https":
         return True
     return bool(spec.username or spec.password)
+
+
+async def _open_raw_http_connect(
+    relay_spec: ProxySpec,
+    target_host: str,
+    target_port: int,
+    *,
+    timeout_s: float = 10.0,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    ssl_ctx = ssl.create_default_context() if relay_spec.protocol == "https" else None
+    u_reader, u_writer = await asyncio.wait_for(
+        asyncio.open_connection(relay_spec.host, int(relay_spec.port), ssl=ssl_ctx),
+        timeout=timeout_s,
+    )
+    try:
+        authority = f"{_format_host(target_host)}:{int(target_port)}"
+        req_lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+        if relay_spec.username or relay_spec.password:
+            token = base64.b64encode(f"{relay_spec.username}:{relay_spec.password}".encode("utf-8")).decode("ascii")
+            req_lines.append(f"Proxy-Authorization: Basic {token}")
+        req_lines.extend(["", ""])
+        u_writer.write("\r\n".join(req_lines).encode("latin-1"))
+        await u_writer.drain()
+        reply_head = await asyncio.wait_for(u_reader.readuntil(b"\r\n\r\n"), timeout=timeout_s)
+        status_line = reply_head.decode("latin-1", errors="replace").split("\r\n", 1)[0]
+        parts = status_line.split(" ", 2)
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        if not (200 <= code < 300):
+            raise RuntimeError(f"前置中转 HTTP 代理 CONNECT 失败：{status_line}")
+        return u_reader, u_writer
+    except BaseException:
+        u_writer.close()
+        with suppress(OSError):
+            await u_writer.wait_closed()
+        raise
+
+
+async def _open_tcp_stream(
+    host: str,
+    port: int,
+    *,
+    relay_url: str = "",
+    timeout_s: float = 10.0,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    clean_relay = str(relay_url or "").strip()
+    if not clean_relay:
+        return await asyncio.wait_for(asyncio.open_connection(host, int(port)), timeout=timeout_s)
+    relay_spec = parse_proxy_url(clean_relay, default_protocol="socks5")
+    relay_spec.relay_url = ""
+    if relay_spec.protocol in ("http", "https"):
+        return await _open_raw_http_connect(relay_spec, host, int(port), timeout_s=timeout_s)
+    if relay_spec.protocol == "socks4":
+        return await _connect_upstream_socks4(relay_spec, host, int(port), timeout_s=timeout_s)
+    return await _connect_upstream_socks5(relay_spec, host, int(port), timeout_s=timeout_s)
 
 
 async def _relay_streams(
@@ -300,9 +365,11 @@ async def _connect_upstream_socks5(
     *,
     timeout_s: float = 10.0,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    u_reader, u_writer = await asyncio.wait_for(
-        asyncio.open_connection(spec.host, int(spec.port)),
-        timeout=timeout_s,
+    u_reader, u_writer = await _open_tcp_stream(
+        spec.host,
+        int(spec.port),
+        relay_url=spec.relay_url,
+        timeout_s=timeout_s,
     )
     try:
         conn = s5.SOCKS5Connection()
@@ -365,9 +432,11 @@ async def _connect_upstream_socks4(
     *,
     timeout_s: float = 10.0,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    u_reader, u_writer = await asyncio.wait_for(
-        asyncio.open_connection(spec.host, int(spec.port)),
-        timeout=timeout_s,
+    u_reader, u_writer = await _open_tcp_stream(
+        spec.host,
+        int(spec.port),
+        relay_url=spec.relay_url,
+        timeout_s=timeout_s,
     )
     try:
         user_bytes = spec.username.encode("utf-8", errors="replace")
@@ -451,10 +520,29 @@ class LocalProxyBridge:
 
     async def _open_upstream_http_proxy(self, *, timeout_s: float = 10.0) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         ssl_ctx = ssl.create_default_context() if self.spec.protocol == "https" else None
-        return await asyncio.wait_for(
-            asyncio.open_connection(self.spec.host, int(self.spec.port), ssl=ssl_ctx),
-            timeout=timeout_s,
+        if not self.spec.relay_url:
+            return await asyncio.wait_for(
+                asyncio.open_connection(self.spec.host, int(self.spec.port), ssl=ssl_ctx),
+                timeout=timeout_s,
+            )
+        u_reader, u_writer = await _open_tcp_stream(
+            self.spec.host,
+            int(self.spec.port),
+            relay_url=self.spec.relay_url,
+            timeout_s=timeout_s,
         )
+        if ssl_ctx is not None:
+            try:
+                await asyncio.wait_for(
+                    u_writer.start_tls(ssl_ctx, server_hostname=self.spec.host),
+                    timeout=timeout_s,
+                )
+            except BaseException:
+                u_writer.close()
+                with suppress(OSError):
+                    await u_writer.wait_closed()
+                raise
+        return u_reader, u_writer
 
     async def _connect_upstream_http_connect(
         self,
@@ -601,11 +689,11 @@ class LocalProxyBridge:
 
 @asynccontextmanager
 async def httpx_proxy_url(spec: ProxySpec | None):
-    """Yield an httpx-compatible proxy URL (spinning up LocalProxyBridge only for SOCKS4)."""
+    """Yield an httpx-compatible proxy URL (spinning up LocalProxyBridge for SOCKS4 or chained relay proxies)."""
     if spec is None:
         yield None
         return
-    if spec.protocol == "socks4":
+    if spec.protocol == "socks4" or bool(spec.relay_url):
         bridge = LocalProxyBridge(spec)
         try:
             yield await bridge.start()
@@ -615,26 +703,50 @@ async def httpx_proxy_url(spec: ProxySpec | None):
     yield proxy_spec_to_httpx_url(spec)
 
 
+def _extract_ip_from_probe_response(resp: httpx.Response) -> str:
+    text = (resp.text or "").strip()
+    if not text:
+        raise ValueError("未返回有效 IP")
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            nested = data.get("data")
+            cand = (
+                data.get("ip")
+                or (nested.get("ip") if isinstance(nested, dict) else None)
+                or data.get("query")
+            )
+            if cand:
+                ip_val = str(cand).strip()
+                ipaddress.ip_address(ip_val)
+                return ip_val
+    except ValueError:
+        pass
+    first_token = text.splitlines()[0].strip()
+    ipaddress.ip_address(first_token)
+    return first_token
+
+
 async def test_proxy_egress(spec: ProxySpec, *, timeout_s: float = 8.0) -> dict[str, Any]:
     """Probe proxy connectivity, IPv4/IPv6 egress IPs, latency, and IP geolocation."""
     async with httpx_proxy_url(spec) as proxy_url:
-        async def _probe_ip(url: str) -> tuple[str | None, int | None, str | None]:
-            t0 = time.perf_counter()
-            try:
-                async with httpx.AsyncClient(proxy=proxy_url, timeout=timeout_s, trust_env=False) as client:
-                    resp = await client.get(url)
-                    resp.raise_for_status()
-                    data = resp.json()
-                    ip_val = str((data or {}).get("ip") or "").strip()
-                    if not ip_val:
-                        raise ValueError("未返回有效 IP")
-                    return ip_val, max(1, round((time.perf_counter() - t0) * 1000)), None
-            except Exception as exc:
-                return None, None, str(exc) or type(exc).__name__
+        async def _probe_ip(urls: tuple[str, ...]) -> tuple[str | None, int | None, str | None]:
+            last_err: str | None = None
+            for url in urls:
+                t0 = time.perf_counter()
+                try:
+                    async with httpx.AsyncClient(proxy=proxy_url, timeout=timeout_s, trust_env=False) as client:
+                        resp = await client.get(url)
+                        resp.raise_for_status()
+                        ip_val = _extract_ip_from_probe_response(resp)
+                        return ip_val, max(1, round((time.perf_counter() - t0) * 1000)), None
+                except Exception as exc:
+                    last_err = str(exc) or type(exc).__name__
+            return None, None, last_err
 
         (ipv4, lat4, err4), (ipv6, lat6, err6) = await asyncio.gather(
-            _probe_ip(IPV4_CHECK_URL),
-            _probe_ip(IPV6_CHECK_URL),
+            _probe_ip(IPV4_FALLBACK_URLS),
+            _probe_ip((IPV6_CHECK_URL,)),
         )
         ok = bool(ipv4 or ipv6)
         target_ip = ipv4 or ipv6

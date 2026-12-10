@@ -1,11 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Modal, Switch } from "@arco-design/web-react";
 import {
   Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Eye,
   GitMerge,
   Image as ImageIcon,
   Layers,
@@ -23,12 +20,14 @@ import {
   X,
 } from "lucide-react";
 import { StudioButton } from "@/components/ui/StudioButton";
+import { StudioPagination } from "@/components/ui/StudioPagination";
 import { StudioSelect } from "@/components/ui/StudioSelect";
 import { DesktopPageHeading } from "./DesktopPageHeading";
 import type { OperationNotice } from "./DesktopNotice";
 import type {
   PiAttributeDef,
   PiDatasetBinding,
+  PiDatasetFieldsResponse,
   PiDatasetOption,
   PiDiscovery,
   PiGroup,
@@ -356,6 +355,15 @@ function formatVal(val: unknown): string {
   }
 }
 
+function matchSelectOption(inputValue: string, option: { props?: unknown } | null | undefined): boolean {
+  const q = inputValue.trim().toLowerCase();
+  if (!q) return true;
+  const props = (option?.props ?? {}) as Record<string, unknown>;
+  const val = String(props.value ?? "").toLowerCase();
+  const extra = String(props.extra ?? "").toLowerCase();
+  return val.includes(q) || extra.includes(q);
+}
+
 export function ProductIntelView({
   onNotice,
   onOpenModelSettings,
@@ -368,19 +376,32 @@ export function ProductIntelView({
   const [profiles, setProfiles] = useState<PiProfile[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
 
-  // Groups state
+  // Tab 1: Attribute filters (for 40-50+ attributes)
+  const [attrQuery, setAttrQuery] = useState("");
+  const [attrTypeFilter, setAttrTypeFilter] = useState<string>("all");
+  const [attrPolicyFilter, setAttrPolicyFilter] = useState<string>("all");
+
+  // Tab 2: Groups state
   const [groups, setGroups] = useState<PiGroup[]>([]);
+  const [groupsLoading, setGroupsLoading] = useState(false);
+  const [groupAttrCounts, setGroupAttrCounts] = useState<Record<string, number>>({});
   const [groupAttrFilter, setGroupAttrFilter] = useState<string>("all");
   const [groupStatusFilter, setGroupStatusFilter] = useState<string>("all");
   const [groupQuery, setGroupQuery] = useState("");
+  const [groupPage, setGroupPage] = useState(1);
   const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
+  const [expandedAliasGroupIds, setExpandedAliasGroupIds] = useState<Set<string>>(() => new Set());
+  const [addingAliasGroupId, setAddingAliasGroupId] = useState<string | null>(null);
   const [aliasDraftByGroup, setAliasDraftByGroup] = useState<Record<string, string>>({});
+  const groupSelectAllRef = useRef<HTMLInputElement>(null);
+  const groupsFetchSeqRef = useRef(0);
+  const groupsAbortRef = useRef<AbortController | null>(null);
 
-  // Discoveries state
+  // Tab 3: Discoveries state
   const [discoveries, setDiscoveries] = useState<PiDiscovery[]>([]);
   const [discoveryStatusFilter, setDiscoveryStatusFilter] = useState<string>("open");
 
-  // Debug & batch & model settings state
+  // Tab 4: Debug & batch & dataset bindings & model settings state
   const [debugText, setDebugText] = useState("");
   const [debugImagesText, setDebugImagesText] = useState("");
   const [debugPersist, setDebugPersist] = useState(true);
@@ -392,10 +413,19 @@ export function ProductIntelView({
   const [datasets, setDatasets] = useState<PiDatasetOption[]>([]);
   const [bindings, setBindings] = useState<PiDatasetBinding[]>([]);
   const [jobs, setJobs] = useState<PiJob[]>([]);
+  const [editingBindingId, setEditingBindingId] = useState<string | null>(null);
   const [bindingDataset, setBindingDataset] = useState("");
-  const [bindingTextFields, setBindingTextFields] = useState("");
-  const [bindingImageFields, setBindingImageFields] = useState("");
+  const [bindingTextFields, setBindingTextFields] = useState<string[]>([]);
+  const [bindingImageFields, setBindingImageFields] = useState<string[]>([]);
   const [bindingAutoTrigger, setBindingAutoTrigger] = useState(false);
+  const [savingBinding, setSavingBinding] = useState(false);
+  const [datasetFieldOptions, setDatasetFieldOptions] = useState<string[]>([]);
+  const [datasetImageSuggestions, setDatasetImageSuggestions] = useState<string[]>([]);
+  const [datasetFieldsSampleCount, setDatasetFieldsSampleCount] = useState<number>(0);
+  const [datasetFieldsLoading, setDatasetFieldsLoading] = useState(false);
+  const [datasetFieldsError, setDatasetFieldsError] = useState<string | null>(null);
+  const datasetFieldsSeqRef = useRef(0);
+  const datasetFieldsAbortRef = useRef<AbortController | null>(null);
 
   const [settings, setSettings] = useState<PiModelSettings | null>(null);
 
@@ -414,6 +444,17 @@ export function ProductIntelView({
     scopeKey: string;
     canonicalName: string;
     aliasesText: string;
+  } | null>(null);
+  const [editGroupModal, setEditGroupModal] = useState<{
+    group: PiGroup;
+    canonicalName: string;
+    groupCode: string;
+    saving: boolean;
+    error: string | null;
+  } | null>(null);
+  const [deleteGroupsModal, setDeleteGroupsModal] = useState<{
+    groups: PiGroup[];
+    deleting: boolean;
   } | null>(null);
   const [mergeModal, setMergeModal] = useState<{
     sourceIds: string[];
@@ -445,17 +486,44 @@ export function ProductIntelView({
   }, []);
 
   const fetchGroups = useCallback(async (pid: string) => {
+    groupsAbortRef.current?.abort();
     if (!pid) {
       setGroups([]);
+      setGroupsLoading(false);
       return;
     }
-    const params = new URLSearchParams({ profileId: pid });
-    if (groupAttrFilter !== "all") params.set("attrCode", groupAttrFilter);
-    if (groupStatusFilter !== "all") params.set("status", groupStatusFilter);
-    if (groupQuery.trim()) params.set("q", groupQuery.trim());
-    const res = await apiJson<{ groups: PiGroup[] }>(`/groups?${params.toString()}`);
-    setGroups(res.groups);
-  }, [groupAttrFilter, groupStatusFilter, groupQuery]);
+    const ctrl = new AbortController();
+    groupsAbortRef.current = ctrl;
+    const seq = ++groupsFetchSeqRef.current;
+    setGroupsLoading(true);
+    try {
+      const params = new URLSearchParams({ profileId: pid });
+      if (groupAttrFilter !== "all") params.set("attrCode", groupAttrFilter);
+      if (groupStatusFilter !== "all") params.set("status", groupStatusFilter);
+      if (groupQuery.trim()) params.set("q", groupQuery.trim());
+      const res = await apiJson<{ groups: PiGroup[] }>(`/groups?${params.toString()}`, {
+        signal: ctrl.signal,
+      });
+      if (seq !== groupsFetchSeqRef.current) return;
+      const nextGroups = res.groups || [];
+      setGroups(nextGroups);
+      if (groupAttrFilter === "all" && groupStatusFilter === "all" && !groupQuery.trim()) {
+        const counts: Record<string, number> = {};
+        for (const g of nextGroups) {
+          counts[g.attrCode] = (counts[g.attrCode] || 0) + 1;
+        }
+        setGroupAttrCounts(counts);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (seq !== groupsFetchSeqRef.current) return;
+      onNotice({ state: "error", title: err instanceof Error ? err.message : "加载属性组失败" });
+    } finally {
+      if (seq === groupsFetchSeqRef.current) {
+        setGroupsLoading(false);
+      }
+    }
+  }, [groupAttrFilter, groupStatusFilter, groupQuery, onNotice]);
 
   const fetchDiscoveries = useCallback(async (pid: string) => {
     if (!pid) {
@@ -514,6 +582,69 @@ export function ProductIntelView({
     window.addEventListener("product-hub:product-intel-changed", onChanged);
     return () => window.removeEventListener("product-hub:product-intel-changed", onChanged);
   }, [fetchProfiles, fetchGroups, fetchDiscoveries, fetchDebugPanelData, subTab, selectedProfile?.id]);
+
+  // Cleanup in-flight aborts on unmount
+  useEffect(() => {
+    return () => {
+      groupsAbortRef.current?.abort();
+      datasetFieldsAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Reset group pagination when filters or profile change
+  useEffect(() => {
+    setGroupPage(1);
+  }, [selectedProfile?.id, groupAttrFilter, groupStatusFilter, groupQuery]);
+
+  // Prune stale selectedGroupIds when groups list updates
+  useEffect(() => {
+    const validIds = new Set(groups.map((g) => g.id));
+    setSelectedGroupIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [groups]);
+
+  // Fetch dataset columns when selected binding dataset changes (AbortController + seq anti-race)
+  useEffect(() => {
+    datasetFieldsAbortRef.current?.abort();
+    const clean = bindingDataset.trim();
+    if (!clean) {
+      setDatasetFieldOptions([]);
+      setDatasetImageSuggestions([]);
+      setDatasetFieldsSampleCount(0);
+      setDatasetFieldsError(null);
+      setDatasetFieldsLoading(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    datasetFieldsAbortRef.current = ctrl;
+    const seq = ++datasetFieldsSeqRef.current;
+    setDatasetFieldsLoading(true);
+    setDatasetFieldsError(null);
+    void apiJson<PiDatasetFieldsResponse>(`/datasets/${encodeURIComponent(clean)}/fields`, {
+      signal: ctrl.signal,
+    })
+      .then((res) => {
+        if (seq !== datasetFieldsSeqRef.current) return;
+        setDatasetFieldOptions(res.fields || []);
+        setDatasetImageSuggestions(res.imageFieldSuggestions || []);
+        setDatasetFieldsSampleCount(res.sampleCount || 0);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (seq !== datasetFieldsSeqRef.current) return;
+        setDatasetFieldOptions([]);
+        setDatasetImageSuggestions([]);
+        setDatasetFieldsSampleCount(0);
+        setDatasetFieldsError(err instanceof Error ? err.message : "读取字段失败");
+      })
+      .finally(() => {
+        if (seq === datasetFieldsSeqRef.current) {
+          setDatasetFieldsLoading(false);
+        }
+      });
+  }, [bindingDataset]);
 
   // ------------------------------------------------------------------
   // Handlers: Profiles & Attributes
@@ -681,9 +812,71 @@ export function ProductIntelView({
         body: JSON.stringify({ rawAlias: raw }),
       });
       setAliasDraftByGroup((prev) => ({ ...prev, [group.id]: "" }));
+      setAddingAliasGroupId(null);
       if (selectedProfile) await fetchGroups(selectedProfile.id);
     } catch (err) {
       onNotice({ state: "error", title: err instanceof Error ? err.message : "添加别名失败" });
+    }
+  };
+
+  const handleSaveEditGroup = async () => {
+    if (!editGroupModal || editGroupModal.saving) return;
+    const cleanName = editGroupModal.canonicalName.trim();
+    const cleanCode = editGroupModal.groupCode.trim();
+    if (!cleanName) {
+      setEditGroupModal((prev) => (prev ? { ...prev, error: "标准名称不能为空" } : prev));
+      return;
+    }
+    if (!cleanCode) {
+      setEditGroupModal((prev) => (prev ? { ...prev, error: "组编码不能为空" } : prev));
+      return;
+    }
+    setEditGroupModal((prev) => (prev ? { ...prev, saving: true, error: null } : prev));
+    try {
+      await apiJson<PiGroup>(`/groups/${encodeURIComponent(editGroupModal.group.id)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          canonicalName: cleanName,
+          groupCode: cleanCode,
+        }),
+      });
+      setEditGroupModal(null);
+      if (selectedProfile) await fetchGroups(selectedProfile.id);
+      await fetchProfiles();
+      onNotice({ state: "success", title: `标准名已更新为「${cleanName}」` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "更新属性组失败";
+      setEditGroupModal((prev) => (prev ? { ...prev, saving: false, error: msg } : prev));
+    }
+  };
+
+  const handleConfirmDeleteGroups = async () => {
+    if (!deleteGroupsModal || deleteGroupsModal.deleting || deleteGroupsModal.groups.length === 0) return;
+    const targets = deleteGroupsModal.groups;
+    setDeleteGroupsModal((prev) => (prev ? { ...prev, deleting: true } : prev));
+    try {
+      if (targets.length === 1) {
+        await apiJson(`/groups/${encodeURIComponent(targets[0].id)}`, { method: "DELETE" });
+      } else {
+        await apiJson("/groups/batch-delete", {
+          method: "POST",
+          body: JSON.stringify({ groupIds: targets.map((g) => g.id) }),
+        });
+      }
+      const deletedSet = new Set(targets.map((g) => g.id));
+      setSelectedGroupIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+      setDeleteGroupsModal(null);
+      if (selectedProfile) await fetchGroups(selectedProfile.id);
+      await fetchProfiles();
+      onNotice({
+        state: "success",
+        title: targets.length === 1
+          ? `已删除属性组「${targets[0].canonicalName}」`
+          : `已批量删除 ${targets.length} 个属性组`,
+      });
+    } catch (err) {
+      setDeleteGroupsModal((prev) => (prev ? { ...prev, deleting: false } : prev));
+      onNotice({ state: "error", title: err instanceof Error ? err.message : "删除属性组失败" });
     }
   };
 
@@ -794,30 +987,66 @@ export function ProductIntelView({
     }
   };
 
-  const handleCreateBinding = async () => {
+  const resetBindingForm = () => {
+    setEditingBindingId(null);
+    setBindingDataset("");
+    setBindingTextFields([]);
+    setBindingImageFields([]);
+    setBindingAutoTrigger(false);
+  };
+
+  const handleStartEditBinding = (binding: PiDatasetBinding) => {
+    setEditingBindingId(binding.id);
+    setBindingDataset(binding.datasetName);
+    setBindingTextFields([...(binding.textFields || [])]);
+    setBindingImageFields([...(binding.imageFields || [])]);
+    setBindingAutoTrigger(Boolean(binding.autoTrigger));
+  };
+
+  const handleSaveBinding = async () => {
     if (!selectedProfile || !bindingDataset.trim()) {
       onNotice({ state: "error", title: "请选择或输入数据集名称" });
       return;
     }
+    const cleanTextFields = Array.from(
+      new Set(bindingTextFields.map((s) => s.trim()).filter(Boolean)),
+    );
+    const cleanImageFields = Array.from(
+      new Set(bindingImageFields.map((s) => s.trim()).filter(Boolean)),
+    );
+    setSavingBinding(true);
     try {
-      await apiJson("/bindings", {
-        method: "POST",
-        body: JSON.stringify({
-          datasetName: bindingDataset.trim(),
-          profileId: selectedProfile.id,
-          textFields: bindingTextFields.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
-          imageFields: bindingImageFields.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
-          autoTrigger: bindingAutoTrigger,
-          enabled: true,
-        }),
-      });
-      setBindingDataset("");
-      setBindingTextFields("");
-      setBindingImageFields("");
+      if (editingBindingId) {
+        await apiJson(`/bindings/${encodeURIComponent(editingBindingId)}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            datasetName: bindingDataset.trim(),
+            textFields: cleanTextFields,
+            imageFields: cleanImageFields,
+            autoTrigger: bindingAutoTrigger,
+          }),
+        });
+        onNotice({ state: "success", title: `已更新数据集「${bindingDataset.trim()}」绑定` });
+      } else {
+        await apiJson("/bindings", {
+          method: "POST",
+          body: JSON.stringify({
+            datasetName: bindingDataset.trim(),
+            profileId: selectedProfile.id,
+            textFields: cleanTextFields,
+            imageFields: cleanImageFields,
+            autoTrigger: bindingAutoTrigger,
+            enabled: true,
+          }),
+        });
+        onNotice({ state: "success", title: "数据集绑定已保存" });
+      }
+      resetBindingForm();
       await fetchDebugPanelData();
-      onNotice({ state: "success", title: "数据集绑定已保存" });
     } catch (err) {
       onNotice({ state: "error", title: err instanceof Error ? err.message : "保存绑定失败" });
+    } finally {
+      setSavingBinding(false);
     }
   };
 
@@ -856,6 +1085,7 @@ export function ProductIntelView({
   const handleDeleteBinding = async (bindingId: string) => {
     try {
       await apiJson(`/bindings/${encodeURIComponent(bindingId)}`, { method: "DELETE" });
+      if (editingBindingId === bindingId) resetBindingForm();
       await fetchDebugPanelData();
     } catch (err) {
       onNotice({ state: "error", title: err instanceof Error ? err.message : "删除绑定失败" });
@@ -863,19 +1093,124 @@ export function ProductIntelView({
   };
 
   // ------------------------------------------------------------------
-  // Render
+  // Derived views (Tab 1 filters, Tab 2 pagination & selection, Tab 4 options)
   // ------------------------------------------------------------------
+
+  const filteredAttributes = useMemo(() => {
+    const q = attrQuery.trim().toLowerCase();
+    return effectiveAttributes.filter((attr) => {
+      if (attrTypeFilter !== "all" && attr.valueType !== attrTypeFilter) return false;
+      if (attrPolicyFilter === "grouped" && attr.groupingMode === "none") return false;
+      if (attrPolicyFilter === "image" && attr.imagePolicy === "never") return false;
+      if (attrPolicyFilter === "required" && !attr.required) return false;
+      if (attrPolicyFilter === "disabled" && attr.enabled) return false;
+      if (q) {
+        const hay = `${attr.label} ${attr.code} ${attr.extractionHint || ""} ${attr.description || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [effectiveAttributes, attrQuery, attrTypeFilter, attrPolicyFilter]);
+
+  const hasAttrFilters = Boolean(attrQuery.trim()) || attrTypeFilter !== "all" || attrPolicyFilter !== "all";
+
+  const GROUP_PAGE_SIZE = 25;
+  const ALIAS_COLLAPSE_LIMIT = 5;
+
+  const groupById = useMemo(() => {
+    const map = new Map<string, PiGroup>();
+    for (const g of groups) map.set(g.id, g);
+    return map;
+  }, [groups]);
+
+  const groupTotalPages = Math.max(1, Math.ceil(groups.length / GROUP_PAGE_SIZE));
+  const visibleGroupPage = Math.min(groupPage, groupTotalPages);
+  const visibleGroups = useMemo(
+    () => groups.slice((visibleGroupPage - 1) * GROUP_PAGE_SIZE, visibleGroupPage * GROUP_PAGE_SIZE),
+    [groups, visibleGroupPage],
+  );
+
+  const selectedGroupIdSet = useMemo(() => new Set(selectedGroupIds), [selectedGroupIds]);
+  const visibleGroupIds = useMemo(() => visibleGroups.map((g) => g.id), [visibleGroups]);
+  const allVisibleGroupsSelected = visibleGroupIds.length > 0 && visibleGroupIds.every((id) => selectedGroupIdSet.has(id));
+  const someVisibleGroupsSelected = visibleGroupIds.some((id) => selectedGroupIdSet.has(id)) && !allVisibleGroupsSelected;
+  const allFilteredGroupsSelected = groups.length > 0 && groups.every((g) => selectedGroupIdSet.has(g.id));
+
+  useEffect(() => {
+    if (groupSelectAllRef.current) {
+      groupSelectAllRef.current.indeterminate = someVisibleGroupsSelected;
+    }
+  }, [someVisibleGroupsSelected]);
+
+  const selectedGroupObjects = useMemo(
+    () => selectedGroupIds.map((id) => groupById.get(id)).filter((g): g is PiGroup => Boolean(g)),
+    [selectedGroupIds, groupById],
+  );
+
+  const selectedMergeableGroupIds = useMemo(
+    () => selectedGroupObjects.filter((g) => g.status !== "merged").map((g) => g.id),
+    [selectedGroupObjects],
+  );
 
   const activeGroupsForMerge = useMemo(
     () => groups.filter((g) => g.status !== "merged"),
     [groups],
   );
 
+  const toggleSelectAllVisibleGroups = (checked: boolean) => {
+    setSelectedGroupIds((prev) => {
+      const next = new Set(prev);
+      for (const id of visibleGroupIds) {
+        if (checked) next.add(id);
+        else next.delete(id);
+      }
+      return Array.from(next);
+    });
+  };
+
+  const selectAllFilteredGroups = () => {
+    setSelectedGroupIds(groups.map((g) => g.id));
+  };
+
+  const toggleAliasExpanded = (groupId: string) => {
+    setExpandedAliasGroupIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  };
+
   const hasGroupFilters = Boolean(groupQuery.trim()) || groupAttrFilter !== "all" || groupStatusFilter !== "all";
   const selectedProfileBindingsCount = useMemo(
     () => (selectedProfile ? bindings.filter((b) => b.profileId === selectedProfile.id).length : 0),
     [bindings, selectedProfile],
   );
+
+  const uniqueDatasetOptions = useMemo(() => {
+    const byName = new Map<string, number>();
+    for (const d of datasets) {
+      const name = String(d.datasetName || "").trim();
+      if (!name) continue;
+      byName.set(name, (byName.get(name) || 0) + (typeof d.count === "number" ? d.count : 0));
+    }
+    return Array.from(byName.entries()).map(([datasetName, count]) => ({ datasetName, count }));
+  }, [datasets]);
+
+  const textFieldSelectOptions = useMemo(
+    () => Array.from(new Set([...datasetFieldOptions, ...bindingTextFields])),
+    [datasetFieldOptions, bindingTextFields],
+  );
+
+  const imageFieldSelectOptions = useMemo(() => {
+    const suggestedSet = new Set(datasetImageSuggestions);
+    const ordered = [
+      ...datasetImageSuggestions,
+      ...datasetFieldOptions.filter((f) => !suggestedSet.has(f)),
+      ...bindingImageFields,
+    ];
+    return Array.from(new Set(ordered));
+  }, [datasetImageSuggestions, datasetFieldOptions, bindingImageFields]);
 
   return (
     <section className="desktop-page-view pi-page" aria-label="属性中心">
@@ -889,12 +1224,14 @@ export function ProductIntelView({
             <StudioSelect
               aria-label="当前属性方案"
               value={selectedProfile?.id ?? ""}
+              getPopupContainer={() => document.body}
               onChange={(val: string) => {
                 setSelectedProfileId(val);
                 setGroupAttrFilter("all");
                 setSelectedGroupIds([]);
+                setGroupAttrCounts({});
               }}
-              style={{ minWidth: 210 }}
+              style={{ width: 230 }}
             >
               {profiles.map((p) => (
                 <StudioSelect.Option key={p.id} value={p.id}>
@@ -1170,100 +1507,187 @@ export function ProductIntelView({
                         </StudioButton>
                       </div>
                     ) : (
-                      <div className="pi-table-wrap">
-                        <table className="pi-table">
-                          <thead>
-                            <tr>
-                              <th>属性与编码</th>
-                              <th>类型与解析</th>
-                              <th>看图策略</th>
-                              <th>归组策略</th>
-                              <th>状态</th>
-                              <th className="pi-col-actions">操作</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {effectiveAttributes.map((attr) => (
-                              <tr key={attr.id}>
-                                <td>
-                                  <div className="pi-cell-title">
-                                    <strong>{attr.label}</strong>
-                                    <span className="pi-code-quiet">{attr.code}</span>
-                                    {attr.required && <span className="pi-chip pi-chip-warn">必填</span>}
-                                    {attr.multiValue && <span className="pi-chip">多值</span>}
-                                  </div>
-                                  {attr.extractionHint && (
-                                    <div className="pi-cell-sub pi-hint-clamp" title={attr.extractionHint}>{attr.extractionHint}</div>
-                                  )}
-                                </td>
-                                <td>
-                                  <div className="pi-cell-primary">{VALUE_TYPE_LABELS[attr.valueType]}</div>
-                                  {attr.valueType === "numeric" && attr.parseConfig?.targetUnit && (
-                                    <div className="pi-cell-sub tabular-nums">
-                                      单位 {attr.parseConfig.targetUnit}
-                                      {attr.parseConfig.minValue != null || attr.parseConfig.maxValue != null
-                                        ? ` · ${attr.parseConfig.minValue ?? "-∞"}~${attr.parseConfig.maxValue ?? "+∞"}`
-                                        : ""}
-                                    </div>
-                                  )}
-                                  {attr.valueType === "composite" && Array.isArray(attr.parseConfig?.subFields) && (
-                                    <div className="pi-cell-sub">
-                                      {attr.parseConfig.subFields.map((s: any) => s.label || s.key).join(" / ")}
-                                    </div>
-                                  )}
-                                </td>
-                                <td>
-                                  <div className="pi-cell-title">
-                                    <span className={attr.imagePolicy === "never" ? "pi-cell-muted" : "pi-cell-primary"}>
-                                      {IMAGE_POLICY_LABELS[attr.imagePolicy]}
-                                    </span>
-                                    {attr.imagePolicy !== "never" && attr.imageConfig?.requiresOcr && (
-                                      <span className="pi-chip pi-chip-accent">OCR</span>
-                                    )}
-                                  </div>
-                                </td>
-                                <td>
-                                  <div className={attr.groupingMode === "none" ? "pi-cell-muted" : "pi-cell-primary"}>
-                                    {GROUPING_MODE_LABELS[attr.groupingMode]}
-                                  </div>
-                                  {attr.groupingMode !== "none" && (
-                                    <div className="pi-cell-sub">
-                                      {attr.groupingConfig?.scopeAttrCode ? `作用域 ${attr.groupingConfig.scopeAttrCode} · ` : ""}
-                                      {attr.groupingConfig?.strictness === "strict" ? "严格" : "常规"}
-                                      {attr.groupingConfig?.newGroupStatus === "pending" ? " · 新组待审" : ""}
-                                    </div>
-                                  )}
-                                </td>
-                                <td>
-                                  <span className={`pi-status-dot ${attr.enabled ? "is-ok" : "is-muted"}`}>
-                                    {attr.enabled ? "启用" : "停用"}
-                                  </span>
-                                </td>
-                                <td className="pi-col-actions">
-                                  <div className="cf-task-row-actions">
-                                    <StudioButton
-                                      className="studio-icon-button cf-task-row-btn cf-task-row-detail"
-                                      title="编辑属性"
-                                      aria-label={`编辑属性 ${attr.label}`}
-                                      onClick={() => setAttrModal(attrToDraft(attr))}
-                                    >
-                                      <Pencil size={13} aria-hidden="true" />
-                                    </StudioButton>
-                                    <StudioButton
-                                      className="studio-icon-button cf-task-row-btn cf-task-row-danger"
-                                      title="删除属性"
-                                      aria-label={`删除属性 ${attr.label}`}
-                                      onClick={() => void handleDeleteAttribute(attr)}
-                                    >
-                                      <Trash2 size={13} aria-hidden="true" />
-                                    </StudioButton>
-                                  </div>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
+                      <>
+                        <div className="pi-toolbar pi-attr-filter-bar">
+                          <div className="pi-toolbar-left">
+                            <div className="desktop-search-box pi-search-box-unified">
+                              <Search size={14} aria-hidden="true" />
+                              <input
+                                type="text"
+                                placeholder="搜索属性名、编码或提示词..."
+                                aria-label="搜索属性字段"
+                                value={attrQuery}
+                                onChange={(e) => setAttrQuery(e.target.value)}
+                              />
+                              {attrQuery && (
+                                <button
+                                  type="button"
+                                  className="cf-search-clear"
+                                  aria-label="清空属性搜索"
+                                  title="清空属性搜索"
+                                  onClick={() => setAttrQuery("")}
+                                >
+                                  <X size={12} aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
+                            <StudioSelect
+                              aria-label="按数据形态筛选"
+                              value={attrTypeFilter}
+                              onChange={setAttrTypeFilter}
+                              getPopupContainer={() => document.body}
+                              style={{ width: 128 }}
+                            >
+                              <StudioSelect.Option value="all">全部形态</StudioSelect.Option>
+                              {(Object.keys(VALUE_TYPE_LABELS) as PiValueType[]).map((k) => (
+                                <StudioSelect.Option key={k} value={k}>
+                                  {VALUE_TYPE_LABELS[k]}
+                                </StudioSelect.Option>
+                              ))}
+                            </StudioSelect>
+                            <StudioSelect
+                              aria-label="按策略筛选"
+                              value={attrPolicyFilter}
+                              onChange={setAttrPolicyFilter}
+                              getPopupContainer={() => document.body}
+                              style={{ width: 128 }}
+                            >
+                              <StudioSelect.Option value="all">全部策略</StudioSelect.Option>
+                              <StudioSelect.Option value="grouped">启用归组</StudioSelect.Option>
+                              <StudioSelect.Option value="image">启用看图</StudioSelect.Option>
+                              <StudioSelect.Option value="required">必填字段</StudioSelect.Option>
+                              <StudioSelect.Option value="disabled">已停用</StudioSelect.Option>
+                            </StudioSelect>
+                            {hasAttrFilters && (
+                              <StudioButton
+                                className="studio-button"
+                                onClick={() => {
+                                  setAttrQuery("");
+                                  setAttrTypeFilter("all");
+                                  setAttrPolicyFilter("all");
+                                }}
+                              >
+                                <span>重置</span>
+                              </StudioButton>
+                            )}
+                          </div>
+                          <span className="pi-muted-line tabular-nums">
+                            显示 {formatPiCount(filteredAttributes.length)} / {formatPiCount(effectiveAttributes.length)} 项
+                          </span>
+                        </div>
+
+                        {filteredAttributes.length === 0 ? (
+                          <div className="cf-task-empty pi-empty-compact" role="status">
+                            <p className="cf-task-empty-title">没有匹配的属性字段</p>
+                            <p className="cf-task-empty-desc">尝试调整搜索词或形态/策略筛选条件。</p>
+                            <StudioButton
+                              className="studio-button"
+                              onClick={() => {
+                                setAttrQuery("");
+                                setAttrTypeFilter("all");
+                                setAttrPolicyFilter("all");
+                              }}
+                            >
+                              <span>重置筛选</span>
+                            </StudioButton>
+                          </div>
+                        ) : (
+                          <div className="pi-table-wrap pi-table-scroll">
+                            <table className="pi-table pi-table-sticky">
+                              <thead>
+                                <tr>
+                                  <th>属性与编码</th>
+                                  <th>类型与解析</th>
+                                  <th>看图策略</th>
+                                  <th>归组策略</th>
+                                  <th>状态</th>
+                                  <th className="pi-col-actions">操作</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {filteredAttributes.map((attr) => (
+                                  <tr key={attr.id}>
+                                    <td>
+                                      <div className="pi-cell-title">
+                                        <strong>{attr.label}</strong>
+                                        <span className="pi-code-quiet">{attr.code}</span>
+                                        {attr.required && <span className="pi-chip pi-chip-warn">必填</span>}
+                                        {attr.multiValue && <span className="pi-chip">多值</span>}
+                                      </div>
+                                      {attr.extractionHint && (
+                                        <div className="pi-cell-sub pi-hint-clamp" title={attr.extractionHint}>{attr.extractionHint}</div>
+                                      )}
+                                    </td>
+                                    <td>
+                                      <div className="pi-cell-primary">{VALUE_TYPE_LABELS[attr.valueType]}</div>
+                                      {attr.valueType === "numeric" && attr.parseConfig?.targetUnit && (
+                                        <div className="pi-cell-sub tabular-nums">
+                                          单位 {attr.parseConfig.targetUnit}
+                                          {attr.parseConfig.minValue != null || attr.parseConfig.maxValue != null
+                                            ? ` · ${attr.parseConfig.minValue ?? "-∞"}~${attr.parseConfig.maxValue ?? "+∞"}`
+                                            : ""}
+                                        </div>
+                                      )}
+                                      {attr.valueType === "composite" && Array.isArray(attr.parseConfig?.subFields) && (
+                                        <div className="pi-cell-sub">
+                                          {attr.parseConfig.subFields.map((s: any) => s.label || s.key).join(" / ")}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td>
+                                      <div className="pi-cell-title">
+                                        <span className={attr.imagePolicy === "never" ? "pi-cell-muted" : "pi-cell-primary"}>
+                                          {IMAGE_POLICY_LABELS[attr.imagePolicy]}
+                                        </span>
+                                        {attr.imagePolicy !== "never" && attr.imageConfig?.requiresOcr && (
+                                          <span className="pi-chip pi-chip-accent">OCR</span>
+                                        )}
+                                      </div>
+                                    </td>
+                                    <td>
+                                      <div className={attr.groupingMode === "none" ? "pi-cell-muted" : "pi-cell-primary"}>
+                                        {GROUPING_MODE_LABELS[attr.groupingMode]}
+                                      </div>
+                                      {attr.groupingMode !== "none" && (
+                                        <div className="pi-cell-sub">
+                                          {attr.groupingConfig?.scopeAttrCode ? `作用域 ${attr.groupingConfig.scopeAttrCode} · ` : ""}
+                                          {attr.groupingConfig?.strictness === "strict" ? "严格" : "常规"}
+                                          {attr.groupingConfig?.newGroupStatus === "pending" ? " · 新组待审" : ""}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="pi-col-status">
+                                      <span className={`pi-status-dot ${attr.enabled ? "is-ok" : "is-muted"}`}>
+                                        {attr.enabled ? "启用" : "停用"}
+                                      </span>
+                                    </td>
+                                    <td className="pi-col-actions">
+                                      <div className="cf-task-row-actions">
+                                        <StudioButton
+                                          className="studio-icon-button cf-task-row-btn cf-task-row-detail"
+                                          title="编辑属性"
+                                          aria-label={`编辑属性 ${attr.label}`}
+                                          onClick={() => setAttrModal(attrToDraft(attr))}
+                                        >
+                                          <Pencil size={13} aria-hidden="true" />
+                                        </StudioButton>
+                                        <StudioButton
+                                          className="studio-icon-button cf-task-row-btn cf-task-row-danger"
+                                          title="删除属性"
+                                          aria-label={`删除属性 ${attr.label}`}
+                                          onClick={() => void handleDeleteAttribute(attr)}
+                                        >
+                                          <Trash2 size={13} aria-hidden="true" />
+                                        </StudioButton>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </>
                     )}
                   </>
                 )}
@@ -1282,20 +1706,30 @@ export function ProductIntelView({
                     aria-label="按属性筛选"
                     value={groupAttrFilter}
                     onChange={setGroupAttrFilter}
-                    style={{ width: 168 }}
+                    showSearch
+                    getPopupContainer={() => document.body}
+                    filterOption={matchSelectOption}
+                    style={{ width: 196 }}
                   >
-                    <StudioSelect.Option value="all">全部属性</StudioSelect.Option>
-                    {effectiveAttributes.map((a) => (
-                      <StudioSelect.Option key={a.code} value={a.code}>
-                        {a.label} ({a.code})
-                      </StudioSelect.Option>
-                    ))}
+                    <StudioSelect.Option value="all" extra="全部属性 all">
+                      全部属性
+                    </StudioSelect.Option>
+                    {effectiveAttributes.map((a) => {
+                      const cnt = groupAttrCounts[a.code];
+                      const text = `${a.label} (${a.code})${typeof cnt === "number" ? ` · ${cnt}` : ""}`;
+                      return (
+                        <StudioSelect.Option key={a.code} value={a.code} extra={text}>
+                          {text}
+                        </StudioSelect.Option>
+                      );
+                    })}
                   </StudioSelect>
                   <StudioSelect
                     aria-label="按状态筛选"
                     value={groupStatusFilter}
                     onChange={setGroupStatusFilter}
-                    style={{ width: 126 }}
+                    getPopupContainer={() => document.body}
+                    style={{ width: 120 }}
                   >
                     <StudioSelect.Option value="all">全部状态</StudioSelect.Option>
                     <StudioSelect.Option value="active">已生效</StudioSelect.Option>
@@ -1324,19 +1758,38 @@ export function ProductIntelView({
                     )}
                   </div>
                 </div>
-                <div className="pi-inline-actions">
+                <div className="pi-inline-actions pi-toolbar-right">
+                  {selectedGroupIds.length > 0 && (
+                    <StudioButton
+                      className="studio-button pi-btn-danger-outline"
+                      onClick={() =>
+                        setDeleteGroupsModal({
+                          groups: selectedGroupObjects,
+                          deleting: false,
+                        })
+                      }
+                    >
+                      <Trash2 size={13} aria-hidden="true" />
+                      <span className="tabular-nums">批量删除 ({selectedGroupIds.length})</span>
+                    </StudioButton>
+                  )}
                   <StudioButton
                     className="studio-button"
-                    disabled={selectedGroupIds.length < 2}
+                    disabled={selectedMergeableGroupIds.length < 2}
+                    title={
+                      selectedMergeableGroupIds.length < 2
+                        ? "请至少勾选 2 个未合并的属性组"
+                        : `合并 ${selectedMergeableGroupIds.length} 个属性组`
+                    }
                     onClick={() => {
                       setMergeModal({
-                        sourceIds: selectedGroupIds,
-                        targetGroupId: selectedGroupIds[0] ?? "",
+                        sourceIds: selectedMergeableGroupIds,
+                        targetGroupId: selectedMergeableGroupIds[0] ?? "",
                       });
                     }}
                   >
                     <GitMerge size={13} aria-hidden="true" />
-                    <span className="tabular-nums">合并重定向 ({selectedGroupIds.length})</span>
+                    <span className="tabular-nums">合并重定向 ({selectedMergeableGroupIds.length})</span>
                   </StudioButton>
                   <StudioButton
                     className="studio-button primary-button"
@@ -1356,7 +1809,39 @@ export function ProductIntelView({
                 </div>
               </div>
 
-              {groups.length === 0 ? (
+              {selectedGroupIds.length > 0 && (
+                <div className="pi-selection-bar" role="status" aria-live="polite">
+                  <div className="pi-selection-bar-info tabular-nums">
+                    <span>
+                      已勾选 <strong>{formatPiCount(selectedGroupIds.length)}</strong> / {formatPiCount(groups.length)} 个属性组
+                      （支持跨页保留）
+                    </span>
+                    {!allFilteredGroupsSelected && groups.length > visibleGroups.length && (
+                      <button
+                        type="button"
+                        className="pi-link-btn"
+                        onClick={selectAllFilteredGroups}
+                      >
+                        全选当前筛选的全部 {formatPiCount(groups.length)} 项
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="pi-link-btn pi-link-btn-muted"
+                      onClick={() => setSelectedGroupIds([])}
+                    >
+                      清空勾选
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {groupsLoading && groups.length === 0 ? (
+                <div className="pi-empty-state" role="status">
+                  <Loader2 size={18} className="desktop-studio-spin" aria-hidden="true" />
+                  <span>正在加载属性组…</span>
+                </div>
+              ) : groups.length === 0 ? (
                 <div className="cf-task-empty" role="status">
                   {hasGroupFilters ? (
                     <>
@@ -1381,25 +1866,41 @@ export function ProductIntelView({
                   )}
                 </div>
               ) : (
-                <div className="pi-table-wrap">
-                  <table className="pi-table">
-                    <thead>
-                      <tr>
-                        <th style={{ width: 36 }} />
-                        <th>属性与作用域</th>
-                        <th>标准名与编码</th>
-                        <th>状态</th>
-                        <th>别名词典</th>
-                        <th className="pi-col-actions">操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {groups.map((g) => {
-                        const checked = selectedGroupIds.includes(g.id);
-                        return (
-                          <tr key={g.id}>
-                            <td>
-                              {g.status !== "merged" && (
+                <>
+                  <div className="pi-table-wrap">
+                    <table className="pi-table pi-table-groups">
+                      <thead>
+                        <tr>
+                          <th className="pi-col-check">
+                            <input
+                              ref={groupSelectAllRef}
+                              type="checkbox"
+                              aria-label="全选当前页属性组"
+                              title="全选当前页属性组"
+                              checked={allVisibleGroupsSelected}
+                              onChange={(e) => toggleSelectAllVisibleGroups(e.target.checked)}
+                            />
+                          </th>
+                          <th className="pi-col-attr">属性与作用域</th>
+                          <th className="pi-col-canonical">标准名与编码</th>
+                          <th className="pi-col-status">状态</th>
+                          <th>别名词典</th>
+                          <th className="pi-col-actions">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {visibleGroups.map((g) => {
+                          const checked = selectedGroupIdSet.has(g.id);
+                          const allAliases = g.aliases || [];
+                          const isExpanded = expandedAliasGroupIds.has(g.id);
+                          const hasMoreAliases = allAliases.length > ALIAS_COLLAPSE_LIMIT;
+                          const shownAliases =
+                            hasMoreAliases && !isExpanded ? allAliases.slice(0, ALIAS_COLLAPSE_LIMIT) : allAliases;
+                          const hiddenCount = allAliases.length - shownAliases.length;
+                          const isAddingHere = addingAliasGroupId === g.id;
+                          return (
+                            <tr key={g.id} className={checked ? "is-selected" : undefined}>
+                              <td className="pi-col-check">
                                 <input
                                   type="checkbox"
                                   aria-label={`选择属性组 ${g.canonicalName}`}
@@ -1407,120 +1908,211 @@ export function ProductIntelView({
                                   onChange={(e) => {
                                     setSelectedGroupIds((prev) =>
                                       e.target.checked
-                                        ? [...prev, g.id]
+                                        ? prev.includes(g.id)
+                                          ? prev
+                                          : [...prev, g.id]
                                         : prev.filter((id) => id !== g.id),
                                     );
                                   }}
                                 />
-                              )}
-                            </td>
-                            <td>
-                              <span className="pi-code-quiet">{g.attrCode}</span>
-                              {g.scopeKey && <div className="pi-cell-sub">{g.scopeKey}</div>}
-                            </td>
-                            <td>
-                              <div className="pi-cell-title">
-                                <strong>{g.canonicalName}</strong>
-                                <span className="pi-code-quiet">{g.groupCode}</span>
-                              </div>
-                              {g.status === "merged" && g.mergedIntoGroupCode && (
-                                <div className="pi-cell-sub">重定向至 {g.mergedIntoGroupCode}</div>
-                              )}
-                            </td>
-                            <td>
-                              <span
-                                className={`pi-chip ${
-                                  g.status === "active"
-                                    ? "pi-chip-ok"
-                                    : g.status === "pending"
-                                      ? "pi-chip-warn"
-                                      : ""
-                                }`}
-                              >
-                                {g.status === "active" ? "已生效" : g.status === "pending" ? "待审核" : "已合并"}
-                              </span>
-                            </td>
-                            <td>
-                              <div className="pi-alias-list">
-                                {(g.aliases || []).map((a) => (
-                                  <span key={a.id} className="pi-alias-chip">
-                                    <span>{a.rawAlias}</span>
-                                    {g.status !== "merged" && (
+                              </td>
+                              <td className="pi-col-attr">
+                                <span className="pi-code-quiet">{g.attrCode}</span>
+                                {g.scopeKey && <div className="pi-cell-sub">{g.scopeKey}</div>}
+                              </td>
+                              <td className="pi-col-canonical">
+                                <div className="pi-cell-title">
+                                  <strong>{g.canonicalName}</strong>
+                                  <span className="pi-code-quiet">{g.groupCode}</span>
+                                </div>
+                                {g.status === "merged" && g.mergedIntoGroupCode && (
+                                  <div className="pi-cell-sub">重定向至 {g.mergedIntoGroupCode}</div>
+                                )}
+                              </td>
+                              <td className="pi-col-status">
+                                <span
+                                  className={`pi-chip ${
+                                    g.status === "active"
+                                      ? "pi-chip-ok"
+                                      : g.status === "pending"
+                                        ? "pi-chip-warn"
+                                        : ""
+                                  }`}
+                                >
+                                  {g.status === "active" ? "已生效" : g.status === "pending" ? "待审核" : "已合并"}
+                                </span>
+                              </td>
+                              <td>
+                                <div className="pi-alias-list">
+                                  {shownAliases.map((a) => {
+                                    const isCanon = a.rawAlias.trim() === g.canonicalName.trim();
+                                    return (
+                                      <span
+                                        key={a.id}
+                                        className={`pi-alias-chip ${isCanon ? "is-canonical" : ""}`}
+                                        title={isCanon ? "当前标准名" : a.rawAlias}
+                                      >
+                                        <span>{a.rawAlias}</span>
+                                        {g.status !== "merged" && (
+                                          <button
+                                            type="button"
+                                            className="pi-alias-del"
+                                            title="删除别名"
+                                            aria-label={`删除别名 ${a.rawAlias}`}
+                                            onClick={() => void handleDeleteAlias(a.id)}
+                                          >
+                                            <X size={11} aria-hidden="true" />
+                                          </button>
+                                        )}
+                                      </span>
+                                    );
+                                  })}
+                                  {hasMoreAliases && (
+                                    <button
+                                      type="button"
+                                      className="pi-alias-toggle-btn tabular-nums"
+                                      onClick={() => toggleAliasExpanded(g.id)}
+                                    >
+                                      {isExpanded ? "收起" : `+${hiddenCount} 展开`}
+                                    </button>
+                                  )}
+                                  {g.status !== "merged" && (
+                                    isAddingHere ? (
+                                      <div className="pi-alias-add">
+                                        <input
+                                          autoFocus
+                                          className="desktop-field-input pi-alias-input"
+                                          placeholder="输入别名回车"
+                                          aria-label={`为 ${g.canonicalName} 新增别名`}
+                                          value={aliasDraftByGroup[g.id] ?? ""}
+                                          onChange={(e) =>
+                                            setAliasDraftByGroup((prev) => ({ ...prev, [g.id]: e.target.value }))
+                                          }
+                                          onKeyDown={(e) => {
+                                            if (e.key === "Enter") {
+                                              e.preventDefault();
+                                              void handleAddAlias(g);
+                                            } else if (e.key === "Escape") {
+                                              setAddingAliasGroupId(null);
+                                            }
+                                          }}
+                                          onBlur={() => {
+                                            if (!(aliasDraftByGroup[g.id] || "").trim()) {
+                                              setAddingAliasGroupId(null);
+                                            }
+                                          }}
+                                        />
+                                        <StudioButton
+                                          className="studio-icon-button cf-task-row-btn pi-alias-add-btn"
+                                          title="确认添加别名"
+                                          aria-label={`确认添加别名到 ${g.canonicalName}`}
+                                          onClick={() => void handleAddAlias(g)}
+                                        >
+                                          <Check size={12} aria-hidden="true" />
+                                        </StudioButton>
+                                        <StudioButton
+                                          className="studio-icon-button cf-task-row-btn pi-alias-add-btn"
+                                          title="取消"
+                                          aria-label="取消新增别名"
+                                          onClick={() => setAddingAliasGroupId(null)}
+                                        >
+                                          <X size={12} aria-hidden="true" />
+                                        </StudioButton>
+                                      </div>
+                                    ) : (
                                       <button
                                         type="button"
-                                        className="pi-alias-del"
-                                        title="删除别名"
-                                        aria-label={`删除别名 ${a.rawAlias}`}
-                                        onClick={() => void handleDeleteAlias(a.id)}
+                                        className="pi-alias-trigger-btn"
+                                        aria-label={`为 ${g.canonicalName} 添加别名`}
+                                        onClick={() => setAddingAliasGroupId(g.id)}
                                       >
-                                        <X size={11} aria-hidden="true" />
+                                        <Plus size={11} aria-hidden="true" />
+                                        <span>添加</span>
                                       </button>
-                                    )}
-                                  </span>
-                                ))}
-                                {g.status !== "merged" && (
-                                  <div className="pi-alias-add">
-                                    <input
-                                      className="desktop-field-input pi-alias-input"
-                                      placeholder="新增别名"
-                                      aria-label={`为 ${g.canonicalName} 新增别名`}
-                                      value={aliasDraftByGroup[g.id] ?? ""}
-                                      onChange={(e) =>
-                                        setAliasDraftByGroup((prev) => ({ ...prev, [g.id]: e.target.value }))
-                                      }
-                                      onKeyDown={(e) => {
-                                        if (e.key === "Enter") void handleAddAlias(g);
-                                      }}
-                                    />
+                                    )
+                                  )}
+                                </div>
+                              </td>
+                              <td className="pi-col-actions">
+                                <div className="cf-task-row-actions">
+                                  {g.status === "pending" && (
                                     <StudioButton
-                                      className="studio-icon-button cf-task-row-btn pi-alias-add-btn"
-                                      title="添加别名"
-                                      aria-label={`添加别名到 ${g.canonicalName}`}
-                                      onClick={() => void handleAddAlias(g)}
+                                      className="studio-button primary-button"
+                                      onClick={() => void handleApproveGroup(g)}
                                     >
-                                      <Plus size={12} aria-hidden="true" />
+                                      <Check size={13} aria-hidden="true" />
+                                      <span>转正</span>
                                     </StudioButton>
-                                  </div>
-                                )}
-                              </div>
-                            </td>
-                            <td className="pi-col-actions">
-                              <div className="cf-task-row-actions">
-                                {g.status === "pending" && (
+                                  )}
+                                  {g.status !== "merged" && (
+                                    <StudioButton
+                                      className="studio-icon-button cf-task-row-btn cf-task-row-detail"
+                                      title="编辑标准名与编码"
+                                      aria-label={`编辑属性组 ${g.canonicalName}`}
+                                      onClick={() =>
+                                        setEditGroupModal({
+                                          group: g,
+                                          canonicalName: g.canonicalName,
+                                          groupCode: g.groupCode,
+                                          saving: false,
+                                          error: null,
+                                        })
+                                      }
+                                    >
+                                      <Pencil size={13} aria-hidden="true" />
+                                    </StudioButton>
+                                  )}
+                                  {g.status !== "merged" && activeGroupsForMerge.length > 1 && (
+                                    <StudioButton
+                                      className="studio-icon-button cf-task-row-btn"
+                                      onClick={() => {
+                                        const other = activeGroupsForMerge.find(
+                                          (x) => x.id !== g.id && x.attrCode === g.attrCode && x.scopeKey === g.scopeKey,
+                                        );
+                                        setMergeModal({
+                                          sourceIds: [g.id],
+                                          targetGroupId: other?.id ?? "",
+                                        });
+                                      }}
+                                      title="合并到其他组"
+                                      aria-label={`合并属性组 ${g.canonicalName}`}
+                                    >
+                                      <GitMerge size={13} aria-hidden="true" />
+                                    </StudioButton>
+                                  )}
                                   <StudioButton
-                                    className="studio-button primary-button"
-                                    onClick={() => void handleApproveGroup(g)}
+                                    className="studio-icon-button cf-task-row-btn cf-task-row-danger"
+                                    title="删除属性组"
+                                    aria-label={`删除属性组 ${g.canonicalName}`}
+                                    onClick={() =>
+                                      setDeleteGroupsModal({
+                                        groups: [g],
+                                        deleting: false,
+                                      })
+                                    }
                                   >
-                                    <Check size={13} aria-hidden="true" />
-                                    <span>转正</span>
+                                    <Trash2 size={13} aria-hidden="true" />
                                   </StudioButton>
-                                )}
-                                {g.status !== "merged" && activeGroupsForMerge.length > 1 && (
-                                  <StudioButton
-                                    className="studio-icon-button cf-task-row-btn"
-                                    onClick={() => {
-                                      const other = activeGroupsForMerge.find(
-                                        (x) => x.id !== g.id && x.attrCode === g.attrCode && x.scopeKey === g.scopeKey,
-                                      );
-                                      setMergeModal({
-                                        sourceIds: [g.id],
-                                        targetGroupId: other?.id ?? "",
-                                      });
-                                    }}
-                                    title="合并到其他组"
-                                    aria-label={`合并属性组 ${g.canonicalName}`}
-                                  >
-                                    <GitMerge size={13} aria-hidden="true" />
-                                  </StudioButton>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <StudioPagination
+                    className="pi-groups-pagination"
+                    page={visibleGroupPage}
+                    totalPages={groupTotalPages}
+                    totalItems={groups.length}
+                    itemUnit="个属性组"
+                    ariaLabel="属性组列表分页"
+                    onPageChange={setGroupPage}
+                    hideControlsWhenSinglePage
+                  />
+                </>
               )}
             </div>
           )}
@@ -1536,6 +2128,7 @@ export function ProductIntelView({
                     aria-label="按发现状态筛选"
                     value={discoveryStatusFilter}
                     onChange={setDiscoveryStatusFilter}
+                    getPopupContainer={() => document.body}
                     style={{ width: 140 }}
                   >
                     <StudioSelect.Option value="open">待处理</StudioSelect.Option>
@@ -1819,48 +2412,174 @@ export function ProductIntelView({
               {/* 2. Dataset Bindings & Batch Jobs */}
               <div className="pi-card">
                 <div className="pi-card-header">
-                  <h3>数据集绑定与批跑记录</h3>
+                  <div>
+                    <h3>数据集绑定与批跑记录</h3>
+                    {editingBindingId && (
+                      <p className="pi-muted-line pi-text-accent">
+                        正在编辑绑定「{bindingDataset}」，修改字段映射后点击保存即可生效。
+                      </p>
+                    )}
+                  </div>
+                  {editingBindingId && (
+                    <StudioButton className="studio-button" onClick={resetBindingForm}>
+                      <X size={13} aria-hidden="true" />
+                      <span>取消编辑</span>
+                    </StudioButton>
+                  )}
                 </div>
-                <div className="pi-binding-form">
-                  <input
-                    className="desktop-field-input"
-                    list="pi-dataset-options"
-                    placeholder="数据中心数据集名称"
-                    aria-label="数据集名称"
-                    value={bindingDataset}
-                    onChange={(e) => setBindingDataset(e.target.value)}
-                  />
-                  <datalist id="pi-dataset-options">
-                    {datasets.map((d) => (
-                      <option key={`${d.ruleId || ""}:${d.datasetName}`} value={d.datasetName} />
-                    ))}
-                  </datalist>
-                  <input
-                    className="desktop-field-input"
-                    placeholder="文本字段（逗号分隔，留空自动）"
-                    aria-label="文本字段"
-                    value={bindingTextFields}
-                    onChange={(e) => setBindingTextFields(e.target.value)}
-                  />
-                  <input
-                    className="desktop-field-input"
-                    placeholder="图片字段（逗号分隔，留空自动）"
-                    aria-label="图片字段"
-                    value={bindingImageFields}
-                    onChange={(e) => setBindingImageFields(e.target.value)}
-                  />
-                  <label className="pi-switch-label">
-                    <span>入库自动触发</span>
-                    <Switch size="small" checked={bindingAutoTrigger} onChange={setBindingAutoTrigger} />
-                  </label>
-                  <StudioButton
-                    className="studio-button primary-button"
-                    disabled={!selectedProfile}
-                    onClick={() => void handleCreateBinding()}
-                  >
-                    <Plus size={13} aria-hidden="true" />
-                    <span>绑定当前方案</span>
-                  </StudioButton>
+
+                <div className={`pi-binding-editor ${editingBindingId ? "is-editing" : ""}`}>
+                  <div className="pi-binding-row-top">
+                    <div className="pi-field">
+                      <label>数据中心数据集</label>
+                      <StudioSelect
+                        aria-label="数据集名称"
+                        placeholder="选择数据中心数据集（或输入名称回车创建）"
+                        showSearch
+                        allowCreate
+                        allowClear
+                        disabled={Boolean(editingBindingId)}
+                        value={bindingDataset || undefined}
+                        getPopupContainer={() => document.body}
+                        renderFormat={(_option, value) => String(typeof value === "object" ? value.value : value)}
+                        filterOption={matchSelectOption}
+                        onChange={(val?: string) => {
+                          const nextName = val ? String(val).trim() : "";
+                          setBindingDataset(nextName);
+                          if (!editingBindingId) {
+                            setBindingTextFields([]);
+                            setBindingImageFields([]);
+                          }
+                        }}
+                        style={{ width: "100%" }}
+                      >
+                        {uniqueDatasetOptions.map((d) => (
+                          <StudioSelect.Option key={d.datasetName} value={d.datasetName}>
+                            <span className="pi-dataset-opt">
+                              <span>{d.datasetName}</span>
+                              {d.count > 0 && (
+                                <span className="pi-dataset-opt-count tabular-nums">{formatPiCount(d.count)} 条</span>
+                              )}
+                            </span>
+                          </StudioSelect.Option>
+                        ))}
+                      </StudioSelect>
+                    </div>
+                    <label className="pi-switch-label pi-binding-switch">
+                      <span>入库自动触发</span>
+                      <Switch size="small" checked={bindingAutoTrigger} onChange={setBindingAutoTrigger} />
+                    </label>
+                    <StudioButton
+                      className="studio-button primary-button pi-binding-submit"
+                      disabled={!selectedProfile || !bindingDataset.trim() || savingBinding}
+                      onClick={() => void handleSaveBinding()}
+                    >
+                      {savingBinding ? (
+                        <Loader2 size={13} className="desktop-studio-spin" aria-hidden="true" />
+                      ) : editingBindingId ? (
+                        <Check size={13} aria-hidden="true" />
+                      ) : (
+                        <Plus size={13} aria-hidden="true" />
+                      )}
+                      <span>{editingBindingId ? "保存绑定修改" : "绑定当前方案"}</span>
+                    </StudioButton>
+                  </div>
+
+                  <div className="pi-binding-row-fields">
+                    <div className="pi-field">
+                      <div className="pi-field-head">
+                        <label>文本字段（多选，留空自动推断）</label>
+                        {bindingDataset.trim() && (
+                          <span className="pi-field-meta tabular-nums">
+                            {datasetFieldsLoading
+                              ? "正在读取字段…"
+                              : datasetFieldsError
+                                ? datasetFieldsError
+                                : datasetFieldOptions.length > 0
+                                  ? `已识别 ${datasetFieldOptions.length} 个字段`
+                                  : datasetFieldsSampleCount === 0
+                                    ? "暂无样本，可直接输入回车"
+                                    : "未识别到字段"}
+                          </span>
+                        )}
+                      </div>
+                      <StudioSelect
+                        mode="multiple"
+                        aria-label="文本字段"
+                        placeholder={
+                          bindingDataset.trim()
+                            ? datasetFieldsLoading
+                              ? "正在加载数据集字段…"
+                              : "勾选文本字段，或输入自定义字段名回车（留空自动）"
+                            : "请先选择数据集（也可直接输入字段名回车）"
+                        }
+                        showSearch
+                        allowCreate
+                        allowClear
+                        maxTagCount="responsive"
+                        value={bindingTextFields}
+                        getPopupContainer={() => document.body}
+                        renderFormat={(_option, value) => String(typeof value === "object" ? value.value : value)}
+                        filterOption={matchSelectOption}
+                        onChange={(vals: string[]) => setBindingTextFields(Array.isArray(vals) ? vals : [])}
+                        style={{ width: "100%" }}
+                      >
+                        {textFieldSelectOptions.map((f) => (
+                          <StudioSelect.Option key={f} value={f}>
+                            {f}
+                          </StudioSelect.Option>
+                        ))}
+                      </StudioSelect>
+                    </div>
+
+                    <div className="pi-field">
+                      <div className="pi-field-head">
+                        <label>图片字段（多选，留空自动推断）</label>
+                        {datasetImageSuggestions.length > 0 && bindingImageFields.length === 0 && (
+                          <button
+                            type="button"
+                            className="pi-link-btn"
+                            onClick={() => setBindingImageFields([...datasetImageSuggestions])}
+                          >
+                            填入推荐 ({datasetImageSuggestions.slice(0, 2).join(", ")}{datasetImageSuggestions.length > 2 ? "…" : ""})
+                          </button>
+                        )}
+                      </div>
+                      <StudioSelect
+                        mode="multiple"
+                        aria-label="图片字段"
+                        placeholder={
+                          bindingDataset.trim()
+                            ? datasetFieldsLoading
+                              ? "正在加载数据集字段…"
+                              : "勾选图片字段，或输入自定义字段名回车（留空自动）"
+                            : "请先选择数据集（也可直接输入字段名回车）"
+                        }
+                        showSearch
+                        allowCreate
+                        allowClear
+                        maxTagCount="responsive"
+                        value={bindingImageFields}
+                        getPopupContainer={() => document.body}
+                        renderFormat={(_option, value) => String(typeof value === "object" ? value.value : value)}
+                        filterOption={matchSelectOption}
+                        onChange={(vals: string[]) => setBindingImageFields(Array.isArray(vals) ? vals : [])}
+                        style={{ width: "100%" }}
+                      >
+                        {imageFieldSelectOptions.map((f) => {
+                          const isSuggested = datasetImageSuggestions.includes(f);
+                          return (
+                            <StudioSelect.Option key={f} value={f}>
+                              <span className="pi-dataset-opt">
+                                <span>{f}</span>
+                                {isSuggested && <span className="pi-chip pi-chip-accent">推荐</span>}
+                              </span>
+                            </StudioSelect.Option>
+                          );
+                        })}
+                      </StudioSelect>
+                    </div>
+                  </div>
                 </div>
 
                 {bindings.length > 0 && (
@@ -1878,8 +2597,9 @@ export function ProductIntelView({
                       <tbody>
                         {bindings.map((b) => {
                           const prof = profiles.find((p) => p.id === b.profileId);
+                          const isEditingRow = editingBindingId === b.id;
                           return (
-                            <tr key={b.id}>
+                            <tr key={b.id} className={isEditingRow ? "is-selected" : undefined}>
                               <td><strong>{b.datasetName}</strong></td>
                               <td>{prof?.name || b.profileId}</td>
                               <td className="pi-cell-sub">
@@ -1902,6 +2622,14 @@ export function ProductIntelView({
                                   >
                                     <Play size={12} aria-hidden="true" />
                                     <span>批跑</span>
+                                  </StudioButton>
+                                  <StudioButton
+                                    className="studio-icon-button cf-task-row-btn cf-task-row-detail"
+                                    title="编辑字段映射"
+                                    aria-label={`编辑绑定 ${b.datasetName}`}
+                                    onClick={() => handleStartEditBinding(b)}
+                                  >
+                                    <Pencil size={13} aria-hidden="true" />
                                   </StudioButton>
                                   <StudioButton
                                     className="studio-icon-button cf-task-row-btn cf-task-row-danger"
@@ -2436,17 +3164,23 @@ export function ProductIntelView({
                     <label>作用域依赖属性 (scopeAttrCode)</label>
                     <StudioSelect
                       value={attrModal.scopeAttrCode}
+                      showSearch
+                      getPopupContainer={() => document.body}
+                      filterOption={matchSelectOption}
                       onChange={(v: string) => setAttrModal({ ...attrModal, scopeAttrCode: v })}
                       style={{ width: "100%" }}
                     >
-                      <StudioSelect.Option value="">全局（不依赖其他属性）</StudioSelect.Option>
+                      <StudioSelect.Option value="" extra="全局 global">全局（不依赖其他属性）</StudioSelect.Option>
                       {effectiveAttributes
                         .filter((a) => a.code !== attrModal.code)
-                        .map((a) => (
-                          <StudioSelect.Option key={a.code} value={a.code}>
-                            {a.label} ({a.code})
-                          </StudioSelect.Option>
-                        ))}
+                        .map((a) => {
+                          const text = `${a.label} (${a.code})`;
+                          return (
+                            <StudioSelect.Option key={a.code} value={a.code} extra={text}>
+                              {text}
+                            </StudioSelect.Option>
+                          );
+                        })}
                     </StudioSelect>
                   </div>
                 )}
@@ -2533,14 +3267,20 @@ export function ProductIntelView({
               <label>所属属性 *</label>
               <StudioSelect
                 value={newGroupModal.attrCode}
+                showSearch
+                getPopupContainer={() => document.body}
+                filterOption={matchSelectOption}
                 onChange={(v: string) => setNewGroupModal({ ...newGroupModal, attrCode: v })}
                 style={{ width: "100%" }}
               >
-                {effectiveAttributes.map((a) => (
-                  <StudioSelect.Option key={a.code} value={a.code}>
-                    {a.label} ({a.code})
-                  </StudioSelect.Option>
-                ))}
+                {effectiveAttributes.map((a) => {
+                  const text = `${a.label} (${a.code})`;
+                  return (
+                    <StudioSelect.Option key={a.code} value={a.code} extra={text}>
+                      {text}
+                    </StudioSelect.Option>
+                  );
+                })}
               </StudioSelect>
             </div>
             <div className="pi-field">
@@ -2576,6 +3316,162 @@ export function ProductIntelView({
       )}
 
       {/* ============================================================
+          MODAL: EDIT GROUP CANONICAL NAME & CODE
+         ============================================================ */}
+      {editGroupModal && (
+        <Modal
+          visible
+          alignCenter
+          className="workbench-modal"
+          title="编辑属性组标准名"
+          getChildrenPopupContainer={() => document.body}
+          closable={!editGroupModal.saving}
+          onCancel={() => !editGroupModal.saving && setEditGroupModal(null)}
+          footer={
+            <div className="workflow-delete-actions">
+              <StudioButton
+                className="studio-button"
+                disabled={editGroupModal.saving}
+                onClick={() => setEditGroupModal(null)}
+              >
+                取消
+              </StudioButton>
+              <StudioButton
+                className="studio-button primary-button"
+                disabled={editGroupModal.saving || !editGroupModal.canonicalName.trim() || !editGroupModal.groupCode.trim()}
+                onClick={() => void handleSaveEditGroup()}
+              >
+                {editGroupModal.saving ? "保存中…" : "保存修改"}
+              </StudioButton>
+            </div>
+          }
+        >
+          <div className="pi-modal-form">
+            {editGroupModal.error && (
+              <div className="pi-error-banner" role="alert" style={{ marginTop: 0 }}>
+                {editGroupModal.error}
+              </div>
+            )}
+            <div className="pi-field">
+              <label>所属属性与作用域</label>
+              <div className="pi-cell-title">
+                <span className="pi-code">{editGroupModal.group.attrCode}</span>
+                {editGroupModal.group.scopeKey && (
+                  <span className="pi-cell-sub">{editGroupModal.group.scopeKey}</span>
+                )}
+              </div>
+            </div>
+            <div className="pi-field">
+              <label htmlFor="pi-edit-group-name">标准名称 (canonicalName) *</label>
+              <input
+                id="pi-edit-group-name"
+                className="desktop-field-input"
+                placeholder="例如：CELINE/思琳"
+                value={editGroupModal.canonicalName}
+                onChange={(e) =>
+                  setEditGroupModal({ ...editGroupModal, canonicalName: e.target.value, error: null })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleSaveEditGroup();
+                }}
+              />
+            </div>
+            {(editGroupModal.group.aliases || []).length > 0 && (
+              <div className="pi-field">
+                <label>从已有别名快速设为标准名</label>
+                <div className="pi-alias-list">
+                  {(editGroupModal.group.aliases || []).map((a) => {
+                    const active = editGroupModal.canonicalName.trim() === a.rawAlias.trim();
+                    return (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className={`pi-alias-pick-btn ${active ? "is-active" : ""}`}
+                        onClick={() =>
+                          setEditGroupModal({ ...editGroupModal, canonicalName: a.rawAlias, error: null })
+                        }
+                      >
+                        {a.rawAlias}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            <div className="pi-field">
+              <label htmlFor="pi-edit-group-code">组编码 (groupCode) *</label>
+              <input
+                id="pi-edit-group-code"
+                className="desktop-field-input"
+                placeholder="例如：BRAND_0001"
+                value={editGroupModal.groupCode}
+                onChange={(e) =>
+                  setEditGroupModal({ ...editGroupModal, groupCode: e.target.value, error: null })
+                }
+              />
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* ============================================================
+          MODAL: DELETE GROUP(S) CONFIRM
+         ============================================================ */}
+      {deleteGroupsModal && (
+        <Modal
+          visible
+          alignCenter
+          className="workbench-modal workflow-delete-dialog"
+          title={deleteGroupsModal.groups.length === 1 ? "删除属性组" : "批量删除属性组"}
+          getChildrenPopupContainer={() => document.body}
+          closable={!deleteGroupsModal.deleting}
+          onCancel={() => !deleteGroupsModal.deleting && setDeleteGroupsModal(null)}
+          footer={
+            <div className="workflow-delete-actions">
+              <StudioButton
+                className="studio-button"
+                disabled={deleteGroupsModal.deleting}
+                onClick={() => setDeleteGroupsModal(null)}
+              >
+                取消
+              </StudioButton>
+              <StudioButton
+                className="studio-button workflow-delete-confirm"
+                disabled={deleteGroupsModal.deleting}
+                onClick={() => void handleConfirmDeleteGroups()}
+              >
+                {deleteGroupsModal.deleting ? "删除中…" : "确认删除"}
+              </StudioButton>
+            </div>
+          }
+        >
+          {deleteGroupsModal.groups.length === 1 ? (
+            <p className="break-words">
+              确认删除属性组「<strong>{deleteGroupsModal.groups[0].canonicalName}</strong>」
+              （<span className="pi-code-quiet">{deleteGroupsModal.groups[0].groupCode}</span>）？
+            </p>
+          ) : (
+            <div>
+              <p className="break-words">
+                确认永久删除已勾选的 <strong>{formatPiCount(deleteGroupsModal.groups.length)}</strong> 个属性组？
+              </p>
+              <div className="pi-alias-list" style={{ marginTop: 8 }}>
+                {deleteGroupsModal.groups.slice(0, 8).map((g) => (
+                  <span key={g.id} className="pi-alias-chip">{g.canonicalName}</span>
+                ))}
+                {deleteGroupsModal.groups.length > 8 && (
+                  <span className="pi-muted-line">等 {formatPiCount(deleteGroupsModal.groups.length)} 项</span>
+                )}
+              </div>
+            </div>
+          )}
+          <p className="pi-muted-line" style={{ marginTop: 8 }}>
+            将同步清理这些属性组下的别名词典与缓存映射，删除后不可恢复。
+          </p>
+        </Modal>
+      )}
+
+      {/* ============================================================
           MODAL: MERGE GROUPS
          ============================================================ */}
       {mergeModal && (
@@ -2602,14 +3498,20 @@ export function ProductIntelView({
               <label>保留的目标主组</label>
               <StudioSelect
                 value={mergeModal.targetGroupId}
+                showSearch
+                getPopupContainer={() => document.body}
+                filterOption={matchSelectOption}
                 onChange={(v: string) => setMergeModal({ ...mergeModal, targetGroupId: v })}
                 style={{ width: "100%" }}
               >
-                {activeGroupsForMerge.map((g) => (
-                  <StudioSelect.Option key={g.id} value={g.id}>
-                    {g.canonicalName} ({g.groupCode}) {g.scopeKey ? `[${g.scopeKey}]` : ""}
-                  </StudioSelect.Option>
-                ))}
+                {activeGroupsForMerge.map((g) => {
+                  const label = `${g.canonicalName} (${g.groupCode})${g.scopeKey ? ` [${g.scopeKey}]` : ""}`;
+                  return (
+                    <StudioSelect.Option key={g.id} value={g.id} extra={label}>
+                      {label}
+                    </StudioSelect.Option>
+                  );
+                })}
               </StudioSelect>
             </div>
             <div className="pi-cell-sub">

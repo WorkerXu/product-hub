@@ -1085,15 +1085,18 @@ class ProductIntelStore:
             next_status = status if status is not None else row["status"]
             # Clear cached embedding if canonical name changed
             next_emb = None if canonical_name is not None and next_name != row["canonical_name"] else row["embedding_json"]
-            conn.execute(
-                """
-                UPDATE pi_attr_groups
-                SET canonical_name = ?, group_code = ?, status = ?, embedding_json = ?,
-                    version = version + 1, updated_at = ?
-                WHERE id = ?
-                """,
-                (next_name, next_code, next_status, next_emb, now, group_id),
-            )
+            try:
+                conn.execute(
+                    """
+                    UPDATE pi_attr_groups
+                    SET canonical_name = ?, group_code = ?, status = ?, embedding_json = ?,
+                        version = version + 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (next_name, next_code, next_status, next_emb, now, group_id),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"组编码 '{next_code}' 在当前属性作用域下已存在。") from exc
             if canonical_name is not None:
                 norm = normalize_alias_key(next_name)
                 if norm:
@@ -1212,6 +1215,28 @@ class ProductIntelStore:
         if deleted:
             self._notify("group_deleted", group_id)
         return deleted
+
+    def delete_groups(self, group_ids: list[str]) -> list[str]:
+        unique_ids = list(dict.fromkeys(str(gid).strip() for gid in group_ids if str(gid).strip()))
+        if not unique_ids:
+            return []
+        deleted_ids: list[str] = []
+        with self._lock, closing(self._connect()) as conn, conn:
+            for idx in range(0, len(unique_ids), 400):
+                chunk = unique_ids[idx : idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT id FROM pi_attr_groups WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                found = [str(r["id"]) for r in rows]
+                if found:
+                    del_ph = ",".join("?" for _ in found)
+                    conn.execute(f"DELETE FROM pi_attr_groups WHERE id IN ({del_ph})", found)
+                    deleted_ids.extend(found)
+        if deleted_ids:
+            self._notify("groups_deleted", None, {"deletedIds": deleted_ids, "count": len(deleted_ids)})
+        return deleted_ids
 
     def list_aliases(self, group_id: str) -> list[dict[str, Any]]:
         with self._lock, closing(self._connect()) as conn:

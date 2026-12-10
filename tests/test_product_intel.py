@@ -1341,3 +1341,90 @@ async def test_live_hardening_cjk_slug_evidence_unit_and_strict_identifier_guard
         assert r2["trace"]["step3Grouping"]["model_no"]["llmCalled"] is False
     finally:
         srv.close()
+
+
+def test_product_intel_group_edit_batch_delete_and_dataset_fields_api(tmp_path: Path):
+    """Verify group canonicalName/code editing, duplicate code 422, batch delete, and dataset fields auto-discovery."""
+    from fastapi.testclient import TestClient
+    import backend.server as backend_server
+
+    app = backend_server.create_desktop_app(data_dir=tmp_path / "pi_api_data", dist_dir=Path(__file__).resolve().parents[1] / "dist-web")
+    with TestClient(app) as client:
+        # 1. Seed emitted dataset records so /datasets/{name}/fields inspects real keys + image suggestions
+        app.state.desktop_store.record_emitted_items(
+            run_id="run_seed_fields",
+            rule_id="rule_seed_fields",
+            rule_name="Seed Rule",
+            node_id="node_seed",
+            dataset_name="lxa_market_products",
+            items=[
+                {
+                    "title": "CELINE Classic Box",
+                    "brand_name": "CELINE/思琳",
+                    "category_name": "箱包",
+                    "series_name": "Classic",
+                    "material_name": "小牛皮",
+                    "size_length": "24",
+                    "image_url": "https://cdn.example.com/a.jpg",
+                    "gallery_imgs": ["https://cdn.example.com/b.png"],
+                    "thumb_link": "https://cdn.example.com/c.webp",
+                }
+            ],
+        )
+
+        f_resp = client.get("/desktop/product-intel/datasets/lxa_market_products/fields")
+        assert f_resp.status_code == 200, f_resp.text
+        f_data = f_resp.json()
+        assert f_data["datasetName"] == "lxa_market_products"
+        assert "title" in f_data["fields"]
+        assert "brand_name" in f_data["fields"]
+        assert "image_url" in f_data["fields"]
+        assert set(["image_url", "gallery_imgs", "thumb_link"]).issubset(set(f_data["imageFieldSuggestions"]))
+        assert "title" not in f_data["imageFieldSuggestions"]
+
+        # 2. Create profile & 3 attribute groups
+        prof = client.post("/desktop/product-intel/profiles", json={"name": "奢品属性测试方案"}).json()
+        pid = prof["id"]
+        g1 = client.post(
+            "/desktop/product-intel/groups",
+            json={"profileId": pid, "attrCode": "brand", "canonicalName": "CELINE", "aliases": ["思琳", "赛琳"]},
+        ).json()
+        g2 = client.post(
+            "/desktop/product-intel/groups",
+            json={"profileId": pid, "attrCode": "brand", "canonicalName": "DIOR", "aliases": ["迪奥"]},
+        ).json()
+        g3 = client.post(
+            "/desktop/product-intel/groups",
+            json={"profileId": pid, "attrCode": "brand", "canonicalName": "GUCCI", "aliases": ["古驰"]},
+        ).json()
+
+        # 3. Edit g1 canonicalName & groupCode
+        upd = client.put(
+            f"/desktop/product-intel/groups/{g1['id']}",
+            json={"canonicalName": "CELINE/思琳", "groupCode": "BRAND_CELINE"},
+        )
+        assert upd.status_code == 200, upd.text
+        upd_body = upd.json()
+        assert upd_body["canonicalName"] == "CELINE/思琳"
+        assert upd_body["groupCode"] == "BRAND_CELINE"
+        assert any(a["rawAlias"] == "CELINE/思琳" for a in upd_body["aliases"])
+
+        # Duplicate groupCode returns clean 422 instead of 500
+        dup = client.put(
+            f"/desktop/product-intel/groups/{g2['id']}",
+            json={"groupCode": "BRAND_CELINE"},
+        )
+        assert dup.status_code == 422
+
+        # 4. Batch delete g1 & g2, leaving only g3
+        bdel = client.post(
+            "/desktop/product-intel/groups/batch-delete",
+            json={"groupIds": [g1["id"], g2["id"]]},
+        )
+        assert bdel.status_code == 200, bdel.text
+        assert bdel.json()["deletedCount"] == 2
+        assert set(bdel.json()["deleted"]) == {g1["id"], g2["id"]}
+
+        rem = client.get(f"/desktop/product-intel/groups?profileId={pid}").json()["groups"]
+        assert [g["id"] for g in rem] == [g3["id"]]
+

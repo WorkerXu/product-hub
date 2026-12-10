@@ -187,6 +187,10 @@ class GroupMergeRequest(BaseModel):
     targetGroupId: str = Field(min_length=1)
 
 
+class GroupBatchDeleteRequest(BaseModel):
+    groupIds: list[str] = Field(min_length=1, max_length=2000)
+
+
 class AliasCreateRequest(BaseModel):
     rawAlias: str = Field(min_length=1, max_length=240)
     source: str = "manual"

@@ -67,8 +67,25 @@ def collect_proxy_profile_secrets(profile: dict[str, Any] | None, spec: ProxySpe
             for v in psec.values():
                 if isinstance(v, str) and v.strip():
                     values.append(v)
+        pcfg = profile.get("poolConfig")
+        if isinstance(pcfg, dict):
+            rurl = str(pcfg.get("relayProxyUrl") or "").strip()
+            if rurl:
+                try:
+                    rspec = parse_proxy_url(rurl, default_protocol="socks5")
+                    if rspec.password:
+                        values.append(rspec.password)
+                except ValueError:
+                    pass
     if spec is not None and spec.password:
         values.append(spec.password)
+    if spec is not None and spec.relay_url:
+        try:
+            rspec = parse_proxy_url(spec.relay_url, default_protocol="socks5")
+            if rspec.password:
+                values.append(rspec.password)
+        except ValueError:
+            pass
     return values
 
 
@@ -250,6 +267,7 @@ class KdlDpsProvider:
         fallback_user = str(profile.get("username") or "").strip()
         fallback_pass = str(profile.get("password") or "")
         bypass = str(profile.get("bypass") or "").strip()
+        relay_url = str(pool_cfg.get("relayProxyUrl") or "").strip()
         prof_id = str(profile.get("id") or "") or None
         prof_name = str(profile.get("name") or "")
 
@@ -267,6 +285,8 @@ class KdlDpsProvider:
                 spec.password = fallback_pass
             if bypass and not spec.bypass:
                 spec.bypass = bypass
+            if relay_url:
+                spec.relay_url = relay_url
             specs.append(spec)
 
         if not specs:
@@ -455,6 +475,11 @@ class GenericHttpApiProvider:
         if not specs:
             raise RuntimeError("代理提取接口未返回任何有效代理节点。")
 
+        relay_url = str(pool_cfg.get("relayProxyUrl") or "").strip()
+        if relay_url:
+            for s in specs:
+                s.relay_url = relay_url
+
         return PoolFetchResult(specs=specs, order_left_count=order_left)
 
 
@@ -519,7 +544,12 @@ class DynamicProxyPoolManager:
             client = self._http_client_factory()
             async with client:
                 return await provider.fetch(profile, count=count, client=client, now_wall=self._wall_clock)
-        async with httpx.AsyncClient(timeout=self._fetch_timeout_s, trust_env=False) as client:
+        pool_cfg = profile.get("poolConfig") if isinstance(profile.get("poolConfig"), dict) else {}
+        relay_url = str(pool_cfg.get("relayProxyUrl") or "").strip() or None
+        client_kwargs: dict[str, Any] = {"timeout": self._fetch_timeout_s, "trust_env": False}
+        if relay_url:
+            client_kwargs["proxy"] = relay_url
+        async with httpx.AsyncClient(**client_kwargs) as client:
             return await provider.fetch(profile, count=count, client=client, now_wall=self._wall_clock)
 
     def _build_entries(

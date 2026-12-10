@@ -68,6 +68,7 @@ interface ProxyFormDraft {
   isDefault: boolean;
   // Dynamic pool config fields
   baseUrl: string;
+  relayProxyUrl: string;
   poolSize: number;
   ttlMinutes: number;
   originalTtlSeconds: number;
@@ -137,6 +138,7 @@ function emptyDraft(): ProxyFormDraft {
     enabled: true,
     isDefault: false,
     baseUrl: "https://dps.kdlapi.com",
+    relayProxyUrl: "",
     poolSize: 5,
     ttlMinutes: 28,
     originalTtlSeconds: 1680,
@@ -183,6 +185,7 @@ function draftFromProfile(item: DesktopProxyProfile): ProxyFormDraft {
     enabled: item.enabled,
     isDefault: item.isDefault,
     baseUrl: cfg.baseUrl || "https://dps.kdlapi.com",
+    relayProxyUrl: cfg.relayProxyUrl || "",
     poolSize: typeof cfg.poolSize === "number" ? cfg.poolSize : 5,
     ttlMinutes: Math.max(1, Math.round(ttlSec / 60)),
     originalTtlSeconds: ttlSec,
@@ -449,6 +452,7 @@ export function ProxyManagerView({
       return {
         poolConfig: {
           baseUrl: draft.baseUrl.trim() || "https://dps.kdlapi.com",
+          relayProxyUrl: draft.relayProxyUrl.trim(),
           poolSize,
           ttlSeconds,
           refreshBufferSeconds,
@@ -488,6 +492,7 @@ export function ProxyManagerView({
     return {
       poolConfig: {
         fetchUrl,
+        relayProxyUrl: draft.relayProxyUrl.trim(),
         method: draft.method,
         headers: parsedHeaders.headers,
         responseFormat: draft.responseFormat,
@@ -2070,6 +2075,16 @@ export function ProxyManagerView({
                       onChange={(v) => setEditorDraft((p) => p ? { ...p, refreshBufferSeconds: Number(v ?? 0) } : p)}
                     />
                   </div>
+                </div>
+
+                <div className="desktop-connector-field">
+                  <label htmlFor="proxy-relay-url">{t("前置中转代理（可选）")}</label>
+                  <Input
+                    id="proxy-relay-url"
+                    value={editorDraft.relayProxyUrl}
+                    placeholder={t("例如：socks5h://127.0.0.1:18081（海外服务器经境内中转访问代理商与节点）")}
+                    onChange={(v) => setEditorDraft((p) => p ? { ...p, relayProxyUrl: v } : p)}
+                  />
                 </div>
 
                 <div className="desktop-connector-two-col">

@@ -39,7 +39,7 @@ from backend.dynamic_proxy_pool import (
 from backend.runtime_providers import DesktopBrowserPool, create_provider_from_profile
 from backend.store import DesktopStore
 from geefox_actuator.browser.provider import NoBrowserProvider
-from geefox_actuator.browser.proxy import ProxyResolverContext, ProxySpec, parse_proxy_url
+from geefox_actuator.browser.proxy import LocalProxyBridge, ProxyResolverContext, ProxySpec, parse_proxy_url
 from geefox_actuator.browser.session import (
     BrowserSession,
     _UNSET as _SESSION_UNSET,
@@ -597,6 +597,29 @@ class CodeFlowRunner:
         # Ephemeral overlays for dry_run=True (zero mutations to real DB/KV/dedupe)
         dry_kv: dict[tuple[str, str], Any] = {}
         dry_dedupe: dict[str, set[str]] = {}
+        relay_bridges: dict[str, LocalProxyBridge] = {}
+        bridge_url_to_endpoint: dict[str, str] = {}
+        bridge_url_to_key: dict[str, str] = {}
+
+        async def _expose_spec_for_worker(spec: ProxySpec) -> str:
+            if spec.relay_url or spec.protocol == "socks4":
+                key = f"{spec.protocol}|{spec.host}|{spec.port}|{spec.username}|{spec.password}|{spec.relay_url}"
+                bridge = relay_bridges.get(key)
+                if bridge is None or bridge.port == 0:
+                    # Keep the per-run bridge pool bounded if a flow rotates through many leases
+                    if len(relay_bridges) >= 64:
+                        oldest_key, oldest_bridge = next(iter(relay_bridges.items()))
+                        relay_bridges.pop(oldest_key, None)
+                        with suppress(Exception):
+                            await oldest_bridge.close()
+                    bridge = LocalProxyBridge(spec)
+                    await bridge.start()
+                    relay_bridges[key] = bridge
+                local_url = bridge.local_http_url
+                bridge_url_to_endpoint[local_url] = format_endpoint_key(spec.host, spec.port)
+                bridge_url_to_key[local_url] = key
+                return local_url
+            return spec.as_url()
 
         # Host-side ExecutionScope for managed node proxies (io.database / io.file / doc.ocr)
         proxy_scope = ExecutionScope(
@@ -1779,7 +1802,7 @@ class CodeFlowRunner:
                         force_rotate=force_rotate,
                     )
                     return {
-                        "proxyUrl": spec.as_url(),
+                        "proxyUrl": await _expose_spec_for_worker(spec),
                         "sourceType": "dynamic_pool",
                         "rotationPolicy": rotation_policy,
                         "profileId": profile_id,
@@ -1787,7 +1810,7 @@ class CodeFlowRunner:
                 spec = ProxySpec.from_dict(proxy_dict)
                 register_proxy_secrets(redactor, profile=proxy_dict, spec=spec)
                 return {
-                    "proxyUrl": spec.as_url(),
+                    "proxyUrl": await _expose_spec_for_worker(spec),
                     "sourceType": "static",
                     "rotationPolicy": None,
                     "profileId": profile_id,
@@ -1802,7 +1825,8 @@ class CodeFlowRunner:
                         target_pid = str(resolved_p.get("id") or "").strip()
                 if not target_pid and self.proxy_context is not None and isinstance(self.proxy_context.default_override, dict):
                     target_pid = str(self.proxy_context.default_override.get("id") or "").strip()
-                proxy_url_str = str(params.get("proxyUrl") or "").strip()
+                raw_proxy_url = str(params.get("proxyUrl") or "").strip()
+                proxy_url_str = bridge_url_to_endpoint.get(raw_proxy_url, raw_proxy_url)
                 reason_str = str(params.get("reason") or "").strip()
                 evicted = False
                 if target_pid and proxy_url_str:
@@ -1810,6 +1834,14 @@ class CodeFlowRunner:
                         evicted = self.dynamic_proxy_pool.report_failure(target_pid, proxy_url_str, reason=reason_str)
                     elif self.proxy_context is not None and self.proxy_context.report_failure is not None:
                         evicted = bool(self.proxy_context.report_failure(target_pid, proxy_url_str, reason_str))
+                if evicted and raw_proxy_url in bridge_url_to_key:
+                    bkey = bridge_url_to_key.pop(raw_proxy_url, None)
+                    bridge_url_to_endpoint.pop(raw_proxy_url, None)
+                    if bkey:
+                        stale_bridge = relay_bridges.pop(bkey, None)
+                        if stale_bridge is not None:
+                            with suppress(Exception):
+                                await stale_bridge.close()
                 return {
                     "ok": True,
                     "evicted": evicted,
@@ -2328,5 +2360,9 @@ class CodeFlowRunner:
             if sandbox_dirs:
                 for d in list(sandbox_dirs):
                     shutil.rmtree(d, ignore_errors=True)
+            for br in list(relay_bridges.values()):
+                with suppress(Exception):
+                    await br.close()
+            relay_bridges.clear()
             with suppress(Exception):
                 await proxy_session.close()

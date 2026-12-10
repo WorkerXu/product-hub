@@ -126,7 +126,7 @@ def normalize_dynamic_pool_config(
     protocol: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Validate and normalize dynamic proxy pool config. Returns `(effective_protocol, config)`."""
-    from geefox_actuator.browser.proxy import normalize_proxy_protocol
+    from geefox_actuator.browser.proxy import normalize_proxy_protocol, parse_proxy_url
 
     provider = str(provider_kind or "").strip().lower()
     if provider not in VALID_DYNAMIC_PROXY_PROVIDERS:
@@ -159,6 +159,12 @@ def normalize_dynamic_pool_config(
             f"不支持的轮换策略：{rotation_policy!r}（仅支持 sticky_session / per_task / per_request）。"
         )
 
+    raw_relay = str(cfg.get("relayProxyUrl") or "").strip()
+    relay_proxy_url = ""
+    if raw_relay:
+        parsed_relay = parse_proxy_url(raw_relay, default_protocol="socks5")
+        relay_proxy_url = parsed_relay.as_url() if parsed_relay.protocol != "socks4" else raw_relay
+
     explicit_proto = normalize_proxy_protocol(protocol) if (protocol is not None and str(protocol).strip()) else None
 
     if provider == "kdl_dps":
@@ -187,7 +193,7 @@ def normalize_dynamic_pool_config(
         else:
             eff_proto = "https" if explicit_proto == "https" else "http"
 
-        return eff_proto, {
+        out_kdl: dict[str, Any] = {
             "baseUrl": base_url,
             "poolSize": pool_size,
             "ttlSeconds": ttl_seconds,
@@ -196,6 +202,9 @@ def normalize_dynamic_pool_config(
             "quotaWarnThreshold": quota_warn,
             "kdlPt": kdl_pt,
         }
+        if relay_proxy_url:
+            out_kdl["relayProxyUrl"] = relay_proxy_url
+        return eff_proto, out_kdl
 
     # generic_http_api
     fetch_url = str(cfg.get("fetchUrl") or "").strip()
@@ -240,7 +249,7 @@ def normalize_dynamic_pool_config(
 
     eff_proto = explicit_proto or default_proto
 
-    return eff_proto, {
+    out_gen: dict[str, Any] = {
         "fetchUrl": fetch_url,
         "method": method,
         "headers": clean_headers,
@@ -254,6 +263,9 @@ def normalize_dynamic_pool_config(
         "rotationPolicy": rotation_policy,
         "quotaWarnThreshold": quota_warn,
     }
+    if relay_proxy_url:
+        out_gen["relayProxyUrl"] = relay_proxy_url
+    return eff_proto, out_gen
 MIGRATION_TABLES: tuple[str, ...] = (
     "schema_meta",
     "runtime_profiles",
@@ -3746,7 +3758,7 @@ class DesktopStore:
         provider_secrets: dict[str, Any] | None = None,
         clear_provider_secrets: list[str] | None = None,
     ) -> dict[str, Any]:
-        from geefox_actuator.browser.proxy import normalize_proxy_protocol
+        from geefox_actuator.browser.proxy import normalize_proxy_protocol, parse_proxy_url
 
         norm_source = normalize_proxy_source_type(source_type)
         if norm_source == "dynamic_pool":
@@ -3835,7 +3847,7 @@ class DesktopStore:
         provider_secrets: dict[str, Any] | None = None,
         clear_provider_secrets: list[str] | None = None,
     ) -> dict[str, Any]:
-        from geefox_actuator.browser.proxy import normalize_proxy_protocol
+        from geefox_actuator.browser.proxy import normalize_proxy_protocol, parse_proxy_url
 
         t_px = self._db.t("proxy_profiles")
         with self._lock, closing(self._connect()) as conn, conn:

@@ -228,3 +228,11 @@ export interface PiDatasetOption {
   ruleId?: string;
   count?: number;
 }
+
+export interface PiDatasetFieldsResponse {
+  datasetName: string;
+  fields: string[];
+  imageFieldSuggestions: string[];
+  sampleCount: number;
+  totalRecords: number;
+}

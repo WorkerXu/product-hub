@@ -1132,3 +1132,180 @@ def run(ctx):
         proxy_srv.shutdown()
         proxy_srv.server_close()
 
+
+async def _start_local_socks5_relay(recorded_targets: list[tuple[str, int]]) -> asyncio.AbstractServer:
+    """Minimal no-auth SOCKS5 server forwarding TCP streams for two-hop relay tests."""
+
+    async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                chunk = await reader.read(16384)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        up_writer: asyncio.StreamWriter | None = None
+        try:
+            ver_n = await reader.readexactly(2)
+            assert ver_n[0] == 5
+            await reader.readexactly(ver_n[1])
+            writer.write(b"\x05\x00")
+            await writer.drain()
+
+            hdr = await reader.readexactly(4)
+            assert hdr[0] == 5 and hdr[1] == 1
+            atyp = hdr[3]
+            if atyp == 1:
+                host = ".".join(str(b) for b in await reader.readexactly(4))
+            elif atyp == 3:
+                dlen = (await reader.readexactly(1))[0]
+                host = (await reader.readexactly(dlen)).decode("utf-8")
+            else:
+                raise ValueError(f"Unsupported atyp {atyp}")
+            port = int.from_bytes(await reader.readexactly(2), "big")
+            recorded_targets.append((host, port))
+
+            up_reader, up_writer = await asyncio.open_connection(host, port)
+            writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            await writer.drain()
+
+            await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
+        except Exception:
+            pass
+        finally:
+            for w in (writer, up_writer):
+                if w is not None:
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
+
+    return await asyncio.start_server(_handle, "127.0.0.1", 0)
+
+
+@pytest.mark.asyncio
+async def test_dynamic_proxy_pool_pre_relay_two_hop_bridge_and_redaction(tmp_path: Path) -> None:
+    """Verify two-hop chaining (LocalProxyBridge -> SOCKS5 relay -> upstream HTTP proxy) + relayProxyUrl validation & redaction."""
+    from backend.dynamic_proxy_pool import collect_proxy_profile_secrets
+    from geefox_actuator.browser.proxy import LocalProxyBridge, ProxySpec, needs_local_socks_bridge
+
+    relay_targets: list[tuple[str, int]] = []
+    relay_srv = await _start_local_socks5_relay(relay_targets)
+    relay_port = relay_srv.sockets[0].getsockname()[1]
+
+    recorded_upstream: list[str] = []
+    up_srv, up_port = _start_local_http_proxy_server(tag="TWO_HOP_OK", recorded_requests=recorded_upstream)
+
+    try:
+        relay_url = f"socks5h://127.0.0.1:{relay_port}"
+        spec = ProxySpec(
+            protocol="http",
+            host="127.0.0.1",
+            port=up_port,
+            relay_url=relay_url,
+            name="Chained Proxy",
+        )
+        assert needs_local_socks_bridge(spec) is True
+
+        bridge = LocalProxyBridge(spec)
+        await bridge.start()
+        try:
+            async with httpx.AsyncClient(proxy=bridge.local_http_url, timeout=10.0, trust_env=False) as client:
+                resp = await client.get("http://example.test/chained-probe")
+                assert resp.status_code == 200
+                assert resp.json()["proxy"] == "TWO_HOP_OK"
+        finally:
+            await bridge.close()
+
+        assert ("127.0.0.1", up_port) in relay_targets
+        assert any("chained-probe" in req for req in recorded_upstream)
+
+        # Store persistence, validation, and secret redaction for relayProxyUrl
+        store = DesktopStore(data_dir=tmp_path / "relay_store")
+        prof = store.create_proxy(
+            name="Relayed KDL Pool",
+            source_type="dynamic_pool",
+            provider_kind="kdl_dps",
+            protocol="socks5",
+            pool_config={
+                "baseUrl": "https://dps.kdlapi.com",
+                "relayProxyUrl": "socks5h://relay_user:RelaySecretPass99@127.0.0.1:18081",
+                "poolSize": 2,
+            },
+            provider_secrets={"secretId": "sid_relay", "secretKey": "skey_relay_88"},
+        )
+        assert prof["poolConfig"]["relayProxyUrl"] == "socks5h://relay_user:RelaySecretPass99@127.0.0.1:18081"
+        secrets = collect_proxy_profile_secrets(prof)
+        assert "RelaySecretPass99" in secrets
+
+        with pytest.raises(ValueError):
+            store.create_proxy(
+                name="Bad Relay Pool",
+                source_type="dynamic_pool",
+                provider_kind="kdl_dps",
+                protocol="socks5",
+                pool_config={"relayProxyUrl": "not-a-valid-proxy-url"},
+                provider_secrets={"secretId": "sid_bad", "secretKey": "skey_bad"},
+            )
+
+        # End-to-end CodeFlowRunner with relayProxyUrl uses LocalProxyBridge automatically
+        def _provider_handler(request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(200, text=f"127.0.0.1:{up_port}\n")
+
+        pool_mgr = DynamicProxyPoolManager(
+            store=store,
+            http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(_provider_handler)),
+        )
+        store.create_proxy(
+            name="relayed_http_pool",
+            source_type="dynamic_pool",
+            provider_kind="generic_http_api",
+            protocol="http",
+            pool_config={
+                "fetchUrl": "http://mock-relay-provider.local/list",
+                "relayProxyUrl": relay_url,
+                "responseFormat": "text_lines",
+                "poolSize": 1,
+            },
+        )
+        wf = {
+            "kind": "code_flow",
+            "id": "wf_relayed_pool_test",
+            "name": "Relayed Pool Test",
+            "browserMode": "none",
+            "entryCode": """
+def run(ctx):
+    r = ctx.http.get("http://example.test/via-relay", proxy_profile="relayed_http_pool")
+    ctx.emit("out", [r.json()])
+""",
+        }
+        runner = CodeFlowRunner(
+            store=store,
+            proxy_context=ProxyResolverContext(
+                resolve_profile=store.resolve_proxy,
+                list_enabled_profiles=store.list_enabled_proxies_internal,
+                acquire_dynamic=pool_mgr.acquire,
+                report_failure=pool_mgr.report_failure,
+            ),
+            dynamic_proxy_pool=pool_mgr,
+        )
+        res = await runner.run(wf, dry_run=True, timeout_seconds=30.0)
+        assert res.status == "completed", f"run failed: {res.error}\n{res.traceback}"
+        assert res.datasets["out"][0]["proxy"] == "TWO_HOP_OK"
+    finally:
+        relay_srv.close()
+        await relay_srv.wait_closed()
+        up_srv.shutdown()
+        up_srv.server_close()
+
+
