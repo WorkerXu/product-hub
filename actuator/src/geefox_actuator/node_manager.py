@@ -264,9 +264,9 @@ CONFIG_SCHEMAS: dict[str, dict[str, Any]] = {
             },
             {
                 "key": "maxEntries",
-                "label": "本地缓存最大条数上限",
+                "label": "本地缓存最大条数上限（0 表示不限）",
                 "kind": "number",
-                "default": 100000,
+                "default": 0,
                 "showWhen": {"driver": ["sqlite_local"]},
             },
             {
@@ -1022,7 +1022,7 @@ class NodeManagerStore:
                         "values": {
                             "driver": "sqlite_local",
                             "dbName": "cache.db",
-                            "maxEntries": 100000,
+                            "maxEntries": 0,
                             "keyPrefix": "geefox",
                             "defaultTtlSeconds": 604800,
                         },

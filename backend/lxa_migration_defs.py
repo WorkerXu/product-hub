@@ -1082,7 +1082,9 @@ from shared.lxa_client import (
     PRODUCTS_TRIAL_DATASET,
     PRODUCT_SYNC_STATE_KEY,
     SERIES_CATALOG_KEY,
+    SERIES_DATASET,
     SHARED_STATE_NAMESPACE,
+    build_series_catalog,
     normalize_product,
     parse_json_obj,
 )
@@ -1112,6 +1114,20 @@ def run(ctx):
         state = parse_json_obj(raw_state, {})
         if not isinstance(series_catalog, list):
             series_catalog = []
+        if not series_catalog and hasattr(ctx, "datasets"):
+            ds_rows = ctx.datasets.read_all(SERIES_DATASET, page_size=500)
+            rebuilt = [r for r in ds_rows if isinstance(r, dict) and r.get("record_key") and r.get("series_id")]
+            if rebuilt:
+                series_catalog = build_series_catalog(sorted(rebuilt, key=lambda x: str(x["record_key"])))
+                ctx.log(
+                    "Rebuilt shared series catalog from Data Center fallback",
+                    level="warning",
+                    dataset=SERIES_DATASET,
+                    rebuiltCount=len(series_catalog),
+                )
+                st.metric("catalogRebuiltFromDataset", True)
+                if not trial_mode and not ctx.dry_run:
+                    ctx.kv.set(SHARED_STATE_NAMESPACE, SERIES_CATALOG_KEY, series_catalog)
         if not isinstance(state, dict):
             state = {}
 
@@ -1685,7 +1701,7 @@ def build_optional_lxa_legacy_workflows() -> list[dict[str, Any]]:
         "sharedModules": [LXA_SHARED_MODULE_NAME],
         "dependsOn": ["wf_1277057711ff"],
         "autoTriggerOnUpstream": False,
-        "timeoutSeconds": 1800,
+        "timeoutSeconds": 3600,
         "browserMode": "none",
     }
     return [wf_new_products_inc]
@@ -1860,7 +1876,7 @@ def build_lxa_code_flow_workflows(*, include_optional_legacy: bool = False) -> l
         "sharedModules": [LXA_SHARED_MODULE_NAME],
         "dependsOn": ["wf_1277057711ff"],
         "autoTriggerOnUpstream": False,
-        "timeoutSeconds": 1800,
+        "timeoutSeconds": 3600,
         "browserMode": "none",
     }
 

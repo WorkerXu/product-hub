@@ -4224,6 +4224,50 @@ class DesktopStore:
         where = f"WHERE {' AND '.join(criteria)}" if criteria else ""
         return where, params
 
+    def list_dataset_payloads(
+        self,
+        dataset_name: str,
+        *,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Lightweight read-only paginated payload scan for one dataset (no cross-dataset stats)."""
+        ds = str(dataset_name or "").strip()
+        if not ds:
+            raise ValueError("dataset_name 不能为空。")
+        safe_limit = max(1, min(1000, int(limit or 500)))
+        safe_offset = max(0, int(offset or 0))
+        t_rec = self._db.t("emitted_records")
+        with self._lock, closing(self._connect()) as conn:
+            total_row = conn.execute(
+                f"SELECT count(*) AS cnt FROM {t_rec} WHERE dataset_name = ?",
+                (ds,),
+            ).fetchone()
+            total = int(total_row["cnt"] or 0) if total_row else 0
+            rows = conn.execute(
+                f"""
+                SELECT payload_json FROM {t_rec}
+                WHERE dataset_name = ?
+                ORDER BY emitted_at ASC, record_index ASC, id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (ds, safe_limit, safe_offset),
+            ).fetchall()
+        items: list[Any] = []
+        for row in rows:
+            try:
+                items.append(json.loads(row["payload_json"] or "null"))
+            except Exception:
+                items.append(None)
+        return {
+            "dataset": ds,
+            "items": items,
+            "total": total,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "hasMore": (safe_offset + len(items)) < total,
+        }
+
     def query_emitted_records(
         self,
         *,

@@ -43,18 +43,39 @@ def ensure_sqlite_cache_schema(conn: sqlite3.Connection) -> None:
         "k TEXT PRIMARY KEY, "
         "v TEXT NOT NULL, "
         "expires_at REAL, "
-        "updated_at REAL NOT NULL DEFAULT 0)"
+        "updated_at REAL NOT NULL DEFAULT 0, "
+        "pinned INTEGER NOT NULL DEFAULT 0)"
     )
     cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(cache_entries)").fetchall()}
     if "updated_at" not in cols:
         conn.execute("ALTER TABLE cache_entries ADD COLUMN updated_at REAL NOT NULL DEFAULT 0")
+    if "pinned" not in cols:
+        conn.execute("ALTER TABLE cache_entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "UPDATE cache_entries SET pinned = 1 "
+            "WHERE pinned = 0 AND expires_at IS NULL AND k LIKE '%:checkpoint:%'"
+        )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache_entries(expires_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_evict ON cache_entries(pinned, expires_at, updated_at)")
+
+
+def _parse_max_entries(raw: Any, *, default: int = 0) -> int:
+    """Parse local SQLite cache max_entries: <= 0 means unlimited (no LRU eviction)."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return max(0, int(default))
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return max(0, int(default))
+    if val <= 0:
+        return 0
+    return max(100, val)
 
 
 class _SqliteCacheBackend:
-    def __init__(self, db_path: Path, max_entries: int = 100000) -> None:
+    def __init__(self, db_path: Path, max_entries: int | None = 0) -> None:
         self.db_path = db_path
-        self.max_entries = max(100, int(max_entries or 100000))
+        self.max_entries = _parse_max_entries(max_entries, default=0)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
@@ -94,10 +115,19 @@ class _SqliteCacheBackend:
         found, _, rem = await self.get(key)
         return found, rem
 
-    async def set(self, key: str, value: Any, ttl_seconds: int, condition: str = "always") -> bool:
+    async def set(
+        self,
+        key: str,
+        value: Any,
+        ttl_seconds: int,
+        condition: str = "always",
+        *,
+        pinned: bool = False,
+    ) -> bool:
         def _op() -> bool:
             now = time.time()
             exp = None if ttl_seconds <= 0 else (now + ttl_seconds)
+            pin_flag = 1 if (pinned and exp is None) else 0
             serialized = _serialize_val(value)
             with self._connect() as conn:
                 self._purge_expired_sync(conn, now)
@@ -107,18 +137,21 @@ class _SqliteCacheBackend:
                 if condition == "ifExists" and row is None:
                     return False
                 conn.execute(
-                    "INSERT INTO cache_entries (k, v, expires_at, updated_at) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(k) DO UPDATE SET v=excluded.v, expires_at=excluded.expires_at, updated_at=excluded.updated_at",
-                    (key, serialized, exp, now),
+                    "INSERT INTO cache_entries (k, v, expires_at, updated_at, pinned) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(k) DO UPDATE SET v=excluded.v, expires_at=excluded.expires_at, "
+                    "updated_at=excluded.updated_at, pinned=excluded.pinned",
+                    (key, serialized, exp, now, pin_flag),
                 )
-                count_row = conn.execute("SELECT COUNT(*) FROM cache_entries").fetchone()
-                if count_row and count_row[0] > self.max_entries:
-                    overflow = count_row[0] - self.max_entries
-                    conn.execute(
-                        "DELETE FROM cache_entries WHERE k IN ("
-                        "SELECT k FROM cache_entries ORDER BY updated_at ASC LIMIT ?)",
-                        (overflow,),
-                    )
+                if self.max_entries > 0:
+                    count_row = conn.execute("SELECT COUNT(*) FROM cache_entries WHERE pinned = 0").fetchone()
+                    if count_row and count_row[0] > self.max_entries:
+                        overflow = count_row[0] - self.max_entries
+                        conn.execute(
+                            "DELETE FROM cache_entries WHERE k IN ("
+                            "SELECT k FROM cache_entries WHERE pinned = 0 "
+                            "ORDER BY (expires_at IS NULL) ASC, updated_at ASC LIMIT ?)",
+                            (overflow,),
+                        )
                 return True
 
         return await asyncio.to_thread(_op)
@@ -247,7 +280,16 @@ class _RedisCacheBackend:
         ttl = float(await self.client.ttl(key)) if hit else -2.0
         return hit, ttl
 
-    async def set(self, key: str, value: Any, ttl_seconds: int, condition: str = "always") -> bool:
+    async def set(
+        self,
+        key: str,
+        value: Any,
+        ttl_seconds: int,
+        condition: str = "always",
+        *,
+        pinned: bool = False,
+    ) -> bool:
+        del pinned
         kwargs: dict[str, Any] = {}
         if ttl_seconds > 0:
             kwargs["ex"] = ttl_seconds
@@ -362,7 +404,16 @@ class _MemcachedCacheBackend:
         found, _, rem = await self.get(key)
         return found, rem
 
-    async def set(self, key: str, value: Any, ttl_seconds: int, condition: str = "always") -> bool:
+    async def set(
+        self,
+        key: str,
+        value: Any,
+        ttl_seconds: int,
+        condition: str = "always",
+        *,
+        pinned: bool = False,
+    ) -> bool:
+        del pinned
         mc_key = self._safe_mc_key(key)
         cmd = {"ifAbsent": "add", "ifExists": "replace"}.get(condition, "set")
         payload = _serialize_val(value).encode("utf-8")
@@ -519,7 +570,7 @@ def _open_cache_backend(
                 with sqlite3.connect(db_path, timeout=10.0) as src_conn, sqlite3.connect(dry_path, timeout=10.0) as dst_conn:
                     src_conn.backup(dst_conn)
             tracked.add(dry_path)
-            backend: Any = _SqliteCacheBackend(dry_path, max_entries=int(pvals.get("maxEntries") or 100000))
+            backend: Any = _SqliteCacheBackend(dry_path, max_entries=_parse_max_entries(pvals.get("maxEntries"), default=0))
             setattr(backend, "_dryrun_isolated_from", None)
             return prof, backend
         # External cache backends (redis / memcached / etc.) are NEVER touched during dry-run:
@@ -527,14 +578,14 @@ def _open_cache_backend(
         safe_pid = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in str(prof.get("id") or "default"))
         dry_path = cache_dir / f".dryrun_{run_id}_{driver}_{safe_pid}.db"
         tracked.add(dry_path)
-        backend = _SqliteCacheBackend(dry_path, max_entries=int(pvals.get("maxEntries") or 100000))
+        backend = _SqliteCacheBackend(dry_path, max_entries=_parse_max_entries(pvals.get("maxEntries"), default=0))
         setattr(backend, "_dryrun_isolated_from", driver)
         return prof, backend
 
     if driver == "sqlite_local":
         db_name = str(pvals.get("dbName") or "cache.db").strip()
         db_path = node_manager.root.parent / "cache" / Path(db_name).name
-        backend = _SqliteCacheBackend(db_path, max_entries=int(pvals.get("maxEntries") or 100000))
+        backend = _SqliteCacheBackend(db_path, max_entries=_parse_max_entries(pvals.get("maxEntries"), default=0))
     elif driver == "redis":
         backend = _RedisCacheBackend(pvals)
     elif driver == "memcached":

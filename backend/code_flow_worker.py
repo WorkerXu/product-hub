@@ -270,6 +270,40 @@ class _CheckpointClient:
         return bool(res.get("written")) if isinstance(res, dict) else bool(res)
 
 
+class _DatasetsClient:
+    """Read-only access to persisted Data Center datasets."""
+
+    def __init__(self, rpc: _HostRpcClient) -> None:
+        self._rpc = rpc
+
+    def list(self, dataset: str, *, limit: int = 500, offset: int = 0) -> dict[str, Any]:
+        res = self._rpc.call(
+            "data.list",
+            {
+                "dataset": str(dataset),
+                "limit": max(1, min(1000, int(limit or 500))),
+                "offset": max(0, int(offset or 0)),
+            },
+        )
+        return res if isinstance(res, dict) else {"dataset": str(dataset), "items": [], "total": 0, "hasMore": False}
+
+    def read_all(self, dataset: str, *, page_size: int = 500, max_rows: int = 50000) -> list[Any]:
+        step = max(1, min(1000, int(page_size or 500)))
+        cap = max(1, int(max_rows or 50000))
+        out: list[Any] = []
+        offset = 0
+        while len(out) < cap:
+            page = self.list(dataset, limit=min(step, cap - len(out)), offset=offset)
+            items = page.get("items")
+            if not isinstance(items, list) or not items:
+                break
+            out.extend(items)
+            offset += len(items)
+            if not page.get("hasMore"):
+                break
+        return out
+
+
 class _DedupeClient:
     def __init__(self, rpc: _HostRpcClient) -> None:
         self._rpc = rpc
@@ -644,6 +678,7 @@ class CodeFlowContext:
         self.http = _HttpHelper(rpc, redactor)
         self.kv = _KvClient(rpc)
         self.checkpoint = _CheckpointClient(rpc)
+        self.datasets = _DatasetsClient(rpc)
         self.dedupe = _DedupeClient(rpc)
         self.db = _DbClient(rpc)
         self.llm = _LlmClient(rpc)

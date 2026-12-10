@@ -449,7 +449,8 @@ class CodeFlowRunner:
                 prefix = str((prof.get("values") or {}).get("keyPrefix") or "geefox")
                 phys_key = _build_cache_key(prefix, namespace, key, hash_key=False)
                 ttl = 0 if ttl_seconds is None else max(0, int(ttl_seconds))
-                written = await backend.set(phys_key, value, ttl, condition="always")
+                # Persistent workflow KV & checkpoints (ttl == 0) are pinned so LRU cache eviction never drops them.
+                written = await backend.set(phys_key, value, ttl, condition="always", pinned=(ttl <= 0))
                 return {"written": bool(written), "dryRun": False}
             finally:
                 await backend.close()
@@ -695,6 +696,19 @@ class CodeFlowRunner:
                 ttl = int(params.get("ttlSeconds") or 0)
                 committed = await _dedupe_commit(ns, keys, ttl_seconds=ttl)
                 return {"committed": committed}
+
+            if method == "data.list":
+                dataset = str(params.get("dataset") or "").strip()
+                if not dataset:
+                    raise ValueError("dataset 名称不能为空。")
+                limit = max(1, min(1000, int(params.get("limit") or 500)))
+                offset = max(0, int(params.get("offset") or 0))
+                return await asyncio.to_thread(
+                    self.store.list_dataset_payloads,
+                    dataset,
+                    limit=limit,
+                    offset=offset,
+                )
 
             if method == "data.emit":
                 dataset = str(params.get("dataset") or "").strip()
