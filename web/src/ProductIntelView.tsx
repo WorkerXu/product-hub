@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Modal, Switch } from "@arco-design/web-react";
 import {
+  ArrowRight,
+  Ban,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  GitBranch,
   GitMerge,
   Image as ImageIcon,
   Layers,
@@ -11,9 +17,11 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings2,
   Sparkles,
+  Star,
   Tag,
   Trash2,
   Wand2,
@@ -25,21 +33,23 @@ import { StudioSelect } from "@/components/ui/StudioSelect";
 import { DesktopPageHeading } from "./DesktopPageHeading";
 import type { OperationNotice } from "./DesktopNotice";
 import type {
+  PiAlias,
   PiAttributeDef,
   PiDatasetBinding,
   PiDatasetFieldsResponse,
   PiDatasetOption,
   PiDiscovery,
+  PiExtractionStrategy,
   PiGroup,
-  PiGroupingMode,
   PiImagePolicy,
   PiJob,
   PiModelSettings,
   PiModelTier,
   PiNewGroupStatus,
   PiProfile,
+  PiProfileTree,
   PiSingleRunResult,
-  PiStrictness,
+  PiTreeNode,
   PiValueType,
 } from "./productIntelTypes";
 
@@ -62,17 +72,45 @@ const IMAGE_POLICY_LABELS: Record<PiImagePolicy, string> = {
   always: "始终看图",
 };
 
-const GROUPING_MODE_LABELS: Record<PiGroupingMode, string> = {
-  none: "不归组",
-  exact_dict: "纯词典精确归组",
-  dict_then_llm_full: "词典 + 全量单选",
-  dict_then_recall_llm: "词典 + 召回单选",
+const STRATEGY_LABELS: Record<PiExtractionStrategy, string> = {
+  standard_guided: "标准词分批比对",
+  exact_code: "精确编码匹配",
+  raw_only: "数值与纯文本不归组",
 };
+
+const STRATEGY_SHORT_LABELS: Record<PiExtractionStrategy, string> = {
+  standard_guided: "标准词分批",
+  exact_code: "精确编码",
+  raw_only: "数值/纯文本",
+};
+
+const STRATEGY_CARDS: Array<{ id: PiExtractionStrategy; title: string; desc: string }> = [
+  {
+    id: "standard_guided",
+    title: "标准词分批比对",
+    desc: "仅标准词入提示词，分批全扫并自动沉淀干净近义词。",
+  },
+  {
+    id: "exact_code",
+    title: "精确编码匹配",
+    desc: "清洗空格与连字符后精确查词典，不模糊合并型号。",
+  },
+  {
+    id: "raw_only",
+    title: "数值与纯文本不归组",
+    desc: "提取后执行单位换算或复合拆分，不建立属性组。",
+  },
+];
 
 const PATH_LABELS: Record<string, string> = {
   skipped: "跳过",
-  dict_hit: "词典命中",
+  dict_hit: "词典直出",
+  dict_recheck_hit: "词典复查命中",
   cache_hit: "缓存命中",
+  standard_guided: "2B 分批命中",
+  standard_guided_tiebreak: "2B 冲突终审命中",
+  raw_only: "直出解析",
+  missing: "未提及",
   llm_full: "全量模型匹配",
   llm_recall: "召回模型匹配",
   created_active: "新建生效组",
@@ -99,6 +137,7 @@ const JOB_STATUS_LABELS: Record<string, string> = {
 
 const JOB_TRIGGER_LABELS: Record<string, string> = {
   manual: "手动批跑",
+  auto_trigger: "入库自动",
   auto_emit: "入库自动",
   auto: "入库自动",
   backfill: "历史回填",
@@ -113,6 +152,59 @@ function formatPiCount(value: number | null | undefined): string {
   }
 }
 
+function resolveAttrStrategy(attr: PiAttributeDef): PiExtractionStrategy {
+  if (
+    attr.extractionStrategy === "standard_guided" ||
+    attr.extractionStrategy === "exact_code" ||
+    attr.extractionStrategy === "raw_only"
+  ) {
+    return attr.extractionStrategy;
+  }
+  if (attr.groupingMode === "exact_dict") return "exact_code";
+  if (attr.groupingMode === "none") return "raw_only";
+  return "standard_guided";
+}
+
+function findTreeNodeById(root: PiTreeNode | null | undefined, nodeId: string): PiTreeNode | null {
+  if (!root || !nodeId) return null;
+  if (root.id === nodeId) return root;
+  for (const child of root.children || []) {
+    const found = findTreeNodeById(child, nodeId);
+    if (found) return found;
+  }
+  return null;
+}
+
+function countSubtreeStats(node: PiTreeNode): { nodeCount: number; attrCount: number } {
+  let nodeCount = 1;
+  let attrCount = node.ownAttributeCount ?? (node.attributes?.length || 0);
+  for (const child of node.children || []) {
+    const sub = countSubtreeStats(child);
+    nodeCount += sub.nodeCount;
+    attrCount += sub.attrCount;
+  }
+  return { nodeCount, attrCount };
+}
+
+function collectAllNodeIds(node: PiTreeNode | null | undefined): string[] {
+  if (!node) return [];
+  const out = [node.id];
+  for (const c of node.children || []) {
+    out.push(...collectAllNodeIds(c));
+  }
+  return out;
+}
+
+function formatHopVia(via?: string, chunkCount?: number): string {
+  if (!via || via === "root") return "";
+  if (via === "dict_hit") return "词典直出";
+  if (via === "dict_recheck_hit") return "词典复查";
+  if (via === "standard_guided_tiebreak") return "2B·终审命中";
+  if (via === "standard_guided") return chunkCount ? `2B·${chunkCount}批命中` : "2B·命中";
+  if (via === "created_active" || via === "created_pending") return "新建组命中";
+  return PATH_LABELS[via] || via;
+}
+
 interface SubFieldDraft {
   key: string;
   label: string;
@@ -123,7 +215,9 @@ interface SubFieldDraft {
 
 interface AttrFormDraft {
   id?: string;
+  nodeId?: string;
   adoptDiscoveryId?: string;
+  isOverride?: boolean;
   code: string;
   label: string;
   description: string;
@@ -149,17 +243,20 @@ interface AttrFormDraft {
   visualHint: string;
   requiresOcr: boolean;
   minConfidence: string;
-  // groupingConfig
-  groupingMode: PiGroupingMode;
-  scopeAttrCode: string;
-  strictness: PiStrictness;
+  // v2 extraction strategy fields
+  extractionStrategy: PiExtractionStrategy;
+  maxGroupsPerCall: number;
+  autoAliasEnabled: boolean;
+  autoAliasMaxLen: number;
+  scopeAttrCodes: string[];
+  sourceFieldHints: string[];
   newGroupStatus: PiNewGroupStatus;
-  topK: number;
   modelTier: PiModelTier;
 }
 
-function emptyAttrDraft(): AttrFormDraft {
+function emptyAttrDraft(nodeId?: string): AttrFormDraft {
   return {
+    nodeId,
     code: "",
     label: "",
     description: "",
@@ -168,7 +265,7 @@ function emptyAttrDraft(): AttrFormDraft {
     multiValue: false,
     enabled: true,
     sortOrder: 10,
-    valueType: "text",
+    valueType: "enum",
     targetUnit: "",
     unitConversionsText: "",
     minValue: "",
@@ -187,31 +284,43 @@ function emptyAttrDraft(): AttrFormDraft {
     visualHint: "",
     requiresOcr: false,
     minConfidence: "0.6",
-    groupingMode: "none",
-    scopeAttrCode: "",
-    strictness: "normal",
+    extractionStrategy: "standard_guided",
+    maxGroupsPerCall: 40,
+    autoAliasEnabled: true,
+    autoAliasMaxLen: 20,
+    scopeAttrCodes: [],
+    sourceFieldHints: [],
     newGroupStatus: "active",
-    topK: 20,
     modelTier: "default",
   };
 }
 
-function attrToDraft(attr: PiAttributeDef): AttrFormDraft {
+function attrToDraft(attr: PiAttributeDef, overrideNodeId?: string): AttrFormDraft {
   const pc = attr.parseConfig || {};
   const ic = attr.imageConfig || {};
   const gc = attr.groupingConfig || {};
-  const subFields: SubFieldDraft[] = Array.isArray(pc.subFields) && pc.subFields.length > 0
-    ? pc.subFields.map((s: any) => ({
-        key: String(s.key ?? ""),
-        label: String(s.label ?? ""),
-        valueType: s.valueType === "text" ? "text" : "numeric",
-        minValue: s.minValue != null ? String(s.minValue) : "",
-        maxValue: s.maxValue != null ? String(s.maxValue) : "",
-      }))
-    : emptyAttrDraft().subFields;
+  const subFields: SubFieldDraft[] =
+    Array.isArray(pc.subFields) && pc.subFields.length > 0
+      ? pc.subFields.map((s: any) => ({
+          key: String(s.key ?? ""),
+          label: String(s.label ?? ""),
+          valueType: s.valueType === "text" ? "text" : "numeric",
+          minValue: s.minValue != null ? String(s.minValue) : "",
+          maxValue: s.maxValue != null ? String(s.maxValue) : "",
+        }))
+      : emptyAttrDraft().subFields;
+
+  const scopeCodes =
+    Array.isArray(attr.scopeAttrCodes) && attr.scopeAttrCodes.length > 0
+      ? [...attr.scopeAttrCodes]
+      : gc.scopeAttrCode
+        ? [String(gc.scopeAttrCode)]
+        : [];
 
   return {
-    id: attr.id,
+    id: overrideNodeId ? undefined : attr.id,
+    nodeId: overrideNodeId || attr.nodeId || undefined,
+    isOverride: Boolean(overrideNodeId),
     code: attr.code,
     label: attr.label,
     description: attr.description || "",
@@ -222,9 +331,10 @@ function attrToDraft(attr: PiAttributeDef): AttrFormDraft {
     sortOrder: attr.sortOrder ?? 0,
     valueType: attr.valueType,
     targetUnit: String(pc.targetUnit ?? pc.unit ?? ""),
-    unitConversionsText: pc.unitConversions && Object.keys(pc.unitConversions).length > 0
-      ? JSON.stringify(pc.unitConversions)
-      : "",
+    unitConversionsText:
+      pc.unitConversions && Object.keys(pc.unitConversions).length > 0
+        ? JSON.stringify(pc.unitConversions)
+        : "",
     minValue: pc.minValue != null ? String(pc.minValue) : "",
     maxValue: pc.maxValue != null ? String(pc.maxValue) : "",
     allowedValuesText: Array.isArray(pc.allowedValues) ? pc.allowedValues.join(", ") : "",
@@ -237,11 +347,13 @@ function attrToDraft(attr: PiAttributeDef): AttrFormDraft {
     visualHint: String(ic.visualHint ?? ""),
     requiresOcr: Boolean(ic.requiresOcr),
     minConfidence: ic.minConfidence != null ? String(ic.minConfidence) : "0.6",
-    groupingMode: attr.groupingMode,
-    scopeAttrCode: String(gc.scopeAttrCode ?? ""),
-    strictness: gc.strictness === "strict" ? "strict" : "normal",
+    extractionStrategy: resolveAttrStrategy(attr),
+    maxGroupsPerCall: typeof attr.maxGroupsPerCall === "number" ? attr.maxGroupsPerCall : 40,
+    autoAliasEnabled: attr.autoAliasEnabled !== false,
+    autoAliasMaxLen: typeof attr.autoAliasMaxLen === "number" ? attr.autoAliasMaxLen : 20,
+    scopeAttrCodes: scopeCodes,
+    sourceFieldHints: Array.isArray(attr.sourceFieldHints) ? [...attr.sourceFieldHints] : [],
     newGroupStatus: gc.newGroupStatus === "pending" ? "pending" : "active",
-    topK: typeof gc.topK === "number" ? gc.topK : 20,
     modelTier: gc.modelTier === "advanced" ? "advanced" : "default",
   };
 }
@@ -253,7 +365,7 @@ function buildAttributePayload(draft: AttrFormDraft): Record<string, unknown> {
     if (!raw) return undefined;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("单位换算需填写 JSON 对象，例如 {\"cm\": 10, \"mm\": 1}");
+      throw new Error('单位换算需填写 JSON 对象，例如 {"cm": 10, "mm": 1}');
     }
     return parsed;
   };
@@ -299,19 +411,25 @@ function buildAttributePayload(draft: AttrFormDraft): Record<string, unknown> {
     }
   }
 
+  const cleanScopes = Array.from(new Set(draft.scopeAttrCodes.map((s) => s.trim()).filter(Boolean)));
+  const cleanSourceHints = Array.from(new Set(draft.sourceFieldHints.map((s) => s.trim()).filter(Boolean)));
   const groupingConfig: Record<string, unknown> = {};
-  if (draft.groupingMode !== "none") {
-    if (draft.scopeAttrCode.trim()) groupingConfig.scopeAttrCode = draft.scopeAttrCode.trim();
-    groupingConfig.strictness = draft.strictness;
+  if (draft.extractionStrategy !== "raw_only") {
     groupingConfig.newGroupStatus = draft.newGroupStatus;
     groupingConfig.modelTier = draft.modelTier;
-    if (draft.groupingMode === "dict_then_recall_llm") {
-      groupingConfig.topK = Math.max(1, Number(draft.topK) || 20);
+    if (cleanScopes.length > 0) {
+      groupingConfig.scopeAttrCode = cleanScopes[0];
     }
+  } else {
+    parseConfig.modelTier = draft.modelTier;
   }
+
+  const maxGroups = Math.max(5, Math.min(200, Math.round(Number(draft.maxGroupsPerCall) || 40)));
+  const maxAliasLen = Math.max(1, Math.min(200, Math.round(Number(draft.autoAliasMaxLen) || 20)));
 
   return {
     ...(draft.id ? { id: draft.id } : {}),
+    ...(draft.nodeId ? { nodeId: draft.nodeId } : {}),
     code: draft.code.trim(),
     label: draft.label.trim(),
     description: draft.description.trim(),
@@ -324,7 +442,12 @@ function buildAttributePayload(draft: AttrFormDraft): Record<string, unknown> {
     parseConfig,
     imagePolicy: draft.imagePolicy,
     imageConfig,
-    groupingMode: draft.groupingMode,
+    extractionStrategy: draft.extractionStrategy,
+    maxGroupsPerCall: maxGroups,
+    autoAliasEnabled: draft.autoAliasEnabled,
+    autoAliasMaxLen: maxAliasLen,
+    scopeAttrCodes: draft.extractionStrategy === "raw_only" ? [] : cleanScopes,
+    sourceFieldHints: cleanSourceHints,
     groupingConfig,
   };
 }
@@ -376,10 +499,17 @@ export function ProductIntelView({
   const [profiles, setProfiles] = useState<PiProfile[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
 
-  // Tab 1: Attribute filters (for 40-50+ attributes)
+  // Tab 1: Routing Tree & Node Attribute Filters
+  const [profileTree, setProfileTree] = useState<PiProfileTree | null>(null);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>("");
+  const [collapsedNodeIds, setCollapsedNodeIds] = useState<Set<string>>(() => new Set());
+  const [showInheritedAttrs, setShowInheritedAttrs] = useState(false);
   const [attrQuery, setAttrQuery] = useState("");
   const [attrTypeFilter, setAttrTypeFilter] = useState<string>("all");
-  const [attrPolicyFilter, setAttrPolicyFilter] = useState<string>("all");
+  const [attrStrategyFilter, setAttrStrategyFilter] = useState<string>("all");
+  const treeFetchSeqRef = useRef(0);
+  const treeAbortRef = useRef<AbortController | null>(null);
 
   // Tab 2: Groups state
   const [groups, setGroups] = useState<PiGroup[]>([]);
@@ -404,11 +534,14 @@ export function ProductIntelView({
   // Tab 4: Debug & batch & dataset bindings & model settings state
   const [debugText, setDebugText] = useState("");
   const [debugImagesText, setDebugImagesText] = useState("");
+  const [debugItemJson, setDebugItemJson] = useState("");
+  const [showDebugItemJson, setShowDebugItemJson] = useState(false);
   const [debugPersist, setDebugPersist] = useState(true);
   const [debugBypassCache, setDebugBypassCache] = useState(true);
   const [debugRunning, setDebugRunning] = useState(false);
   const [debugResult, setDebugResult] = useState<PiSingleRunResult | null>(null);
   const [debugError, setDebugError] = useState<string | null>(null);
+  const [expandedTraceCodes, setExpandedTraceCodes] = useState<Set<string>>(() => new Set());
 
   const [datasets, setDatasets] = useState<PiDatasetOption[]>([]);
   const [bindings, setBindings] = useState<PiDatasetBinding[]>([]);
@@ -438,7 +571,40 @@ export function ProductIntelView({
     discoverUndiscovered: boolean;
   } | null>(null);
   const [attrModal, setAttrModal] = useState<AttrFormDraft | null>(null);
+  const [attrModalError, setAttrModalError] = useState<string | null>(null);
   const [savingAttr, setSavingAttr] = useState(false);
+  const [branchModal, setBranchModal] = useState<{
+    mode: "create" | "edit";
+    nodeId?: string;
+    parentNode: PiTreeNode;
+    routeAttrCode: string;
+    groupMode: "existing" | "new";
+    routeGroupId: string;
+    newGroupCanonicalName: string;
+    routeScopeKey: string;
+    name: string;
+    nameTouched: boolean;
+    sortOrder: number;
+    enabled: boolean;
+    saving: boolean;
+    error: string | null;
+  } | null>(null);
+  const [branchGroupOptions, setBranchGroupOptions] = useState<PiGroup[]>([]);
+  const [branchGroupsLoading, setBranchGroupsLoading] = useState(false);
+  const branchGroupsSeqRef = useRef(0);
+  const branchGroupsAbortRef = useRef<AbortController | null>(null);
+  const [deleteNodeModal, setDeleteNodeModal] = useState<{
+    node: PiTreeNode;
+    nodeCount: number;
+    attrCount: number;
+    deleting: boolean;
+  } | null>(null);
+  const [promoteAliasModal, setPromoteAliasModal] = useState<{
+    group: PiGroup;
+    alias: PiAlias;
+    promoting: boolean;
+    error: string | null;
+  } | null>(null);
   const [newGroupModal, setNewGroupModal] = useState<{
     attrCode: string;
     scopeKey: string;
@@ -471,6 +637,15 @@ export function ProductIntelView({
     [selectedProfile],
   );
 
+  const selectedNode = useMemo<PiTreeNode | null>(() => {
+    if (!profileTree?.root) return null;
+    if (selectedNodeId) {
+      const hit = findTreeNodeById(profileTree.root, selectedNodeId);
+      if (hit) return hit;
+    }
+    return profileTree.root;
+  }, [profileTree, selectedNodeId]);
+
   const totalOpenDiscoveries = useMemo(
     () => profiles.reduce((acc, p) => acc + (p.stats?.openDiscoveryCount ?? 0), 0),
     [profiles],
@@ -484,6 +659,42 @@ export function ProductIntelView({
       return res.profiles[0]?.id ?? "";
     });
   }, []);
+
+  const fetchProfileTree = useCallback(
+    async (pid: string) => {
+      treeAbortRef.current?.abort();
+      if (!pid) {
+        setProfileTree(null);
+        setSelectedNodeId("");
+        setTreeLoading(false);
+        return;
+      }
+      const ctrl = new AbortController();
+      treeAbortRef.current = ctrl;
+      const seq = ++treeFetchSeqRef.current;
+      setTreeLoading(true);
+      try {
+        const tree = await apiJson<PiProfileTree>(`/profiles/${encodeURIComponent(pid)}/tree`, {
+          signal: ctrl.signal,
+        });
+        if (seq !== treeFetchSeqRef.current) return;
+        setProfileTree(tree);
+        setSelectedNodeId((prev) => {
+          if (prev && findTreeNodeById(tree.root, prev)) return prev;
+          return tree.root.id;
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (seq !== treeFetchSeqRef.current) return;
+        onNotice({ state: "error", title: err instanceof Error ? err.message : "加载属性路由树失败" });
+      } finally {
+        if (seq === treeFetchSeqRef.current) {
+          setTreeLoading(false);
+        }
+      }
+    },
+    [onNotice],
+  );
 
   const fetchGroups = useCallback(async (pid: string) => {
     groupsAbortRef.current?.abort();
@@ -566,30 +777,67 @@ export function ProductIntelView({
 
   useEffect(() => {
     const pid = selectedProfile?.id ?? "";
+    void fetchProfileTree(pid);
     if (subTab === "groups") void fetchGroups(pid);
     if (subTab === "discoveries") void fetchDiscoveries(pid);
     if (subTab === "debug") void fetchDebugPanelData();
-  }, [subTab, selectedProfile?.id, fetchGroups, fetchDiscoveries, fetchDebugPanelData]);
+  }, [subTab, selectedProfile?.id, fetchProfileTree, fetchGroups, fetchDiscoveries, fetchDebugPanelData]);
 
   useEffect(() => {
     const onChanged = () => {
       void fetchProfiles();
       const pid = selectedProfile?.id ?? "";
+      if (pid) void fetchProfileTree(pid);
       if (subTab === "groups") void fetchGroups(pid);
       if (subTab === "discoveries") void fetchDiscoveries(pid);
       if (subTab === "debug") void fetchDebugPanelData();
     };
     window.addEventListener("product-hub:product-intel-changed", onChanged);
     return () => window.removeEventListener("product-hub:product-intel-changed", onChanged);
-  }, [fetchProfiles, fetchGroups, fetchDiscoveries, fetchDebugPanelData, subTab, selectedProfile?.id]);
+  }, [fetchProfiles, fetchProfileTree, fetchGroups, fetchDiscoveries, fetchDebugPanelData, subTab, selectedProfile?.id]);
 
   // Cleanup in-flight aborts on unmount
   useEffect(() => {
     return () => {
+      treeAbortRef.current?.abort();
       groupsAbortRef.current?.abort();
+      branchGroupsAbortRef.current?.abort();
       datasetFieldsAbortRef.current?.abort();
     };
   }, []);
+
+  // Fetch existing groups for branch trigger attribute inside Branch Modal (anti-race)
+  const branchAttrCode = branchModal?.routeAttrCode ?? "";
+  useEffect(() => {
+    branchGroupsAbortRef.current?.abort();
+    const pid = selectedProfile?.id ?? "";
+    if (!branchModal || !pid || !branchAttrCode) {
+      setBranchGroupOptions([]);
+      setBranchGroupsLoading(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    branchGroupsAbortRef.current = ctrl;
+    const seq = ++branchGroupsSeqRef.current;
+    setBranchGroupsLoading(true);
+    const params = new URLSearchParams({ profileId: pid, attrCode: branchAttrCode });
+    void apiJson<{ groups: PiGroup[] }>(`/groups?${params.toString()}`, { signal: ctrl.signal })
+      .then((res) => {
+        if (seq !== branchGroupsSeqRef.current) return;
+        const activeList = (res.groups || []).filter((g) => g.status !== "merged");
+        setBranchGroupOptions(activeList);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (seq !== branchGroupsSeqRef.current) return;
+        setBranchGroupOptions([]);
+      })
+      .finally(() => {
+        if (seq === branchGroupsSeqRef.current) {
+          setBranchGroupsLoading(false);
+        }
+      });
+  }, [branchModal !== null, selectedProfile?.id, branchAttrCode]);
 
   // Reset group pagination when filters or profile change
   useEffect(() => {
@@ -647,7 +895,7 @@ export function ProductIntelView({
   }, [bindingDataset]);
 
   // ------------------------------------------------------------------
-  // Handlers: Profiles & Attributes
+  // Handlers: Profiles, Tree Nodes & Attributes
   // ------------------------------------------------------------------
 
   const handleSaveProfile = async () => {
@@ -663,6 +911,7 @@ export function ProductIntelView({
           }),
         });
         setSelectedProfileId(created.id);
+        setSelectedNodeId(created.rootNodeId || "");
         onNotice({ state: "success", title: `已创建方案「${created.name}」` });
       } else if (profileModal.id) {
         await apiJson<PiProfile>(`/profiles/${encodeURIComponent(profileModal.id)}`, {
@@ -687,6 +936,7 @@ export function ProductIntelView({
       const created = await apiJson<PiProfile>("/profiles/example-template", { method: "POST" });
       await fetchProfiles();
       setSelectedProfileId(created.id);
+      setSelectedNodeId(created.rootNodeId || "");
       onNotice({ state: "success", title: `已载入示例方案「${created.name}」` });
     } catch (err) {
       onNotice({ state: "error", title: err instanceof Error ? err.message : "载入示例失败" });
@@ -715,15 +965,214 @@ export function ProductIntelView({
     }
   };
 
+  const getBranchTriggerAttrsForNode = useCallback((node: PiTreeNode): PiAttributeDef[] => {
+    const byCode = new Map<string, PiAttributeDef>();
+    for (const a of node.inheritedAttributes || []) {
+      if (a.disabledByThisNode || a.disabledByAncestor) continue;
+      if (resolveAttrStrategy(a) !== "raw_only") {
+        byCode.set(a.code, a);
+      }
+    }
+    for (const a of node.attributes || []) {
+      if (resolveAttrStrategy(a) !== "raw_only") {
+        byCode.set(a.code, a);
+      }
+    }
+    return Array.from(byCode.values());
+  }, []);
+
+  const openCreateBranchModal = (parentNode: PiTreeNode) => {
+    const candidates = getBranchTriggerAttrsForNode(parentNode);
+    const usedRouteCodes = new Set<string>();
+    if (profileTree?.root) {
+      for (const hop of parentNode.path || []) {
+        const anc = findTreeNodeById(profileTree.root, hop.nodeId);
+        if (anc?.routeAttrCode) usedRouteCodes.add(anc.routeAttrCode);
+      }
+    } else if (parentNode.routeAttrCode) {
+      usedRouteCodes.add(parentNode.routeAttrCode);
+    }
+    const preferred = candidates.find((c) => !usedRouteCodes.has(c.code)) ?? candidates[0];
+    setBranchModal({
+      mode: "create",
+      parentNode,
+      routeAttrCode: preferred?.code ?? "",
+      groupMode: "existing",
+      routeGroupId: "",
+      newGroupCanonicalName: "",
+      routeScopeKey: "",
+      name: "",
+      nameTouched: false,
+      sortOrder: (parentNode.children?.length || 0) * 10 + 10,
+      enabled: true,
+      saving: false,
+      error: null,
+    });
+  };
+
+  const openEditBranchModal = (node: PiTreeNode) => {
+    const parentNode =
+      (node.parentNodeId && profileTree?.root ? findTreeNodeById(profileTree.root, node.parentNodeId) : null) ||
+      profileTree?.root ||
+      node;
+    setBranchModal({
+      mode: "edit",
+      nodeId: node.id,
+      parentNode,
+      routeAttrCode: node.routeAttrCode || "",
+      groupMode: "existing",
+      routeGroupId: node.routeGroupId || "",
+      newGroupCanonicalName: "",
+      routeScopeKey: "",
+      name: node.name,
+      nameTouched: true,
+      sortOrder: node.sortOrder ?? 0,
+      enabled: node.enabled,
+      saving: false,
+      error: null,
+    });
+  };
+
+  const handleSaveBranchNode = async () => {
+    if (!branchModal || !selectedProfile || branchModal.saving) return;
+    if (!branchModal.routeAttrCode.trim()) {
+      setBranchModal((prev) => (prev ? { ...prev, error: "请选择触发属性" } : prev));
+      return;
+    }
+    if (branchModal.mode === "create") {
+      if (branchModal.groupMode === "existing" && !branchModal.routeGroupId) {
+        setBranchModal((prev) => (prev ? { ...prev, error: "请选择触发标准组，或切换至当场新建标准词" } : prev));
+        return;
+      }
+      if (branchModal.groupMode === "new" && !branchModal.newGroupCanonicalName.trim()) {
+        setBranchModal((prev) => (prev ? { ...prev, error: "请输入新标准词名称" } : prev));
+        return;
+      }
+    } else if (!branchModal.name.trim()) {
+      setBranchModal((prev) => (prev ? { ...prev, error: "节点名称不能为空" } : prev));
+      return;
+    }
+
+    setBranchModal((prev) => (prev ? { ...prev, saving: true, error: null } : prev));
+    try {
+      if (branchModal.mode === "create") {
+        const res = await apiJson<{ node: PiTreeNode; tree: PiProfileTree }>(
+          `/profiles/${encodeURIComponent(selectedProfile.id)}/nodes`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              parentNodeId: branchModal.parentNode.id,
+              name: branchModal.name.trim(),
+              routeAttrCode: branchModal.routeAttrCode.trim(),
+              ...(branchModal.groupMode === "existing"
+                ? { routeGroupId: branchModal.routeGroupId }
+                : {
+                    newGroupCanonicalName: branchModal.newGroupCanonicalName.trim(),
+                    routeScopeKey: branchModal.routeScopeKey.trim(),
+                  }),
+              sortOrder: Number(branchModal.sortOrder) || 0,
+              enabled: branchModal.enabled,
+            }),
+          },
+        );
+        setProfileTree(res.tree);
+        setSelectedNodeId(res.node.id);
+        setCollapsedNodeIds((prev) => {
+          const next = new Set(prev);
+          next.delete(branchModal.parentNode.id);
+          return next;
+        });
+        setBranchModal(null);
+        await fetchProfiles();
+        onNotice({ state: "success", title: `已创建下级分支「${res.node.name}」` });
+      } else if (branchModal.nodeId) {
+        const res = await apiJson<{ node: PiTreeNode; tree: PiProfileTree }>(
+          `/profiles/${encodeURIComponent(selectedProfile.id)}/nodes/${encodeURIComponent(branchModal.nodeId)}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({
+              name: branchModal.name.trim(),
+              routeAttrCode: branchModal.routeAttrCode.trim(),
+              ...(branchModal.routeGroupId ? { routeGroupId: branchModal.routeGroupId } : {}),
+              sortOrder: Number(branchModal.sortOrder) || 0,
+              enabled: branchModal.enabled,
+            }),
+          },
+        );
+        setProfileTree(res.tree);
+        setBranchModal(null);
+        await fetchProfiles();
+        onNotice({ state: "success", title: `分支节点「${res.node.name}」已更新` });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "保存分支节点失败";
+      setBranchModal((prev) => (prev ? { ...prev, saving: false, error: msg } : prev));
+    }
+  };
+
+  const handleConfirmDeleteNode = async () => {
+    if (!deleteNodeModal || !selectedProfile || deleteNodeModal.deleting) return;
+    const target = deleteNodeModal.node;
+    setDeleteNodeModal((prev) => (prev ? { ...prev, deleting: true } : prev));
+    try {
+      const res = await apiJson<{
+        deletedNodeCount: number;
+        deletedAttributeCount: number;
+        tree: PiProfileTree;
+      }>(`/profiles/${encodeURIComponent(selectedProfile.id)}/nodes/${encodeURIComponent(target.id)}`, {
+        method: "DELETE",
+      });
+      setProfileTree(res.tree);
+      setSelectedNodeId(target.parentNodeId || res.tree.root.id);
+      setDeleteNodeModal(null);
+      await fetchProfiles();
+      onNotice({
+        state: "success",
+        title: `已删除分支「${target.name}」（共清理 ${res.deletedNodeCount} 个节点、${res.deletedAttributeCount} 个属性）`,
+      });
+    } catch (err) {
+      setDeleteNodeModal((prev) => (prev ? { ...prev, deleting: false } : prev));
+      onNotice({ state: "error", title: err instanceof Error ? err.message : "删除分支节点失败" });
+    }
+  };
+
+  const handleToggleDisableInherited = async (node: PiTreeNode, attrCode: string, shouldDisable: boolean) => {
+    if (!selectedProfile) return;
+    const current = new Set(node.disabledAttrCodes || []);
+    if (shouldDisable) current.add(attrCode);
+    else current.delete(attrCode);
+    try {
+      const res = await apiJson<{ tree: PiProfileTree }>(
+        `/profiles/${encodeURIComponent(selectedProfile.id)}/nodes/${encodeURIComponent(node.id)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ disabledAttrCodes: Array.from(current) }),
+        },
+      );
+      setProfileTree(res.tree);
+      await fetchProfiles();
+      onNotice({
+        state: "success",
+        title: shouldDisable ? `已在本分支屏蔽「${attrCode}」` : `已恢复继承「${attrCode}」`,
+      });
+    } catch (err) {
+      onNotice({ state: "error", title: err instanceof Error ? err.message : "更新屏蔽状态失败" });
+    }
+  };
+
   const handleSaveAttribute = async () => {
     if (!attrModal || !selectedProfile) return;
     if (!attrModal.code.trim() || !attrModal.label.trim()) {
-      onNotice({ state: "error", title: "请填写属性编码与名称" });
+      setAttrModalError("请填写属性编码与显示名称");
       return;
     }
     setSavingAttr(true);
+    setAttrModalError(null);
     try {
-      const payload = buildAttributePayload(attrModal);
+      const payload = buildAttributePayload({
+        ...attrModal,
+        nodeId: attrModal.nodeId || selectedNode?.id || selectedProfile.rootNodeId || undefined,
+      });
       if (attrModal.adoptDiscoveryId) {
         await apiJson(`/discoveries/${encodeURIComponent(attrModal.adoptDiscoveryId)}/adopt`, {
           method: "POST",
@@ -732,16 +1181,25 @@ export function ProductIntelView({
         onNotice({ state: "success", title: `已采纳并新增属性「${attrModal.label}」` });
         await fetchDiscoveries(selectedProfile.id);
       } else {
-        await apiJson(`/profiles/${encodeURIComponent(selectedProfile.id)}/attributes`, {
-          method: "POST",
-          body: JSON.stringify(payload),
+        const res = await apiJson<{ tree?: PiProfileTree }>(
+          `/profiles/${encodeURIComponent(selectedProfile.id)}/attributes`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+        );
+        if (res.tree) setProfileTree(res.tree);
+        onNotice({
+          state: "success",
+          title: attrModal.isOverride ? "已为当前节点创建属性覆写" : attrModal.id ? "属性定义已更新" : "属性定义已添加",
         });
-        onNotice({ state: "success", title: attrModal.id ? "属性定义已更新" : "属性定义已添加" });
       }
       setAttrModal(null);
+      setAttrModalError(null);
       await fetchProfiles();
+      await fetchProfileTree(selectedProfile.id);
     } catch (err) {
-      onNotice({ state: "error", title: err instanceof Error ? err.message : "保存属性失败" });
+      setAttrModalError(err instanceof Error ? err.message : "保存属性失败");
     } finally {
       setSavingAttr(false);
     }
@@ -750,10 +1208,11 @@ export function ProductIntelView({
   const handleDeleteAttribute = async (attr: PiAttributeDef) => {
     if (!selectedProfile) return;
     try {
-      await apiJson(
+      const res = await apiJson<{ tree?: PiProfileTree }>(
         `/profiles/${encodeURIComponent(selectedProfile.id)}/attributes/${encodeURIComponent(attr.id)}`,
         { method: "DELETE" },
       );
+      if (res.tree) setProfileTree(res.tree);
       onNotice({ state: "success", title: `已删除属性「${attr.label}」` });
       await fetchProfiles();
     } catch (err) {
@@ -795,7 +1254,10 @@ export function ProductIntelView({
   const handleApproveGroup = async (group: PiGroup) => {
     try {
       await apiJson(`/groups/${encodeURIComponent(group.id)}/approve`, { method: "POST" });
-      if (selectedProfile) await fetchGroups(selectedProfile.id);
+      if (selectedProfile) {
+        await fetchGroups(selectedProfile.id);
+        await fetchProfileTree(selectedProfile.id);
+      }
       await fetchProfiles();
       onNotice({ state: "success", title: `「${group.canonicalName}」已转正生效` });
     } catch (err) {
@@ -816,6 +1278,30 @@ export function ProductIntelView({
       if (selectedProfile) await fetchGroups(selectedProfile.id);
     } catch (err) {
       onNotice({ state: "error", title: err instanceof Error ? err.message : "添加别名失败" });
+    }
+  };
+
+  const handleConfirmPromoteAlias = async () => {
+    if (!promoteAliasModal || promoteAliasModal.promoting) return;
+    const { group, alias } = promoteAliasModal;
+    setPromoteAliasModal((prev) => (prev ? { ...prev, promoting: true, error: null } : prev));
+    try {
+      await apiJson<PiGroup>(
+        `/groups/${encodeURIComponent(group.id)}/promote-alias/${encodeURIComponent(alias.id)}`,
+        { method: "POST" },
+      );
+      setPromoteAliasModal(null);
+      if (selectedProfile) {
+        await Promise.all([fetchGroups(selectedProfile.id), fetchProfileTree(selectedProfile.id)]);
+      }
+      await fetchProfiles();
+      onNotice({
+        state: "success",
+        title: `已将「${alias.rawAlias}」设为标准词（树路由保持有效）`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "切换标准词失败";
+      setPromoteAliasModal((prev) => (prev ? { ...prev, promoting: false, error: msg } : prev));
     }
   };
 
@@ -841,7 +1327,9 @@ export function ProductIntelView({
         }),
       });
       setEditGroupModal(null);
-      if (selectedProfile) await fetchGroups(selectedProfile.id);
+      if (selectedProfile) {
+        await Promise.all([fetchGroups(selectedProfile.id), fetchProfileTree(selectedProfile.id)]);
+      }
       await fetchProfiles();
       onNotice({ state: "success", title: `标准名已更新为「${cleanName}」` });
     } catch (err) {
@@ -866,13 +1354,16 @@ export function ProductIntelView({
       const deletedSet = new Set(targets.map((g) => g.id));
       setSelectedGroupIds((prev) => prev.filter((id) => !deletedSet.has(id)));
       setDeleteGroupsModal(null);
-      if (selectedProfile) await fetchGroups(selectedProfile.id);
+      if (selectedProfile) {
+        await Promise.all([fetchGroups(selectedProfile.id), fetchProfileTree(selectedProfile.id)]);
+      }
       await fetchProfiles();
       onNotice({
         state: "success",
-        title: targets.length === 1
-          ? `已删除属性组「${targets[0].canonicalName}」`
-          : `已批量删除 ${targets.length} 个属性组`,
+        title:
+          targets.length === 1
+            ? `已删除属性组「${targets[0].canonicalName}」`
+            : `已批量删除 ${targets.length} 个属性组`,
       });
     } catch (err) {
       setDeleteGroupsModal((prev) => (prev ? { ...prev, deleting: false } : prev));
@@ -906,7 +1397,9 @@ export function ProductIntelView({
       });
       setMergeModal(null);
       setSelectedGroupIds([]);
-      if (selectedProfile) await fetchGroups(selectedProfile.id);
+      if (selectedProfile) {
+        await Promise.all([fetchGroups(selectedProfile.id), fetchProfileTree(selectedProfile.id)]);
+      }
       await fetchProfiles();
       onNotice({ state: "success", title: `已合并 ${sources.length} 个属性组并建立重定向` });
     } catch (err) {
@@ -919,8 +1412,9 @@ export function ProductIntelView({
   // ------------------------------------------------------------------
 
   const openAdoptModal = (disc: PiDiscovery) => {
+    setAttrModalError(null);
     setAttrModal({
-      ...emptyAttrDraft(),
+      ...emptyAttrDraft(selectedNode?.id || selectedProfile?.rootNodeId || undefined),
       adoptDiscoveryId: disc.id,
       code: disc.suggestedCode,
       label: disc.suggestedLabel,
@@ -929,8 +1423,9 @@ export function ProductIntelView({
   };
 
   const openAdoptFromDebug = (item: { suggestedCode: string; suggestedLabel: string; rawValue: unknown }) => {
+    setAttrModalError(null);
     setAttrModal({
-      ...emptyAttrDraft(),
+      ...emptyAttrDraft(selectedNode?.id || selectedProfile?.rootNodeId || undefined),
       code: item.suggestedCode,
       label: item.suggestedLabel,
       extractionHint: item.rawValue != null ? `示例值：${String(item.rawValue)}` : "",
@@ -961,18 +1456,34 @@ export function ProductIntelView({
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
-    if (!debugText.trim() && imgs.length === 0) {
-      onNotice({ state: "error", title: "请输入商品文本或图片地址" });
+    let parsedItem: Record<string, unknown> | undefined;
+    if (debugItemJson.trim()) {
+      try {
+        const obj = JSON.parse(debugItemJson);
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+          setDebugError("源数据结构化 JSON 必须是一个 JSON 对象");
+          return;
+        }
+        parsedItem = obj as Record<string, unknown>;
+      } catch (err) {
+        setDebugError(`源数据 JSON 解析失败：${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
+    if (!debugText.trim() && imgs.length === 0 && !parsedItem) {
+      onNotice({ state: "error", title: "请输入商品文本、源数据 JSON 或图片地址" });
       return;
     }
     setDebugRunning(true);
     setDebugError(null);
+    setExpandedTraceCodes(new Set());
     try {
       const res = await apiJson<PiSingleRunResult>("/run-single", {
         method: "POST",
         body: JSON.stringify({
           profileId: selectedProfile.id,
           text: debugText,
+          ...(parsedItem ? { item: parsedItem } : {}),
           images: imgs,
           persistResult: debugPersist,
           bypassCache: debugBypassCache,
@@ -1093,26 +1604,155 @@ export function ProductIntelView({
   };
 
   // ------------------------------------------------------------------
-  // Derived views (Tab 1 filters, Tab 2 pagination & selection, Tab 4 options)
+  // Derived views (Tab 1 tree/node attributes, Tab 2 pagination & selection, Tab 4 options)
   // ------------------------------------------------------------------
 
-  const filteredAttributes = useMemo(() => {
-    const q = attrQuery.trim().toLowerCase();
-    return effectiveAttributes.filter((attr) => {
+  const currentNodeOwnAttrs = useMemo(() => selectedNode?.attributes || [], [selectedNode]);
+  const currentNodeInheritedAttrs = useMemo(
+    () => (selectedNode?.inheritedAttributes || []).filter((a) => !a.overriddenByThisNode),
+    [selectedNode],
+  );
+
+  const filterAttrPredicate = useCallback(
+    (attr: PiAttributeDef) => {
       if (attrTypeFilter !== "all" && attr.valueType !== attrTypeFilter) return false;
-      if (attrPolicyFilter === "grouped" && attr.groupingMode === "none") return false;
-      if (attrPolicyFilter === "image" && attr.imagePolicy === "never") return false;
-      if (attrPolicyFilter === "required" && !attr.required) return false;
-      if (attrPolicyFilter === "disabled" && attr.enabled) return false;
+      const strat = resolveAttrStrategy(attr);
+      if (attrStrategyFilter !== "all" && strat !== attrStrategyFilter) return false;
+      const q = attrQuery.trim().toLowerCase();
       if (q) {
-        const hay = `${attr.label} ${attr.code} ${attr.extractionHint || ""} ${attr.description || ""}`.toLowerCase();
+        const hay = `${attr.label} ${attr.code} ${attr.extractionHint || ""} ${attr.description || ""} ${(attr.sourceFieldHints || []).join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
-    });
-  }, [effectiveAttributes, attrQuery, attrTypeFilter, attrPolicyFilter]);
+    },
+    [attrQuery, attrTypeFilter, attrStrategyFilter],
+  );
 
-  const hasAttrFilters = Boolean(attrQuery.trim()) || attrTypeFilter !== "all" || attrPolicyFilter !== "all";
+  const filteredOwnAttributes = useMemo(
+    () => currentNodeOwnAttrs.filter(filterAttrPredicate),
+    [currentNodeOwnAttrs, filterAttrPredicate],
+  );
+
+  const filteredInheritedAttributes = useMemo(
+    () => (showInheritedAttrs ? currentNodeInheritedAttrs.filter(filterAttrPredicate) : []),
+    [showInheritedAttrs, currentNodeInheritedAttrs, filterAttrPredicate],
+  );
+
+  const hasAttrFilters = Boolean(attrQuery.trim()) || attrTypeFilter !== "all" || attrStrategyFilter !== "all";
+
+  // Scope candidate attributes available to the currently edited attribute (current node + ancestors)
+  const attrScopeCandidates = useMemo(() => {
+    const targetNode =
+      (attrModal?.nodeId && profileTree?.root ? findTreeNodeById(profileTree.root, attrModal.nodeId) : null) ||
+      selectedNode;
+    const byCode = new Map<string, PiAttributeDef>();
+    if (targetNode) {
+      for (const a of targetNode.inheritedAttributes || []) byCode.set(a.code, a);
+      for (const a of targetNode.attributes || []) byCode.set(a.code, a);
+    } else {
+      for (const a of effectiveAttributes) byCode.set(a.code, a);
+    }
+    return Array.from(byCode.values()).filter((a) => a.code !== attrModal?.code);
+  }, [attrModal?.nodeId, attrModal?.code, profileTree, selectedNode, effectiveAttributes]);
+
+  const toggleNodeCollapsed = (nodeId: string) => {
+    setCollapsedNodeIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(nodeId)) next.delete(nodeId);
+      else next.add(nodeId);
+      return next;
+    });
+  };
+
+  const toggleExpandAllNodes = () => {
+    if (!profileTree?.root) return;
+    if (collapsedNodeIds.size > 0) {
+      setCollapsedNodeIds(new Set());
+    } else {
+      const allIds = collectAllNodeIds(profileTree.root).filter((id) => id !== profileTree.root.id);
+      setCollapsedNodeIds(new Set(allIds));
+    }
+  };
+
+  const toggleTraceRowExpanded = (code: string) => {
+    setExpandedTraceCodes((prev) => {
+      const next = new Set(prev);
+      if (next.has(code)) next.delete(code);
+      else next.add(code);
+      return next;
+    });
+  };
+
+  const renderTreeNode = (node: PiTreeNode) => {
+    const isSelected = selectedNode?.id === node.id;
+    const hasChildren = (node.children?.length || 0) > 0;
+    const isCollapsed = collapsedNodeIds.has(node.id);
+    const isRoot = node.parentNodeId === null;
+    const routeLabel = node.routeAttrLabel || node.routeAttrCode;
+    const routeTarget = node.routeCanonicalName || node.routeGroupCode || "未绑定";
+    return (
+      <div key={node.id} className="pi-tree-node-wrap">
+        <div
+          className={`pi-tree-row ${isSelected ? "is-selected" : ""} ${!node.enabled ? "is-disabled" : ""}`}
+        >
+          {hasChildren ? (
+            <button
+              type="button"
+              className="pi-tree-chevron"
+              aria-label={isCollapsed ? `展开 ${node.name}` : `收起 ${node.name}`}
+              aria-expanded={!isCollapsed}
+              onClick={() => toggleNodeCollapsed(node.id)}
+            >
+              {isCollapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+            </button>
+          ) : (
+            <span className="pi-tree-chevron-spacer" aria-hidden="true" />
+          )}
+
+          <button
+            type="button"
+            className="pi-tree-select-btn"
+            aria-current={isSelected ? "true" : undefined}
+            onClick={() => setSelectedNodeId(node.id)}
+          >
+            <span className="pi-tree-name-line">
+              <span className="pi-tree-name-text">{node.name}</span>
+              {!node.enabled && <span className="pi-chip">停用</span>}
+            </span>
+            {!isRoot && routeLabel && (
+              <span className="pi-tree-route-badge" title={`${routeLabel} = ${routeTarget}`}>
+                {routeLabel} = {routeTarget}
+              </span>
+            )}
+          </button>
+
+          <div className="pi-tree-row-end">
+            <span className="pi-tree-count tabular-nums" title={`${node.ownAttributeCount} 个本层属性`}>
+              {node.ownAttributeCount}
+            </span>
+            <button
+              type="button"
+              className="pi-tree-add-btn"
+              title="新增下级分支"
+              aria-label={`在 ${node.name} 下新增下级分支`}
+              onClick={(e) => {
+                e.stopPropagation();
+                openCreateBranchModal(node);
+              }}
+            >
+              <Plus size={13} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        {hasChildren && !isCollapsed && (
+          <div className="pi-tree-children">
+            {node.children.map((child) => renderTreeNode(child))}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const GROUP_PAGE_SIZE = 25;
   const ALIAS_COLLAPSE_LIMIT = 5;
@@ -1227,11 +1867,13 @@ export function ProductIntelView({
               getPopupContainer={() => document.body}
               onChange={(val: string) => {
                 setSelectedProfileId(val);
+                setSelectedNodeId("");
+                setCollapsedNodeIds(new Set());
                 setGroupAttrFilter("all");
                 setSelectedGroupIds([]);
                 setGroupAttrCounts({});
               }}
-              style={{ width: 230 }}
+              style={{ width: 220 }}
             >
               {profiles.map((p) => (
                 <StudioSelect.Option key={p.id} value={p.id}>
@@ -1240,6 +1882,20 @@ export function ProductIntelView({
               ))}
             </StudioSelect>
           )}
+          <StudioButton
+            className="studio-button primary-button"
+            onClick={() =>
+              setProfileModal({
+                mode: "create",
+                name: "",
+                description: "",
+                discoverUndiscovered: true,
+              })
+            }
+          >
+            <Plus size={13} aria-hidden="true" />
+            <span>新建方案</span>
+          </StudioButton>
           <StudioButton className="studio-button" disabled={loading} onClick={() => void refreshAll()}>
             <RefreshCw size={14} className={loading ? "animate-spin" : undefined} aria-hidden="true" />
             <span>刷新</span>
@@ -1345,43 +2001,15 @@ export function ProductIntelView({
       ) : (
         <div className="pi-content">
           {/* ============================================================
-              TAB 1: PROFILES & ATTRIBUTES
+              TAB 1: PROFILES & RECURSIVE ROUTING TREE ATTRIBUTES
              ============================================================ */}
           {subTab === "profiles" && (
-            <div className="pi-profiles-layout">
-              <aside className="pi-card pi-profile-sidebar">
-                <div className="pi-card-header">
-                  <h3>属性方案</h3>
-                  <div className="pi-inline-actions">
-                    <StudioButton
-                      className="studio-button"
-                      onClick={() => void handleLoadExample()}
-                      title="创建一个可选的演示方案"
-                    >
-                      <Wand2 size={13} aria-hidden="true" />
-                      <span>示例</span>
-                    </StudioButton>
-                    <StudioButton
-                      className="studio-button primary-button"
-                      onClick={() =>
-                        setProfileModal({
-                          mode: "create",
-                          name: "",
-                          description: "",
-                          discoverUndiscovered: true,
-                        })
-                      }
-                    >
-                      <Plus size={13} aria-hidden="true" />
-                      <span>新建</span>
-                    </StudioButton>
-                  </div>
-                </div>
-
-                {profiles.length === 0 ? (
-                  <div className="cf-task-empty pi-empty-compact" role="status">
+            <>
+              {profiles.length === 0 ? (
+                <div className="pi-card">
+                  <div className="cf-task-empty" role="status">
                     <p className="cf-task-empty-title">暂无属性方案</p>
-                    <p className="cf-task-empty-desc">新建空白方案，或载入示例模板快速开始。</p>
+                    <p className="cf-task-empty-desc">新建空白方案，或载入示例模板快速开始配置递归属性树。</p>
                     <div className="pi-inline-actions">
                       <StudioButton
                         className="studio-button primary-button"
@@ -1403,118 +2031,191 @@ export function ProductIntelView({
                       </StudioButton>
                     </div>
                   </div>
-                ) : (
-                  <ul className="pi-profile-list">
-                    {profiles.map((p) => {
-                      const active = selectedProfile?.id === p.id;
-                      return (
-                        <li key={p.id}>
-                          <button
-                            type="button"
-                            className={`pi-profile-item ${active ? "is-selected" : ""}`}
-                            aria-current={active ? "true" : undefined}
-                            onClick={() => setSelectedProfileId(p.id)}
-                          >
-                            <div className="pi-profile-item-top">
-                              <strong className="truncate">{p.name}</strong>
-                              <span className="pi-profile-ver tabular-nums">v{p.version}</span>
-                            </div>
-                            <div className="pi-profile-item-meta tabular-nums">
-                              <span>{formatPiCount(p.stats.ownAttributeCount)} 字段</span>
-                              <span>{formatPiCount(p.stats.groupCount)} 组</span>
-                              {p.stats.openDiscoveryCount > 0 && (
-                                <span className="pi-text-accent">{formatPiCount(p.stats.openDiscoveryCount)} 新发现</span>
-                              )}
-                            </div>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </aside>
-
-              <div className="pi-card pi-profile-detail">
-                {!selectedProfile ? (
-                  <div className="cf-task-empty">
-                    <p className="cf-task-empty-title">尚未选择属性方案</p>
-                    <p className="cf-task-empty-desc">从左侧选择一个已有方案，或点击「新建」创建新方案。</p>
-                  </div>
-                ) : (
-                  <>
-                    <div className="pi-card-header">
-                      <div className="min-w-0">
-                        <div className="pi-detail-title-row">
-                          <h3>{selectedProfile.name}</h3>
-                          <span className="pi-profile-ver tabular-nums">v{selectedProfile.version}</span>
-                        </div>
-                        {selectedProfile.description && (
-                          <p className="pi-muted-line">{selectedProfile.description}</p>
+                </div>
+              ) : (
+                <div className="pi-profiles-layout">
+                  <aside className="pi-card pi-tree-sidebar" aria-label="属性路由树">
+                    <div className="pi-card-header" style={{ marginBottom: 4 }}>
+                      <div className="pi-cell-title">
+                        <GitBranch size={14} aria-hidden="true" />
+                        <h3>路由树</h3>
+                        {profileTree && (
+                          <span className="pi-tree-count tabular-nums">{formatPiCount(profileTree.totalNodes)}</span>
                         )}
                       </div>
                       <div className="pi-inline-actions">
-                        <label className="pi-switch-label">
-                          <span>开放新属性发现</span>
-                          <Switch
-                            size="small"
-                            checked={selectedProfile.discoverUndiscovered}
-                            onChange={(v) => void handleToggleProfileDiscovery(selectedProfile, v)}
-                          />
-                        </label>
+                        {profileTree && profileTree.totalNodes > 1 && (
+                          <StudioButton
+                            className="studio-button"
+                            onClick={toggleExpandAllNodes}
+                            title={collapsedNodeIds.size > 0 ? "展开全部节点" : "收起分支节点"}
+                          >
+                            <span>{collapsedNodeIds.size > 0 ? "展开" : "收起"}</span>
+                          </StudioButton>
+                        )}
                         <StudioButton
                           className="studio-button"
-                          onClick={() =>
-                            setProfileModal({
-                              mode: "edit",
-                              id: selectedProfile.id,
-                              name: selectedProfile.name,
-                              description: selectedProfile.description,
-                              discoverUndiscovered: selectedProfile.discoverUndiscovered,
-                            })
-                          }
+                          onClick={() => void handleLoadExample()}
+                          title="创建含腕表与箱包分支的示例方案"
                         >
-                          <Pencil size={13} aria-hidden="true" />
-                          <span>编辑方案</span>
-                        </StudioButton>
-                        <StudioButton
-                          className="studio-icon-button cf-task-row-btn cf-task-row-danger"
-                          title="删除方案"
-                          aria-label={`删除方案 ${selectedProfile.name}`}
-                          onClick={() => void handleDeleteProfile(selectedProfile)}
-                        >
-                          <Trash2 size={14} aria-hidden="true" />
-                        </StudioButton>
-                        <StudioButton
-                          className="studio-button primary-button"
-                          onClick={() => setAttrModal(emptyAttrDraft())}
-                        >
-                          <Plus size={13} aria-hidden="true" />
-                          <span>新增属性</span>
+                          <Wand2 size={12} aria-hidden="true" />
+                          <span>示例</span>
                         </StudioButton>
                       </div>
                     </div>
 
-                    {effectiveAttributes.length === 0 ? (
+                    {treeLoading && !profileTree ? (
+                      <div className="pi-empty-state" role="status">
+                        <Loader2 size={16} className="desktop-studio-spin" aria-hidden="true" />
+                        <span>正在加载路由树…</span>
+                      </div>
+                    ) : profileTree?.root ? (
+                      <div className="pi-tree-scroll" role="tree" aria-label="方案路由层级">
+                        {renderTreeNode(profileTree.root)}
+                      </div>
+                    ) : (
+                      <div className="cf-task-empty pi-empty-compact" role="status">
+                        <p className="cf-task-empty-title">暂无节点</p>
+                      </div>
+                    )}
+                  </aside>
+
+                  <div className="pi-card pi-profile-detail">
+                    {!selectedProfile || !selectedNode ? (
                       <div className="cf-task-empty">
-                        <p className="cf-task-empty-title">当前方案尚无属性字段</p>
-                        <p className="cf-task-empty-desc">添加品牌、类目、材质或尺寸等字段，定义提取与归组规则。</p>
-                        <StudioButton
-                          className="studio-button primary-button"
-                          onClick={() => setAttrModal(emptyAttrDraft())}
-                        >
-                          <Plus size={13} aria-hidden="true" />
-                          <span>添加第一个属性</span>
-                        </StudioButton>
+                        <p className="cf-task-empty-title">正在准备节点配置</p>
                       </div>
                     ) : (
                       <>
+                        <div className="pi-card-header">
+                          <div className="min-w-0">
+                            <nav className="pi-breadcrumb" aria-label="节点层级路径">
+                              {(selectedNode.path || []).map((hop, idx) => {
+                                const isLast = idx === (selectedNode.path?.length || 1) - 1;
+                                return (
+                                  <Fragment key={hop.nodeId}>
+                                    {idx > 0 && <span className="pi-breadcrumb-sep" aria-hidden="true">›</span>}
+                                    <button
+                                      type="button"
+                                      className={`pi-breadcrumb-btn ${isLast ? "is-current" : ""}`}
+                                      aria-current={isLast ? "page" : undefined}
+                                      onClick={() => setSelectedNodeId(hop.nodeId)}
+                                    >
+                                      {hop.name}
+                                    </button>
+                                  </Fragment>
+                                );
+                              })}
+                              <span className="pi-profile-ver tabular-nums">v{selectedProfile.version}</span>
+                            </nav>
+
+                            <div className="pi-node-meta-strip">
+                              {selectedNode.parentNodeId !== null && selectedNode.routeAttrCode ? (
+                                <span className="pi-chip pi-chip-accent">
+                                  触发：{selectedNode.routeAttrLabel || selectedNode.routeAttrCode} ={" "}
+                                  {selectedNode.routeCanonicalName || selectedNode.routeGroupCode || "未绑定"}
+                                </span>
+                              ) : (
+                                <span className="pi-muted-line" style={{ marginTop: 0 }}>
+                                  {selectedProfile.name}
+                                  {selectedProfile.description ? ` · ${selectedProfile.description}` : ""}
+                                </span>
+                              )}
+                              {!selectedNode.enabled && <span className="pi-chip pi-chip-warn">当前分支已停用</span>}
+                            </div>
+                          </div>
+
+                          <div className="pi-inline-actions">
+                            <StudioButton
+                              className="studio-button"
+                              onClick={() => openCreateBranchModal(selectedNode)}
+                            >
+                              <GitBranch size={13} aria-hidden="true" />
+                              <span>新增下级分支</span>
+                            </StudioButton>
+                            {selectedNode.parentNodeId !== null ? (
+                              <>
+                                <StudioButton
+                                  className="studio-icon-button cf-task-row-btn cf-task-row-detail"
+                                  title="编辑当前分支节点"
+                                  aria-label={`编辑分支 ${selectedNode.name}`}
+                                  onClick={() => openEditBranchModal(selectedNode)}
+                                >
+                                  <Pencil size={13} aria-hidden="true" />
+                                </StudioButton>
+                                <StudioButton
+                                  className="studio-icon-button cf-task-row-btn cf-task-row-danger"
+                                  title="删除当前分支及子树"
+                                  aria-label={`删除分支 ${selectedNode.name}`}
+                                  onClick={() => {
+                                    const stats = countSubtreeStats(selectedNode);
+                                    setDeleteNodeModal({
+                                      node: selectedNode,
+                                      nodeCount: stats.nodeCount,
+                                      attrCount: stats.attrCount,
+                                      deleting: false,
+                                    });
+                                  }}
+                                >
+                                  <Trash2 size={13} aria-hidden="true" />
+                                </StudioButton>
+                              </>
+                            ) : (
+                              <>
+                                <label className="pi-switch-label">
+                                  <span>新属性发现</span>
+                                  <Switch
+                                    size="small"
+                                    checked={selectedProfile.discoverUndiscovered}
+                                    onChange={(v) => void handleToggleProfileDiscovery(selectedProfile, v)}
+                                  />
+                                </label>
+                                <StudioButton
+                                  className="studio-icon-button cf-task-row-btn cf-task-row-detail"
+                                  title="编辑方案信息"
+                                  aria-label={`编辑方案 ${selectedProfile.name}`}
+                                  onClick={() =>
+                                    setProfileModal({
+                                      mode: "edit",
+                                      id: selectedProfile.id,
+                                      name: selectedProfile.name,
+                                      description: selectedProfile.description,
+                                      discoverUndiscovered: selectedProfile.discoverUndiscovered,
+                                    })
+                                  }
+                                >
+                                  <Pencil size={13} aria-hidden="true" />
+                                </StudioButton>
+                                <StudioButton
+                                  className="studio-icon-button cf-task-row-btn cf-task-row-danger"
+                                  title="删除方案"
+                                  aria-label={`删除方案 ${selectedProfile.name}`}
+                                  onClick={() => void handleDeleteProfile(selectedProfile)}
+                                >
+                                  <Trash2 size={13} aria-hidden="true" />
+                                </StudioButton>
+                              </>
+                            )}
+                            <StudioButton
+                              className="studio-button primary-button"
+                              onClick={() => {
+                                setAttrModalError(null);
+                                setAttrModal(emptyAttrDraft(selectedNode.id));
+                              }}
+                            >
+                              <Plus size={13} aria-hidden="true" />
+                              <span>新增属性</span>
+                            </StudioButton>
+                          </div>
+                        </div>
+
                         <div className="pi-toolbar pi-attr-filter-bar">
                           <div className="pi-toolbar-left">
                             <div className="desktop-search-box pi-search-box-unified">
                               <Search size={14} aria-hidden="true" />
                               <input
                                 type="text"
-                                placeholder="搜索属性名、编码或提示词..."
+                                placeholder="搜索属性名、编码或源字段..."
                                 aria-label="搜索属性字段"
                                 value={attrQuery}
                                 onChange={(e) => setAttrQuery(e.target.value)}
@@ -1532,11 +2233,23 @@ export function ProductIntelView({
                               )}
                             </div>
                             <StudioSelect
+                              aria-label="按抽取策略筛选"
+                              value={attrStrategyFilter}
+                              onChange={setAttrStrategyFilter}
+                              getPopupContainer={() => document.body}
+                              style={{ width: 136 }}
+                            >
+                              <StudioSelect.Option value="all">全部策略</StudioSelect.Option>
+                              <StudioSelect.Option value="standard_guided">标准词分批</StudioSelect.Option>
+                              <StudioSelect.Option value="exact_code">精确编码</StudioSelect.Option>
+                              <StudioSelect.Option value="raw_only">数值/纯文本</StudioSelect.Option>
+                            </StudioSelect>
+                            <StudioSelect
                               aria-label="按数据形态筛选"
                               value={attrTypeFilter}
                               onChange={setAttrTypeFilter}
                               getPopupContainer={() => document.body}
-                              style={{ width: 128 }}
+                              style={{ width: 118 }}
                             >
                               <StudioSelect.Option value="all">全部形态</StudioSelect.Option>
                               {(Object.keys(VALUE_TYPE_LABELS) as PiValueType[]).map((k) => (
@@ -1545,47 +2258,60 @@ export function ProductIntelView({
                                 </StudioSelect.Option>
                               ))}
                             </StudioSelect>
-                            <StudioSelect
-                              aria-label="按策略筛选"
-                              value={attrPolicyFilter}
-                              onChange={setAttrPolicyFilter}
-                              getPopupContainer={() => document.body}
-                              style={{ width: 128 }}
-                            >
-                              <StudioSelect.Option value="all">全部策略</StudioSelect.Option>
-                              <StudioSelect.Option value="grouped">启用归组</StudioSelect.Option>
-                              <StudioSelect.Option value="image">启用看图</StudioSelect.Option>
-                              <StudioSelect.Option value="required">必填字段</StudioSelect.Option>
-                              <StudioSelect.Option value="disabled">已停用</StudioSelect.Option>
-                            </StudioSelect>
                             {hasAttrFilters && (
                               <StudioButton
                                 className="studio-button"
                                 onClick={() => {
                                   setAttrQuery("");
                                   setAttrTypeFilter("all");
-                                  setAttrPolicyFilter("all");
+                                  setAttrStrategyFilter("all");
                                 }}
                               >
                                 <span>重置</span>
                               </StudioButton>
                             )}
                           </div>
-                          <span className="pi-muted-line tabular-nums">
-                            显示 {formatPiCount(filteredAttributes.length)} / {formatPiCount(effectiveAttributes.length)} 项
-                          </span>
+                          <div className="pi-inline-actions">
+                            {selectedNode.parentNodeId !== null && currentNodeInheritedAttrs.length > 0 && (
+                              <label className="pi-switch-label">
+                                <span>显示上级继承属性 ({currentNodeInheritedAttrs.length})</span>
+                                <Switch size="small" checked={showInheritedAttrs} onChange={setShowInheritedAttrs} />
+                              </label>
+                            )}
+                            <span className="pi-muted-line tabular-nums" style={{ marginTop: 0 }}>
+                              本层 {formatPiCount(filteredOwnAttributes.length)} / {formatPiCount(currentNodeOwnAttrs.length)} 项
+                            </span>
+                          </div>
                         </div>
 
-                        {filteredAttributes.length === 0 ? (
+                        {currentNodeOwnAttrs.length === 0 && filteredInheritedAttributes.length === 0 ? (
+                          <div className="cf-task-empty pi-empty-compact" role="status">
+                            <p className="cf-task-empty-title">当前节点暂无专属属性</p>
+                            <p className="cf-task-empty-desc">
+                              {selectedNode.parentNodeId !== null
+                                ? "分支节点只需配置增量属性；也可打开「显示上级继承属性」屏蔽或覆写父层属性。"
+                                : "添加一级品类、品牌、型号等基础属性，再按标准词向下挂载子分支。"}
+                            </p>
+                            <StudioButton
+                              className="studio-button primary-button"
+                              onClick={() => {
+                                setAttrModalError(null);
+                                setAttrModal(emptyAttrDraft(selectedNode.id));
+                              }}
+                            >
+                              <Plus size={13} aria-hidden="true" />
+                              <span>添加属性</span>
+                            </StudioButton>
+                          </div>
+                        ) : filteredOwnAttributes.length === 0 && filteredInheritedAttributes.length === 0 ? (
                           <div className="cf-task-empty pi-empty-compact" role="status">
                             <p className="cf-task-empty-title">没有匹配的属性字段</p>
-                            <p className="cf-task-empty-desc">尝试调整搜索词或形态/策略筛选条件。</p>
                             <StudioButton
                               className="studio-button"
                               onClick={() => {
                                 setAttrQuery("");
                                 setAttrTypeFilter("all");
-                                setAttrPolicyFilter("all");
+                                setAttrStrategyFilter("all");
                               }}
                             >
                               <span>重置筛选</span>
@@ -1597,102 +2323,212 @@ export function ProductIntelView({
                               <thead>
                                 <tr>
                                   <th>属性与编码</th>
-                                  <th>类型与解析</th>
+                                  <th>抽取策略</th>
+                                  <th>作用域与源字段</th>
                                   <th>看图策略</th>
-                                  <th>归组策略</th>
                                   <th>状态</th>
                                   <th className="pi-col-actions">操作</th>
                                 </tr>
                               </thead>
                               <tbody>
-                                {filteredAttributes.map((attr) => (
-                                  <tr key={attr.id}>
-                                    <td>
-                                      <div className="pi-cell-title">
-                                        <strong>{attr.label}</strong>
-                                        <span className="pi-code-quiet">{attr.code}</span>
-                                        {attr.required && <span className="pi-chip pi-chip-warn">必填</span>}
-                                        {attr.multiValue && <span className="pi-chip">多值</span>}
-                                      </div>
-                                      {attr.extractionHint && (
-                                        <div className="pi-cell-sub pi-hint-clamp" title={attr.extractionHint}>{attr.extractionHint}</div>
-                                      )}
-                                    </td>
-                                    <td>
-                                      <div className="pi-cell-primary">{VALUE_TYPE_LABELS[attr.valueType]}</div>
-                                      {attr.valueType === "numeric" && attr.parseConfig?.targetUnit && (
-                                        <div className="pi-cell-sub tabular-nums">
-                                          单位 {attr.parseConfig.targetUnit}
-                                          {attr.parseConfig.minValue != null || attr.parseConfig.maxValue != null
-                                            ? ` · ${attr.parseConfig.minValue ?? "-∞"}~${attr.parseConfig.maxValue ?? "+∞"}`
-                                            : ""}
+                                {filteredOwnAttributes.map((attr) => {
+                                  const strat = resolveAttrStrategy(attr);
+                                  const scopes = attr.scopeAttrCodes || [];
+                                  const hints = attr.sourceFieldHints || [];
+                                  return (
+                                    <tr key={attr.id}>
+                                      <td>
+                                        <div className="pi-cell-title">
+                                          <strong>{attr.label}</strong>
+                                          <span className="pi-code-quiet">{attr.code}</span>
+                                          <span className="pi-chip">{VALUE_TYPE_LABELS[attr.valueType]}</span>
+                                          {attr.overridesAncestor && <span className="pi-chip pi-chip-accent">覆写上级</span>}
+                                          {attr.required && <span className="pi-chip pi-chip-warn">必填</span>}
+                                          {attr.multiValue && <span className="pi-chip">多值</span>}
                                         </div>
-                                      )}
-                                      {attr.valueType === "composite" && Array.isArray(attr.parseConfig?.subFields) && (
-                                        <div className="pi-cell-sub">
-                                          {attr.parseConfig.subFields.map((s: any) => s.label || s.key).join(" / ")}
-                                        </div>
-                                      )}
-                                    </td>
-                                    <td>
-                                      <div className="pi-cell-title">
-                                        <span className={attr.imagePolicy === "never" ? "pi-cell-muted" : "pi-cell-primary"}>
-                                          {IMAGE_POLICY_LABELS[attr.imagePolicy]}
-                                        </span>
-                                        {attr.imagePolicy !== "never" && attr.imageConfig?.requiresOcr && (
-                                          <span className="pi-chip pi-chip-accent">OCR</span>
+                                        {attr.extractionHint && (
+                                          <div className="pi-cell-sub pi-hint-clamp" title={attr.extractionHint}>
+                                            {attr.extractionHint}
+                                          </div>
                                         )}
-                                      </div>
-                                    </td>
-                                    <td>
-                                      <div className={attr.groupingMode === "none" ? "pi-cell-muted" : "pi-cell-primary"}>
-                                        {GROUPING_MODE_LABELS[attr.groupingMode]}
-                                      </div>
-                                      {attr.groupingMode !== "none" && (
-                                        <div className="pi-cell-sub">
-                                          {attr.groupingConfig?.scopeAttrCode ? `作用域 ${attr.groupingConfig.scopeAttrCode} · ` : ""}
-                                          {attr.groupingConfig?.strictness === "strict" ? "严格" : "常规"}
-                                          {attr.groupingConfig?.newGroupStatus === "pending" ? " · 新组待审" : ""}
+                                      </td>
+                                      <td>
+                                        <div className="pi-cell-title">
+                                          <span
+                                            className={`pi-chip ${
+                                              strat === "standard_guided"
+                                                ? "pi-chip-accent"
+                                                : strat === "exact_code"
+                                                  ? "pi-chip-ok"
+                                                  : ""
+                                            }`}
+                                          >
+                                            {STRATEGY_SHORT_LABELS[strat]}
+                                          </span>
+                                          {strat === "standard_guided" && (
+                                            <span className="pi-cell-sub tabular-nums" style={{ marginTop: 0 }}>
+                                              {attr.maxGroupsPerCall ?? 40}组/批
+                                            </span>
+                                          )}
                                         </div>
-                                      )}
-                                    </td>
-                                    <td className="pi-col-status">
-                                      <span className={`pi-status-dot ${attr.enabled ? "is-ok" : "is-muted"}`}>
-                                        {attr.enabled ? "启用" : "停用"}
-                                      </span>
-                                    </td>
-                                    <td className="pi-col-actions">
-                                      <div className="cf-task-row-actions">
-                                        <StudioButton
-                                          className="studio-icon-button cf-task-row-btn cf-task-row-detail"
-                                          title="编辑属性"
-                                          aria-label={`编辑属性 ${attr.label}`}
-                                          onClick={() => setAttrModal(attrToDraft(attr))}
-                                        >
-                                          <Pencil size={13} aria-hidden="true" />
-                                        </StudioButton>
-                                        <StudioButton
-                                          className="studio-icon-button cf-task-row-btn cf-task-row-danger"
-                                          title="删除属性"
-                                          aria-label={`删除属性 ${attr.label}`}
-                                          onClick={() => void handleDeleteAttribute(attr)}
-                                        >
-                                          <Trash2 size={13} aria-hidden="true" />
-                                        </StudioButton>
-                                      </div>
-                                    </td>
-                                  </tr>
-                                ))}
+                                        <div className="pi-cell-sub">
+                                          {strat === "standard_guided" && (
+                                            <>
+                                              {attr.autoAliasEnabled !== false ? `自动沉淀≤${attr.autoAliasMaxLen ?? 20}字` : "不自动沉淀"}
+                                              {attr.groupingConfig?.newGroupStatus === "pending" ? " · 新组待审" : ""}
+                                            </>
+                                          )}
+                                          {strat === "exact_code" && (
+                                            <>精确词典{attr.groupingConfig?.newGroupStatus === "pending" ? " · 新组待审" : ""}</>
+                                          )}
+                                          {strat === "raw_only" && (
+                                            <>
+                                              {attr.valueType === "numeric" && attr.parseConfig?.targetUnit
+                                                ? `单位 ${attr.parseConfig.targetUnit}`
+                                                : attr.valueType === "composite" && Array.isArray(attr.parseConfig?.subFields)
+                                                  ? attr.parseConfig.subFields.map((s: any) => s.label || s.key).join("/")
+                                                  : "不归组"}
+                                            </>
+                                          )}
+                                        </div>
+                                      </td>
+                                      <td>
+                                        {scopes.length > 0 ? (
+                                          <div className="pi-cell-primary">作用域：{scopes.join(" + ")}</div>
+                                        ) : strat !== "raw_only" ? (
+                                          <div className="pi-cell-muted">全局共享</div>
+                                        ) : (
+                                          <div className="pi-cell-muted">—</div>
+                                        )}
+                                        {hints.length > 0 && (
+                                          <div className="pi-cell-sub">源字段：{hints.join(", ")}</div>
+                                        )}
+                                      </td>
+                                      <td>
+                                        <div className="pi-cell-title">
+                                          <span className={attr.imagePolicy === "never" ? "pi-cell-muted" : "pi-cell-primary"}>
+                                            {IMAGE_POLICY_LABELS[attr.imagePolicy]}
+                                          </span>
+                                          {attr.imagePolicy !== "never" && attr.imageConfig?.requiresOcr && (
+                                            <span className="pi-chip pi-chip-accent">OCR</span>
+                                          )}
+                                        </div>
+                                      </td>
+                                      <td className="pi-col-status">
+                                        <span className={`pi-status-dot ${attr.enabled ? "is-ok" : "is-muted"}`}>
+                                          {attr.enabled ? "启用" : "停用"}
+                                        </span>
+                                      </td>
+                                      <td className="pi-col-actions">
+                                        <div className="cf-task-row-actions">
+                                          <StudioButton
+                                            className="studio-icon-button cf-task-row-btn cf-task-row-detail"
+                                            title="编辑属性"
+                                            aria-label={`编辑属性 ${attr.label}`}
+                                            onClick={() => {
+                                              setAttrModalError(null);
+                                              setAttrModal(attrToDraft(attr));
+                                            }}
+                                          >
+                                            <Pencil size={13} aria-hidden="true" />
+                                          </StudioButton>
+                                          <StudioButton
+                                            className="studio-icon-button cf-task-row-btn cf-task-row-danger"
+                                            title="删除属性"
+                                            aria-label={`删除属性 ${attr.label}`}
+                                            onClick={() => void handleDeleteAttribute(attr)}
+                                          >
+                                            <Trash2 size={13} aria-hidden="true" />
+                                          </StudioButton>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+
+                                {filteredInheritedAttributes.map((attr) => {
+                                  const strat = resolveAttrStrategy(attr);
+                                  const isDisabledHere = Boolean(attr.disabledByThisNode);
+                                  const isDisabledUp = Boolean(attr.disabledByAncestor);
+                                  return (
+                                    <tr
+                                      key={`inh_${attr.id}`}
+                                      className={`is-inherited-row ${isDisabledHere || isDisabledUp ? "is-inherited-disabled" : ""}`}
+                                    >
+                                      <td>
+                                        <div className="pi-cell-title">
+                                          <strong>{attr.label}</strong>
+                                          <span className="pi-code-quiet">{attr.code}</span>
+                                          <span className="pi-chip">继承自 {attr.sourceNodeName || "上级"}</span>
+                                          {isDisabledHere && <span className="pi-chip pi-chip-warn">本分支已屏蔽</span>}
+                                          {!isDisabledHere && isDisabledUp && <span className="pi-chip">上级已屏蔽</span>}
+                                        </div>
+                                        {attr.extractionHint && (
+                                          <div className="pi-cell-sub pi-hint-clamp">{attr.extractionHint}</div>
+                                        )}
+                                      </td>
+                                      <td>
+                                        <span className="pi-chip">{STRATEGY_SHORT_LABELS[strat]}</span>
+                                      </td>
+                                      <td className="pi-cell-sub">
+                                        {(attr.scopeAttrCodes || []).length > 0
+                                          ? `作用域：${(attr.scopeAttrCodes || []).join(" + ")}`
+                                          : "全局共享"}
+                                      </td>
+                                      <td className="pi-cell-muted">{IMAGE_POLICY_LABELS[attr.imagePolicy]}</td>
+                                      <td className="pi-col-status">
+                                        <span className="pi-status-dot is-muted">
+                                          {isDisabledHere || isDisabledUp ? "已屏蔽" : "继承"}
+                                        </span>
+                                      </td>
+                                      <td className="pi-col-actions">
+                                        <div className="cf-task-row-actions">
+                                          {isDisabledHere ? (
+                                            <StudioButton
+                                              className="studio-button"
+                                              onClick={() => void handleToggleDisableInherited(selectedNode, attr.code, false)}
+                                            >
+                                              <RotateCcw size={12} aria-hidden="true" />
+                                              <span>恢复</span>
+                                            </StudioButton>
+                                          ) : !isDisabledUp ? (
+                                            <>
+                                              <StudioButton
+                                                className="studio-button"
+                                                title="在本分支屏蔽此上级属性"
+                                                onClick={() => void handleToggleDisableInherited(selectedNode, attr.code, true)}
+                                              >
+                                                <Ban size={12} aria-hidden="true" />
+                                                <span>屏蔽</span>
+                                              </StudioButton>
+                                              <StudioButton
+                                                className="studio-button"
+                                                title="在本分支覆写此属性配置"
+                                                onClick={() => {
+                                                  setAttrModalError(null);
+                                                  setAttrModal(attrToDraft(attr, selectedNode.id));
+                                                }}
+                                              >
+                                                <Copy size={12} aria-hidden="true" />
+                                                <span>覆写</span>
+                                              </StudioButton>
+                                            </>
+                                          ) : null}
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
                               </tbody>
                             </table>
                           </div>
                         )}
                       </>
                     )}
-                  </>
-                )}
-              </div>
-            </div>
+                  </div>
+                </div>
+              )}
+            </>
           )}
 
           {/* ============================================================
@@ -1946,13 +2782,36 @@ export function ProductIntelView({
                                 <div className="pi-alias-list">
                                   {shownAliases.map((a) => {
                                     const isCanon = a.rawAlias.trim() === g.canonicalName.trim();
+                                    const isAuto = a.source !== "manual";
+                                    const hitCount = typeof a.hitCount === "number" ? a.hitCount : 1;
                                     return (
                                       <span
                                         key={a.id}
-                                        className={`pi-alias-chip ${isCanon ? "is-canonical" : ""}`}
-                                        title={isCanon ? "当前标准名" : a.rawAlias}
+                                        className={`pi-alias-chip ${isCanon ? "is-canonical" : ""} ${isAuto ? "is-auto" : ""}`}
+                                        title={`${isCanon ? "当前标准词" : isAuto ? "自动沉淀近义词" : "手动别名"} · 命中 ${hitCount} 次`}
                                       >
                                         <span>{a.rawAlias}</span>
+                                        <span className="pi-alias-hit tabular-nums">· {formatPiCount(hitCount)}</span>
+                                        {isAuto && !isCanon && <span className="pi-alias-source-tag">自动</span>}
+                                        {!isCanon && g.status !== "merged" && (
+                                          <button
+                                            type="button"
+                                            className="pi-alias-promote-btn"
+                                            title="设为标准词（保留原标准词与频次，树路由不断）"
+                                            aria-label={`将 ${a.rawAlias} 设为标准词`}
+                                            onClick={() =>
+                                              setPromoteAliasModal({
+                                                group: g,
+                                                alias: a,
+                                                promoting: false,
+                                                error: null,
+                                              })
+                                            }
+                                          >
+                                            <Star size={10} aria-hidden="true" />
+                                            <span>设为标准词</span>
+                                          </button>
+                                        )}
                                         {g.status !== "merged" && (
                                           <button
                                             type="button"
@@ -2288,90 +3147,224 @@ export function ProductIntelView({
                   </div>
                 </div>
 
+                <div style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="pi-collapse-btn"
+                    onClick={() => setShowDebugItemJson((v) => !v)}
+                  >
+                    {showDebugItemJson ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+                    <span>源数据结构化 JSON（可选，测试 0 LLM 词典快车道）</span>
+                  </button>
+                  {showDebugItemJson && (
+                    <div className="pi-field" style={{ marginTop: 6 }}>
+                      <textarea
+                        rows={3}
+                        className="desktop-field-input"
+                        placeholder='例如：{"category_name": "箱包", "brand_name": "爱马仕", "title": "爱马仕 Birkin 30"}'
+                        value={debugItemJson}
+                        onChange={(e) => setDebugItemJson(e.target.value)}
+                      />
+                    </div>
+                  )}
+                </div>
+
                 {debugError && <div className="pi-error-banner" role="alert">{debugError}</div>}
 
                 {debugResult && (
                   <div className="pi-trace-stack">
-                    {/* Step 1 + 2 Summary */}
+                    {/* Matched Tree Route Trail Bar */}
+                    {Array.isArray(debugResult.matchedNodePath || debugResult.trace.matchedNodePath) &&
+                      (debugResult.matchedNodePath || debugResult.trace.matchedNodePath || []).length > 0 && (
+                        <div className="pi-route-trail" role="region" aria-label="路由命中路径">
+                          <span className="pi-route-trail-label">路由命中路径</span>
+                          {(debugResult.matchedNodePath || debugResult.trace.matchedNodePath || []).map((hop, idx) => {
+                            const attrTraceMap = debugResult.trace.attributes || debugResult.trace.step3Grouping || {};
+                            const routeTrace = hop.routeAttrCode ? attrTraceMap[hop.routeAttrCode] : undefined;
+                            const viaText = formatHopVia(hop.matchedVia, routeTrace?.chunkCount);
+                            return (
+                              <Fragment key={`${hop.nodeId}_${idx}`}>
+                                {idx > 0 && <ArrowRight size={13} className="pi-route-arrow" aria-hidden="true" />}
+                                <span className="pi-route-hop">
+                                  <span>{hop.routeCanonicalName || hop.nodeName}</span>
+                                  {viaText && <span className="pi-route-hop-via">({viaText})</span>}
+                                </span>
+                              </Fragment>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                    {/* Execution Summary */}
                     <div className="pi-trace-summary">
                       <span className="pi-chip tabular-nums">方案 v{debugResult.profileVersion}</span>
                       <span className="pi-chip">{debugResult.cacheHit ? "命中内容缓存" : "实时推理"}</span>
+                      {typeof debugResult.trace.totalLlmCalls === "number" && (
+                        <span className="pi-chip tabular-nums">模型调用 {debugResult.trace.totalLlmCalls} 次</span>
+                      )}
+                      {typeof debugResult.trace.totalLatencyMs === "number" && (
+                        <span className="pi-chip tabular-nums">耗时 {Math.round(debugResult.trace.totalLatencyMs)} ms</span>
+                      )}
                       <span className={`pi-chip ${debugResult.trace.step2Image?.triggered ? "pi-chip-accent" : ""}`}>
                         <ImageIcon size={12} aria-hidden="true" />
                         {debugResult.trace.step2Image?.triggered
-                          ? `触发看图补抽 (${debugResult.trace.step2Image.budgetMode === "ocr" ? "OCR高预算" : "标准低预算"} · ${debugResult.trace.step2Image.imageCount}张 · 补全 ${debugResult.trace.step2Image.filledAttrCodes.length} 项)`
-                          : `未触发看图 (${debugResult.trace.step2Image?.reason || "无需看图"})`}
+                          ? `看图补抽 (${debugResult.trace.step2Image.budgetMode === "ocr" ? "OCR高预算" : "标准低预算"} · ${debugResult.trace.step2Image.imageCount}张 · 补全 ${debugResult.trace.step2Image.filledAttrCodes.length} 项)`
+                          : "未触发看图"}
                       </span>
                     </div>
 
-                    {/* Step 1 & 2 Attributes + Step 3 Grouping unified view */}
+                    {/* Unified Attributes + Grouping + Per-Attribute Trace Table */}
                     <div className="pi-table-wrap">
                       <table className="pi-table">
                         <thead>
                           <tr>
-                            <th>属性</th>
+                            <th>属性与层级</th>
                             <th>提取原值与标准化</th>
                             <th>来源与状态</th>
-                            <th>归组结果</th>
-                            <th>证据</th>
+                            <th>归组与执行轨迹</th>
+                            <th className="pi-col-actions">详情</th>
                           </tr>
                         </thead>
                         <tbody>
                           {Object.values(debugResult.attributes).map((attr) => {
-                            const gTrace = debugResult.trace.step3Grouping?.[attr.code];
+                            const attrTraceMap = debugResult.trace.attributes || debugResult.trace.step3Grouping || {};
+                            const gTrace = attrTraceMap[attr.code];
                             const grp = debugResult.groups?.[attr.code];
+                            const isTraceOpen = expandedTraceCodes.has(attr.code);
                             return (
-                              <tr key={attr.code}>
-                                <td>
-                                  <strong>{attr.label}</strong>
-                                  <div className="pi-code-quiet">{attr.code}</div>
-                                </td>
-                                <td>
-                                  <div>{formatVal(attr.rawValue)}</div>
-                                  {attr.normalizedValue != null &&
-                                    formatVal(attr.normalizedValue) !== formatVal(attr.rawValue) && (
-                                      <div className="pi-cell-sub">标准：{formatVal(attr.normalizedValue)}</div>
-                                    )}
-                                  {attr.parsedValue !== null && typeof attr.parsedValue === "object" && (
-                                    <div className="pi-cell-sub">{formatVal(attr.parsedValue)}</div>
-                                  )}
-                                </td>
-                                <td>
-                                  <div className="pi-cell-title">
-                                    <span className={`pi-chip ${attr.source === "image" ? "pi-chip-accent" : ""}`}>
-                                      {attr.source === "image" ? "看图" : "文本"}
-                                    </span>
-                                    <span
-                                      className={`pi-chip ${
-                                        attr.status === "ok"
-                                          ? "pi-chip-ok"
-                                          : attr.status === "unit_suspect" || attr.status === "ambiguous"
-                                            ? "pi-chip-warn"
-                                            : ""
-                                      }`}
-                                    >
-                                      {ATTR_STATUS_LABELS[attr.status] || attr.status}
-                                    </span>
-                                  </div>
-                                  {attr.warning && <div className="pi-cell-sub">{attr.warning}</div>}
-                                </td>
-                                <td>
-                                  {gTrace ? (
-                                    <>
-                                      <div className="pi-cell-primary">{PATH_LABELS[gTrace.path] || gTrace.path}</div>
-                                      {grp?.groupCode && (
-                                        <div className="pi-cell-sub">
-                                          {grp.canonicalName} · <span className="pi-code-quiet">{grp.groupCode}</span>
-                                          {gTrace.candidatesCount > 0 ? ` (候选 ${gTrace.candidatesCount})` : ""}
-                                        </div>
+                              <Fragment key={attr.code}>
+                                <tr>
+                                  <td>
+                                    <div className="pi-cell-title">
+                                      <strong>{attr.label}</strong>
+                                      <span className="pi-code-quiet">{attr.code}</span>
+                                    </div>
+                                    <div className="pi-cell-title" style={{ marginTop: 3 }}>
+                                      {gTrace?.nodeName && <span className="pi-chip">{gTrace.nodeName}</span>}
+                                      {gTrace?.strategy && (
+                                        <span className="pi-chip">{STRATEGY_SHORT_LABELS[gTrace.strategy]}</span>
                                       )}
-                                    </>
-                                  ) : (
-                                    <span className="cf-task-rows-empty">—</span>
-                                  )}
-                                </td>
-                                <td className="pi-cell-sub">{attr.evidence || "—"}</td>
-                              </tr>
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <div>{formatVal(attr.rawValue)}</div>
+                                    {attr.normalizedValue != null &&
+                                      formatVal(attr.normalizedValue) !== formatVal(attr.rawValue) && (
+                                        <div className="pi-cell-sub">标准：{formatVal(attr.normalizedValue)}</div>
+                                      )}
+                                    {attr.parsedValue !== null && typeof attr.parsedValue === "object" && (
+                                      <div className="pi-cell-sub">{formatVal(attr.parsedValue)}</div>
+                                    )}
+                                  </td>
+                                  <td>
+                                    <div className="pi-cell-title">
+                                      <span
+                                        className={`pi-chip ${
+                                          attr.source === "image" || attr.source === "source_field" ? "pi-chip-accent" : ""
+                                        }`}
+                                      >
+                                        {attr.source === "image" ? "看图" : attr.source === "source_field" ? "源字段" : "文本"}
+                                      </span>
+                                      <span
+                                        className={`pi-chip ${
+                                          attr.status === "ok"
+                                            ? "pi-chip-ok"
+                                            : attr.status === "unit_suspect" || attr.status === "ambiguous"
+                                              ? "pi-chip-warn"
+                                              : ""
+                                        }`}
+                                      >
+                                        {ATTR_STATUS_LABELS[attr.status] || attr.status}
+                                      </span>
+                                    </div>
+                                    {attr.warning && <div className="pi-cell-sub">{attr.warning}</div>}
+                                  </td>
+                                  <td>
+                                    {gTrace ? (
+                                      <>
+                                        <div className="pi-cell-title">
+                                          <span className="pi-cell-primary">{PATH_LABELS[gTrace.path] || gTrace.path}</span>
+                                          {typeof gTrace.chunkCount === "number" && gTrace.chunkCount > 0 && (
+                                            <span className="pi-chip tabular-nums">{gTrace.chunkCount} 批</span>
+                                          )}
+                                          {gTrace.tieBreakerCalled && (
+                                            <span className="pi-chip pi-chip-warn">多批终审</span>
+                                          )}
+                                          {gTrace.autoAliasAdded && gTrace.autoAliasTerm && (
+                                            <span className="pi-chip pi-chip-ok">+别名：{gTrace.autoAliasTerm}</span>
+                                          )}
+                                        </div>
+                                        {grp?.groupCode && (
+                                          <div className="pi-cell-sub">
+                                            {grp.canonicalName} · <span className="pi-code-quiet">{grp.groupCode}</span>
+                                            {typeof gTrace.latencyMs === "number" ? ` · ${Math.round(gTrace.latencyMs)}ms` : ""}
+                                          </div>
+                                        )}
+                                        {!grp?.groupCode && typeof gTrace.latencyMs === "number" && (
+                                          <div className="pi-cell-sub tabular-nums">{Math.round(gTrace.latencyMs)} ms</div>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <span className="cf-task-rows-empty">—</span>
+                                    )}
+                                  </td>
+                                  <td className="pi-col-actions">
+                                    <StudioButton
+                                      className="studio-button"
+                                      onClick={() => toggleTraceRowExpanded(attr.code)}
+                                    >
+                                      <span>{isTraceOpen ? "收起" : "轨迹"}</span>
+                                    </StudioButton>
+                                  </td>
+                                </tr>
+                                {isTraceOpen && gTrace && (
+                                  <tr className="pi-trace-detail-row">
+                                    <td colSpan={5}>
+                                      <div className="pi-trace-kv-grid tabular-nums">
+                                        <span>
+                                          策略：<strong>{gTrace.strategy ? STRATEGY_LABELS[gTrace.strategy] : "—"}</strong>
+                                        </span>
+                                        <span>
+                                          路径：<strong>{PATH_LABELS[gTrace.path] || gTrace.path}</strong>
+                                        </span>
+                                        <span>
+                                          分批数：<strong>{gTrace.chunkCount ?? 0}</strong>
+                                        </span>
+                                        <span>
+                                          候选标准词：<strong>{gTrace.candidateGroupCount ?? 0}</strong>
+                                        </span>
+                                        <span>
+                                          冲突终审：<strong>{gTrace.tieBreakerCalled ? "是" : "否"}</strong>
+                                        </span>
+                                        <span>
+                                          自动沉淀别名：<strong>{gTrace.autoAliasAdded ? gTrace.autoAliasTerm || "是" : "否"}</strong>
+                                        </span>
+                                        {gTrace.scopeKey && (
+                                          <span>
+                                            作用域：<strong>{gTrace.scopeKey}</strong>
+                                          </span>
+                                        )}
+                                        {gTrace.sourceField && (
+                                          <span>
+                                            源字段：<strong>{gTrace.sourceField}</strong>
+                                          </span>
+                                        )}
+                                        <span>
+                                          模型调用：<strong>{gTrace.llmCallCount ?? (gTrace.llmCalled ? 1 : 0)} 次</strong>
+                                        </span>
+                                        <span>
+                                          耗时：<strong>{Math.round(gTrace.latencyMs ?? 0)} ms</strong>
+                                        </span>
+                                        {attr.evidence && (
+                                          <span>
+                                            证据：<strong>{attr.evidence}</strong>
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </Fragment>
                             );
                           })}
                         </tbody>
@@ -2797,26 +3790,40 @@ export function ProductIntelView({
       )}
 
       {/* ============================================================
-          MODAL: CREATE / EDIT / ADOPT ATTRIBUTE
+          MODAL: CREATE / EDIT / ADOPT ATTRIBUTE (V2 3-Strategy Form)
          ============================================================ */}
       {attrModal && (
         <Modal
           visible
           alignCenter
-          style={{ width: 680 }}
+          style={{ width: 720, maxWidth: "calc(100vw - 32px)" }}
           className="workbench-modal"
           title={
             attrModal.adoptDiscoveryId
               ? "采纳为正式属性"
-              : attrModal.id
-                ? "编辑属性定义"
-                : "新增属性定义"
+              : attrModal.isOverride
+                ? "在当前分支覆写属性"
+                : attrModal.id
+                  ? "编辑属性定义"
+                  : "新增属性定义"
           }
           getChildrenPopupContainer={() => document.body}
-          onCancel={() => !savingAttr && setAttrModal(null)}
+          onCancel={() => {
+            if (!savingAttr) {
+              setAttrModal(null);
+              setAttrModalError(null);
+            }
+          }}
           footer={
             <div className="workflow-delete-actions">
-              <StudioButton className="studio-button" disabled={savingAttr} onClick={() => setAttrModal(null)}>
+              <StudioButton
+                className="studio-button"
+                disabled={savingAttr}
+                onClick={() => {
+                  setAttrModal(null);
+                  setAttrModalError(null);
+                }}
+              >
                 取消
               </StudioButton>
               <StudioButton
@@ -2829,33 +3836,45 @@ export function ProductIntelView({
             </div>
           }
         >
+          {attrModalError && (
+            <div className="pi-error-banner" role="alert" style={{ marginTop: 0, marginBottom: 10 }}>
+              {attrModalError}
+            </div>
+          )}
           <div className="pi-modal-form pi-modal-scroll">
             <div className="pi-grid-2">
               <div className="pi-field">
-                <label>属性编码 (code) *</label>
+                <label>属性编码 *</label>
                 <input
                   className="desktop-field-input"
-                  placeholder="例如：brand / dimensions"
+                  placeholder="例如：category / brand / case_diameter_mm"
+                  disabled={Boolean(attrModal.isOverride)}
                   value={attrModal.code}
-                  onChange={(e) => setAttrModal({ ...attrModal, code: e.target.value })}
+                  onChange={(e) => {
+                    setAttrModalError(null);
+                    setAttrModal({ ...attrModal, code: e.target.value });
+                  }}
                 />
               </div>
               <div className="pi-field">
-                <label>显示名称 (label) *</label>
+                <label>显示名称 *</label>
                 <input
                   className="desktop-field-input"
                   placeholder="例如：品牌"
                   value={attrModal.label}
-                  onChange={(e) => setAttrModal({ ...attrModal, label: e.target.value })}
+                  onChange={(e) => {
+                    setAttrModalError(null);
+                    setAttrModal({ ...attrModal, label: e.target.value });
+                  }}
                 />
               </div>
             </div>
 
             <div className="pi-field">
-              <label>抽取提示词 (extractionHint)</label>
+              <label>抽取提示词</label>
               <input
                 className="desktop-field-input"
-                placeholder="例如：优先提取官方品牌名，忽略促销修饰词"
+                placeholder="例如：提取官方品牌名，忽略促销修饰词"
                 value={attrModal.extractionHint}
                 onChange={(e) => setAttrModal({ ...attrModal, extractionHint: e.target.value })}
               />
@@ -2874,14 +3893,218 @@ export function ProductIntelView({
                 <span>多值数组</span>
                 <Switch size="small" checked={attrModal.multiValue} onChange={(v) => setAttrModal({ ...attrModal, multiValue: v })} />
               </label>
-              <div className="pi-field" style={{ width: 90 }}>
+              <label className="pi-switch-label" style={{ gap: 6 }}>
+                <span>排序</span>
                 <input
                   type="number"
                   className="desktop-field-input"
-                  title="排序号"
+                  style={{ width: 80 }}
+                  title="排序号（越小越先执行）"
+                  aria-label="排序号"
                   value={attrModal.sortOrder}
                   onChange={(e) => setAttrModal({ ...attrModal, sortOrder: Number(e.target.value) || 0 })}
                 />
+              </label>
+            </div>
+
+            {/* Section: 3-Strategy Selection Cards */}
+            <div className="pi-form-group">
+              <h4>抽取与归组策略</h4>
+              <div className="pi-strategy-cards" role="radiogroup" aria-label="抽取与归组策略">
+                {STRATEGY_CARDS.map((card) => {
+                  const selected = attrModal.extractionStrategy === card.id;
+                  return (
+                    <button
+                      key={card.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`pi-strategy-card ${selected ? "is-selected" : ""}`}
+                      onClick={() => {
+                        const nextValType: PiValueType =
+                          card.id === "exact_code"
+                            ? "identifier"
+                            : card.id === "standard_guided" && attrModal.valueType === "identifier"
+                              ? "enum"
+                              : attrModal.valueType;
+                        setAttrModal({
+                          ...attrModal,
+                          extractionStrategy: card.id,
+                          valueType: nextValType,
+                        });
+                      }}
+                    >
+                      <span className="pi-strategy-card-title">{card.title}</span>
+                      <span className="pi-strategy-card-desc">{card.desc}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {attrModal.extractionStrategy === "standard_guided" && (
+                <div className="pi-grid-3" style={{ marginTop: 10 }}>
+                  <div className="pi-field">
+                    <label>每批最多拼接组数 (5–200)</label>
+                    <input
+                      type="number"
+                      min={5}
+                      max={200}
+                      className="desktop-field-input"
+                      value={attrModal.maxGroupsPerCall}
+                      onChange={(e) =>
+                        setAttrModal({ ...attrModal, maxGroupsPerCall: Number(e.target.value) || 40 })
+                      }
+                    />
+                  </div>
+                  <div className="pi-field">
+                    <label>新组默认状态</label>
+                    <StudioSelect
+                      value={attrModal.newGroupStatus}
+                      getPopupContainer={() => document.body}
+                      onChange={(v: PiNewGroupStatus) => setAttrModal({ ...attrModal, newGroupStatus: v })}
+                      style={{ width: "100%" }}
+                    >
+                      <StudioSelect.Option value="active">立即生效</StudioSelect.Option>
+                      <StudioSelect.Option value="pending">进入待审</StudioSelect.Option>
+                    </StudioSelect>
+                  </div>
+                  <div className="pi-field">
+                    <label>模型档位</label>
+                    <StudioSelect
+                      value={attrModal.modelTier}
+                      getPopupContainer={() => document.body}
+                      onChange={(v: PiModelTier) => setAttrModal({ ...attrModal, modelTier: v })}
+                      style={{ width: "100%" }}
+                    >
+                      <StudioSelect.Option value="default">默认模型</StudioSelect.Option>
+                      <StudioSelect.Option value="advanced">高级模型</StudioSelect.Option>
+                    </StudioSelect>
+                  </div>
+                </div>
+              )}
+
+              {attrModal.extractionStrategy === "standard_guided" && (
+                <div className="pi-inline-toggles" style={{ marginTop: 10 }}>
+                  <label className="pi-switch-label">
+                    <span>自动沉淀近义词</span>
+                    <Switch
+                      size="small"
+                      checked={attrModal.autoAliasEnabled}
+                      onChange={(v) => setAttrModal({ ...attrModal, autoAliasEnabled: v })}
+                    />
+                  </label>
+                  {attrModal.autoAliasEnabled && (
+                    <div className="pi-field" style={{ width: 170 }}>
+                      <label>自动别名最大长度</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={200}
+                        className="desktop-field-input"
+                        value={attrModal.autoAliasMaxLen}
+                        onChange={(e) =>
+                          setAttrModal({ ...attrModal, autoAliasMaxLen: Number(e.target.value) || 20 })
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {attrModal.extractionStrategy === "exact_code" && (
+                <div className="pi-grid-2" style={{ marginTop: 10 }}>
+                  <div className="pi-field">
+                    <label>新组默认状态</label>
+                    <StudioSelect
+                      value={attrModal.newGroupStatus}
+                      getPopupContainer={() => document.body}
+                      onChange={(v: PiNewGroupStatus) => setAttrModal({ ...attrModal, newGroupStatus: v })}
+                      style={{ width: "100%" }}
+                    >
+                      <StudioSelect.Option value="active">立即生效</StudioSelect.Option>
+                      <StudioSelect.Option value="pending">进入待审</StudioSelect.Option>
+                    </StudioSelect>
+                  </div>
+                  <div className="pi-field">
+                    <label>模型档位</label>
+                    <StudioSelect
+                      value={attrModal.modelTier}
+                      getPopupContainer={() => document.body}
+                      onChange={(v: PiModelTier) => setAttrModal({ ...attrModal, modelTier: v })}
+                      style={{ width: "100%" }}
+                    >
+                      <StudioSelect.Option value="default">默认模型</StudioSelect.Option>
+                      <StudioSelect.Option value="advanced">高级模型</StudioSelect.Option>
+                    </StudioSelect>
+                  </div>
+                </div>
+              )}
+
+              <div
+                className={attrModal.extractionStrategy === "raw_only" ? "pi-field" : "pi-grid-2"}
+                style={{ marginTop: 10 }}
+              >
+                {attrModal.extractionStrategy !== "raw_only" && (
+                  <div className="pi-field">
+                    <label>联合作用域属性（多选）</label>
+                    <StudioSelect
+                      mode="multiple"
+                      placeholder="留空表示全局共享"
+                      showSearch
+                      allowClear
+                      maxTagCount="responsive"
+                      value={attrModal.scopeAttrCodes}
+                      getPopupContainer={() => document.body}
+                      filterOption={matchSelectOption}
+                      onChange={(vals: string[]) =>
+                        setAttrModal({ ...attrModal, scopeAttrCodes: Array.isArray(vals) ? vals : [] })
+                      }
+                      style={{ width: "100%" }}
+                    >
+                      {attrScopeCandidates.map((a) => {
+                        const text = `${a.label} (${a.code})`;
+                        return (
+                          <StudioSelect.Option key={a.code} value={a.code} extra={text}>
+                            {text}
+                          </StudioSelect.Option>
+                        );
+                      })}
+                    </StudioSelect>
+                  </div>
+                )}
+                <div className="pi-field">
+                  <label>源数据直查字段（回车添加，词典命中 0 LLM）</label>
+                  <StudioSelect
+                    mode="multiple"
+                    placeholder="例如：category_name, brand_name"
+                    showSearch
+                    allowCreate
+                    allowClear
+                    maxTagCount="responsive"
+                    value={attrModal.sourceFieldHints}
+                    getPopupContainer={() => document.body}
+                    renderFormat={(_option, value) => String(typeof value === "object" ? value.value : value)}
+                    onChange={(vals: string[]) =>
+                      setAttrModal({ ...attrModal, sourceFieldHints: Array.isArray(vals) ? vals : [] })
+                    }
+                    style={{ width: "100%" }}
+                  >
+                    {Array.from(
+                      new Set([
+                        "category_name",
+                        "brand_name",
+                        "series_name",
+                        "model",
+                        "material_name",
+                        ...attrModal.sourceFieldHints,
+                      ]),
+                    ).map((f) => (
+                      <StudioSelect.Option key={f} value={f}>
+                        {f}
+                      </StudioSelect.Option>
+                    ))}
+                  </StudioSelect>
+                </div>
               </div>
             </div>
 
@@ -2893,12 +4116,13 @@ export function ProductIntelView({
                   <label>数据形态</label>
                   <StudioSelect
                     value={attrModal.valueType}
+                    getPopupContainer={() => document.body}
                     onChange={(v: PiValueType) => setAttrModal({ ...attrModal, valueType: v })}
                     style={{ width: "100%" }}
                   >
                     {(Object.keys(VALUE_TYPE_LABELS) as PiValueType[]).map((k) => (
                       <StudioSelect.Option key={k} value={k}>
-                        {VALUE_TYPE_LABELS[k]} ({k})
+                        {VALUE_TYPE_LABELS[k]}
                       </StudioSelect.Option>
                     ))}
                   </StudioSelect>
@@ -2942,7 +4166,7 @@ export function ProductIntelView({
               {attrModal.valueType === "numeric" && (
                 <div className="pi-grid-2" style={{ marginTop: 8 }}>
                   <div className="pi-field">
-                    <label>最小值校验（超界标记 unit_suspect）</label>
+                    <label>最小值校验（超界标存疑）</label>
                     <input
                       type="number"
                       className="desktop-field-input"
@@ -3091,6 +4315,7 @@ export function ProductIntelView({
                   <label>看图策略</label>
                   <StudioSelect
                     value={attrModal.imagePolicy}
+                    getPopupContainer={() => document.body}
                     onChange={(v: PiImagePolicy) => setAttrModal({ ...attrModal, imagePolicy: v })}
                     style={{ width: "100%" }}
                   >
@@ -3103,7 +4328,7 @@ export function ProductIntelView({
                 </div>
                 {attrModal.imagePolicy !== "never" && (
                   <div className="pi-field">
-                    <label>视觉提示 (visualHint)</label>
+                    <label>视觉提示</label>
                     <input
                       className="desktop-field-input"
                       placeholder="例如：识别铭牌或表盘文字"
@@ -3140,103 +4365,320 @@ export function ProductIntelView({
                 </div>
               )}
             </div>
+          </div>
+        </Modal>
+      )}
 
-            {/* Section: Grouping Policy */}
-            <div className="pi-form-group">
-              <h4>归组模式与作用域依赖</h4>
-              <div className="pi-grid-2">
+      {/* ============================================================
+          MODAL: CREATE / EDIT TREE BRANCH NODE
+         ============================================================ */}
+      {branchModal && (
+        <Modal
+          visible
+          alignCenter
+          style={{ width: 540, maxWidth: "calc(100vw - 32px)" }}
+          className="workbench-modal"
+          title={branchModal.mode === "create" ? "新增下级分支" : "编辑分支节点"}
+          getChildrenPopupContainer={() => document.body}
+          closable={!branchModal.saving}
+          onCancel={() => !branchModal.saving && setBranchModal(null)}
+          footer={
+            <div className="workflow-delete-actions">
+              <StudioButton
+                className="studio-button"
+                disabled={branchModal.saving}
+                onClick={() => setBranchModal(null)}
+              >
+                取消
+              </StudioButton>
+              <StudioButton
+                className="studio-button primary-button"
+                disabled={branchModal.saving}
+                onClick={() => void handleSaveBranchNode()}
+              >
+                {branchModal.saving ? "保存中…" : branchModal.mode === "create" ? "创建分支" : "保存修改"}
+              </StudioButton>
+            </div>
+          }
+        >
+          {branchModal.error && (
+            <div className="pi-error-banner" role="alert" style={{ marginTop: 0, marginBottom: 10 }}>
+              {branchModal.error}
+            </div>
+          )}
+          <div className="pi-modal-form">
+            <div className="pi-field">
+              <label>父节点路径</label>
+              <div className="pi-cell-primary">
+                {(branchModal.parentNode.path || [{ nodeId: branchModal.parentNode.id, name: branchModal.parentNode.name, depth: 0 }])
+                  .map((h) => h.name)
+                  .join(" › ")}
+              </div>
+            </div>
+
+            {(() => {
+              const triggerCandidates = getBranchTriggerAttrsForNode(branchModal.parentNode);
+              return (
                 <div className="pi-field">
-                  <label>归组模式</label>
-                  <StudioSelect
-                    value={attrModal.groupingMode}
-                    onChange={(v: PiGroupingMode) => setAttrModal({ ...attrModal, groupingMode: v })}
-                    style={{ width: "100%" }}
-                  >
-                    {(Object.keys(GROUPING_MODE_LABELS) as PiGroupingMode[]).map((k) => (
-                      <StudioSelect.Option key={k} value={k}>
-                        {GROUPING_MODE_LABELS[k]}
-                      </StudioSelect.Option>
-                    ))}
-                  </StudioSelect>
-                </div>
-                {attrModal.groupingMode !== "none" && (
-                  <div className="pi-field">
-                    <label>作用域依赖属性 (scopeAttrCode)</label>
+                  <label>触发属性 *</label>
+                  {triggerCandidates.length === 0 ? (
+                    <div className="pi-error-banner" style={{ marginTop: 0 }}>
+                      当前父节点及祖先节点还没有可归组的属性，请先添加「标准词分批」或「精确编码」属性。
+                    </div>
+                  ) : (
                     <StudioSelect
-                      value={attrModal.scopeAttrCode}
+                      value={branchModal.routeAttrCode || undefined}
+                      placeholder="选择触发下钻的属性"
                       showSearch
                       getPopupContainer={() => document.body}
                       filterOption={matchSelectOption}
-                      onChange={(v: string) => setAttrModal({ ...attrModal, scopeAttrCode: v })}
+                      onChange={(val: string) =>
+                        setBranchModal((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                routeAttrCode: val,
+                                routeGroupId: "",
+                                error: null,
+                              }
+                            : prev,
+                        )
+                      }
                       style={{ width: "100%" }}
                     >
-                      <StudioSelect.Option value="" extra="全局 global">全局（不依赖其他属性）</StudioSelect.Option>
-                      {effectiveAttributes
-                        .filter((a) => a.code !== attrModal.code)
-                        .map((a) => {
-                          const text = `${a.label} (${a.code})`;
-                          return (
-                            <StudioSelect.Option key={a.code} value={a.code} extra={text}>
-                              {text}
-                            </StudioSelect.Option>
-                          );
-                        })}
+                      {triggerCandidates.map((a) => {
+                        const text = `${a.label} (${a.code})`;
+                        return (
+                          <StudioSelect.Option key={a.code} value={a.code} extra={text}>
+                            {text}
+                          </StudioSelect.Option>
+                        );
+                      })}
                     </StudioSelect>
-                  </div>
-                )}
-              </div>
-              {attrModal.groupingMode !== "none" && (
-                <div className="pi-grid-4" style={{ marginTop: 8 }}>
-                  <div className="pi-field">
-                    <label>严格度</label>
-                    <StudioSelect
-                      value={attrModal.strictness}
-                      onChange={(v: PiStrictness) => setAttrModal({ ...attrModal, strictness: v })}
-                      style={{ width: "100%" }}
-                    >
-                      <StudioSelect.Option value="normal">常规 (normal)</StudioSelect.Option>
-                      <StudioSelect.Option value="strict">严格 (strict)</StudioSelect.Option>
-                    </StudioSelect>
-                  </div>
-                  <div className="pi-field">
-                    <label>新组初始状态</label>
-                    <StudioSelect
-                      value={attrModal.newGroupStatus}
-                      onChange={(v: PiNewGroupStatus) => setAttrModal({ ...attrModal, newGroupStatus: v })}
-                      style={{ width: "100%" }}
-                    >
-                      <StudioSelect.Option value="active">立即生效</StudioSelect.Option>
-                      <StudioSelect.Option value="pending">进入待审</StudioSelect.Option>
-                    </StudioSelect>
-                  </div>
-                  <div className="pi-field">
-                    <label>模型档位</label>
-                    <StudioSelect
-                      value={attrModal.modelTier}
-                      onChange={(v: PiModelTier) => setAttrModal({ ...attrModal, modelTier: v })}
-                      style={{ width: "100%" }}
-                    >
-                      <StudioSelect.Option value="default">默认模型</StudioSelect.Option>
-                      <StudioSelect.Option value="advanced">高级模型</StudioSelect.Option>
-                    </StudioSelect>
-                  </div>
-                  {attrModal.groupingMode === "dict_then_recall_llm" && (
-                    <div className="pi-field">
-                      <label>召回 Top-K</label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={100}
-                        className="desktop-field-input"
-                        value={attrModal.topK}
-                        onChange={(e) => setAttrModal({ ...attrModal, topK: Number(e.target.value) || 20 })}
-                      />
-                    </div>
                   )}
+                </div>
+              );
+            })()}
+
+            <div className="pi-field">
+              <label>触发标准组 *</label>
+              {branchModal.mode === "create" && (
+                <div className="pi-branch-mode-switch" role="tablist" aria-label="标准组选择方式">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={branchModal.groupMode === "existing"}
+                    className={`pi-branch-mode-btn ${branchModal.groupMode === "existing" ? "is-active" : ""}`}
+                    onClick={() =>
+                      setBranchModal((prev) => (prev ? { ...prev, groupMode: "existing", error: null } : prev))
+                    }
+                  >
+                    选择已有标准组
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={branchModal.groupMode === "new"}
+                    className={`pi-branch-mode-btn ${branchModal.groupMode === "new" ? "is-active" : ""}`}
+                    onClick={() =>
+                      setBranchModal((prev) => (prev ? { ...prev, groupMode: "new", error: null } : prev))
+                    }
+                  >
+                    当场新建标准词
+                  </button>
+                </div>
+              )}
+
+              {branchModal.groupMode === "existing" || branchModal.mode === "edit" ? (
+                <StudioSelect
+                  value={branchModal.routeGroupId || undefined}
+                  placeholder={branchGroupsLoading ? "正在加载标准组…" : "搜索并选择标准组"}
+                  showSearch
+                  loading={branchGroupsLoading}
+                  getPopupContainer={() => document.body}
+                  filterOption={matchSelectOption}
+                  onChange={(val: string) => {
+                    const picked = branchGroupOptions.find((g) => g.id === val);
+                    setBranchModal((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            routeGroupId: val,
+                            name: prev.nameTouched ? prev.name : (picked?.canonicalName || prev.name),
+                            error: null,
+                          }
+                        : prev,
+                    );
+                  }}
+                  style={{ width: "100%" }}
+                >
+                  {branchGroupOptions.map((g) => {
+                    const label = `${g.canonicalName} (${g.groupCode})${g.scopeKey ? ` [${g.scopeKey}]` : ""}`;
+                    return (
+                      <StudioSelect.Option key={g.id} value={g.id} extra={label}>
+                        {label}
+                      </StudioSelect.Option>
+                    );
+                  })}
+                </StudioSelect>
+              ) : (
+                <div className="pi-grid-2">
+                  <input
+                    className="desktop-field-input"
+                    placeholder="新标准词，例如：箱包 / 爱马仕"
+                    value={branchModal.newGroupCanonicalName}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setBranchModal((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              newGroupCanonicalName: val,
+                              name: prev.nameTouched ? prev.name : val,
+                              error: null,
+                            }
+                          : prev,
+                      );
+                    }}
+                  />
+                  <input
+                    className="desktop-field-input"
+                    placeholder="作用域键（可选）"
+                    value={branchModal.routeScopeKey}
+                    onChange={(e) =>
+                      setBranchModal((prev) => (prev ? { ...prev, routeScopeKey: e.target.value } : prev))
+                    }
+                  />
                 </div>
               )}
             </div>
+
+            <div className="pi-grid-2">
+              <div className="pi-field">
+                <label>节点显示名</label>
+                <input
+                  className="desktop-field-input"
+                  placeholder="默认使用标准词名称"
+                  value={branchModal.name}
+                  onChange={(e) =>
+                    setBranchModal((prev) =>
+                      prev ? { ...prev, name: e.target.value, nameTouched: true, error: null } : prev,
+                    )
+                  }
+                />
+              </div>
+              <div className="pi-field">
+                <label>排序号</label>
+                <input
+                  type="number"
+                  className="desktop-field-input"
+                  value={branchModal.sortOrder}
+                  onChange={(e) =>
+                    setBranchModal((prev) =>
+                      prev ? { ...prev, sortOrder: Number(e.target.value) || 0 } : prev,
+                    )
+                  }
+                />
+              </div>
+            </div>
+
+            <label className="pi-switch-label">
+              <span>启用此分支</span>
+              <Switch
+                size="small"
+                checked={branchModal.enabled}
+                onChange={(v) => setBranchModal((prev) => (prev ? { ...prev, enabled: v } : prev))}
+              />
+            </label>
           </div>
+        </Modal>
+      )}
+
+      {/* ============================================================
+          MODAL: DELETE TREE BRANCH NODE CONFIRM
+         ============================================================ */}
+      {deleteNodeModal && (
+        <Modal
+          visible
+          alignCenter
+          className="workbench-modal workflow-delete-dialog"
+          title="删除分支节点"
+          getChildrenPopupContainer={() => document.body}
+          closable={!deleteNodeModal.deleting}
+          onCancel={() => !deleteNodeModal.deleting && setDeleteNodeModal(null)}
+          footer={
+            <div className="workflow-delete-actions">
+              <StudioButton
+                className="studio-button"
+                disabled={deleteNodeModal.deleting}
+                onClick={() => setDeleteNodeModal(null)}
+              >
+                取消
+              </StudioButton>
+              <StudioButton
+                className="studio-button workflow-delete-confirm"
+                disabled={deleteNodeModal.deleting}
+                onClick={() => void handleConfirmDeleteNode()}
+              >
+                {deleteNodeModal.deleting ? "删除中…" : "确认删除"}
+              </StudioButton>
+            </div>
+          }
+        >
+          <p className="break-words">
+            确认删除分支节点「<strong>{deleteNodeModal.node.name}</strong>」？
+          </p>
+          <p className="pi-muted-line" style={{ marginTop: 8 }}>
+            将级联删除 <strong>{formatPiCount(deleteNodeModal.nodeCount)}</strong> 个树节点及{" "}
+            <strong>{formatPiCount(deleteNodeModal.attrCount)}</strong> 个挂接属性，标准词典组不会被删除。
+          </p>
+        </Modal>
+      )}
+
+      {/* ============================================================
+          MODAL: PROMOTE ALIAS TO CANONICAL CONFIRM
+         ============================================================ */}
+      {promoteAliasModal && (
+        <Modal
+          visible
+          alignCenter
+          className="workbench-modal"
+          title="切换组标准词"
+          getChildrenPopupContainer={() => document.body}
+          closable={!promoteAliasModal.promoting}
+          onCancel={() => !promoteAliasModal.promoting && setPromoteAliasModal(null)}
+          footer={
+            <div className="workflow-delete-actions">
+              <StudioButton
+                className="studio-button"
+                disabled={promoteAliasModal.promoting}
+                onClick={() => setPromoteAliasModal(null)}
+              >
+                取消
+              </StudioButton>
+              <StudioButton
+                className="studio-button primary-button"
+                disabled={promoteAliasModal.promoting}
+                onClick={() => void handleConfirmPromoteAlias()}
+              >
+                {promoteAliasModal.promoting ? "切换中…" : "确认设为标准词"}
+              </StudioButton>
+            </div>
+          }
+        >
+          {promoteAliasModal.error && (
+            <div className="pi-error-banner" role="alert" style={{ marginTop: 0, marginBottom: 10 }}>
+              {promoteAliasModal.error}
+            </div>
+          )}
+          <p className="break-words">
+            确认将别名「<strong>{promoteAliasModal.alias.rawAlias}</strong>」（命中{" "}
+            <strong className="tabular-nums">{formatPiCount(promoteAliasModal.alias.hitCount)}</strong> 次）设为属性组{" "}
+            <span className="pi-code-quiet">{promoteAliasModal.group.groupCode}</span> 的新标准词？
+          </p>
+          <p className="pi-muted-line" style={{ marginTop: 8 }}>
+            原标准词「{promoteAliasModal.group.canonicalName}」将保留在别名库及频次中；树上所有引用该组的路由分支自动更新并保持有效。
+          </p>
         </Modal>
       )}
 
@@ -3391,7 +4833,10 @@ export function ProductIntelView({
                           setEditGroupModal({ ...editGroupModal, canonicalName: a.rawAlias, error: null })
                         }
                       >
-                        {a.rawAlias}
+                        <span>{a.rawAlias}</span>
+                        <span className="pi-alias-hit tabular-nums" style={{ marginLeft: 4 }}>
+                          · {formatPiCount(a.hitCount ?? 1)}
+                        </span>
                       </button>
                     );
                   })}

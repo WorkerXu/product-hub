@@ -49,15 +49,18 @@ def compute_content_hash(
     profile_version: int,
     text: str,
     images: list[str],
+    item: dict[str, Any] | None = None,
 ) -> str:
     img_fps = [compute_image_ref_fingerprint(ref) for ref in images if str(ref or "").strip()]
-    payload = {
+    payload: dict[str, Any] = {
         "profileId": profile_id,
         "profileVersion": int(profile_version),
         "text": text or "",
         "images": img_fps,
     }
-    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    if item is not None:
+        payload["item"] = item
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 

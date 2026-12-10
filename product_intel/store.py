@@ -3,6 +3,7 @@
 Tables:
 - pi_settings
 - pi_profiles
+- pi_tree_nodes
 - pi_attributes
 - pi_attr_groups
 - pi_attr_aliases
@@ -30,6 +31,40 @@ from product_intel.schemas import DEFAULT_MODEL_SETTINGS
 
 
 ChangeCallback = Callable[[str, str, str | None, dict[str, Any] | None], Any]
+MAX_TREE_DEPTH = 12
+
+
+def strategy_to_legacy_grouping_mode(strategy: str | None) -> str:
+    s = str(strategy or "").strip().lower()
+    if s == "exact_code":
+        return "exact_dict"
+    if s == "raw_only":
+        return "none"
+    return "dict_then_llm_full"
+
+
+def legacy_grouping_mode_to_strategy(mode: str | None, value_type: str = "text") -> str:
+    m = str(mode or "").strip().lower()
+    if m == "exact_dict":
+        return "exact_code"
+    if m == "none":
+        return "raw_only"
+    if m in ("dict_then_llm_full", "dict_then_recall_llm"):
+        return "standard_guided"
+    return "raw_only" if str(value_type or "").strip().lower() in ("numeric", "composite") else "standard_guided"
+
+
+def _clean_str_list(values: Any) -> list[str]:
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
 
 
 def _mask_secret(raw: str | None) -> str:
@@ -106,9 +141,30 @@ class ProductIntelStore:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS pi_tree_nodes (
+                    id TEXT PRIMARY KEY,
+                    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    parent_node_id TEXT REFERENCES pi_tree_nodes(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    route_attr_code TEXT NOT NULL DEFAULT '',
+                    route_group_id TEXT REFERENCES pi_attr_groups(id) ON DELETE SET NULL,
+                    disabled_attr_codes_json TEXT NOT NULL DEFAULT '[]',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (profile_id, parent_node_id, route_attr_code, route_group_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_pi_tree_nodes_profile_parent
+                    ON pi_tree_nodes (profile_id, parent_node_id, sort_order);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_pi_tree_nodes_root
+                    ON pi_tree_nodes (profile_id)
+                    WHERE parent_node_id IS NULL;
+
                 CREATE TABLE IF NOT EXISTS pi_attributes (
                     id TEXT PRIMARY KEY,
                     profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    node_id TEXT REFERENCES pi_tree_nodes(id) ON DELETE CASCADE,
                     code TEXT NOT NULL,
                     label TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
@@ -123,9 +179,15 @@ class ProductIntelStore:
                     image_config_json TEXT NOT NULL DEFAULT '{}',
                     grouping_mode TEXT NOT NULL DEFAULT 'none',
                     grouping_config_json TEXT NOT NULL DEFAULT '{}',
+                    extraction_strategy TEXT NOT NULL DEFAULT 'standard_guided',
+                    max_groups_per_call INTEGER NOT NULL DEFAULT 40,
+                    auto_alias_enabled INTEGER NOT NULL DEFAULT 1,
+                    auto_alias_max_len INTEGER NOT NULL DEFAULT 20,
+                    scope_attr_codes_json TEXT NOT NULL DEFAULT '[]',
+                    source_field_hints_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    UNIQUE (profile_id, code)
+                    UNIQUE (profile_id, node_id, code)
                 );
 
                 CREATE TABLE IF NOT EXISTS pi_attr_groups (
@@ -155,6 +217,8 @@ class ProductIntelStore:
                     raw_alias TEXT NOT NULL,
                     normalized_alias TEXT NOT NULL,
                     source TEXT NOT NULL DEFAULT 'manual',
+                    hit_count INTEGER NOT NULL DEFAULT 1,
+                    last_hit_at TEXT,
                     created_at TEXT NOT NULL,
                     UNIQUE (profile_id, attr_code, scope_key, normalized_alias)
                 );
@@ -202,6 +266,7 @@ class ProductIntelStore:
                     attributes_json TEXT NOT NULL DEFAULT '{}',
                     groups_json TEXT NOT NULL DEFAULT '{}',
                     discovered_attributes_json TEXT NOT NULL DEFAULT '[]',
+                    matched_node_path_json TEXT NOT NULL DEFAULT '[]',
                     trace_json TEXT NOT NULL DEFAULT '{}',
                     content_hash TEXT NOT NULL DEFAULT '',
                     image_triggered INTEGER NOT NULL DEFAULT 0,
@@ -255,6 +320,201 @@ class ProductIntelStore:
                 );
                 """
             )
+            self._migrate_schema_conn(conn)
+
+    @staticmethod
+    def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {str(r["name"]) for r in rows}
+
+    def _ensure_root_node_conn(self, conn: sqlite3.Connection, profile_id: str, now: str | None = None) -> sqlite3.Row:
+        row = conn.execute(
+            "SELECT * FROM pi_tree_nodes WHERE profile_id = ? AND parent_node_id IS NULL LIMIT 1",
+            (profile_id,),
+        ).fetchone()
+        if row is not None:
+            return row
+        ts = now or utc_now_iso()
+        nid = f"node_{uuid.uuid4().hex[:10]}"
+        conn.execute(
+            """
+            INSERT INTO pi_tree_nodes (
+                id, profile_id, parent_node_id, name, route_attr_code, route_group_id,
+                disabled_attr_codes_json, sort_order, enabled, created_at, updated_at
+            ) VALUES (?, ?, NULL, '根层', '', NULL, '[]', 0, 1, ?, ?)
+            """,
+            (nid, profile_id, ts, ts),
+        )
+        created = conn.execute("SELECT * FROM pi_tree_nodes WHERE id = ?", (nid,)).fetchone()
+        assert created is not None
+        return created
+
+    def _migrate_schema_conn(self, conn: sqlite3.Connection) -> None:
+        now = utc_now_iso()
+
+        # 1. pi_attr_aliases: hit_count & last_hit_at
+        alias_cols = self._table_columns(conn, "pi_attr_aliases")
+        if "hit_count" not in alias_cols:
+            conn.execute("ALTER TABLE pi_attr_aliases ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 1")
+        if "last_hit_at" not in alias_cols:
+            conn.execute("ALTER TABLE pi_attr_aliases ADD COLUMN last_hit_at TEXT")
+
+        # 2. pi_items: matched_node_path_json
+        item_cols = self._table_columns(conn, "pi_items")
+        if "matched_node_path_json" not in item_cols:
+            conn.execute("ALTER TABLE pi_items ADD COLUMN matched_node_path_json TEXT NOT NULL DEFAULT '[]'")
+
+        # 3. Ensure every existing profile has a root node in pi_tree_nodes
+        root_by_profile: dict[str, str] = {}
+        prof_rows = conn.execute("SELECT id FROM pi_profiles").fetchall()
+        for prow in prof_rows:
+            pid = str(prow["id"])
+            root_row = self._ensure_root_node_conn(conn, pid, now=now)
+            root_by_profile[pid] = str(root_row["id"])
+
+        # 4. pi_attributes: v2 columns + UNIQUE(profile_id, node_id, code) rebuild migration
+        attr_cols = self._table_columns(conn, "pi_attributes")
+        required_v2_cols = {
+            "node_id",
+            "extraction_strategy",
+            "max_groups_per_call",
+            "auto_alias_enabled",
+            "auto_alias_max_len",
+            "scope_attr_codes_json",
+            "source_field_hints_json",
+        }
+        sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pi_attributes'"
+        ).fetchone()
+        table_sql = str(sql_row["sql"] if sql_row else "")
+        compact_sql = "".join(table_sql.lower().split())
+        has_v2_unique = "unique(profile_id,node_id,code)" in compact_sql
+
+        if not required_v2_cols.issubset(attr_cols) or not has_v2_unique:
+            existing_rows = conn.execute("SELECT * FROM pi_attributes").fetchall()
+            valid_node_ids = {
+                str(r["id"]) for r in conn.execute("SELECT id FROM pi_tree_nodes").fetchall()
+            }
+            conn.execute("DROP TABLE IF EXISTS pi_attributes_v2")
+            conn.execute(
+                """
+                CREATE TABLE pi_attributes_v2 (
+                    id TEXT PRIMARY KEY,
+                    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    node_id TEXT REFERENCES pi_tree_nodes(id) ON DELETE CASCADE,
+                    code TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    extraction_hint TEXT NOT NULL DEFAULT '',
+                    required INTEGER NOT NULL DEFAULT 0,
+                    multi_value INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    value_type TEXT NOT NULL DEFAULT 'text',
+                    parse_config_json TEXT NOT NULL DEFAULT '{}',
+                    image_policy TEXT NOT NULL DEFAULT 'never',
+                    image_config_json TEXT NOT NULL DEFAULT '{}',
+                    grouping_mode TEXT NOT NULL DEFAULT 'none',
+                    grouping_config_json TEXT NOT NULL DEFAULT '{}',
+                    extraction_strategy TEXT NOT NULL DEFAULT 'standard_guided',
+                    max_groups_per_call INTEGER NOT NULL DEFAULT 40,
+                    auto_alias_enabled INTEGER NOT NULL DEFAULT 1,
+                    auto_alias_max_len INTEGER NOT NULL DEFAULT 20,
+                    scope_attr_codes_json TEXT NOT NULL DEFAULT '[]',
+                    source_field_hints_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (profile_id, node_id, code)
+                )
+                """
+            )
+            for row in existing_rows:
+                rd = dict(row)
+                pid = str(rd["profile_id"])
+                nid = rd.get("node_id")
+                if not nid or str(nid) not in valid_node_ids:
+                    nid = root_by_profile.get(pid)
+                    if not nid:
+                        nid = str(self._ensure_root_node_conn(conn, pid, now=now)["id"])
+                        root_by_profile[pid] = nid
+
+                gcfg = _json_loads(rd.get("grouping_config_json"), {})
+                raw_strategy = str(rd.get("extraction_strategy") or "").strip()
+                if raw_strategy not in ("standard_guided", "exact_code", "raw_only"):
+                    raw_strategy = legacy_grouping_mode_to_strategy(
+                        rd.get("grouping_mode"),
+                        str(rd.get("value_type") or "text"),
+                    )
+
+                raw_scopes = _json_loads(rd.get("scope_attr_codes_json"), None)
+                if isinstance(raw_scopes, list) and raw_scopes:
+                    scope_codes = _clean_str_list(raw_scopes)
+                else:
+                    legacy_scope = str(gcfg.get("scopeAttrCode") or "").strip()
+                    scope_codes = [legacy_scope] if legacy_scope else []
+
+                raw_hints = _json_loads(rd.get("source_field_hints_json"), [])
+                source_hints = _clean_str_list(raw_hints)
+
+                max_groups = int(rd.get("max_groups_per_call") or 40)
+                max_groups = max(5, min(200, max_groups))
+                auto_alias_enabled = int(bool(rd["auto_alias_enabled"])) if "auto_alias_enabled" in rd and rd["auto_alias_enabled"] is not None else 1
+                auto_alias_max_len = int(rd.get("auto_alias_max_len") or 20)
+                auto_alias_max_len = max(1, min(200, auto_alias_max_len))
+
+                conn.execute(
+                    """
+                    INSERT INTO pi_attributes_v2 (
+                        id, profile_id, node_id, code, label, description, extraction_hint,
+                        required, multi_value, enabled, sort_order,
+                        value_type, parse_config_json, image_policy, image_config_json,
+                        grouping_mode, grouping_config_json,
+                        extraction_strategy, max_groups_per_call, auto_alias_enabled,
+                        auto_alias_max_len, scope_attr_codes_json, source_field_hints_json,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rd["id"],
+                        pid,
+                        nid,
+                        rd["code"],
+                        rd["label"],
+                        rd.get("description", ""),
+                        rd.get("extraction_hint", ""),
+                        int(rd.get("required", 0)),
+                        int(rd.get("multi_value", 0)),
+                        int(rd.get("enabled", 1)),
+                        int(rd.get("sort_order", 0)),
+                        rd.get("value_type", "text"),
+                        rd.get("parse_config_json", "{}"),
+                        rd.get("image_policy", "never"),
+                        rd.get("image_config_json", "{}"),
+                        rd.get("grouping_mode", "none"),
+                        rd.get("grouping_config_json", "{}"),
+                        raw_strategy,
+                        max_groups,
+                        auto_alias_enabled,
+                        auto_alias_max_len,
+                        _json_dumps(scope_codes),
+                        _json_dumps(source_hints),
+                        rd["created_at"],
+                        rd["updated_at"],
+                    ),
+                )
+            conn.execute("DROP TABLE pi_attributes")
+            conn.execute("ALTER TABLE pi_attributes_v2 RENAME TO pi_attributes")
+        else:
+            # Idempotent backfill for any attribute rows missing node_id
+            null_rows = conn.execute("SELECT id, profile_id FROM pi_attributes WHERE node_id IS NULL").fetchall()
+            for r in null_rows:
+                pid = str(r["profile_id"])
+                nid = root_by_profile.get(pid) or str(self._ensure_root_node_conn(conn, pid, now=now)["id"])
+                conn.execute("UPDATE pi_attributes SET node_id = ? WHERE id = ?", (nid, r["id"]))
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pi_attributes_node ON pi_attributes (profile_id, node_id, sort_order)"
+        )
 
     # ------------------------------------------------------------------
     # Settings
@@ -327,9 +587,19 @@ class ProductIntelStore:
 
     @staticmethod
     def _row_to_attribute(row: sqlite3.Row) -> dict[str, Any]:
+        gcfg = _json_loads(row["grouping_config_json"], {})
+        raw_strategy = str(row["extraction_strategy"] or "").strip()
+        if raw_strategy not in ("standard_guided", "exact_code", "raw_only"):
+            raw_strategy = legacy_grouping_mode_to_strategy(row["grouping_mode"], row["value_type"])
+        scope_codes = _clean_str_list(_json_loads(row["scope_attr_codes_json"], []))
+        if not scope_codes:
+            legacy_scope = str(gcfg.get("scopeAttrCode") or "").strip()
+            if legacy_scope:
+                scope_codes = [legacy_scope]
         return {
             "id": row["id"],
             "profileId": row["profile_id"],
+            "nodeId": row["node_id"],
             "code": row["code"],
             "label": row["label"],
             "description": row["description"],
@@ -342,8 +612,14 @@ class ProductIntelStore:
             "parseConfig": _json_loads(row["parse_config_json"], {}),
             "imagePolicy": row["image_policy"],
             "imageConfig": _json_loads(row["image_config_json"], {}),
+            "extractionStrategy": raw_strategy,
+            "maxGroupsPerCall": int(row["max_groups_per_call"] or 40),
+            "autoAliasEnabled": bool(row["auto_alias_enabled"]),
+            "autoAliasMaxLen": int(row["auto_alias_max_len"] or 20),
+            "scopeAttrCodes": scope_codes,
+            "sourceFieldHints": _clean_str_list(_json_loads(row["source_field_hints_json"], [])),
             "groupingMode": row["grouping_mode"],
-            "groupingConfig": _json_loads(row["grouping_config_json"], {}),
+            "groupingConfig": gcfg,
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
         }
@@ -373,7 +649,17 @@ class ProductIntelStore:
         chain.reverse()  # root ancestor first, child overrides last
         by_code: dict[str, dict[str, Any]] = {}
         for pid in chain:
-            for attr in self._load_profile_attributes(conn, pid):
+            # Prefer root node definition as canonical profile-level entry when multiple tree nodes override a code
+            root_row = conn.execute(
+                "SELECT id FROM pi_tree_nodes WHERE profile_id = ? AND parent_node_id IS NULL LIMIT 1",
+                (pid,),
+            ).fetchone()
+            root_id = str(root_row["id"]) if root_row else None
+            attrs = self._load_profile_attributes(conn, pid)
+            attrs.sort(key=lambda a: (0 if a.get("nodeId") == root_id else 1, int(a.get("sortOrder", 0)), str(a.get("code", ""))))
+            for attr in attrs:
+                if attr["code"] in by_code and pid == profile_id and by_code[attr["code"]].get("nodeId") == root_id:
+                    continue
                 item = dict(attr)
                 item["inherited"] = pid != profile_id
                 by_code[attr["code"]] = item
@@ -383,19 +669,25 @@ class ProductIntelStore:
 
     def _row_to_profile(self, conn: sqlite3.Connection, row: sqlite3.Row, *, include_attributes: bool = True) -> dict[str, Any]:
         pid = row["id"]
+        root_row = conn.execute(
+            "SELECT id FROM pi_tree_nodes WHERE profile_id = ? AND parent_node_id IS NULL LIMIT 1",
+            (pid,),
+        ).fetchone()
         counts = conn.execute(
             """
             SELECT
                 (SELECT count(*) FROM pi_attributes WHERE profile_id = ?) AS own_attr_count,
+                (SELECT count(*) FROM pi_tree_nodes WHERE profile_id = ?) AS node_count,
                 (SELECT count(*) FROM pi_attr_groups WHERE profile_id = ? AND status != 'merged') AS group_count,
                 (SELECT count(*) FROM pi_attr_groups WHERE profile_id = ? AND status = 'pending') AS pending_group_count,
                 (SELECT count(*) FROM pi_discoveries WHERE profile_id = ? AND status = 'open') AS open_discovery_count,
                 (SELECT count(*) FROM pi_items WHERE profile_id = ?) AS item_count
             """,
-            (pid, pid, pid, pid, pid),
+            (pid, pid, pid, pid, pid, pid),
         ).fetchone()
         data: dict[str, Any] = {
             "id": pid,
+            "rootNodeId": root_row["id"] if root_row else None,
             "name": row["name"],
             "description": row["description"],
             "parentProfileId": row["parent_profile_id"],
@@ -406,6 +698,7 @@ class ProductIntelStore:
             "updatedAt": row["updated_at"],
             "stats": {
                 "ownAttributeCount": int(counts["own_attr_count"]),
+                "nodeCount": int(counts["node_count"]),
                 "groupCount": int(counts["group_count"]),
                 "pendingGroupCount": int(counts["pending_group_count"]),
                 "openDiscoveryCount": int(counts["open_discovery_count"]),
@@ -458,6 +751,7 @@ class ProductIntelStore:
                 """,
                 (pid, clean_name, description.strip(), parent_profile_id, int(discover_undiscovered), _json_dumps(ignored), now, now),
             )
+            self._ensure_root_node_conn(conn, pid, now=now)
             row = conn.execute("SELECT * FROM pi_profiles WHERE id = ?", (pid,)).fetchone()
             result = self._row_to_profile(conn, row, include_attributes=True)
         self._notify("profile_created", pid)
@@ -545,6 +839,7 @@ class ProductIntelStore:
             if prof is None:
                 raise KeyError(f"Profile not found: {profile_id}")
 
+            root_node = self._ensure_root_node_conn(conn, profile_id, now=now)
             existing = None
             attr_id = str(data.get("id") or "").strip()
             if attr_id:
@@ -552,26 +847,128 @@ class ProductIntelStore:
                     "SELECT * FROM pi_attributes WHERE id = ? AND profile_id = ?",
                     (attr_id, profile_id),
                 ).fetchone()
+
+            raw_node_id = str(data.get("nodeId") or "").strip()
+            if raw_node_id:
+                node_row = conn.execute(
+                    "SELECT id FROM pi_tree_nodes WHERE id = ? AND profile_id = ?",
+                    (raw_node_id, profile_id),
+                ).fetchone()
+                if node_row is None:
+                    raise KeyError(f"Tree node not found in profile: {raw_node_id}")
+                target_node_id = str(node_row["id"])
+            elif existing is not None and existing["node_id"]:
+                target_node_id = str(existing["node_id"])
+            else:
+                target_node_id = str(root_node["id"])
+
             if existing is None:
                 existing = conn.execute(
-                    "SELECT * FROM pi_attributes WHERE profile_id = ? AND code = ?",
-                    (profile_id, code),
+                    "SELECT * FROM pi_attributes WHERE profile_id = ? AND node_id = ? AND code = ?",
+                    (profile_id, target_node_id, code),
                 ).fetchone()
+
+            value_type = str(data.get("valueType") or (existing["value_type"] if existing is not None else "text"))
+
+            has_explicit_strategy = "extractionStrategy" in data and data.get("extractionStrategy") is not None
+            has_explicit_legacy = "groupingMode" in data and data.get("groupingMode") is not None
+
+            if has_explicit_strategy:
+                strategy = str(data["extractionStrategy"]).strip()
+                if strategy not in ("standard_guided", "exact_code", "raw_only"):
+                    raise ValueError(f"Unsupported extractionStrategy: {strategy}")
+                grouping_mode = (
+                    str(data["groupingMode"]).strip()
+                    if has_explicit_legacy
+                    else strategy_to_legacy_grouping_mode(strategy)
+                )
+            elif has_explicit_legacy:
+                grouping_mode = str(data["groupingMode"]).strip()
+                strategy = legacy_grouping_mode_to_strategy(grouping_mode, value_type)
+            elif existing is not None:
+                strategy = str(existing["extraction_strategy"] or "").strip() or legacy_grouping_mode_to_strategy(
+                    existing["grouping_mode"], value_type
+                )
+                grouping_mode = str(existing["grouping_mode"] or strategy_to_legacy_grouping_mode(strategy))
+            else:
+                strategy = "raw_only" if value_type in ("numeric", "composite") else "standard_guided"
+                grouping_mode = strategy_to_legacy_grouping_mode(strategy)
+
+            # Grouping config & scope codes sync
+            if data.get("groupingConfig") is not None:
+                gcfg = dict(data["groupingConfig"])
+            elif existing is not None:
+                gcfg = _json_loads(existing["grouping_config_json"], {})
+            else:
+                gcfg = {}
+
+            if "scopeAttrCodes" in data and data.get("scopeAttrCodes") is not None:
+                scope_codes = _clean_str_list(data["scopeAttrCodes"])
+                if len(scope_codes) == 1:
+                    gcfg["scopeAttrCode"] = scope_codes[0]
+                elif len(scope_codes) == 0:
+                    gcfg.pop("scopeAttrCode", None)
+                else:
+                    gcfg["scopeAttrCode"] = scope_codes[0]
+            elif "groupingConfig" in data and data.get("groupingConfig") is not None:
+                legacy_scope = str(gcfg.get("scopeAttrCode") or "").strip()
+                if legacy_scope:
+                    scope_codes = [legacy_scope]
+                elif existing is not None:
+                    scope_codes = _clean_str_list(_json_loads(existing["scope_attr_codes_json"], []))
+                else:
+                    scope_codes = []
+            elif existing is not None:
+                scope_codes = _clean_str_list(_json_loads(existing["scope_attr_codes_json"], []))
+            else:
+                scope_codes = []
+
+            if "sourceFieldHints" in data and data.get("sourceFieldHints") is not None:
+                source_hints = _clean_str_list(data["sourceFieldHints"])
+            elif existing is not None:
+                source_hints = _clean_str_list(_json_loads(existing["source_field_hints_json"], []))
+            else:
+                source_hints = []
+
+            if "maxGroupsPerCall" in data and data.get("maxGroupsPerCall") is not None:
+                max_groups = max(5, min(200, int(data["maxGroupsPerCall"])))
+            elif existing is not None:
+                max_groups = max(5, min(200, int(existing["max_groups_per_call"] or 40)))
+            else:
+                max_groups = 40
+
+            if "autoAliasEnabled" in data and data.get("autoAliasEnabled") is not None:
+                auto_alias_enabled = int(bool(data["autoAliasEnabled"]))
+            elif existing is not None:
+                auto_alias_enabled = int(bool(existing["auto_alias_enabled"]))
+            else:
+                auto_alias_enabled = 1
+
+            if "autoAliasMaxLen" in data and data.get("autoAliasMaxLen") is not None:
+                auto_alias_max_len = max(1, min(200, int(data["autoAliasMaxLen"])))
+            elif existing is not None:
+                auto_alias_max_len = max(1, min(200, int(existing["auto_alias_max_len"] or 20)))
+            else:
+                auto_alias_max_len = 20
 
             if existing is None:
                 new_id = attr_id or f"attr_{uuid.uuid4().hex[:10]}"
                 conn.execute(
                     """
                     INSERT INTO pi_attributes (
-                        id, profile_id, code, label, description, extraction_hint,
+                        id, profile_id, node_id, code, label, description, extraction_hint,
                         required, multi_value, enabled, sort_order,
                         value_type, parse_config_json, image_policy, image_config_json,
-                        grouping_mode, grouping_config_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        grouping_mode, grouping_config_json,
+                        extraction_strategy, max_groups_per_call, auto_alias_enabled,
+                        auto_alias_max_len, scope_attr_codes_json, source_field_hints_json,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         new_id,
                         profile_id,
+                        target_node_id,
                         code,
                         label,
                         str(data.get("description") or "").strip(),
@@ -580,12 +977,18 @@ class ProductIntelStore:
                         int(bool(data.get("multiValue", False))),
                         int(bool(data.get("enabled", True))),
                         int(data.get("sortOrder", 0)),
-                        str(data.get("valueType") or "text"),
+                        value_type,
                         _json_dumps(data.get("parseConfig") or {}),
                         str(data.get("imagePolicy") or "never"),
                         _json_dumps(data.get("imageConfig") or {}),
-                        str(data.get("groupingMode") or "none"),
-                        _json_dumps(data.get("groupingConfig") or {}),
+                        grouping_mode,
+                        _json_dumps(gcfg),
+                        strategy,
+                        max_groups,
+                        auto_alias_enabled,
+                        auto_alias_max_len,
+                        _json_dumps(scope_codes),
+                        _json_dumps(source_hints),
                         now,
                         now,
                     ),
@@ -593,39 +996,52 @@ class ProductIntelStore:
                 target_id = new_id
             else:
                 target_id = existing["id"]
-                conn.execute(
-                    """
-                    UPDATE pi_attributes
-                    SET code = ?, label = ?, description = ?, extraction_hint = ?,
-                        required = ?, multi_value = ?, enabled = ?, sort_order = ?,
-                        value_type = ?, parse_config_json = ?, image_policy = ?, image_config_json = ?,
-                        grouping_mode = ?, grouping_config_json = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        code,
-                        label,
-                        str(data.get("description") if data.get("description") is not None else existing["description"]).strip(),
-                        str(data.get("extractionHint") if data.get("extractionHint") is not None else existing["extraction_hint"]).strip(),
-                        int(bool(data["required"])) if "required" in data and data["required"] is not None else int(existing["required"]),
-                        int(bool(data["multiValue"])) if "multiValue" in data and data["multiValue"] is not None else int(existing["multi_value"]),
-                        int(bool(data["enabled"])) if "enabled" in data and data["enabled"] is not None else int(existing["enabled"]),
-                        int(data["sortOrder"]) if "sortOrder" in data and data["sortOrder"] is not None else int(existing["sort_order"]),
-                        str(data["valueType"]) if data.get("valueType") else existing["value_type"],
-                        _json_dumps(data["parseConfig"]) if data.get("parseConfig") is not None else existing["parse_config_json"],
-                        str(data["imagePolicy"]) if data.get("imagePolicy") else existing["image_policy"],
-                        _json_dumps(data["imageConfig"]) if data.get("imageConfig") is not None else existing["image_config_json"],
-                        str(data["groupingMode"]) if data.get("groupingMode") else existing["grouping_mode"],
-                        _json_dumps(data["groupingConfig"]) if data.get("groupingConfig") is not None else existing["grouping_config_json"],
-                        now,
-                        target_id,
-                    ),
-                )
+                try:
+                    conn.execute(
+                        """
+                        UPDATE pi_attributes
+                        SET node_id = ?, code = ?, label = ?, description = ?, extraction_hint = ?,
+                            required = ?, multi_value = ?, enabled = ?, sort_order = ?,
+                            value_type = ?, parse_config_json = ?, image_policy = ?, image_config_json = ?,
+                            grouping_mode = ?, grouping_config_json = ?,
+                            extraction_strategy = ?, max_groups_per_call = ?, auto_alias_enabled = ?,
+                            auto_alias_max_len = ?, scope_attr_codes_json = ?, source_field_hints_json = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            target_node_id,
+                            code,
+                            label,
+                            str(data.get("description") if data.get("description") is not None else existing["description"]).strip(),
+                            str(data.get("extractionHint") if data.get("extractionHint") is not None else existing["extraction_hint"]).strip(),
+                            int(bool(data["required"])) if "required" in data and data["required"] is not None else int(existing["required"]),
+                            int(bool(data["multiValue"])) if "multiValue" in data and data["multiValue"] is not None else int(existing["multi_value"]),
+                            int(bool(data["enabled"])) if "enabled" in data and data["enabled"] is not None else int(existing["enabled"]),
+                            int(data["sortOrder"]) if "sortOrder" in data and data["sortOrder"] is not None else int(existing["sort_order"]),
+                            value_type,
+                            _json_dumps(data["parseConfig"]) if data.get("parseConfig") is not None else existing["parse_config_json"],
+                            str(data["imagePolicy"]) if data.get("imagePolicy") else existing["image_policy"],
+                            _json_dumps(data["imageConfig"]) if data.get("imageConfig") is not None else existing["image_config_json"],
+                            grouping_mode,
+                            _json_dumps(gcfg),
+                            strategy,
+                            max_groups,
+                            auto_alias_enabled,
+                            auto_alias_max_len,
+                            _json_dumps(scope_codes),
+                            _json_dumps(source_hints),
+                            now,
+                            target_id,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError(f"当前节点下已存在属性编码 '{code}'。") from exc
 
             self._bump_profile_version(conn, profile_id, now)
             saved = conn.execute("SELECT * FROM pi_attributes WHERE id = ?", (target_id,)).fetchone()
             result = self._row_to_attribute(saved)
-        self._notify("attribute_upserted", target_id, {"profileId": profile_id, "code": code})
+        self._notify("attribute_upserted", target_id, {"profileId": profile_id, "code": code, "nodeId": result["nodeId"]})
         return result
 
     def update_attribute(self, profile_id: str, attr_id: str, patch: dict[str, Any]) -> dict[str, Any]:
@@ -641,22 +1057,506 @@ class ProductIntelStore:
         for key, value in patch.items():
             if value is not None:
                 merged[key] = value
+        # Keep extractionStrategy and legacy groupingMode synchronized when only one is patched
+        if "extractionStrategy" in patch and patch["extractionStrategy"] is not None and "groupingMode" not in patch:
+            merged["groupingMode"] = strategy_to_legacy_grouping_mode(patch["extractionStrategy"])
+        elif "groupingMode" in patch and patch["groupingMode"] is not None and "extractionStrategy" not in patch:
+            merged["extractionStrategy"] = legacy_grouping_mode_to_strategy(
+                patch["groupingMode"],
+                str(merged.get("valueType") or "text"),
+            )
         merged["id"] = attr_id
         return self.upsert_attribute(profile_id, merged)
 
-    def delete_attribute(self, profile_id: str, attr_id_or_code: str) -> bool:
+    def delete_attribute(self, profile_id: str, attr_id_or_code: str, *, node_id: str | None = None) -> bool:
         now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn, conn:
             cur = conn.execute(
-                "DELETE FROM pi_attributes WHERE profile_id = ? AND (id = ? OR code = ?)",
-                (profile_id, attr_id_or_code, attr_id_or_code),
+                "DELETE FROM pi_attributes WHERE profile_id = ? AND id = ?",
+                (profile_id, attr_id_or_code),
             )
             deleted = cur.rowcount > 0
+            if not deleted:
+                if node_id:
+                    cur = conn.execute(
+                        "DELETE FROM pi_attributes WHERE profile_id = ? AND node_id = ? AND code = ?",
+                        (profile_id, node_id, attr_id_or_code),
+                    )
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM pi_attributes WHERE profile_id = ? AND code = ?",
+                        (profile_id, attr_id_or_code),
+                    )
+                deleted = cur.rowcount > 0
             if deleted:
                 self._bump_profile_version(conn, profile_id, now)
         if deleted:
             self._notify("attribute_deleted", attr_id_or_code, {"profileId": profile_id})
         return deleted
+
+    # ------------------------------------------------------------------
+    # Arbitrary N-Level Recursive Routing Tree (`pi_tree_nodes`)
+    # ------------------------------------------------------------------
+
+    def _compute_node_depth_conn(self, conn: sqlite3.Connection, node_id: str) -> int:
+        depth = 0
+        cur_id: str | None = node_id
+        visited: set[str] = set()
+        while cur_id and cur_id not in visited:
+            visited.add(cur_id)
+            row = conn.execute("SELECT parent_node_id FROM pi_tree_nodes WHERE id = ?", (cur_id,)).fetchone()
+            if row is None or not row["parent_node_id"]:
+                break
+            depth += 1
+            cur_id = str(row["parent_node_id"])
+        return depth
+
+    def _row_to_tree_node_base(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        attr_label_map: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        raw_route_gid = row["route_group_id"]
+        resolved_grp = self._resolve_group_row_conn(conn, raw_route_gid) if raw_route_gid else None
+        route_attr_code = str(row["route_attr_code"] or "")
+        return {
+            "id": row["id"],
+            "profileId": row["profile_id"],
+            "parentNodeId": row["parent_node_id"],
+            "name": row["name"],
+            "routeAttrCode": route_attr_code,
+            "routeAttrLabel": (attr_label_map or {}).get(route_attr_code, route_attr_code) if route_attr_code else "",
+            "routeGroupId": resolved_grp["id"] if resolved_grp is not None else raw_route_gid,
+            "rawRouteGroupId": raw_route_gid,
+            "routeGroupCode": resolved_grp["group_code"] if resolved_grp is not None else None,
+            "routeCanonicalName": resolved_grp["canonical_name"] if resolved_grp is not None else None,
+            "routeGroupStatus": resolved_grp["status"] if resolved_grp is not None else None,
+            "disabledAttrCodes": _clean_str_list(_json_loads(row["disabled_attr_codes_json"], [])),
+            "sortOrder": int(row["sort_order"]),
+            "enabled": bool(row["enabled"]),
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def get_profile_tree(self, profile_id: str) -> dict[str, Any]:
+        with self._lock, closing(self._connect()) as conn:
+            prof = conn.execute("SELECT id, name, version FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
+            if prof is None:
+                raise KeyError(f"Profile not found: {profile_id}")
+
+            root_row = conn.execute(
+                "SELECT * FROM pi_tree_nodes WHERE profile_id = ? AND parent_node_id IS NULL LIMIT 1",
+                (profile_id,),
+            ).fetchone()
+            if root_row is None:
+                with conn:
+                    root_row = self._ensure_root_node_conn(conn, profile_id)
+
+            node_rows = conn.execute(
+                """
+                SELECT * FROM pi_tree_nodes
+                WHERE profile_id = ?
+                ORDER BY sort_order ASC, created_at ASC
+                """,
+                (profile_id,),
+            ).fetchall()
+            attr_rows = conn.execute(
+                """
+                SELECT * FROM pi_attributes
+                WHERE profile_id = ?
+                ORDER BY sort_order ASC, created_at ASC
+                """,
+                (profile_id,),
+            ).fetchall()
+
+            attrs_by_node: dict[str, list[dict[str, Any]]] = {}
+            attr_label_map: dict[str, str] = {}
+            root_id = str(root_row["id"])
+            for ar in attr_rows:
+                ad = self._row_to_attribute(ar)
+                nid = str(ad.get("nodeId") or root_id)
+                ad["nodeId"] = nid
+                attrs_by_node.setdefault(nid, []).append(ad)
+                if ad["code"] not in attr_label_map or nid == root_id:
+                    attr_label_map[ad["code"]] = ad["label"]
+
+            children_map: dict[str | None, list[sqlite3.Row]] = {}
+            for nr in node_rows:
+                children_map.setdefault(nr["parent_node_id"], []).append(nr)
+
+            flat_nodes: list[dict[str, Any]] = []
+            max_depth = 0
+
+            def _build(
+                nr: sqlite3.Row,
+                depth: int,
+                ancestor_attrs: list[dict[str, Any]],
+                ancestor_disabled: set[str],
+                breadcrumb: list[dict[str, Any]],
+            ) -> dict[str, Any]:
+                nonlocal max_depth
+                if depth > max_depth:
+                    max_depth = depth
+                base = self._row_to_tree_node_base(conn, nr, attr_label_map=attr_label_map)
+                own_attrs = attrs_by_node.get(nr["id"], [])
+                own_codes = {a["code"] for a in own_attrs}
+                own_disabled = set(base["disabledAttrCodes"])
+                effective_disabled = ancestor_disabled | own_disabled
+
+                # Annotate own attributes with override marker if matching an ancestor attribute
+                ancestor_codes = {a["code"] for a in ancestor_attrs}
+                annotated_own: list[dict[str, Any]] = []
+                for a in own_attrs:
+                    copy_a = dict(a)
+                    copy_a["overridesAncestor"] = a["code"] in ancestor_codes
+                    annotated_own.append(copy_a)
+
+                # Build inherited attributes view (latest ancestor definition wins per code)
+                inherited_view: list[dict[str, Any]] = []
+                for anc in ancestor_attrs:
+                    anc_copy = dict(anc)
+                    anc_copy["disabledByThisNode"] = anc["code"] in own_disabled
+                    anc_copy["disabledByAncestor"] = anc["code"] in ancestor_disabled
+                    anc_copy["overriddenByThisNode"] = anc["code"] in own_codes
+                    inherited_view.append(anc_copy)
+
+                cur_path = [*breadcrumb, {"nodeId": nr["id"], "name": nr["name"], "depth": depth}]
+
+                # Propagate merged ancestor attributes to children (own overrides ancestor)
+                next_anc_by_code: dict[str, dict[str, Any]] = {a["code"]: a for a in ancestor_attrs}
+                for a in own_attrs:
+                    propagated = dict(a)
+                    propagated["sourceNodeId"] = nr["id"]
+                    propagated["sourceNodeName"] = nr["name"]
+                    next_anc_by_code[a["code"]] = propagated
+                next_anc_list = list(next_anc_by_code.values())
+                next_anc_list.sort(key=lambda a: (int(a.get("sortOrder", 0)), str(a.get("code", ""))))
+
+                child_trees = [
+                    _build(child_row, depth + 1, next_anc_list, effective_disabled, cur_path)
+                    for child_row in children_map.get(nr["id"], [])
+                ]
+
+                node_obj: dict[str, Any] = {
+                    **base,
+                    "depth": depth,
+                    "path": cur_path,
+                    "attributes": annotated_own,
+                    "ownAttributeCount": len(annotated_own),
+                    "inheritedAttributes": inherited_view,
+                    "effectiveDisabledAttrCodes": sorted(effective_disabled),
+                    "children": child_trees,
+                }
+                flat_nodes.append({k: v for k, v in node_obj.items() if k != "children"})
+                return node_obj
+
+            root_tree = _build(root_row, 0, [], set(), [])
+            return {
+                "profileId": profile_id,
+                "profileName": prof["name"],
+                "profileVersion": int(prof["version"]),
+                "root": root_tree,
+                "nodes": flat_nodes,
+                "totalNodes": len(flat_nodes),
+                "maxDepth": max_depth,
+            }
+
+    def create_tree_node(
+        self,
+        profile_id: str,
+        *,
+        parent_node_id: str | None = None,
+        name: str = "",
+        route_attr_code: str,
+        route_group_id: str | None = None,
+        new_group_canonical_name: str | None = None,
+        route_scope_key: str = "",
+        disabled_attr_codes: list[str] | None = None,
+        sort_order: int = 0,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        clean_route_attr = slugify_code(str(route_attr_code or ""), fallback="")
+        if not clean_route_attr:
+            raise ValueError("触发属性编码 (routeAttrCode) 不能为空。")
+        now = utc_now_iso()
+        disabled = _clean_str_list(disabled_attr_codes or [])
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            prof = conn.execute("SELECT id FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
+            if prof is None:
+                raise KeyError(f"Profile not found: {profile_id}")
+
+            if parent_node_id:
+                parent = conn.execute(
+                    "SELECT * FROM pi_tree_nodes WHERE id = ? AND profile_id = ?",
+                    (parent_node_id, profile_id),
+                ).fetchone()
+                if parent is None:
+                    raise KeyError(f"Parent tree node not found: {parent_node_id}")
+            else:
+                parent = self._ensure_root_node_conn(conn, profile_id, now=now)
+
+            parent_depth = self._compute_node_depth_conn(conn, parent["id"])
+            if parent_depth + 1 > MAX_TREE_DEPTH:
+                raise ValueError(f"路由树层级不能超过 {MAX_TREE_DEPTH} 层。")
+
+            resolved_grp: sqlite3.Row | None = None
+            if route_group_id:
+                raw_grp = conn.execute(
+                    "SELECT * FROM pi_attr_groups WHERE id = ? AND profile_id = ?",
+                    (route_group_id, profile_id),
+                ).fetchone()
+                if raw_grp is None:
+                    raise KeyError(f"Route group not found: {route_group_id}")
+                resolved_grp = self._resolve_group_row_conn(conn, raw_grp["id"])
+                if resolved_grp is None:
+                    raise KeyError(f"Route group not found: {route_group_id}")
+                if resolved_grp["attr_code"] != clean_route_attr:
+                    raise ValueError(
+                        f"路由属性组属于 '{resolved_grp['attr_code']}'，与触发属性 '{clean_route_attr}' 不匹配。"
+                    )
+            elif new_group_canonical_name and new_group_canonical_name.strip():
+                canon = new_group_canonical_name.strip()
+                norm = normalize_alias_key(canon)
+                scope = str(route_scope_key or "").strip()
+                existing_alias = conn.execute(
+                    """
+                    SELECT group_id FROM pi_attr_aliases
+                    WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
+                    """,
+                    (profile_id, clean_route_attr, scope, norm),
+                ).fetchone()
+                if existing_alias is not None:
+                    resolved_grp = self._resolve_group_row_conn(conn, existing_alias["group_id"])
+                else:
+                    gid = f"grp_{uuid.uuid4().hex[:10]}"
+                    gcode = self._generate_group_code(conn, profile_id, clean_route_attr, scope)
+                    conn.execute(
+                        """
+                        INSERT INTO pi_attr_groups (
+                            id, profile_id, attr_code, scope_key, group_code, canonical_name,
+                            status, merged_into_group_id, version, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, 1, ?, ?)
+                        """,
+                        (gid, profile_id, clean_route_attr, scope, gcode, canon, now, now),
+                    )
+                    if norm:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO pi_attr_aliases (
+                                id, profile_id, attr_code, scope_key, group_id,
+                                raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 1, ?, ?)
+                            """,
+                            (f"als_{uuid.uuid4().hex[:10]}", profile_id, clean_route_attr, scope, gid, canon, norm, now, now),
+                        )
+                    resolved_grp = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (gid,)).fetchone()
+            else:
+                raise ValueError("必须指定已有路由属性组 (routeGroupId) 或输入新标准词 (newGroupCanonicalName)。")
+
+            assert resolved_grp is not None
+            effective_gid = str(resolved_grp["id"])
+
+            # Check duplicate branch under same parent (following merge redirects on existing siblings too!)
+            siblings = conn.execute(
+                "SELECT id, route_group_id FROM pi_tree_nodes WHERE profile_id = ? AND parent_node_id = ? AND route_attr_code = ?",
+                (profile_id, parent["id"], clean_route_attr),
+            ).fetchall()
+            for sib in siblings:
+                sib_resolved = self._resolve_group_row_conn(conn, sib["route_group_id"]) if sib["route_group_id"] else None
+                sib_gid = str(sib_resolved["id"]) if sib_resolved is not None else sib["route_group_id"]
+                if sib_gid == effective_gid:
+                    raise ValueError(f"当前父节点下已存在「{clean_route_attr} = {resolved_grp['canonical_name']}」分支。")
+
+            node_name = name.strip() or str(resolved_grp["canonical_name"])
+            nid = f"node_{uuid.uuid4().hex[:10]}"
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO pi_tree_nodes (
+                        id, profile_id, parent_node_id, name, route_attr_code, route_group_id,
+                        disabled_attr_codes_json, sort_order, enabled, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        nid,
+                        profile_id,
+                        parent["id"],
+                        node_name,
+                        clean_route_attr,
+                        effective_gid,
+                        _json_dumps(disabled),
+                        int(sort_order),
+                        int(bool(enabled)),
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("当前父节点下已存在相同的路由分支。") from exc
+
+            self._bump_profile_version(conn, profile_id, now)
+            created_row = conn.execute("SELECT * FROM pi_tree_nodes WHERE id = ?", (nid,)).fetchone()
+            result = self._row_to_tree_node_base(conn, created_row)
+            result["depth"] = parent_depth + 1
+        self._notify("tree_node_created", nid, {"profileId": profile_id, "parentNodeId": parent["id"]})
+        return result
+
+    def update_tree_node(
+        self,
+        profile_id: str,
+        node_id: str,
+        *,
+        name: str | None = None,
+        route_attr_code: str | None = None,
+        route_group_id: str | None = None,
+        disabled_attr_codes: list[str] | None = None,
+        sort_order: int | None = None,
+        enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT * FROM pi_tree_nodes WHERE id = ? AND profile_id = ?",
+                (node_id, profile_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Tree node not found: {node_id}")
+
+            is_root = row["parent_node_id"] is None
+            next_name = name.strip() if name is not None else row["name"]
+            if not next_name:
+                raise ValueError("节点名称不能为空。")
+            next_disabled = (
+                _clean_str_list(disabled_attr_codes)
+                if disabled_attr_codes is not None
+                else _clean_str_list(_json_loads(row["disabled_attr_codes_json"], []))
+            )
+            next_sort = int(sort_order) if sort_order is not None else int(row["sort_order"])
+            next_enabled = int(bool(enabled)) if enabled is not None else int(row["enabled"])
+
+            next_route_attr = row["route_attr_code"]
+            next_route_gid = row["route_group_id"]
+
+            if not is_root:
+                if route_attr_code is not None:
+                    clean_attr = slugify_code(route_attr_code, fallback="")
+                    if not clean_attr:
+                        raise ValueError("触发属性编码不能为空。")
+                    next_route_attr = clean_attr
+                if route_group_id is not None:
+                    raw_grp = conn.execute(
+                        "SELECT * FROM pi_attr_groups WHERE id = ? AND profile_id = ?",
+                        (route_group_id, profile_id),
+                    ).fetchone()
+                    if raw_grp is None:
+                        raise KeyError(f"Route group not found: {route_group_id}")
+                    resolved_grp = self._resolve_group_row_conn(conn, raw_grp["id"])
+                    assert resolved_grp is not None
+                    if resolved_grp["attr_code"] != next_route_attr:
+                        raise ValueError(
+                            f"路由属性组属于 '{resolved_grp['attr_code']}'，与触发属性 '{next_route_attr}' 不匹配。"
+                        )
+                    next_route_gid = str(resolved_grp["id"])
+
+                # Duplicate branch check under same parent
+                if route_attr_code is not None or route_group_id is not None:
+                    siblings = conn.execute(
+                        """
+                        SELECT id, route_group_id FROM pi_tree_nodes
+                        WHERE profile_id = ? AND parent_node_id = ? AND route_attr_code = ? AND id != ?
+                        """,
+                        (profile_id, row["parent_node_id"], next_route_attr, node_id),
+                    ).fetchall()
+                    for sib in siblings:
+                        sib_res = self._resolve_group_row_conn(conn, sib["route_group_id"]) if sib["route_group_id"] else None
+                        sib_gid = str(sib_res["id"]) if sib_res is not None else sib["route_group_id"]
+                        if sib_gid == next_route_gid:
+                            raise ValueError("当前父节点下已存在相同的路由分支。")
+            else:
+                if route_attr_code or route_group_id:
+                    raise ValueError("根层节点不支持配置路由触发条件。")
+
+            try:
+                conn.execute(
+                    """
+                    UPDATE pi_tree_nodes
+                    SET name = ?, route_attr_code = ?, route_group_id = ?,
+                        disabled_attr_codes_json = ?, sort_order = ?, enabled = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_name,
+                        next_route_attr,
+                        next_route_gid,
+                        _json_dumps(next_disabled),
+                        next_sort,
+                        next_enabled,
+                        now,
+                        node_id,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("当前父节点下已存在相同的路由分支。") from exc
+
+            self._bump_profile_version(conn, profile_id, now)
+            updated = conn.execute("SELECT * FROM pi_tree_nodes WHERE id = ?", (node_id,)).fetchone()
+            result = self._row_to_tree_node_base(conn, updated)
+            result["depth"] = self._compute_node_depth_conn(conn, node_id)
+        self._notify("tree_node_updated", node_id, {"profileId": profile_id})
+        return result
+
+    def delete_tree_node(self, profile_id: str, node_id: str) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT * FROM pi_tree_nodes WHERE id = ? AND profile_id = ?",
+                (node_id, profile_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Tree node not found: {node_id}")
+            if row["parent_node_id"] is None:
+                raise ValueError("根层节点不可删除。")
+
+            # Collect full subtree via BFS
+            subtree_ids: list[str] = []
+            queue = [node_id]
+            seen = {node_id}
+            while queue:
+                cur = queue.pop(0)
+                subtree_ids.append(cur)
+                children = conn.execute(
+                    "SELECT id FROM pi_tree_nodes WHERE profile_id = ? AND parent_node_id = ?",
+                    (profile_id, cur),
+                ).fetchall()
+                for c in children:
+                    cid = str(c["id"])
+                    if cid not in seen:
+                        seen.add(cid)
+                        queue.append(cid)
+
+            ph = ",".join("?" for _ in subtree_ids)
+            attr_cnt_row = conn.execute(
+                f"SELECT count(*) AS cnt FROM pi_attributes WHERE profile_id = ? AND node_id IN ({ph})",
+                [profile_id, *subtree_ids],
+            ).fetchone()
+            deleted_attr_count = int(attr_cnt_row["cnt"]) if attr_cnt_row else 0
+
+            conn.execute(
+                f"DELETE FROM pi_attributes WHERE profile_id = ? AND node_id IN ({ph})",
+                [profile_id, *subtree_ids],
+            )
+            conn.execute("DELETE FROM pi_tree_nodes WHERE id = ? AND profile_id = ?", (node_id, profile_id))
+            self._bump_profile_version(conn, profile_id, now)
+        self._notify("tree_node_deleted", node_id, {"profileId": profile_id, "deletedNodeCount": len(subtree_ids)})
+        return {
+            "deletedNodeId": node_id,
+            "deletedNodeIds": subtree_ids,
+            "deletedNodeCount": len(subtree_ids),
+            "deletedAttributeCount": deleted_attr_count,
+        }
 
     # ------------------------------------------------------------------
     # Groups, Aliases, Redirect Chains, Value Cache
@@ -705,6 +1605,19 @@ class ProductIntelStore:
             resolved = self._resolve_group_row_conn(conn, row["id"])
             return self._row_to_group(conn, resolved, include_aliases=False) if resolved else None
 
+    @staticmethod
+    def _row_to_alias(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "groupId": row["group_id"],
+            "rawAlias": row["raw_alias"],
+            "normalizedAlias": row["normalized_alias"],
+            "source": row["source"],
+            "hitCount": int(row["hit_count"] if row["hit_count"] is not None else 1),
+            "lastHitAt": row["last_hit_at"],
+            "createdAt": row["created_at"],
+        }
+
     def _row_to_group(self, conn: sqlite3.Connection, row: sqlite3.Row, *, include_aliases: bool = True) -> dict[str, Any]:
         gid = row["id"]
         merged_target_code = None
@@ -729,20 +1642,10 @@ class ProductIntelStore:
         }
         if include_aliases:
             alias_rows = conn.execute(
-                "SELECT * FROM pi_attr_aliases WHERE group_id = ? ORDER BY created_at ASC",
+                "SELECT * FROM pi_attr_aliases WHERE group_id = ? ORDER BY hit_count DESC, created_at ASC",
                 (gid,),
             ).fetchall()
-            item["aliases"] = [
-                {
-                    "id": a["id"],
-                    "groupId": a["group_id"],
-                    "rawAlias": a["raw_alias"],
-                    "normalizedAlias": a["normalized_alias"],
-                    "source": a["source"],
-                    "createdAt": a["created_at"],
-                }
-                for a in alias_rows
-            ]
+            item["aliases"] = [self._row_to_alias(a) for a in alias_rows]
         return item
 
     def _generate_group_code(self, conn: sqlite3.Connection, profile_id: str, attr_code: str, scope_key: str) -> str:
@@ -851,10 +1754,10 @@ class ProductIntelStore:
                     """
                     INSERT OR IGNORE INTO pi_attr_aliases (
                         id, profile_id, attr_code, scope_key, group_id,
-                        raw_alias, normalized_alias, source, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
-                    (f"als_{uuid.uuid4().hex[:10]}", profile_id, attr_code, scope_key, gid, raw_clean, norm, alias_source, now),
+                    (f"als_{uuid.uuid4().hex[:10]}", profile_id, attr_code, scope_key, gid, raw_clean, norm, alias_source, now, now),
                 )
             row = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (gid,)).fetchone()
             result = self._row_to_group(conn, row, include_aliases=True)
@@ -886,12 +1789,16 @@ class ProductIntelStore:
             try:
                 existing_alias = conn.execute(
                     """
-                    SELECT group_id FROM pi_attr_aliases
+                    SELECT id, group_id FROM pi_attr_aliases
                     WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
                     """,
                     (profile_id, attr_code, scope_key, norm),
                 ).fetchone()
                 if existing_alias is not None:
+                    conn.execute(
+                        "UPDATE pi_attr_aliases SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
+                        (now, existing_alias["id"]),
+                    )
                     resolved = self._resolve_group_row_conn(conn, existing_alias["group_id"])
                     conn.execute("COMMIT")
                     if resolved is not None:
@@ -912,10 +1819,10 @@ class ProductIntelStore:
                     """
                     INSERT INTO pi_attr_aliases (
                         id, profile_id, attr_code, scope_key, group_id,
-                        raw_alias, normalized_alias, source, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
-                    (f"als_{uuid.uuid4().hex[:10]}", profile_id, attr_code, scope_key, gid, raw_value.strip(), norm, alias_source, now),
+                    (f"als_{uuid.uuid4().hex[:10]}", profile_id, attr_code, scope_key, gid, raw_value.strip(), norm, alias_source, now, now),
                 )
                 canon_norm = normalize_alias_key(canon)
                 if canon_norm and canon_norm != norm:
@@ -923,27 +1830,34 @@ class ProductIntelStore:
                         """
                         INSERT OR IGNORE INTO pi_attr_aliases (
                             id, profile_id, attr_code, scope_key, group_id,
-                            raw_alias, normalized_alias, source, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                         """,
-                        (f"als_{uuid.uuid4().hex[:10]}", profile_id, attr_code, scope_key, gid, canon, canon_norm, alias_source, now),
+                        (f"als_{uuid.uuid4().hex[:10]}", profile_id, attr_code, scope_key, gid, canon, canon_norm, alias_source, now, now),
                     )
                 row = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (gid,)).fetchone()
                 conn.execute("COMMIT")
                 result = self._row_to_group(conn, row, include_aliases=False)
             except sqlite3.IntegrityError:
                 conn.execute("ROLLBACK")
-                # Concurrent insert won the unique alias race -> fetch winner
+                # Concurrent insert won the unique alias race -> fetch winner & increment hit
+                conn.execute("BEGIN IMMEDIATE")
                 winner = conn.execute(
                     """
-                    SELECT group_id FROM pi_attr_aliases
+                    SELECT id, group_id FROM pi_attr_aliases
                     WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
                     """,
                     (profile_id, attr_code, scope_key, norm),
                 ).fetchone()
                 if winner is None:
+                    conn.execute("ROLLBACK")
                     raise
+                conn.execute(
+                    "UPDATE pi_attr_aliases SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
+                    (now, winner["id"]),
+                )
                 resolved = self._resolve_group_row_conn(conn, winner["group_id"])
+                conn.execute("COMMIT")
                 assert resolved is not None
                 return self._row_to_group(conn, resolved, include_aliases=False), False
             except Exception:
@@ -958,21 +1872,167 @@ class ProductIntelStore:
         attr_code: str,
         scope_key: str,
         normalized_alias: str,
+        *,
+        record_hit: bool = True,
     ) -> dict[str, Any] | None:
         if not normalized_alias:
             return None
-        with self._lock, closing(self._connect()) as conn:
+        now = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
             row = conn.execute(
                 """
-                SELECT group_id FROM pi_attr_aliases
+                SELECT id, group_id FROM pi_attr_aliases
                 WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
                 """,
                 (profile_id, attr_code, scope_key, normalized_alias),
             ).fetchone()
             if row is None:
                 return None
+            if record_hit:
+                conn.execute(
+                    "UPDATE pi_attr_aliases SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
+                    (now, row["id"]),
+                )
             resolved = self._resolve_group_row_conn(conn, row["group_id"])
             return self._row_to_group(conn, resolved, include_aliases=False) if resolved else None
+
+    def upsert_alias_and_hit(
+        self,
+        *,
+        profile_id: str,
+        attr_code: str,
+        scope_key: str,
+        group_id: str,
+        raw_alias: str,
+        source: str = "auto_llm",
+        create_if_missing: bool = True,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Atomically insert an alias (hit_count=1) or increment hit_count if already on this group.
+
+        Returns `(alias_dict_or_none, newly_created_bool)`.
+        Never steals an alias already owned by a different active group.
+        """
+        clean = str(raw_alias or "").strip()
+        norm = normalize_alias_key(clean)
+        if not norm:
+            return None, False
+        now = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
+            target = self._resolve_group_row_conn(conn, group_id)
+            if target is None:
+                return None, False
+            target_id = str(target["id"])
+            existing = conn.execute(
+                """
+                SELECT * FROM pi_attr_aliases
+                WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
+                """,
+                (profile_id, attr_code, scope_key, norm),
+            ).fetchone()
+            if existing is not None:
+                existing_resolved = self._resolve_group_row_conn(conn, existing["group_id"])
+                if existing_resolved is not None and str(existing_resolved["id"]) == target_id:
+                    conn.execute(
+                        "UPDATE pi_attr_aliases SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
+                        (now, existing["id"]),
+                    )
+                    updated = conn.execute("SELECT * FROM pi_attr_aliases WHERE id = ?", (existing["id"],)).fetchone()
+                    return (self._row_to_alias(updated) if updated is not None else None), False
+                return None, False
+
+            if not create_if_missing:
+                return None, False
+
+            aid = f"als_{uuid.uuid4().hex[:10]}"
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO pi_attr_aliases (
+                        id, profile_id, attr_code, scope_key, group_id,
+                        raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (aid, profile_id, attr_code, scope_key, target_id, clean, norm, source, now, now),
+                )
+            except sqlite3.IntegrityError:
+                row = conn.execute(
+                    """
+                    SELECT * FROM pi_attr_aliases
+                    WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
+                    """,
+                    (profile_id, attr_code, scope_key, norm),
+                ).fetchone()
+                if row is not None and str(row["group_id"]) == target_id:
+                    conn.execute(
+                        "UPDATE pi_attr_aliases SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
+                        (now, row["id"]),
+                    )
+                    updated = conn.execute("SELECT * FROM pi_attr_aliases WHERE id = ?", (row["id"],)).fetchone()
+                    return (self._row_to_alias(updated) if updated is not None else None), False
+                return None, False
+
+            created = conn.execute("SELECT * FROM pi_attr_aliases WHERE id = ?", (aid,)).fetchone()
+            alias_out = self._row_to_alias(created) if created is not None else None
+        if alias_out is not None:
+            self._notify("alias_added", alias_out["id"], {"groupId": target_id, "source": source})
+        return alias_out, True
+
+    def promote_alias_to_canonical(self, group_id: str, alias_id: str) -> dict[str, Any]:
+        """Promote an alias to be the group's canonicalName while preserving old canonical & group_id."""
+        now = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
+            grp = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (group_id,)).fetchone()
+            if grp is None:
+                raise KeyError(f"Group not found: {group_id}")
+            if grp["status"] == "merged":
+                raise ValueError("已合并重定向的属性组不可切换标准词。")
+
+            alias = conn.execute(
+                "SELECT * FROM pi_attr_aliases WHERE id = ? AND group_id = ?",
+                (alias_id, group_id),
+            ).fetchone()
+            if alias is None:
+                raise KeyError(f"Alias not found in group {group_id}: {alias_id}")
+
+            old_canonical = str(grp["canonical_name"] or "").strip()
+            old_norm = normalize_alias_key(old_canonical)
+            if old_norm:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO pi_attr_aliases (
+                        id, profile_id, attr_code, scope_key, group_id,
+                        raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 1, ?, ?)
+                    """,
+                    (
+                        f"als_{uuid.uuid4().hex[:10]}",
+                        grp["profile_id"],
+                        grp["attr_code"],
+                        grp["scope_key"],
+                        group_id,
+                        old_canonical,
+                        old_norm,
+                        now,
+                        now,
+                    ),
+                )
+
+            new_canonical = str(alias["raw_alias"] or "").strip()
+            if not new_canonical:
+                raise ValueError("目标别名为空，无法设为标准词。")
+
+            conn.execute(
+                """
+                UPDATE pi_attr_groups
+                SET canonical_name = ?, embedding_json = NULL, version = version + 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_canonical, now, group_id),
+            )
+            updated = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (group_id,)).fetchone()
+            result = self._row_to_group(conn, updated, include_aliases=True)
+        self._notify("group_alias_promoted", group_id, {"aliasId": alias_id, "canonicalName": new_canonical})
+        return result
 
     def lookup_value_cache(
         self,
@@ -1104,10 +2164,10 @@ class ProductIntelStore:
                         """
                         INSERT OR IGNORE INTO pi_attr_aliases (
                             id, profile_id, attr_code, scope_key, group_id,
-                            raw_alias, normalized_alias, source, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?)
+                            raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 1, ?, ?)
                         """,
-                        (f"als_{uuid.uuid4().hex[:10]}", row["profile_id"], row["attr_code"], row["scope_key"], group_id, next_name, norm, now),
+                        (f"als_{uuid.uuid4().hex[:10]}", row["profile_id"], row["attr_code"], row["scope_key"], group_id, next_name, norm, now, now),
                     )
             updated = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (group_id,)).fetchone()
             result = self._row_to_group(conn, updated, include_aliases=True)
@@ -1178,8 +2238,8 @@ class ProductIntelStore:
                         """
                         INSERT OR IGNORE INTO pi_attr_aliases (
                             id, profile_id, attr_code, scope_key, group_id,
-                            raw_alias, normalized_alias, source, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'merge_redirect', ?)
+                            raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'merge_redirect', 1, ?, ?)
                         """,
                         (
                             f"als_{uuid.uuid4().hex[:10]}",
@@ -1189,6 +2249,7 @@ class ProductIntelStore:
                             final_target_id,
                             src["canonical_name"],
                             src_norm,
+                            now,
                             now,
                         ),
                     )
@@ -1241,20 +2302,10 @@ class ProductIntelStore:
     def list_aliases(self, group_id: str) -> list[dict[str, Any]]:
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT * FROM pi_attr_aliases WHERE group_id = ? ORDER BY created_at ASC",
+                "SELECT * FROM pi_attr_aliases WHERE group_id = ? ORDER BY hit_count DESC, created_at ASC",
                 (group_id,),
             ).fetchall()
-            return [
-                {
-                    "id": r["id"],
-                    "groupId": r["group_id"],
-                    "rawAlias": r["raw_alias"],
-                    "normalizedAlias": r["normalized_alias"],
-                    "source": r["source"],
-                    "createdAt": r["created_at"],
-                }
-                for r in rows
-            ]
+            return [self._row_to_alias(r) for r in rows]
 
     def add_alias(self, group_id: str, raw_alias: str, *, source: str = "manual") -> dict[str, Any]:
         clean = raw_alias.strip()
@@ -1274,8 +2325,8 @@ class ProductIntelStore:
                     """
                     INSERT INTO pi_attr_aliases (
                         id, profile_id, attr_code, scope_key, group_id,
-                        raw_alias, normalized_alias, source, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
                     (
                         aid,
@@ -1287,19 +2338,13 @@ class ProductIntelStore:
                         norm,
                         source,
                         now,
+                        now,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"Alias '{clean}' already belongs to a group in this scope.") from exc
             row = conn.execute("SELECT * FROM pi_attr_aliases WHERE id = ?", (aid,)).fetchone()
-            result = {
-                "id": row["id"],
-                "groupId": row["group_id"],
-                "rawAlias": row["raw_alias"],
-                "normalizedAlias": row["normalized_alias"],
-                "source": row["source"],
-                "createdAt": row["created_at"],
-            }
+            result = self._row_to_alias(row)
         self._notify("alias_added", aid, {"groupId": group_id})
         return result
 
@@ -1524,6 +2569,7 @@ class ProductIntelStore:
             "attributes": _json_loads(row["attributes_json"], {}),
             "groups": _json_loads(row["groups_json"], {}),
             "discoveredAttributes": _json_loads(row["discovered_attributes_json"], []),
+            "matchedNodePath": _json_loads(row["matched_node_path_json"], []),
             "trace": _json_loads(row["trace_json"], {}),
             "contentHash": row["content_hash"],
             "imageTriggered": bool(row["image_triggered"]),
@@ -1560,6 +2606,7 @@ class ProductIntelStore:
         trace: dict[str, Any],
         content_hash: str,
         image_triggered: bool,
+        matched_node_path: list[dict[str, Any]] | None = None,
         source_dataset: str | None = None,
         source_record_id: str | None = None,
         status: str = "completed",
@@ -1573,9 +2620,9 @@ class ProductIntelStore:
                 INSERT INTO pi_items (
                     id, profile_id, profile_version, source_dataset, source_record_id,
                     input_text, input_images_json, attributes_json, groups_json,
-                    discovered_attributes_json, trace_json, content_hash, image_triggered,
+                    discovered_attributes_json, matched_node_path_json, trace_json, content_hash, image_triggered,
                     status, error_message, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     iid,
@@ -1588,6 +2635,7 @@ class ProductIntelStore:
                     _json_dumps(attributes),
                     _json_dumps(groups),
                     _json_dumps(discovered_attributes),
+                    _json_dumps(matched_node_path or []),
                     _json_dumps(trace),
                     content_hash,
                     int(image_triggered),

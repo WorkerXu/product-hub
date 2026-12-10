@@ -25,6 +25,8 @@ from product_intel.schemas import (
     ProfileCreateRequest,
     ProfileUpdateRequest,
     RunSingleRequest,
+    TreeNodeCreateRequest,
+    TreeNodeUpdateRequest,
 )
 from product_intel.service import ProductIntelService
 
@@ -128,11 +130,72 @@ def create_product_intel_router(
             raise HTTPException(status_code=404, detail="找不到要删除的属性方案。")
         return {"deleted": profile_id}
 
+    @router.get("/profiles/{profile_id}/tree")
+    async def get_profile_tree(profile_id: str) -> dict[str, Any]:
+        try:
+            return store.get_profile_tree(profile_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到指定的属性方案。") from exc
+
+    @router.post("/profiles/{profile_id}/nodes", status_code=201)
+    async def create_tree_node(profile_id: str, req: TreeNodeCreateRequest) -> dict[str, Any]:
+        try:
+            node = store.create_tree_node(
+                profile_id,
+                parent_node_id=req.parentNodeId,
+                name=req.name,
+                route_attr_code=req.routeAttrCode,
+                route_group_id=req.routeGroupId,
+                new_group_canonical_name=req.newGroupCanonicalName,
+                route_scope_key=req.routeScopeKey,
+                disabled_attr_codes=req.disabledAttrCodes,
+                sort_order=req.sortOrder,
+                enabled=req.enabled,
+            )
+            return {"node": node, "tree": store.get_profile_tree(profile_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.put("/profiles/{profile_id}/nodes/{node_id}")
+    async def update_tree_node(profile_id: str, node_id: str, req: TreeNodeUpdateRequest) -> dict[str, Any]:
+        try:
+            node = store.update_tree_node(
+                profile_id,
+                node_id,
+                name=req.name,
+                route_attr_code=req.routeAttrCode,
+                route_group_id=req.routeGroupId,
+                disabled_attr_codes=req.disabledAttrCodes,
+                sort_order=req.sortOrder,
+                enabled=req.enabled,
+            )
+            return {"node": node, "tree": store.get_profile_tree(profile_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.delete("/profiles/{profile_id}/nodes/{node_id}")
+    async def delete_tree_node(profile_id: str, node_id: str) -> dict[str, Any]:
+        try:
+            deleted = store.delete_tree_node(profile_id, node_id)
+            return {**deleted, "tree": store.get_profile_tree(profile_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @router.post("/profiles/{profile_id}/attributes")
     async def upsert_attribute(profile_id: str, req: AttributeUpsertRequest) -> dict[str, Any]:
         try:
-            attr = store.upsert_attribute(profile_id, req.model_dump())
-            return {"attribute": attr, "profile": store.get_profile(profile_id)}
+            attr = store.upsert_attribute(profile_id, req.model_dump(exclude_unset=True))
+            return {
+                "attribute": attr,
+                "profile": store.get_profile(profile_id),
+                "tree": store.get_profile_tree(profile_id),
+            }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -142,17 +205,25 @@ def create_product_intel_router(
     async def update_attribute(profile_id: str, attr_id: str, req: AttributeUpdateRequest) -> dict[str, Any]:
         try:
             attr = store.update_attribute(profile_id, attr_id, req.model_dump(exclude_none=True))
-            return {"attribute": attr, "profile": store.get_profile(profile_id)}
+            return {
+                "attribute": attr,
+                "profile": store.get_profile(profile_id),
+                "tree": store.get_profile_tree(profile_id),
+            }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.delete("/profiles/{profile_id}/attributes/{attr_id}")
-    async def delete_attribute(profile_id: str, attr_id: str) -> dict[str, Any]:
-        if not store.delete_attribute(profile_id, attr_id):
+    async def delete_attribute(profile_id: str, attr_id: str, nodeId: str | None = None) -> dict[str, Any]:
+        if not store.delete_attribute(profile_id, attr_id, node_id=nodeId):
             raise HTTPException(status_code=404, detail="找不到要删除的属性定义。")
-        return {"deleted": attr_id, "profile": store.get_profile(profile_id)}
+        return {
+            "deleted": attr_id,
+            "profile": store.get_profile(profile_id),
+            "tree": store.get_profile_tree(profile_id),
+        }
 
     # ------------------------------------------------------------------
     # Groups & Aliases
@@ -230,6 +301,15 @@ def create_product_intel_router(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @router.post("/groups/{group_id}/promote-alias/{alias_id}")
+    async def promote_alias(group_id: str, alias_id: str) -> dict[str, Any]:
+        try:
+            return store.promote_alias_to_canonical(group_id, alias_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @router.delete("/groups/{group_id}")
     async def delete_group(group_id: str) -> dict[str, Any]:
         if not store.delete_group(group_id):
@@ -270,7 +350,7 @@ def create_product_intel_router(
     @router.post("/discoveries/{discovery_id}/adopt")
     async def adopt_discovery(discovery_id: str, req: DiscoveryAdoptRequest) -> dict[str, Any]:
         try:
-            return store.adopt_discovery(discovery_id, req.model_dump())
+            return store.adopt_discovery(discovery_id, req.model_dump(exclude_unset=True))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

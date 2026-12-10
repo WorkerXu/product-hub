@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 ValueType = Literal["text", "enum", "numeric", "composite", "identifier"]
 ImagePolicy = Literal["never", "on_missing", "on_ambiguous", "always"]
 GroupingMode = Literal["none", "exact_dict", "dict_then_llm_full", "dict_then_recall_llm"]
+ExtractionStrategy = Literal["standard_guided", "exact_code", "raw_only"]
 StrictnessLevel = Literal["normal", "strict"]
 NewGroupStatus = Literal["active", "pending"]
 ModelTier = Literal["default", "advanced"]
@@ -130,8 +131,30 @@ class ProfileUpdateRequest(BaseModel):
     ignoredDiscoveryKeys: list[str] | None = None
 
 
+class TreeNodeCreateRequest(BaseModel):
+    parentNodeId: str | None = None
+    name: str = Field(default="", max_length=160)
+    routeAttrCode: str = Field(min_length=1, max_length=80)
+    routeGroupId: str | None = None
+    newGroupCanonicalName: str | None = Field(default=None, max_length=200)
+    routeScopeKey: str = ""
+    disabledAttrCodes: list[str] = Field(default_factory=list)
+    sortOrder: int = 0
+    enabled: bool = True
+
+
+class TreeNodeUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    routeAttrCode: str | None = Field(default=None, max_length=80)
+    routeGroupId: str | None = None
+    disabledAttrCodes: list[str] | None = None
+    sortOrder: int | None = None
+    enabled: bool | None = None
+
+
 class AttributeUpsertRequest(BaseModel):
     id: str | None = None
+    nodeId: str | None = None
     code: str = Field(min_length=1, max_length=80)
     label: str = Field(min_length=1, max_length=120)
     description: str = ""
@@ -144,11 +167,18 @@ class AttributeUpsertRequest(BaseModel):
     parseConfig: dict[str, Any] = Field(default_factory=dict)
     imagePolicy: ImagePolicy = "never"
     imageConfig: dict[str, Any] = Field(default_factory=dict)
-    groupingMode: GroupingMode = "none"
+    extractionStrategy: ExtractionStrategy | None = None
+    maxGroupsPerCall: int | None = Field(default=None, ge=5, le=200)
+    autoAliasEnabled: bool | None = None
+    autoAliasMaxLen: int | None = Field(default=None, ge=1, le=200)
+    scopeAttrCodes: list[str] | None = None
+    sourceFieldHints: list[str] | None = None
+    groupingMode: GroupingMode | None = None
     groupingConfig: dict[str, Any] = Field(default_factory=dict)
 
 
 class AttributeUpdateRequest(BaseModel):
+    nodeId: str | None = None
     code: str | None = Field(default=None, min_length=1, max_length=80)
     label: str | None = Field(default=None, min_length=1, max_length=120)
     description: str | None = None
@@ -161,6 +191,12 @@ class AttributeUpdateRequest(BaseModel):
     parseConfig: dict[str, Any] | None = None
     imagePolicy: ImagePolicy | None = None
     imageConfig: dict[str, Any] | None = None
+    extractionStrategy: ExtractionStrategy | None = None
+    maxGroupsPerCall: int | None = Field(default=None, ge=5, le=200)
+    autoAliasEnabled: bool | None = None
+    autoAliasMaxLen: int | None = Field(default=None, ge=1, le=200)
+    scopeAttrCodes: list[str] | None = None
+    sourceFieldHints: list[str] | None = None
     groupingMode: GroupingMode | None = None
     groupingConfig: dict[str, Any] | None = None
 
@@ -197,6 +233,7 @@ class AliasCreateRequest(BaseModel):
 
 
 class DiscoveryAdoptRequest(BaseModel):
+    nodeId: str | None = None
     code: str | None = None
     label: str | None = None
     description: str = ""
@@ -209,7 +246,13 @@ class DiscoveryAdoptRequest(BaseModel):
     parseConfig: dict[str, Any] = Field(default_factory=dict)
     imagePolicy: ImagePolicy = "never"
     imageConfig: dict[str, Any] = Field(default_factory=dict)
-    groupingMode: GroupingMode = "none"
+    extractionStrategy: ExtractionStrategy | None = None
+    maxGroupsPerCall: int | None = Field(default=None, ge=5, le=200)
+    autoAliasEnabled: bool | None = None
+    autoAliasMaxLen: int | None = Field(default=None, ge=1, le=200)
+    scopeAttrCodes: list[str] | None = None
+    sourceFieldHints: list[str] | None = None
+    groupingMode: GroupingMode | None = None
     groupingConfig: dict[str, Any] = Field(default_factory=dict)
 
 

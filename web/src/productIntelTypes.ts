@@ -1,6 +1,7 @@
 export type PiValueType = "text" | "enum" | "numeric" | "composite" | "identifier";
 export type PiImagePolicy = "never" | "on_missing" | "on_ambiguous" | "always";
 export type PiGroupingMode = "none" | "exact_dict" | "dict_then_llm_full" | "dict_then_recall_llm";
+export type PiExtractionStrategy = "standard_guided" | "exact_code" | "raw_only";
 export type PiStrictness = "normal" | "strict";
 export type PiNewGroupStatus = "active" | "pending";
 export type PiModelTier = "default" | "advanced";
@@ -41,6 +42,7 @@ export interface PiModelSettings {
 export interface PiAttributeDef {
   id: string;
   profileId: string;
+  nodeId?: string | null;
   code: string;
   label: string;
   description: string;
@@ -53,15 +55,70 @@ export interface PiAttributeDef {
   parseConfig: Record<string, any>;
   imagePolicy: PiImagePolicy;
   imageConfig: Record<string, any>;
+  extractionStrategy?: PiExtractionStrategy;
+  maxGroupsPerCall?: number;
+  autoAliasEnabled?: boolean;
+  autoAliasMaxLen?: number;
+  scopeAttrCodes?: string[];
+  sourceFieldHints?: string[];
   groupingMode: PiGroupingMode;
   groupingConfig: Record<string, any>;
   inherited?: boolean;
+  overridesAncestor?: boolean;
+  sourceNodeId?: string;
+  sourceNodeName?: string;
+  disabledByThisNode?: boolean;
+  disabledByAncestor?: boolean;
+  overriddenByThisNode?: boolean;
   createdAt?: string;
   updatedAt?: string;
 }
 
+export interface PiTreePathHop {
+  nodeId: string;
+  name: string;
+  depth: number;
+}
+
+export interface PiTreeNode {
+  id: string;
+  profileId: string;
+  parentNodeId: string | null;
+  name: string;
+  depth: number;
+  routeAttrCode: string;
+  routeAttrLabel: string;
+  routeGroupId: string | null;
+  rawRouteGroupId?: string | null;
+  routeGroupCode: string | null;
+  routeCanonicalName: string | null;
+  routeGroupStatus: string | null;
+  disabledAttrCodes: string[];
+  effectiveDisabledAttrCodes: string[];
+  sortOrder: number;
+  enabled: boolean;
+  path: PiTreePathHop[];
+  attributes: PiAttributeDef[];
+  ownAttributeCount: number;
+  inheritedAttributes: PiAttributeDef[];
+  children: PiTreeNode[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PiProfileTree {
+  profileId: string;
+  profileName: string;
+  profileVersion: number;
+  root: PiTreeNode;
+  nodes: Array<Omit<PiTreeNode, "children">>;
+  totalNodes: number;
+  maxDepth: number;
+}
+
 export interface PiProfile {
   id: string;
+  rootNodeId?: string | null;
   name: string;
   description: string;
   parentProfileId: string | null;
@@ -72,6 +129,7 @@ export interface PiProfile {
   updatedAt: string;
   stats: {
     ownAttributeCount: number;
+    nodeCount?: number;
     groupCount: number;
     pendingGroupCount: number;
     openDiscoveryCount: number;
@@ -87,6 +145,8 @@ export interface PiAlias {
   rawAlias: string;
   normalizedAlias: string;
   source: string;
+  hitCount: number;
+  lastHitAt?: string | null;
   createdAt: string;
 }
 
@@ -137,9 +197,46 @@ export interface PiExtractedAttr {
   parsedValue: unknown;
   evidence: string;
   confidence: number;
-  source: "text" | "image";
+  source: "text" | "image" | "source_field";
   status: "ok" | "missing" | "ambiguous" | "unit_suspect";
   warning?: string | null;
+}
+
+export interface PiMatchedNodeHop {
+  nodeId: string;
+  nodeName: string;
+  depth: number;
+  routeAttrCode?: string | null;
+  routeGroupId?: string | null;
+  routeCanonicalName?: string | null;
+  matchedVia?: string;
+}
+
+export interface PiAttrRunTrace {
+  nodeId?: string;
+  nodeName?: string;
+  depth?: number;
+  strategy?: PiExtractionStrategy;
+  path: string;
+  scopeKey?: string;
+  groupId?: string | null;
+  groupCode?: string | null;
+  canonicalName?: string | null;
+  chunkCount?: number;
+  candidateGroupCount?: number;
+  tieBreakerCalled?: boolean;
+  autoAliasAdded?: boolean;
+  autoAliasTerm?: string | null;
+  sourceField?: string | null;
+  imageSupplemented?: boolean;
+  llmCalled?: boolean;
+  llmCallCount?: number;
+  created?: boolean;
+  confidence?: number;
+  latencyMs?: number;
+  candidatesCount?: number;
+  disabledByNodeId?: string;
+  depthLimitReached?: boolean;
 }
 
 export interface PiDiscoveredItem {
@@ -157,11 +254,16 @@ export interface PiSingleRunResult {
   profileVersion: number;
   cacheHit: boolean;
   contentHash: string;
+  matchedNodePath?: PiMatchedNodeHop[];
   attributes: Record<string, PiExtractedAttr>;
   groups: Record<string, any>;
   discoveredAttributes: PiDiscoveredItem[];
   trace: {
+    engine?: string;
     cacheHit?: boolean;
+    matchedNodePath?: PiMatchedNodeHop[];
+    totalLlmCalls?: number;
+    totalLatencyMs?: number;
     step1Text?: Record<string, any>;
     step2Image?: {
       triggered: boolean;
@@ -182,7 +284,8 @@ export interface PiSingleRunResult {
       thinkingMode?: boolean;
       latencyMs?: number;
     };
-    step3Grouping?: Record<string, any>;
+    step3Grouping?: Record<string, PiAttrRunTrace>;
+    attributes?: Record<string, PiAttrRunTrace>;
   };
 }
 

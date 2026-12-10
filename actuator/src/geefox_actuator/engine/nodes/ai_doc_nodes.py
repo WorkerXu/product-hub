@@ -610,6 +610,7 @@ async def exec_product_extract_and_group(
         "profileId": result["profileId"],
         "itemId": result.get("itemId"),
         "cacheHit": bool(result.get("cacheHit")),
+        "matchedNodePath": result.get("matchedNodePath") or [],
         "attributes": result["attributes"],
         "groups": result["groups"],
         "discoveredAttributes": result["discoveredAttributes"],

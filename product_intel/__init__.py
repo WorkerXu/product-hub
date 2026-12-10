@@ -12,6 +12,7 @@ from product_intel.model_client import (
 from product_intel.parsers import normalize_alias_key, parse_attribute_value, slugify_code
 from product_intel.service import ProductIntelService
 from product_intel.store import ProductIntelStore
+from product_intel.tree_runner import run_tree_extraction
 
 __all__ = [
     "ChatCompletionResult",
@@ -26,6 +27,7 @@ __all__ = [
     "parse_attribute_value",
     "prepare_images",
     "preprocess_image_bytes",
+    "run_tree_extraction",
     "slugify_code",
     "split_reasoning_and_content",
 ]

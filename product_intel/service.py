@@ -13,10 +13,10 @@ from typing import Any, Callable
 import httpx
 
 from geefox_actuator.models.events import utc_now_iso
-from product_intel.extractor import compute_content_hash, extract_attributes_with_image_supplement
-from product_intel.grouper import group_extracted_attributes
+from product_intel.extractor import compute_content_hash
 from product_intel.model_client import ModelClient
 from product_intel.store import ProductIntelStore
+from product_intel.tree_runner import run_tree_extraction
 
 logger = logging.getLogger("product_intel")
 
@@ -168,6 +168,22 @@ class ProductIntelService:
                 refreshed[attr_code] = entry
         return refreshed
 
+    def _refresh_node_path_redirects(self, matched_node_path: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Refresh canonical names & group IDs in a cached matchedNodePath across merges/promotions."""
+        out: list[dict[str, Any]] = []
+        for hop in matched_node_path or []:
+            if not isinstance(hop, dict):
+                continue
+            copy_hop = dict(hop)
+            rgid = copy_hop.get("routeGroupId")
+            if rgid:
+                resolved = self.store.resolve_group_redirect(str(rgid))
+                if resolved is not None:
+                    copy_hop["routeGroupId"] = resolved["id"]
+                    copy_hop["routeCanonicalName"] = resolved["canonicalName"]
+            out.append(copy_hop)
+        return out
+
     async def process_single(
         self,
         *,
@@ -180,14 +196,14 @@ class ProductIntelService:
         source_dataset: str | None = None,
         source_record_id: str | None = None,
     ) -> dict[str, Any]:
-        """Execute full 4-step pipeline on one product item."""
+        """Execute recursive focused 2B tree extraction pipeline on one product item."""
         profile = self.store.get_profile(profile_id)
-        enabled_attrs = [a for a in (profile.get("effectiveAttributes") or []) if a.get("enabled", True)]
 
         final_text = str(text or "").strip()
         final_images = [str(r).strip() for r in (images or []) if str(r or "").strip()]
-        if item is not None and isinstance(item, dict):
-            item_text, item_images = extract_text_and_images_from_record(item)
+        raw_item = item if isinstance(item, dict) else None
+        if raw_item is not None:
+            item_text, item_images = extract_text_and_images_from_record(raw_item)
             if not final_text:
                 final_text = item_text
             if not final_images:
@@ -198,6 +214,7 @@ class ProductIntelService:
             profile_version=profile["version"],
             text=final_text,
             images=final_images,
+            item=raw_item,
         )
 
         # Content-hash cache lookup
@@ -205,53 +222,45 @@ class ProductIntelService:
             cached = self.store.find_cached_item(profile["id"], profile["version"], content_hash)
             if cached is not None:
                 refreshed_groups = self._refresh_group_redirects(cached["groups"])
+                refreshed_path = self._refresh_node_path_redirects(cached.get("matchedNodePath") or [])
                 return {
                     "itemId": cached["id"],
                     "profileId": profile["id"],
                     "profileVersion": profile["version"],
                     "cacheHit": True,
                     "contentHash": content_hash,
+                    "matchedNodePath": refreshed_path,
                     "attributes": cached["attributes"],
                     "groups": refreshed_groups,
                     "discoveredAttributes": cached["discoveredAttributes"],
                     "trace": {
                         **(cached.get("trace") or {}),
+                        "matchedNodePath": refreshed_path,
                         "cacheHit": True,
                     },
                 }
 
         model_client = self._build_model_client()
 
-        # Steps 1 & 2: Text Extraction + Open-Schema Discovery + On-Demand Multi-Image Supplement
-        ext_result = await extract_attributes_with_image_supplement(
-            profile=profile,
-            enabled_attrs=enabled_attrs,
-            text=final_text,
-            images=final_images,
-            model_client=model_client,
-        )
-        attributes_map = ext_result["attributes"]
-        discovered = ext_result["discoveredAttributes"]
-
-        # Step 3: Per-Attribute Configurable Grouping
-        groups_map, grouping_trace = await group_extracted_attributes(
+        tree_result = await run_tree_extraction(
             store=self.store,
             model_client=model_client,
-            profile_id=profile["id"],
-            enabled_attrs=enabled_attrs,
-            extracted_attrs=attributes_map,
-            product_context=final_text,
+            profile=profile,
+            text=final_text,
+            images=final_images,
+            raw_item=raw_item,
         )
-
+        attributes_map = tree_result["attributes"]
+        groups_map = tree_result["groups"]
+        discovered = tree_result["discoveredAttributes"]
+        matched_node_path = tree_result["matchedNodePath"]
         full_trace = {
+            **tree_result["trace"],
             "cacheHit": False,
             "contentHash": content_hash,
-            "step1Text": ext_result["step1Trace"],
-            "step2Image": ext_result["step2Trace"],
-            "step3Grouping": grouping_trace,
         }
 
-        # Step 4: Persist item & aggregate discoveries
+        # Persist item & aggregate discoveries
         item_id: str | None = None
         if persist_result:
             saved_item = self.store.save_item(
@@ -262,9 +271,10 @@ class ProductIntelService:
                 attributes=attributes_map,
                 groups=groups_map,
                 discovered_attributes=discovered,
+                matched_node_path=matched_node_path,
                 trace=full_trace,
                 content_hash=content_hash,
-                image_triggered=bool(ext_result["step2Trace"].get("triggered")),
+                image_triggered=bool((full_trace.get("step2Image") or {}).get("triggered")),
                 source_dataset=source_dataset,
                 source_record_id=source_record_id,
                 status="completed",
@@ -279,6 +289,7 @@ class ProductIntelService:
             "profileVersion": profile["version"],
             "cacheHit": False,
             "contentHash": content_hash,
+            "matchedNodePath": matched_node_path,
             "attributes": attributes_map,
             "groups": groups_map,
             "discoveredAttributes": discovered,
@@ -326,6 +337,7 @@ class ProductIntelService:
                     res = await self.process_single(
                         profile_id=profile_id,
                         text=txt,
+                        item=payload if isinstance(payload, dict) else None,
                         images=imgs,
                         persist_result=True,
                         bypass_cache=bypass_cache,
@@ -339,16 +351,19 @@ class ProductIntelService:
                         trace = res.get("trace") or {}
                         if (trace.get("step2Image") or {}).get("triggered"):
                             image_triggered += 1
-                        for g_trace in (trace.get("step3Grouping") or {}).values():
+                        attr_trace_map = trace.get("attributes") or trace.get("step3Grouping") or {}
+                        for g_trace in attr_trace_map.values():
                             if not isinstance(g_trace, dict):
                                 continue
                             entries = g_trace["items"] if g_trace.get("multiValue") and isinstance(g_trace.get("items"), list) else [g_trace]
                             for entry in entries:
                                 if not isinstance(entry, dict):
                                     continue
-                                if entry.get("path") in ("dict_hit", "cache_hit"):
+                                if entry.get("path") in ("dict_hit", "dict_recheck_hit", "cache_hit"):
                                     dict_hits += 1
-                                if entry.get("llmCalled"):
+                                if entry.get("llmCallCount"):
+                                    llm_group_calls += int(entry.get("llmCallCount") or 0)
+                                elif entry.get("llmCalled"):
                                     llm_group_calls += 1
                                 if entry.get("created"):
                                     new_groups += 1
@@ -533,64 +548,144 @@ class ProductIntelService:
         """Optional helper for UI one-click demo setup. Never auto-loaded by core engine."""
         profile = self.store.create_profile(
             name=name,
-            description="可选示例模板：演示枚举全量归组、作用域召回归组、数值单位换算、复合尺寸拆分与按需看图补抽。",
+            description="示例模板：演示递归路由树、标准词分批比对、精确编码匹配、数值单位换算与按需看图补抽。",
             discover_undiscovered=True,
         )
         pid = profile["id"]
-        example_attrs = [
+        root_node_id = profile.get("rootNodeId")
+        root_attrs = [
             {
+                "nodeId": root_node_id,
+                "code": "category",
+                "label": "一级品类",
+                "description": "商品所属大类",
+                "extractionHint": "提取核心品类（如 腕表 / 箱包 / 珠宝），不带修饰词",
+                "required": True,
+                "sortOrder": 10,
+                "valueType": "enum",
+                "imagePolicy": "on_missing",
+                "imageConfig": {"visualHint": "观察主图判断商品品类", "requiresOcr": False},
+                "extractionStrategy": "standard_guided",
+                "maxGroupsPerCall": 40,
+                "autoAliasEnabled": True,
+                "autoAliasMaxLen": 20,
+                "sourceFieldHints": ["category_name"],
+                "groupingConfig": {"newGroupStatus": "pending"},
+            },
+            {
+                "nodeId": root_node_id,
                 "code": "brand",
                 "label": "品牌",
                 "description": "商品所属品牌名称",
                 "extractionHint": "优先提取中英文官方品牌名，去除“正品/专柜/旗舰店”等修饰词",
                 "required": True,
-                "sortOrder": 10,
+                "sortOrder": 20,
                 "valueType": "enum",
                 "imagePolicy": "on_missing",
                 "imageConfig": {"visualHint": "检查主图Logo或吊牌商标", "requiresOcr": True},
-                "groupingMode": "dict_then_llm_full",
-                "groupingConfig": {"strictness": "normal", "newGroupStatus": "active", "modelTier": "default"},
+                "extractionStrategy": "standard_guided",
+                "maxGroupsPerCall": 40,
+                "autoAliasEnabled": True,
+                "autoAliasMaxLen": 20,
+                "sourceFieldHints": ["brand_name"],
+                "groupingConfig": {"newGroupStatus": "active"},
             },
             {
+                "nodeId": root_node_id,
                 "code": "model_code",
                 "label": "型号编码",
                 "description": "品牌下用于区分具体款式的型号或货号",
                 "extractionHint": "提取字母与数字组合的型号/款号/货号，不要混入颜色或尺码",
                 "required": False,
-                "sortOrder": 20,
+                "sortOrder": 30,
                 "valueType": "identifier",
                 "parseConfig": {"stripSpaces": True, "stripPunctuation": False, "uppercase": True},
                 "imagePolicy": "on_ambiguous",
                 "imageConfig": {"visualHint": "识别包装标签或铭牌上的型号文字", "requiresOcr": True},
-                "groupingMode": "dict_then_recall_llm",
-                "groupingConfig": {
-                    "scopeAttrCode": "brand",
-                    "strictness": "strict",
-                    "newGroupStatus": "pending",
-                    "topK": 20,
-                    "modelTier": "default",
-                },
+                "extractionStrategy": "exact_code",
+                "scopeAttrCodes": ["brand"],
+                "sourceFieldHints": ["model"],
+                "groupingConfig": {"newGroupStatus": "pending"},
             },
             {
+                "nodeId": root_node_id,
                 "code": "primary_color",
                 "label": "主色系",
                 "description": "商品主体外观颜色",
                 "extractionHint": "提取主体颜色描述，忽略赠品颜色",
                 "required": False,
-                "sortOrder": 30,
+                "sortOrder": 40,
                 "valueType": "enum",
                 "imagePolicy": "on_missing",
                 "imageConfig": {"visualHint": "直接观察商品主体外观颜色", "requiresOcr": False},
-                "groupingMode": "dict_then_llm_full",
-                "groupingConfig": {"strictness": "normal", "newGroupStatus": "active", "modelTier": "default"},
+                "extractionStrategy": "standard_guided",
+                "maxGroupsPerCall": 40,
+                "autoAliasEnabled": True,
+                "autoAliasMaxLen": 20,
+                "groupingConfig": {"newGroupStatus": "active"},
             },
+        ]
+        for attr in root_attrs:
+            self.store.upsert_attribute(pid, attr)
+
+        # Create two illustrative category branches: 腕表 & 箱包
+        watch_grp = self.store.create_group(
+            profile_id=pid,
+            attr_code="category",
+            canonical_name="腕表",
+            aliases=["手表", "机械表", "石英表"],
+        )
+        bag_grp = self.store.create_group(
+            profile_id=pid,
+            attr_code="category",
+            canonical_name="箱包",
+            aliases=["手提包", "女包", "斜挎包"],
+        )
+        watch_node = self.store.create_tree_node(
+            pid,
+            parent_node_id=root_node_id,
+            name="腕表",
+            route_attr_code="category",
+            route_group_id=watch_grp["id"],
+            sort_order=10,
+        )
+        bag_node = self.store.create_tree_node(
+            pid,
+            parent_node_id=root_node_id,
+            name="箱包",
+            route_attr_code="category",
+            route_group_id=bag_grp["id"],
+            sort_order=20,
+        )
+        self.store.upsert_attribute(
+            pid,
             {
+                "nodeId": watch_node["id"],
+                "code": "case_diameter_mm",
+                "label": "表径",
+                "description": "表壳直径",
+                "extractionHint": "提取表盘/表壳直径并保留原单位（如 40mm / 4.0cm）",
+                "sortOrder": 10,
+                "valueType": "numeric",
+                "parseConfig": {
+                    "targetUnit": "mm",
+                    "unitConversions": {"mm": 1, "cm": 10, "毫米": 1, "厘米": 10},
+                    "minValue": 16,
+                    "maxValue": 60,
+                },
+                "imagePolicy": "never",
+                "extractionStrategy": "raw_only",
+            },
+        )
+        self.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": bag_node["id"],
                 "code": "dimensions",
-                "label": "外形尺寸",
-                "description": "商品长宽高尺寸",
+                "label": "箱包尺寸",
+                "description": "长宽高尺寸",
                 "extractionHint": "提取长×宽×高，保留原始单位（如 cm / mm）",
-                "required": False,
-                "sortOrder": 40,
+                "sortOrder": 10,
                 "valueType": "composite",
                 "parseConfig": {
                     "targetUnit": "mm",
@@ -602,26 +697,7 @@ class ProductIntelService:
                     ],
                 },
                 "imagePolicy": "never",
-                "groupingMode": "none",
+                "extractionStrategy": "raw_only",
             },
-            {
-                "code": "net_weight",
-                "label": "净重",
-                "description": "商品净重量",
-                "extractionHint": "提取重量数值和单位（g/kg/克/千克）",
-                "required": False,
-                "sortOrder": 50,
-                "valueType": "numeric",
-                "parseConfig": {
-                    "targetUnit": "g",
-                    "unitConversions": {"g": 1, "kg": 1000, "克": 1, "千克": 1000, "斤": 500},
-                    "minValue": 1,
-                    "maxValue": 100000,
-                },
-                "imagePolicy": "never",
-                "groupingMode": "none",
-            },
-        ]
-        for attr in example_attrs:
-            self.store.upsert_attribute(pid, attr)
+        )
         return self.store.get_profile(pid)

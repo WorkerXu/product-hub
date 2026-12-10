@@ -219,6 +219,15 @@ def test_deterministic_parsers_numeric_composite_identifier():
     assert c_suspect["rawValue"] == "长1200cm 宽8cm 高5cm"
     assert c_suspect["parsedValue"]["length"]["value"] == 12000.0
 
+    # Composite shorthand string subFields (e.g. ["length", "width", "height"])
+    c_short = parse_attribute_value(
+        {"code": "bag_dim", "valueType": "composite", "parseConfig": {"subFields": ["length", "width", "height"], "targetUnit": "cm"}},
+        "30×22×16cm",
+    )
+    assert c_short["status"] == "ok"
+    assert c_short["parsedValue"]["length"]["value"] == 30.0
+    assert c_short["parsedValue"]["height"]["value"] == 16.0
+
     # Identifier: stripSpaces, uppercase, regex validation
     id_attr = {
         "code": "part_no",
@@ -423,129 +432,76 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
     def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
         sys_msg = body["messages"][0]["content"]
         user_msg = body["messages"][1]["content"]
+        txt = str(user_msg)
 
-        # Step 1: Text extraction
-        if "Configured Attribute Schema" in sys_msg:
-            txt = str(user_msg)
-            if "ITEM_ALPHA_1" in txt:
-                out = {
-                    "attributes": {
-                        "maker": {"rawValue": "星辰精密", "evidence": "星辰精密出品", "confidence": 0.96, "status": "ok"},
-                        "series_code": {"rawValue": "zx-900", "evidence": "型号zx-900", "confidence": 0.95, "status": "ok"},
-                        "finish_tone": {"rawValue": None, "evidence": "", "confidence": 0.0, "status": "missing"},
-                        "body_size": {"rawValue": "12×8×5 cm", "evidence": "尺寸12×8×5 cm", "confidence": 0.92, "status": "ok"},
-                        "caliber": {"rawValue": "420cm", "evidence": "口径420cm", "confidence": 0.9, "status": "ok"},
-                    },
-                    "discoveredAttributes": [
-                        {
-                            "suggestedCode": "waterproof_rating",
-                            "suggestedLabel": "防水等级",
-                            "rawValue": "IP68",
-                            "evidence": "支持IP68级防护",
-                            "reason": "高频技术参数",
-                        },
-                        {
-                            "suggestedCode": "noise_promo_tag",
-                            "suggestedLabel": "促销标签",
-                            "rawValue": "限时秒杀",
-                            "evidence": "限时秒杀",
-                            "reason": "营销词",
-                        },
-                    ],
-                }
-            elif "ITEM_ALPHA_2" in txt:
-                # Synonym maker ("星陈精密" -> pinyin matches "星辰精密"!) + same series_code in same brand
-                out = {
-                    "attributes": {
-                        "maker": {"rawValue": "星陈精密", "evidence": "星陈精密", "confidence": 0.95, "status": "ok"},
-                        "series_code": {"rawValue": "ZX900", "evidence": "ZX900", "confidence": 0.95, "status": "ok"},
-                        "finish_tone": {"rawValue": "曜石黑", "evidence": "曜石黑机身", "confidence": 0.94, "status": "ok"},
-                        "body_size": {"rawValue": "120×80×50 mm", "evidence": "120×80×50 mm", "confidence": 0.95, "status": "ok"},
-                        "caliber": {"rawValue": "4.2cm", "evidence": "4.2cm", "confidence": 0.95, "status": "ok"},
-                    },
-                    "discoveredAttributes": [
-                        {
-                            "suggestedCode": "waterproof_rating",
-                            "suggestedLabel": "防水等级",
-                            "rawValue": "IP67",
-                            "evidence": "IP67防护",
-                            "reason": "高频技术参数",
-                        },
-                    ],
-                }
-            else:
-                # ITEM_BETA_1: DIFFERENT maker ("天狼工控") with IDENTICAL series_code "ZX-900"!
-                # Must stay isolated in a separate scope_key!
-                out = {
-                    "attributes": {
-                        "maker": {"rawValue": "天狼工控", "evidence": "天狼工控", "confidence": 0.96, "status": "ok"},
-                        "series_code": {"rawValue": "ZX-900", "evidence": "ZX-900", "confidence": 0.95, "status": "ok"},
-                        "finish_tone": {"rawValue": "深空灰", "evidence": "深空灰", "confidence": 0.93, "status": "ok"},
-                        "body_size": {"rawValue": "10×10×10 cm", "evidence": "10×10×10 cm", "confidence": 0.9, "status": "ok"},
-                        "caliber": {"rawValue": "35mm", "evidence": "35mm", "confidence": 0.95, "status": "ok"},
-                    },
-                    "discoveredAttributes": [],
-                }
-            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
-
-        # Step 2: Visual image supplement (should ONLY fill triggered finish_tone!)
-        if "Triggered Target Attributes" in sys_msg:
+        # Focused visual single-attribute supplement (should ONLY fill triggered finish_tone!)
+        if "visual single-attribute extraction engine" in sys_msg:
             assert "Report only text that is clearly legible" in sys_msg
+            assert "code=finish_tone" in sys_msg
             assert isinstance(user_msg, list)
             out = {
-                "attributes": {
-                    "finish_tone": {"rawValue": "深海蓝", "imageIndex": 0, "evidence": "机身呈深海蓝色", "confidence": 0.91, "status": "ok"},
-                    # Attempt to overwrite non-triggered text field (engine MUST ignore this!)
-                    "maker": {"rawValue": "HALLUCINATED_BRAND", "imageIndex": 0, "evidence": "fake", "confidence": 0.99, "status": "ok"},
-                },
-                "discoveredAttributes": [],
+                "rawValue": "深海蓝",
+                "imageIndex": 0,
+                "evidence": "机身呈深海蓝色",
+                "confidence": 0.91,
+                "status": "ok",
             }
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
-        # Step 3a: Full catalog grouping (`dict_then_llm_full`)
-        if "Active Groups Catalog" in sys_msg:
-            u = json.loads(user_msg)
-            val = u["value"]
-            if val == "星陈精密":
-                # Match existing maker group
-                import re
-                m = re.search(r'"groupCode":\s*"(MAKER_\d+)"', sys_msg)
-                return {
-                    "model": body["model"],
-                    "choices": [{
-                        "finish_reason": "stop",
-                        "message": {"content": json.dumps({"decision": "MATCH", "groupCode": m.group(1), "confidence": 0.94, "reason": "同音拼写变体"})},
-                    }],
-                }
-            return {
-                "model": body["model"],
-                "choices": [{
-                    "finish_reason": "stop",
-                    "message": {"content": json.dumps({"decision": "NEW", "canonicalName": val, "confidence": 0.92, "reason": "新实体"})},
-                }],
-            }
+        # Focused standard_guided calls
+        if "standard-term alignment engine" in sys_msg:
+            if "code=maker" in sys_msg:
+                if "ITEM_ALPHA_1" in txt:
+                    out = {"status": "NONE", "matchedCanonical": None, "term": "星辰精密", "suggestedCanonical": "星辰精密", "confidence": 0.96}
+                elif "ITEM_ALPHA_2" in txt:
+                    if '"星辰精密"' in sys_msg:
+                        out = {"status": "MATCH", "matchedCanonical": "星辰精密", "term": "星陈精密", "suggestedCanonical": None, "confidence": 0.94}
+                    else:
+                        out = {"status": "NONE", "matchedCanonical": None, "term": "星陈精密", "suggestedCanonical": "星陈精密", "confidence": 0.9}
+                else:
+                    out = {"status": "NONE", "matchedCanonical": None, "term": "天狼工控", "suggestedCanonical": "天狼工控", "confidence": 0.96}
+                return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+            if "code=series_code" in sys_msg:
+                if "ITEM_ALPHA_1" in txt:
+                    out = {"status": "NONE", "matchedCanonical": None, "term": "zx-900", "suggestedCanonical": "ZX-900", "confidence": 0.95}
+                elif "ITEM_ALPHA_2" in txt:
+                    if '"ZX-900"' in sys_msg:
+                        out = {"status": "MATCH", "matchedCanonical": "ZX-900", "term": "ZX900", "suggestedCanonical": None, "confidence": 0.96}
+                    else:
+                        out = {"status": "NONE", "matchedCanonical": None, "term": "ZX900", "suggestedCanonical": "ZX900", "confidence": 0.9}
+                else:
+                    out = {"status": "NONE", "matchedCanonical": None, "term": "ZX-900", "suggestedCanonical": "ZX-900", "confidence": 0.95}
+                return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
-        # Step 3b: Recall grouping (`dict_then_recall_llm`)
-        if "candidate-matching judge" in sys_msg:
-            u = json.loads(user_msg)
-            val = u["value"]
-            cands = u.get("candidates") or []
-            if val == "ZX900" and cands:
-                # Return match to ZX-900 with high confidence
-                return {
-                    "model": body["model"],
-                    "choices": [{
-                        "finish_reason": "stop",
-                        "message": {"content": json.dumps({"decision": "MATCH", "groupCode": cands[0]["groupCode"], "confidence": 0.96, "reason": "连字符写法一致"})},
-                    }],
-                }
-            return {
-                "model": body["model"],
-                "choices": [{
-                    "finish_reason": "stop",
-                    "message": {"content": json.dumps({"decision": "NEW", "canonicalName": val, "confidence": 0.91, "reason": "新型号"})},
-                }],
-            }
+        # Focused exact_code calls
+        if "exact identifier/code extraction engine" in sys_msg:
+            if "code=finish_tone" in sys_msg:
+                if "ITEM_ALPHA_1" in txt:
+                    out = {"status": "MISSING", "code": None, "evidence": "", "confidence": 0.0}
+                elif "ITEM_ALPHA_2" in txt:
+                    out = {"status": "OK", "code": "曜石黑", "evidence": "曜石黑机身", "confidence": 0.94}
+                else:
+                    out = {"status": "OK", "code": "深空灰", "evidence": "深空灰", "confidence": 0.93}
+                return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        # Focused raw_only calls
+        if "single-attribute value extraction engine" in sys_msg:
+            if "code=body_size" in sys_msg:
+                if "ITEM_ALPHA_1" in txt:
+                    out = {"status": "OK", "rawValue": "12×8×5 cm", "evidence": "尺寸12×8×5 cm", "confidence": 0.92}
+                elif "ITEM_ALPHA_2" in txt:
+                    out = {"status": "OK", "rawValue": "120×80×50 mm", "evidence": "120×80×50 mm", "confidence": 0.95}
+                else:
+                    out = {"status": "OK", "rawValue": "10×10×10 cm", "evidence": "10×10×10 cm", "confidence": 0.9}
+                return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+            if "code=caliber" in sys_msg:
+                if "ITEM_ALPHA_1" in txt:
+                    out = {"status": "OK", "rawValue": "420cm", "evidence": "口径420cm", "confidence": 0.9}
+                elif "ITEM_ALPHA_2" in txt:
+                    out = {"status": "OK", "rawValue": "4.2cm", "evidence": "4.2cm", "confidence": 0.95}
+                else:
+                    out = {"status": "OK", "rawValue": "35mm", "evidence": "35mm", "confidence": 0.95}
+                return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
         raise AssertionError(f"Unexpected LLM prompt: {sys_msg[:120]}")
 
@@ -559,13 +515,6 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
                     "apiKey": "secret-key-123456",
                     "model": "tencent/WeMM-Ecom-2B",
                 },
-                "embeddingModel": {
-                    "enabled": True,
-                    "baseUrl": srv.base_url,
-                    "apiKey": "emb-secret-9999",
-                    "model": "tencent/WeMM-Embedding",
-                    "dimensions": 128,
-                },
             }
         )
         # Verify API key masking on GET
@@ -574,7 +523,7 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
         assert masked["defaultModel"]["hasApiKey"] is True
         assert "***" in masked["defaultModel"]["apiKeyMasked"]
 
-        # Create custom profile with ZERO hardcoded fields
+        # Create custom profile with ZERO hardcoded fields (using legacy groupingMode fields -> verifies compat!)
         prof = svc.store.create_profile(name="工业仪器自定义方案", discover_undiscovered=True)
         pid = prof["id"]
         attrs = [
@@ -656,32 +605,29 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
             images=[img_data_url],
         )
         assert res1["cacheHit"] is False
-        # Step 1 numeric out-of-range flagged unit_suspect while preserving rawValue
+        assert len(res1["matchedNodePath"]) == 1
         assert res1["attributes"]["caliber"]["status"] == "unit_suspect"
         assert res1["attributes"]["caliber"]["rawValue"] == "420cm"
-        # Step 1 composite split cm -> mm
         assert res1["attributes"]["body_size"]["parsedValue"]["length"]["value"] == 120.0
-        # Step 2 image supplement filled finish_tone, did NOT overwrite maker!
         assert res1["trace"]["step2Image"]["triggered"] is True
         assert res1["trace"]["step2Image"]["budgetMode"] == "standard"
         assert res1["attributes"]["finish_tone"]["source"] == "image"
         assert res1["attributes"]["finish_tone"]["rawValue"] == "深海蓝"
         assert res1["attributes"]["maker"]["rawValue"] == "星辰精密"
         assert res1["attributes"]["maker"]["source"] == "text"
-        # Step 3 grouping: maker active, series_code created_pending scoped under maker
         alpha_maker_code = res1["groups"]["maker"]["groupCode"]
         alpha_series_grp = res1["groups"]["series_code"]
         assert alpha_series_grp["scopeKey"] == f"maker:{alpha_maker_code}"
         assert alpha_series_grp["status"] == "pending"
         assert res1["trace"]["step3Grouping"]["series_code"]["path"] == "created_pending"
 
-        # Approve pending series_code group so it enters active recall pool!
+        # Approve pending series_code group so it enters active standard_guided pool!
         approved = svc.store.approve_group(alpha_series_grp["groupId"])
         assert approved["status"] == "active"
 
         # Run ITEM_ALPHA_2: finish_tone present -> NO image supplement;
-        # maker "星陈精密" matches "星辰精密" via dict_then_llm_full;
-        # series_code "ZX900" recalls & matches "ZX-900" via dict_then_recall_llm!
+        # maker "星陈精密" matches "星辰精密" via standard_guided and auto-learns alias!
+        # series_code "ZX900" matches "ZX-900" via standard_guided in maker scope!
         res2 = await svc.process_single(
             profile_id=pid,
             text="ITEM_ALPHA_2 星陈精密 ZX900 曜石黑机身 120×80×50 mm 4.2cm IP67防护",
@@ -689,27 +635,24 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
         )
         assert res2["trace"]["step2Image"]["triggered"] is False
         assert res2["groups"]["maker"]["groupCode"] == alpha_maker_code
-        assert res2["trace"]["step3Grouping"]["maker"]["path"] == "llm_full"
+        assert res2["trace"]["step3Grouping"]["maker"]["path"] == "standard_guided"
+        assert res2["trace"]["step3Grouping"]["maker"]["autoAliasAdded"] is True
         assert res2["groups"]["series_code"]["groupCode"] == alpha_series_grp["groupCode"]
-        assert res2["trace"]["step3Grouping"]["series_code"]["path"] == "llm_recall"
-        assert res2["trace"]["step3Grouping"]["series_code"]["recallStats"]["vectorUsed"] is True
+        assert res2["trace"]["step3Grouping"]["series_code"]["path"] == "standard_guided"
         assert res2["attributes"]["caliber"]["status"] == "ok"
         assert res2["attributes"]["caliber"]["parsedValue"]["value"] == 42.0
 
-        # Repeat ITEM_ALPHA_2 with bypassCache=True, persistResult=False -> value cache hit (0 LLM grouping calls!)
+        # Repeat ITEM_ALPHA_2 without bypassCache -> hits content-hash cache (0 LLM calls!)
         chat_count_before = len(srv.chat_requests)
-        res2_repeat = await svc.process_single(
+        res2_cached = await svc.process_single(
             profile_id=pid,
             text="ITEM_ALPHA_2 星陈精密 ZX900 曜石黑机身 120×80×50 mm 4.2cm IP67防护",
             images=[img_data_url],
             persist_result=False,
-            bypass_cache=True,
+            bypass_cache=False,
         )
-        assert res2_repeat["itemId"] is None
-        assert res2_repeat["trace"]["step3Grouping"]["maker"]["path"] == "cache_hit"
-        assert res2_repeat["trace"]["step3Grouping"]["series_code"]["path"] == "cache_hit"
-        # Only 1 LLM call (Step 1 text extraction), 0 grouping LLM calls!
-        assert len(srv.chat_requests) == chat_count_before + 1
+        assert res2_cached["cacheHit"] is True
+        assert len(srv.chat_requests) == chat_count_before
 
         # Run ITEM_BETA_1: DIFFERENT maker "天狼工控" with SAME series_code "ZX-900"
         # Must NOT collide with Alpha's ZX-900!
@@ -733,7 +676,6 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
         )
         merged = svc.store.merge_groups([extra_finish["id"]], target_finish["id"])
         assert extra_finish["id"] in merged["mergedGroupIds"]
-        # Looking up alias from old merged group transparently resolves to target!
         resolved_alias = svc.store.lookup_alias(pid, "finish_tone", "", "navyblue")
         assert resolved_alias is not None
         assert resolved_alias["id"] == target_finish["id"]
@@ -742,6 +684,19 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
         assert resolved_redirect is not None and resolved_redirect["id"] == target_finish["id"]
 
         # Verify open-schema Discovery Inbox aggregation, adoption, and ignore
+        svc.store.record_discoveries(
+            pid,
+            [
+                {"suggestedCode": "waterproof_rating", "suggestedLabel": "防水等级", "rawValue": "IP68", "evidence": "支持IP68级防护"},
+                {"suggestedCode": "noise_promo_tag", "suggestedLabel": "促销标签", "rawValue": "限时秒杀", "evidence": "限时秒杀"},
+            ],
+        )
+        svc.store.record_discoveries(
+            pid,
+            [
+                {"suggestedCode": "waterproof_rating", "suggestedLabel": "防水等级", "rawValue": "IP67", "evidence": "IP67防护"},
+            ],
+        )
         open_discs = svc.store.list_discoveries(profile_id=pid, status="open")
         by_code = {d["suggestedCode"]: d for d in open_discs}
         assert "waterproof_rating" in by_code
@@ -749,12 +704,11 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
         assert set(by_code["waterproof_rating"]["sampleValues"]) == {"IP68", "IP67"}
         assert "noise_promo_tag" in by_code
 
-        # Adopt waterproof_rating into formal profile attribute
         adopted = svc.store.adopt_discovery(
             by_code["waterproof_rating"]["id"],
             {
                 "valueType": "enum",
-                "groupingMode": "exact_dict",
+                "extractionStrategy": "exact_code",
                 "extractionHint": "提取IP防护等级",
             },
         )
@@ -763,7 +717,6 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
         updated_prof = svc.store.get_profile(pid)
         assert any(a["code"] == "waterproof_rating" for a in updated_prof["attributes"])
 
-        # Ignore noise_promo_tag -> added to profile ignoredDiscoveryKeys
         ignored = svc.store.ignore_discovery(by_code["noise_promo_tag"]["id"])
         assert ignored["status"] == "ignored"
         assert "noise_promo_tag" in svc.store.get_profile(pid)["ignoredDiscoveryKeys"]
@@ -783,7 +736,7 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
             asyncio.to_thread(_create_concurrent),
         )
         assert r_a[0]["id"] == r_b[0]["id"]
-        assert (r_a[1] ^ r_b[1]) is True  # exactly one created, one won the race
+        assert (r_a[1] ^ r_b[1]) is True
     finally:
         srv.close()
 
@@ -791,70 +744,41 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
 @pytest.mark.asyncio
 async def test_ocr_on_ambiguous_thinking_mode_and_strict_no_fuzzy_merge(tmp_path: Path):
     """Verify on_ambiguous + requiresOcr uses OCR pixel budget + Thinking sampling,
-    and strictness='strict' prefers NEW over low-confidence fuzzy merge without embeddings."""
+    and exact_code strategy never fuzzy-merges distinct identifier codes."""
     large_img_url = _data_url(_make_png_bytes((2000, 1500), (220, 220, 220, 255)))
 
     def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
         sys_msg = body["messages"][0]["content"]
-        if "Configured Attribute Schema" in sys_msg:
+        if "exact identifier/code extraction engine" in sys_msg:
             txt = str(body["messages"][1]["content"])
             if "ITEM_OCR" in txt:
                 # Identifier fails regex -> status='ambiguous' -> triggers on_ambiguous + requiresOcr!
-                out = {
-                    "attributes": {
-                        "serial_tag": {"rawValue": "???", "evidence": "模糊标签", "confidence": 0.3, "status": "ambiguous"},
-                    },
-                    "discoveredAttributes": [],
-                }
+                out = {"status": "OK", "code": "???", "evidence": "模糊标签", "confidence": 0.3}
             else:
-                out = {
-                    "attributes": {
-                        "serial_tag": {"rawValue": "AB-9992", "evidence": "AB-9992", "confidence": 0.96, "status": "ok"},
-                    },
-                    "discoveredAttributes": [],
-                }
+                out = {"status": "OK", "code": "AB-9992", "evidence": "AB-9992", "confidence": 0.96}
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out)}}]}
 
-        if "Triggered Target Attributes" in sys_msg:
+        if "visual single-attribute extraction engine" in sys_msg:
             # Must have used Thinking OCR sampling profile!
             assert body["presence_penalty"] == 2.0
             assert body["repetition_penalty"] == 1.05
             assert body["chat_template_kwargs"] == {"enable_thinking": True}
             out = {
-                "attributes": {
-                    "serial_tag": {"rawValue": "AB-9991", "imageIndex": 0, "evidence": "铭牌清晰可见 AB-9991", "confidence": 0.97, "status": "ok"},
-                },
-                "discoveredAttributes": [],
+                "rawValue": "AB-9991",
+                "imageIndex": 0,
+                "evidence": "铭牌清晰可见 AB-9991",
+                "confidence": 0.97,
+                "status": "ok",
             }
             return {
                 "model": body["model"],
                 "choices": [{"finish_reason": "stop", "message": {"reasoning": "OCR checked", "content": json.dumps(out)}}],
-            }
-
-        # Candidate-matching judge returns low-confidence MATCH -> strict mode MUST override to NEW!
-        if "candidate-matching judge" in sys_msg:
-            u = json.loads(body["messages"][1]["content"])
-            cands = u.get("candidates") or []
-            return {
-                "model": body["model"],
-                "choices": [{
-                    "finish_reason": "stop",
-                    "message": {
-                        "content": json.dumps({
-                            "decision": "MATCH",
-                            "groupCode": cands[0]["groupCode"],
-                            "confidence": 0.72,  # Below strict threshold 0.85!
-                            "reason": "similar prefix",
-                        })
-                    },
-                }],
             }
         raise AssertionError(f"Unexpected call: {sys_msg[:80]}")
 
     srv = _MockWeMMServer(_mock_llm)
     try:
         svc = ProductIntelService(data_dir=tmp_path / "data")
-        # Embedding intentionally DISABLED -> verifies graceful lexical/alias fallback
         svc.store.update_settings(
             {
                 "defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"},
@@ -871,8 +795,8 @@ async def test_ocr_on_ambiguous_thinking_mode_and_strict_no_fuzzy_merge(tmp_path
                 "parseConfig": {"stripSpaces": True, "uppercase": True, "regexPattern": r"^[A-Z]{2}-\d{4}$"},
                 "imagePolicy": "on_ambiguous",
                 "imageConfig": {"visualHint": "读取铭牌编码", "requiresOcr": True},
-                "groupingMode": "dict_then_recall_llm",
-                "groupingConfig": {"strictness": "strict", "newGroupStatus": "active", "topK": 10},
+                "extractionStrategy": "exact_code",
+                "groupingConfig": {"newGroupStatus": "active"},
             },
         )
 
@@ -886,11 +810,9 @@ async def test_ocr_on_ambiguous_thinking_mode_and_strict_no_fuzzy_merge(tmp_path
         assert r1["attributes"]["serial_tag"]["source"] == "image"
         g1 = r1["groups"]["serial_tag"]["groupCode"]
 
-        # 2. AB-9992 recalls AB-9991 via lexical/alias fallback (vectorUsed=False),
-        # LLM returns low-confidence 0.72 MATCH -> strictness="strict" overrides to NEW!
+        # 2. AB-9992 is distinct from AB-9991 -> exact_code creates a separate group without fuzzy merging!
         r2 = await svc.process_single(profile_id=prof["id"], text="ITEM_2 AB-9992", images=[])
-        assert r2["trace"]["step3Grouping"]["serial_tag"]["recallStats"]["vectorUsed"] is False
-        assert r2["trace"]["step3Grouping"]["serial_tag"]["path"] == "created_active"
+        assert r2["trace"]["attributes"]["serial_tag"]["path"] == "created_active"
         assert r2["groups"]["serial_tag"]["groupCode"] != g1
     finally:
         srv.close()
@@ -913,14 +835,7 @@ async def test_actuator_product_extract_and_group_node_no_browser(
     )
 
     def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
-        out = {
-            "attributes": {
-                "material": {"rawValue": "Titanium", "evidence": "Titanium case", "confidence": 0.95, "status": "ok"},
-            },
-            "discoveredAttributes": [
-                {"suggestedCode": "warranty_years", "suggestedLabel": "质保年限", "rawValue": "5年", "evidence": "5年质保", "reason": "售后规格"}
-            ],
-        }
+        out = {"status": "OK", "code": "Titanium", "evidence": "Titanium case", "confidence": 0.95}
         return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
     srv = _MockWeMMServer(_mock_llm)
@@ -931,7 +846,7 @@ async def test_actuator_product_extract_and_group_node_no_browser(
         prof = svc.store.create_profile(name="Node Test Profile")
         svc.store.upsert_attribute(
             prof["id"],
-            {"code": "material", "label": "材质", "valueType": "enum", "groupingMode": "exact_dict"},
+            {"code": "material", "label": "材质", "valueType": "enum", "extractionStrategy": "exact_code"},
         )
 
         wf = GFlowWorkflow.model_validate(
@@ -972,10 +887,9 @@ async def test_actuator_product_extract_and_group_node_no_browser(
         run_res = await runner.run(wf, inputs={"rawText": "Titanium case 5年质保"})
         assert run_res.status == "completed", run_res.error
         node_out = next(t.output for t in run_res.traces if t.nodeId == "extract_pi")
-        assert node_out["attributes"]["material"]["normalizedValue"] == "Titanium"
-        assert node_out["groups"]["material"]["canonicalName"] == "Titanium"
-        assert len(node_out["discoveredAttributes"]) == 1
-        assert node_out["discoveredAttributes"][0]["suggestedCode"] == "warranty_years"
+        assert node_out["attributes"]["material"]["normalizedValue"] == "TITANIUM"
+        assert node_out["groups"]["material"]["canonicalName"] == "TITANIUM"
+        assert len(node_out["matchedNodePath"]) == 1
     finally:
         srv.close()
 
@@ -1002,23 +916,10 @@ async def test_rest_api_dataset_batch_and_auto_trigger(
     )
 
     def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
-        sys_msg = body["messages"][0]["content"]
         user_msg = str(body["messages"][1]["content"])
-        if "Configured Attribute Schema" in sys_msg:
-            val = "Pro-A" if "Pro-A" in user_msg else "Pro-B"
-            out = {
-                "attributes": {
-                    "sku_tag": {"rawValue": val, "evidence": val, "confidence": 0.95, "status": "ok"},
-                },
-                "discoveredAttributes": [
-                    {"suggestedCode": "origin_country", "suggestedLabel": "产地", "rawValue": "德国", "evidence": "德国制造", "reason": "重要卖点"}
-                ],
-            }
-            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
-        return {
-            "model": body["model"],
-            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"decision": "NEW", "canonicalName": "NEW", "confidence": 0.9})}}],
-        }
+        val = "PROA" if "Pro-A" in user_msg else "PROB"
+        out = {"status": "OK", "code": val, "evidence": val, "confidence": 0.95}
+        return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
     srv = _MockWeMMServer(_mock_llm)
     try:
@@ -1069,6 +970,7 @@ async def test_rest_api_dataset_batch_and_auto_trigger(
             )
             assert r_attr.status_code == 200
             assert r_attr.json()["attribute"]["code"] == "sku_tag"
+            assert r_attr.json()["attribute"]["extractionStrategy"] == "exact_code"
 
             # Single-item run via backend REST API
             r_single = tc.post(
@@ -1077,7 +979,7 @@ async def test_rest_api_dataset_batch_and_auto_trigger(
             )
             assert r_single.status_code == 200
             single = r_single.json()
-            assert single["attributes"]["sku_tag"]["normalizedValue"] == "Pro-A"
+            assert single["attributes"]["sku_tag"]["normalizedValue"] == "PROA"
             assert single["groups"]["sku_tag"]["status"] == "pending"
 
             # Groups list, approve, create extra & merge via backend REST API
@@ -1104,6 +1006,10 @@ async def test_rest_api_dataset_batch_and_auto_trigger(
             assert extra_grp.json()["id"] in r_merge.json()["mergedGroupIds"]
 
             # Discoveries list + adopt via backend REST API
+            app.state.product_intel_service.store.record_discoveries(
+                pid,
+                [{"suggestedCode": "origin_country", "suggestedLabel": "产地", "rawValue": "德国", "evidence": "德国制造", "reason": "重要卖点"}],
+            )
             discs = tc.get(
                 "/desktop/product-intel/discoveries",
                 params={"profileId": pid, "status": "open"},
@@ -1232,22 +1138,25 @@ async def test_rest_api_dataset_batch_and_auto_trigger(
             # Verify item persisted in pi_items
             items_resp = tc.get("/desktop/product-intel/items", params={"datasetName": "auto_trigger_ds"}).json()
             assert items_resp["total"] == 1
-            assert items_resp["items"][0]["attributes"]["sku_tag"]["normalizedValue"] == "Pro-A"
+            assert items_resp["items"][0]["attributes"]["sku_tag"]["normalizedValue"] == "PROA"
 
-            # Verify example-template optional helper endpoint works cleanly
+            # Verify example-template optional helper endpoint works cleanly with tree nodes
             ex_resp = tc.post("/desktop/product-intel/profiles/example-template")
             assert ex_resp.status_code == 201
-            assert len(ex_resp.json()["attributes"]) >= 4
+            ex_prof = ex_resp.json()
+            assert len(ex_prof["attributes"]) >= 4
+            ex_tree = tc.get(f"/desktop/product-intel/profiles/{ex_prof['id']}/tree").json()
+            assert ex_tree["totalNodes"] == 3  # root + 腕表 + 箱包
     finally:
         srv.close()
 
 
 @pytest.mark.asyncio
 async def test_live_hardening_cjk_slug_evidence_unit_and_strict_identifier_guard(tmp_path: Path):
-    """Regression suite for 3 real-world WeMM-Ecom-2B findings:
+    """Regression suite for real-world WeMM-Ecom-2B findings:
     1. CJK discovered attribute labels transliterate via pinyin instead of colliding on 'discovered'.
     2. Bare numeric rawValue recovers its original unit from evidence (e.g. 33 + '33cm' -> 330mm unit_suspect).
-    3. Strict identifier grouping rejects unrelated model codes (W6920046 vs 64FDX) even if LLM hallucinates MATCH.
+    3. exact_code never merges unrelated model codes (W6920046 vs 64FDX).
     """
     from product_intel.parsers import slugify_code
 
@@ -1257,47 +1166,19 @@ async def test_live_hardening_cjk_slug_evidence_unit_and_strict_identifier_guard
 
     def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
         sys_msg = body["messages"][0]["content"]
-        if "Configured Attribute Schema" in sys_msg:
-            txt = str(body["messages"][1]["content"])
+        txt = str(body["messages"][1]["content"])
+        if "code=diameter" in sys_msg:
             if "64fdx" in txt:
-                out = {
-                    "attributes": {
-                        "diameter": {"rawValue": 33, "evidence": "33cm", "confidence": 1.0, "status": "ok"},
-                        "model_no": {"rawValue": "64fdx", "evidence": "64fdx", "confidence": 1.0, "status": "ok"},
-                    },
-                    "discoveredAttributes": [
-                        {"suggestedCode": "表带材质", "suggestedLabel": "表带材质", "rawValue": "鳄鱼皮", "evidence": "鳄鱼皮表带", "reason": "重要特征"},
-                        {"suggestedCode": "防水深度", "suggestedLabel": "防水深度", "rawValue": "30米", "evidence": "30米防水", "reason": "重要特征"},
-                    ],
-                }
+                out = {"status": "OK", "rawValue": 33, "evidence": "33cm", "confidence": 1.0}
             else:
-                out = {
-                    "attributes": {
-                        "diameter": {"rawValue": "33mm", "evidence": "33mm", "confidence": 1.0, "status": "ok"},
-                        "model_no": {"rawValue": "W6920046", "evidence": "W6920046", "confidence": 1.0, "status": "ok"},
-                    },
-                    "discoveredAttributes": [],
-                }
+                out = {"status": "OK", "rawValue": "33mm", "evidence": "33mm", "confidence": 1.0}
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out)}}]}
-
-        if "candidate-matching judge" in sys_msg:
-            # Simulate a 2B hallucinated MATCH with confidence=1.0 on completely unrelated model codes
-            u = json.loads(body["messages"][1]["content"])
-            cands = u.get("candidates") or []
-            return {
-                "model": body["model"],
-                "choices": [{
-                    "finish_reason": "stop",
-                    "message": {
-                        "content": json.dumps({
-                            "decision": "MATCH",
-                            "groupCode": cands[0]["groupCode"],
-                            "confidence": 1.0,
-                            "reason": "hallucinated match",
-                        })
-                    },
-                }],
-            }
+        if "code=model_no" in sys_msg:
+            if "64fdx" in txt:
+                out = {"status": "OK", "code": "64fdx", "evidence": "64fdx", "confidence": 1.0}
+            else:
+                out = {"status": "OK", "code": "W6920046", "evidence": "W6920046", "confidence": 1.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out)}}]}
         raise AssertionError(f"Unexpected call: {sys_msg[:80]}")
 
     srv = _MockWeMMServer(_mock_llm)
@@ -1312,7 +1193,7 @@ async def test_live_hardening_cjk_slug_evidence_unit_and_strict_identifier_guard
                 "label": "表径",
                 "valueType": "numeric",
                 "parseConfig": {"targetUnit": "mm", "unitConversions": {"mm": 1, "cm": 10}, "minValue": 18, "maxValue": 55},
-                "groupingMode": "none",
+                "extractionStrategy": "raw_only",
             },
         )
         svc.store.upsert_attribute(
@@ -1322,8 +1203,8 @@ async def test_live_hardening_cjk_slug_evidence_unit_and_strict_identifier_guard
                 "label": "型号",
                 "valueType": "identifier",
                 "parseConfig": {"stripSpaces": True, "stripPunctuation": True, "uppercase": True},
-                "groupingMode": "dict_then_recall_llm",
-                "groupingConfig": {"strictness": "strict", "newGroupStatus": "active", "topK": 15},
+                "extractionStrategy": "exact_code",
+                "groupingConfig": {"newGroupStatus": "active"},
             },
         )
 
@@ -1331,14 +1212,11 @@ async def test_live_hardening_cjk_slug_evidence_unit_and_strict_identifier_guard
         assert r1["attributes"]["diameter"]["rawValue"] == "33cm"
         assert r1["attributes"]["diameter"]["normalizedValue"] == "330mm"
         assert r1["attributes"]["diameter"]["status"] == "unit_suspect"
-        disc_codes = {d["suggestedCode"] for d in r1["discoveredAttributes"]}
-        assert disc_codes == {"biao_dai_cai_zhi", "fang_shui_shen_du"}
         g1 = r1["groups"]["model_no"]["groupCode"]
 
-        # Unrelated model W6920046 must NOT recall or merge into 64FDX
+        # Unrelated model W6920046 must NOT merge into 64FDX
         r2 = await svc.process_single(profile_id=prof["id"], text="卡地亚 33mm W6920046", images=[])
         assert r2["groups"]["model_no"]["groupCode"] != g1
-        assert r2["trace"]["step3Grouping"]["model_no"]["llmCalled"] is False
     finally:
         srv.close()
 
@@ -1428,3 +1306,861 @@ def test_product_intel_group_edit_batch_delete_and_dataset_fields_api(tmp_path: 
         rem = client.get(f"/desktop/product-intel/groups?profileId={pid}").json()["groups"]
         assert [g["id"] for g in rem] == [g3["id"]]
 
+
+
+# ---------------------------------------------------------------------------
+# 7. Attribute Center V2: Arbitrary N-Level Recursive Tree, Chunked 2B,
+#    Tie-Breaker, Anti-Pollution Auto-Alias, Frequency Promotion, Migration
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_v2_six_level_recursive_tree_disable_and_override(tmp_path: Path):
+    """Verify 6-level traversal (L0->L1->L2->L3->L4->L5), matchedNodePath,
+    ancestor disable (pre- and post-trigger), and child attribute override."""
+    seen_prompts: list[str] = []
+
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        seen_prompts.append(sys_msg)
+        for code, canonical in (
+            ("lvl0_cat", "箱包"),
+            ("lvl1_brand", "爱马仕"),
+            ("lvl2_series", "Birkin"),
+            ("lvl3_leather", "Togo牛皮"),
+            ("lvl4_hardware", "金扣"),
+        ):
+            if f"code={code}" in sys_msg:
+                return {
+                    "model": body["model"],
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "status": "MATCH",
+                                    "matchedCanonical": canonical,
+                                    "term": canonical,
+                                    "suggestedCanonical": None,
+                                    "confidence": 0.95,
+                                },
+                                ensure_ascii=False,
+                            )
+                        },
+                    }],
+                }
+        if "code=lvl5_stamp" in sys_msg:
+            return {
+                "model": body["model"],
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": json.dumps({"status": "OK", "rawValue": "W刻 2024", "evidence": "W刻", "confidence": 0.94})},
+                }],
+            }
+        if "code=pre_disabled_attr" in sys_msg:
+            return {
+                "model": body["model"],
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": json.dumps({"status": "OK", "rawValue": "SHOULD_BE_STRIPPED", "evidence": "x", "confidence": 0.9})},
+                }],
+            }
+        if "code=post_disabled_attr" in sys_msg:
+            raise AssertionError("post_disabled_attr must be skipped because child node disabled it!")
+        if "code=override_attr" in sys_msg:
+            if "SPECIAL_HERMES_HINT" in sys_msg:
+                return {
+                    "model": body["model"],
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"status": "OK", "rawValue": "爱马仕专属色号89黑", "evidence": "89黑", "confidence": 0.98})},
+                    }],
+                }
+            raise AssertionError("Parent override_attr must be skipped after child override ran!")
+        raise AssertionError(f"Unexpected prompt: {sys_msg[:120]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="6层递归路由方案", discover_undiscovered=False)
+        pid = prof["id"]
+        root_id = prof["rootNodeId"]
+        assert root_id is not None
+
+        # Root attributes: pre_disabled_attr (sort=5), lvl0_cat (sort=10), post_disabled_attr (sort=20), override_attr (sort=30)
+        svc.store.upsert_attribute(pid, {"nodeId": root_id, "code": "pre_disabled_attr", "label": "前置屏蔽项", "sortOrder": 5, "extractionStrategy": "raw_only"})
+        svc.store.upsert_attribute(pid, {"nodeId": root_id, "code": "lvl0_cat", "label": "一级品类", "sortOrder": 10, "extractionStrategy": "standard_guided"})
+        svc.store.upsert_attribute(pid, {"nodeId": root_id, "code": "post_disabled_attr", "label": "后置屏蔽项", "sortOrder": 20, "extractionStrategy": "raw_only"})
+        svc.store.upsert_attribute(pid, {"nodeId": root_id, "code": "override_attr", "label": "颜色", "sortOrder": 30, "extractionHint": "ROOT_GENERIC_HINT", "extractionStrategy": "raw_only"})
+
+        # Build 6 levels: L0 -> L1 -> L2 -> L3 -> L4 -> L5
+        g0 = svc.store.create_group(profile_id=pid, attr_code="lvl0_cat", canonical_name="箱包")
+        n1 = svc.store.create_tree_node(
+            pid,
+            parent_node_id=root_id,
+            name="箱包",
+            route_attr_code="lvl0_cat",
+            route_group_id=g0["id"],
+            disabled_attr_codes=["pre_disabled_attr", "post_disabled_attr"],
+        )
+        svc.store.upsert_attribute(pid, {"nodeId": n1["id"], "code": "lvl1_brand", "label": "品牌", "sortOrder": 10, "extractionStrategy": "standard_guided"})
+
+        g1 = svc.store.create_group(profile_id=pid, attr_code="lvl1_brand", canonical_name="爱马仕")
+        n2 = svc.store.create_tree_node(pid, parent_node_id=n1["id"], name="爱马仕", route_attr_code="lvl1_brand", route_group_id=g1["id"])
+        svc.store.upsert_attribute(pid, {"nodeId": n2["id"], "code": "lvl2_series", "label": "系列", "sortOrder": 10, "extractionStrategy": "standard_guided"})
+        # Override parent's `override_attr` at L2!
+        svc.store.upsert_attribute(
+            pid,
+            {"nodeId": n2["id"], "code": "override_attr", "label": "爱马仕官方色", "sortOrder": 20, "extractionHint": "SPECIAL_HERMES_HINT", "extractionStrategy": "raw_only"},
+        )
+
+        g2 = svc.store.create_group(profile_id=pid, attr_code="lvl2_series", canonical_name="Birkin")
+        n3 = svc.store.create_tree_node(pid, parent_node_id=n2["id"], name="Birkin", route_attr_code="lvl2_series", route_group_id=g2["id"])
+        svc.store.upsert_attribute(pid, {"nodeId": n3["id"], "code": "lvl3_leather", "label": "皮质", "sortOrder": 10, "extractionStrategy": "standard_guided"})
+
+        g3 = svc.store.create_group(profile_id=pid, attr_code="lvl3_leather", canonical_name="Togo牛皮")
+        n4 = svc.store.create_tree_node(pid, parent_node_id=n3["id"], name="Togo牛皮", route_attr_code="lvl3_leather", route_group_id=g3["id"])
+        svc.store.upsert_attribute(pid, {"nodeId": n4["id"], "code": "lvl4_hardware", "label": "五金", "sortOrder": 10, "extractionStrategy": "standard_guided"})
+
+        g4 = svc.store.create_group(profile_id=pid, attr_code="lvl4_hardware", canonical_name="金扣")
+        n5 = svc.store.create_tree_node(pid, parent_node_id=n4["id"], name="金扣", route_attr_code="lvl4_hardware", route_group_id=g4["id"])
+        svc.store.upsert_attribute(pid, {"nodeId": n5["id"], "code": "lvl5_stamp", "label": "刻印年份", "sortOrder": 10, "extractionStrategy": "raw_only"})
+
+        tree = svc.store.get_profile_tree(pid)
+        assert tree["totalNodes"] == 6
+        assert tree["maxDepth"] == 5
+
+        res = await svc.process_single(
+            profile_id=pid,
+            text="爱马仕 Birkin 30 Togo牛皮 89黑 金扣 W刻 2024 箱包",
+            images=[],
+        )
+        path = res["matchedNodePath"]
+        assert [h["nodeName"] for h in path] == ["根层", "箱包", "爱马仕", "Birkin", "Togo牛皮", "金扣"]
+        assert [h["depth"] for h in path] == [0, 1, 2, 3, 4, 5]
+        # Leaf L5 attribute extracted
+        assert res["attributes"]["lvl5_stamp"]["rawValue"] == "W刻 2024"
+        # Disabled ancestor attributes (both before and after trigger) excluded from output
+        assert "pre_disabled_attr" not in res["attributes"]
+        assert "post_disabled_attr" not in res["attributes"]
+        # Overridden attribute used L2 child's specialized hint & value
+        assert res["attributes"]["override_attr"]["rawValue"] == "爱马仕专属色号89黑"
+        assert res["trace"]["attributes"]["override_attr"]["nodeId"] == n2["id"]
+        # Persisted item retains matchedNodePath
+        saved_item = svc.store.get_item(res["itemId"])
+        assert len(saved_item["matchedNodePath"]) == 6
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_promote_alias_frequency_ordering_and_tree_routing_redirect(tmp_path: Path):
+    """Verify promote_alias_to_canonical keeps old canonical & hit counts, orders aliases by hit_count DESC,
+    preserves tree routing via stable route_group_id, and transparently follows merge redirects."""
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        if "code=bag_size" in sys_msg:
+            return {
+                "model": body["model"],
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "OK", "rawValue": "30cm", "evidence": "30cm", "confidence": 0.95})}}],
+            }
+        raise AssertionError(f"Unexpected LLM call: {sys_msg[:100]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="频次标准词测试", discover_undiscovered=False)
+        pid = prof["id"]
+        root_id = prof["rootNodeId"]
+
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": root_id,
+                "code": "category",
+                "label": "分类",
+                "extractionStrategy": "standard_guided",
+                "sourceFieldHints": ["category_name"],
+            },
+        )
+        grp = svc.store.create_group(
+            profile_id=pid,
+            attr_code="category",
+            canonical_name="女包",
+            aliases=["手提包", "托特包"],
+        )
+        # Simulate higher traffic on "手提包" (hit 4 more times -> hit_count=5) and "女包" (hit 1 more time -> hit_count=2)
+        for _ in range(4):
+            svc.store.lookup_alias(pid, "category", "", "手提包", record_hit=True)
+        svc.store.lookup_alias(pid, "category", "", "女包", record_hit=True)
+
+        aliases_before = svc.store.list_aliases(grp["id"])
+        assert aliases_before[0]["rawAlias"] == "手提包"
+        assert aliases_before[0]["hitCount"] == 5
+        assert aliases_before[1]["rawAlias"] == "女包"
+        assert aliases_before[1]["hitCount"] == 2
+        assert aliases_before[2]["rawAlias"] == "托特包"
+        assert aliases_before[2]["hitCount"] == 1
+
+        # Create child branch bound to grp["id"]
+        bag_node = svc.store.create_tree_node(
+            pid,
+            parent_node_id=root_id,
+            name="箱包分支",
+            route_attr_code="category",
+            route_group_id=grp["id"],
+        )
+        svc.store.upsert_attribute(
+            pid,
+            {"nodeId": bag_node["id"], "code": "bag_size", "label": "包尺寸", "extractionStrategy": "raw_only"},
+        )
+
+        # Promote "手提包" to canonical!
+        promoted = svc.store.promote_alias_to_canonical(grp["id"], aliases_before[0]["id"])
+        assert promoted["id"] == grp["id"]  # group_id stays unchanged!
+        assert promoted["canonicalName"] == "手提包"
+        assert promoted["version"] == grp["version"] + 1
+        # Old canonical "女包" stays in aliases with its existing hit_count=2!
+        by_alias = {a["rawAlias"]: a for a in promoted["aliases"]}
+        assert by_alias["女包"]["hitCount"] == 2
+        assert by_alias["手提包"]["hitCount"] == 5
+
+        # Tree automatically reflects promoted canonicalName!
+        tree_after_promote = svc.store.get_profile_tree(pid)
+        child_node_view = tree_after_promote["root"]["children"][0]
+        assert child_node_view["routeGroupId"] == grp["id"]
+        assert child_node_view["routeCanonicalName"] == "手提包"
+
+        # Routing still drills into bag_node seamlessly!
+        res1 = await svc.process_single(
+            profile_id=pid,
+            item={"category_name": "女包", "title": "Birkin 30cm"},
+            bypass_cache=True,
+        )
+        assert [h["nodeId"] for h in res1["matchedNodePath"]] == [root_id, bag_node["id"]]
+        assert res1["groups"]["category"]["canonicalName"] == "手提包"
+        assert res1["attributes"]["bag_size"]["rawValue"] == "30cm"
+
+        # Now merge grp into a new target group "箱包" -> tree transparently follows merged_into_group_id!
+        target_grp = svc.store.create_group(profile_id=pid, attr_code="category", canonical_name="箱包")
+        svc.store.merge_groups([grp["id"]], target_grp["id"])
+
+        tree_after_merge = svc.store.get_profile_tree(pid)
+        child_after_merge = tree_after_merge["root"]["children"][0]
+        assert child_after_merge["routeGroupId"] == target_grp["id"]
+        assert child_after_merge["routeCanonicalName"] == "箱包"
+
+        res2 = await svc.process_single(
+            profile_id=pid,
+            item={"category_name": "箱包", "title": "Kelly 30cm"},
+            bypass_cache=True,
+        )
+        assert [h["nodeId"] for h in res2["matchedNodePath"]] == [root_id, bag_node["id"]]
+        assert res2["groups"]["category"]["groupId"] == target_grp["id"]
+        assert res2["attributes"]["bag_size"]["rawValue"] == "30cm"
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_standard_guided_chunked_zero_aliases_and_tiebreaker(tmp_path: Path):
+    """Verify 95 groups with maxGroupsPerCall=30 dispatches 4 chunks with ZERO aliases in prompts,
+    and >=2 chunk matches trigger 1 lightweight tie-breaker call containing only the winning canonicals."""
+    chunk_prompts: list[str] = []
+    tiebreaker_prompts: list[str] = []
+
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        user_msg = str(body["messages"][1]["content"])
+
+        # Assert ZERO aliases ever leak into ANY prompt!
+        assert "SECRET_ALIAS_" not in sys_msg
+        assert "SECRET_ALIAS_" not in user_msg
+
+        if "tie-breaker engine" in sys_msg:
+            tiebreaker_prompts.append(sys_msg)
+            # Only the 2 winning canonical names should be in the tie-breaker prompt!
+            assert "Brand_0010" in sys_msg and "Brand_0075" in sys_msg
+            assert "Brand_0001" not in sys_msg
+            return {
+                "model": body["model"],
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "status": "MATCH",
+                                "matchedCanonical": "Brand_0075",
+                                "term": "品牌75号",
+                                "suggestedCanonical": None,
+                                "confidence": 0.96,
+                            },
+                            ensure_ascii=False,
+                        )
+                    },
+                }],
+            }
+
+        chunk_prompts.append(sys_msg)
+        if "CONFLICT_ITEM" in user_msg:
+            if '"Brand_0010"' in sys_msg:
+                return {
+                    "model": body["model"],
+                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "MATCH", "matchedCanonical": "Brand_0010", "term": "品牌10", "suggestedCanonical": None, "confidence": 0.82})}}],
+                }
+            if '"Brand_0075"' in sys_msg:
+                return {
+                    "model": body["model"],
+                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "MATCH", "matchedCanonical": "Brand_0075", "term": "品牌75号", "suggestedCanonical": None, "confidence": 0.93})}}],
+                }
+            return {
+                "model": body["model"],
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "NONE", "matchedCanonical": None, "term": "品牌75号", "suggestedCanonical": "品牌75号", "confidence": 0.6})}}],
+            }
+
+        # Single-chunk winner case
+        if '"Brand_0092"' in sys_msg:
+            return {
+                "model": body["model"],
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "MATCH", "matchedCanonical": "Brand_0092", "term": "九十二牌", "suggestedCanonical": None, "confidence": 0.95})}}],
+            }
+        return {
+            "model": body["model"],
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "NONE", "matchedCanonical": None, "term": "九十二牌", "suggestedCanonical": "九十二牌", "confidence": 0.5})}}],
+        }
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="分批全扫测试", discover_undiscovered=False)
+        pid = prof["id"]
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "code": "brand",
+                "label": "品牌",
+                "extractionStrategy": "standard_guided",
+                "maxGroupsPerCall": 30,
+                "autoAliasEnabled": True,
+                "autoAliasMaxLen": 20,
+            },
+        )
+        # Seed 95 active groups each with a secret alias that MUST NOT enter any LLM prompt
+        for i in range(1, 96):
+            svc.store.create_group(
+                profile_id=pid,
+                attr_code="brand",
+                group_code=f"BRAND_{i:04d}",
+                canonical_name=f"Brand_{i:04d}",
+                aliases=[f"SECRET_ALIAS_{i:03d}"],
+            )
+
+        # Case 1: Single winner in chunk 4 -> exactly 4 chunk calls, 0 tie-breaker calls
+        res1 = await svc.process_single(profile_id=pid, text="SINGLE_ITEM 九十二牌 经典款", bypass_cache=True)
+        assert len(chunk_prompts) == 4
+        assert len(tiebreaker_prompts) == 0
+        assert res1["groups"]["brand"]["canonicalName"] == "Brand_0092"
+        assert res1["trace"]["attributes"]["brand"]["chunkCount"] == 4
+        assert res1["trace"]["attributes"]["brand"]["tieBreakerCalled"] is False
+        assert res1["trace"]["attributes"]["brand"]["autoAliasAdded"] is True
+        assert res1["trace"]["attributes"]["brand"]["autoAliasTerm"] == "九十二牌"
+
+        # Case 2: 2 chunks return MATCH (chunk 1 & chunk 3) -> 4 chunk calls + 1 tie-breaker call = 5 calls
+        chunk_prompts.clear()
+        tiebreaker_prompts.clear()
+        res2 = await svc.process_single(profile_id=pid, text="CONFLICT_ITEM 品牌75号 限量版", bypass_cache=True)
+        assert len(chunk_prompts) == 4
+        assert len(tiebreaker_prompts) == 1
+        assert res2["groups"]["brand"]["canonicalName"] == "Brand_0075"
+        assert res2["trace"]["attributes"]["brand"]["tieBreakerCalled"] is True
+        assert res2["trace"]["attributes"]["brand"]["path"] == "standard_guided_tiebreak"
+        assert res2["trace"]["attributes"]["brand"]["llmCallCount"] == 5
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_missing_none_dict_recheck_and_auto_alias_guard(tmp_path: Path):
+    """Verify:
+    1. MISSING / placeholder terms NEVER create a group.
+    2. NONE re-checks pi_attr_aliases before creating a new group (preventing duplicate groups).
+    3. Auto-alias guard rejects dirty long sentences, sentence punctuation, low confidence, placeholders,
+       while saving clean atomic terms and incrementing hit_count on repeated hits.
+    """
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        txt = str(body["messages"][1]["content"])
+        if "CASE_MISSING" in txt:
+            out = {"status": "MISSING", "matchedCanonical": None, "term": None, "suggestedCanonical": None, "confidence": 0.0}
+        elif "CASE_PLACEHOLDER" in txt:
+            out = {"status": "NONE", "matchedCanonical": None, "term": "暂无", "suggestedCanonical": "未知", "confidence": 0.9}
+        elif "CASE_RECHECK_ALIAS" in txt:
+            # Model returns NONE, but "Hermès爱马仕" already exists in pi_attr_aliases!
+            out = {"status": "NONE", "matchedCanonical": None, "term": "爱马仕皮具", "suggestedCanonical": "爱马仕皮具", "confidence": 0.9}
+        elif "CASE_DIRTY_LONG" in txt:
+            out = {
+                "status": "MATCH",
+                "matchedCanonical": "爱马仕",
+                "term": "这是一个非常长且带有句末标点的污染句子，绝对不能写入别名词典！",
+                "suggestedCanonical": None,
+                "confidence": 0.95,
+            }
+        elif "CASE_LOW_CONF" in txt:
+            out = {
+                "status": "MATCH",
+                "matchedCanonical": "爱马仕",
+                "term": "马仕简称",
+                "suggestedCanonical": None,
+                "confidence": 0.62,
+            }
+        elif "CASE_CLEAN_ALIAS" in txt:
+            out = {
+                "status": "MATCH",
+                "matchedCanonical": "爱马仕",
+                "term": "H家",
+                "suggestedCanonical": None,
+                "confidence": 0.92,
+            }
+        else:
+            out = {"status": "NONE", "matchedCanonical": None, "term": "全新小众牌", "suggestedCanonical": "全新小众牌", "confidence": 0.91}
+        return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="反污染守卫测试", discover_undiscovered=False)
+        pid = prof["id"]
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "code": "brand",
+                "label": "品牌",
+                "extractionStrategy": "standard_guided",
+                "autoAliasEnabled": True,
+                "autoAliasMaxLen": 12,
+                "groupingConfig": {"newGroupStatus": "pending"},
+            },
+        )
+        hermes = svc.store.create_group(profile_id=pid, attr_code="brand", canonical_name="爱马仕", aliases=["爱马仕皮具"])
+
+        # 1. MISSING -> no group created
+        r_miss = await svc.process_single(profile_id=pid, text="CASE_MISSING 纯色基础款", bypass_cache=True)
+        assert r_miss["attributes"]["brand"]["status"] == "missing"
+        assert "brand" not in r_miss["groups"]
+        assert len(svc.store.list_groups(profile_id=pid, attr_code="brand")) == 1
+
+        # 2. Placeholder NONE ("暂无"/"未知") -> treated as missing, no group created
+        r_ph = await svc.process_single(profile_id=pid, text="CASE_PLACEHOLDER 品牌暂无", bypass_cache=True)
+        assert r_ph["attributes"]["brand"]["status"] == "missing"
+        assert len(svc.store.list_groups(profile_id=pid, attr_code="brand")) == 1
+
+        # 3. NONE re-checks pi_attr_aliases -> hits existing Hermes group instead of creating duplicate!
+        r_rec = await svc.process_single(profile_id=pid, text="CASE_RECHECK_ALIAS 爱马仕皮具手袋", bypass_cache=True)
+        assert r_rec["groups"]["brand"]["groupId"] == hermes["id"]
+        assert r_rec["trace"]["attributes"]["brand"]["path"] == "dict_recheck_hit"
+        assert len(svc.store.list_groups(profile_id=pid, attr_code="brand")) == 1
+        aliases_map = {a["rawAlias"]: a for a in svc.store.list_aliases(hermes["id"])}
+        assert aliases_map["爱马仕皮具"]["hitCount"] == 2
+
+        # 4. Dirty long sentence with punctuation blocked by auto-alias guard
+        r_dirty = await svc.process_single(profile_id=pid, text="CASE_DIRTY_LONG", bypass_cache=True)
+        assert r_dirty["groups"]["brand"]["groupId"] == hermes["id"]
+        assert r_dirty["trace"]["attributes"]["brand"]["autoAliasAdded"] is False
+        assert not any("污染句子" in a["rawAlias"] for a in svc.store.list_aliases(hermes["id"]))
+
+        # 5. Low confidence (< 0.75) blocked by auto-alias guard
+        r_low = await svc.process_single(profile_id=pid, text="CASE_LOW_CONF", bypass_cache=True)
+        assert r_low["trace"]["attributes"]["brand"]["autoAliasAdded"] is False
+        assert not any(a["rawAlias"] == "马仕简称" for a in svc.store.list_aliases(hermes["id"]))
+
+        # 6. Clean atomic term saved as auto_llm alias, and repeated match increments hit_count!
+        r_clean1 = await svc.process_single(profile_id=pid, text="CASE_CLEAN_ALIAS 商品1", bypass_cache=True)
+        assert r_clean1["trace"]["attributes"]["brand"]["autoAliasAdded"] is True
+        assert r_clean1["trace"]["attributes"]["brand"]["autoAliasTerm"] == "H家"
+        r_clean2 = await svc.process_single(profile_id=pid, text="CASE_CLEAN_ALIAS 商品2", bypass_cache=True)
+        assert r_clean2["trace"]["attributes"]["brand"]["autoAliasAdded"] is False  # already exists, hit incremented
+        aliases_after = {a["rawAlias"]: a for a in svc.store.list_aliases(hermes["id"])}
+        assert aliases_after["H家"]["source"] == "auto_llm"
+        assert aliases_after["H家"]["hitCount"] == 2
+
+        # 7. Genuinely new clean term creates pending group per newGroupStatus
+        r_new = await svc.process_single(profile_id=pid, text="CASE_NEW_BRAND 全新小众牌", bypass_cache=True)
+        assert r_new["groups"]["brand"]["status"] == "pending"
+        assert r_new["trace"]["attributes"]["brand"]["path"] == "created_pending"
+        assert len(svc.store.list_groups(profile_id=pid, attr_code="brand")) == 2
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_exact_code_raw_only_composite_scope_and_source_field_fastpath(tmp_path: Path):
+    """Verify:
+    - exact_code never fuzzy-merges 126610LN vs 126610LV, normalizes 126610-ln -> 126610LN
+    - raw_only parses 4.0cm -> 40mm with 0 groups created
+    - composite scope_attr_codes=['category', 'brand'] isolates series across categories for the same brand
+    - source_field_hints fast-path resolves with 0 LLM calls and triggers tree drill-down
+    """
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        txt = str(body["messages"][1]["content"])
+        if "code=model_code" in sys_msg:
+            if "126610LV" in txt:
+                code = "126610LV"
+            elif "126610-ln" in txt:
+                code = "126610-ln"
+            else:
+                code = "126610LN"
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "OK", "code": code, "evidence": code, "confidence": 0.97})}}]}
+        if "code=case_diameter" in sys_msg:
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "OK", "rawValue": "4.0cm", "evidence": "4.0cm", "confidence": 0.95})}}]}
+        if "code=series" in sys_msg:
+            term = "Kelly" if "Kelly" in txt else "Birkin"
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "NONE", "matchedCanonical": None, "term": term, "suggestedCanonical": term, "confidence": 0.94})}}]}
+        raise AssertionError(f"Unexpected LLM call: {sys_msg[:120]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="综合策略测试", discover_undiscovered=False)
+        pid = prof["id"]
+        root_id = prof["rootNodeId"]
+
+        svc.store.upsert_attribute(pid, {"nodeId": root_id, "code": "category", "label": "品类", "sortOrder": 10, "extractionStrategy": "standard_guided", "sourceFieldHints": ["category_name"]})
+        svc.store.upsert_attribute(pid, {"nodeId": root_id, "code": "brand", "label": "品牌", "sortOrder": 20, "extractionStrategy": "standard_guided", "sourceFieldHints": ["brand_name"]})
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": root_id,
+                "code": "series",
+                "label": "系列",
+                "sortOrder": 30,
+                "extractionStrategy": "standard_guided",
+                "scopeAttrCodes": ["category", "brand"],
+                "sourceFieldHints": ["series_name"],
+            },
+        )
+
+        g_watch = svc.store.create_group(profile_id=pid, attr_code="category", group_code="CAT_WATCH", canonical_name="腕表")
+        g_bag = svc.store.create_group(profile_id=pid, attr_code="category", group_code="CAT_BAG", canonical_name="箱包")
+        g_hermes = svc.store.create_group(profile_id=pid, attr_code="brand", group_code="BRAND_HERMES", canonical_name="爱马仕", aliases=["Hermes"])
+        g_rolex = svc.store.create_group(profile_id=pid, attr_code="brand", group_code="BRAND_ROLEX", canonical_name="劳力士")
+        svc.store.create_group(
+            profile_id=pid,
+            attr_code="series",
+            scope_key="brand:BRAND_HERMES|category:CAT_BAG",
+            canonical_name="Birkin",
+            aliases=["铂金包"],
+        )
+
+        # Watch branch has exact_code model_code + raw_only case_diameter
+        watch_node = svc.store.create_tree_node(pid, parent_node_id=root_id, name="腕表", route_attr_code="category", route_group_id=g_watch["id"])
+        svc.store.upsert_attribute(pid, {"nodeId": watch_node["id"], "code": "model_code", "label": "型号", "sortOrder": 10, "extractionStrategy": "exact_code", "scopeAttrCodes": ["brand"]})
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": watch_node["id"],
+                "code": "case_diameter",
+                "label": "表径",
+                "sortOrder": 20,
+                "valueType": "numeric",
+                "parseConfig": {"targetUnit": "mm", "unitConversions": {"mm": 1, "cm": 10}, "minValue": 20, "maxValue": 55},
+                "extractionStrategy": "raw_only",
+            },
+        )
+
+        # Add Bag branch + ancestor-routed L2 Hermes Bag branch (routes on L0 `brand`!)
+        bag_node = svc.store.create_tree_node(pid, parent_node_id=root_id, name="箱包", route_attr_code="category", route_group_id=g_bag["id"])
+        hermes_bag_node = svc.store.create_tree_node(pid, parent_node_id=bag_node["id"], name="爱马仕", route_attr_code="brand", route_group_id=g_hermes["id"])
+
+        # 1. Source-field dictionary fast-path: ALL 3 attributes hit alias dict -> ZERO LLM calls!
+        #    AND automatically drills down L0(根层) -> L1(箱包) -> L2(爱马仕 via L0 brand)!
+        res_fast = await svc.process_single(
+            profile_id=pid,
+            item={"category_name": "箱包", "brand_name": "Hermes", "series_name": "铂金包", "title": "爱马仕铂金包"},
+            bypass_cache=True,
+        )
+        assert len(srv.chat_requests) == 0
+        assert [h["nodeId"] for h in res_fast["matchedNodePath"]] == [root_id, bag_node["id"], hermes_bag_node["id"]]
+        assert res_fast["groups"]["category"]["groupCode"] == "CAT_BAG"
+        assert res_fast["groups"]["brand"]["groupCode"] == "BRAND_HERMES"
+        assert res_fast["groups"]["series"]["canonicalName"] == "Birkin"
+        assert res_fast["groups"]["series"]["scopeKey"] == "brand:BRAND_HERMES|category:CAT_BAG"
+        assert res_fast["trace"]["attributes"]["brand"]["path"] == "dict_hit"
+        assert res_fast["trace"]["attributes"]["brand"]["sourceField"] == "brand_name"
+        # Verify hit_count incremented on "Hermes"
+        hermes_aliases = {a["rawAlias"]: a for a in svc.store.list_aliases(g_hermes["id"])}
+        assert hermes_aliases["Hermes"]["hitCount"] == 2
+
+        # 2. Composite scope isolation: Hermes + Watch ("Kelly") gets separate scope_key from Hermes + Bag ("Kelly")
+        res_watch_kelly = await svc.process_single(
+            profile_id=pid,
+            item={"category_name": "腕表", "brand_name": "爱马仕", "title": "爱马仕 Kelly 腕表 126610LN 4.0cm"},
+            bypass_cache=True,
+        )
+        res_bag_kelly = await svc.process_single(
+            profile_id=pid,
+            item={"category_name": "箱包", "brand_name": "爱马仕", "title": "爱马仕 Kelly 手袋"},
+            bypass_cache=True,
+        )
+        assert res_watch_kelly["groups"]["series"]["scopeKey"] == "brand:BRAND_HERMES|category:CAT_WATCH"
+        assert res_bag_kelly["groups"]["series"]["scopeKey"] == "brand:BRAND_HERMES|category:CAT_BAG"
+        assert res_watch_kelly["groups"]["series"]["groupId"] != res_bag_kelly["groups"]["series"]["groupId"]
+        # raw_only unit conversion 4.0cm -> 40mm with ZERO groups created
+        assert res_watch_kelly["attributes"]["case_diameter"]["normalizedValue"] == "40mm"
+        assert res_watch_kelly["attributes"]["case_diameter"]["parsedValue"]["value"] == 40.0
+        assert "case_diameter" not in res_watch_kelly["groups"]
+        assert svc.store.list_groups(profile_id=pid, attr_code="case_diameter") == []
+
+        # 3. exact_code: 126610LN vs 126610LV never fuzzy-merge; 126610-ln hits 126610LN!
+        r_ln = await svc.process_single(
+            profile_id=pid,
+            item={"category_name": "腕表", "brand_name": "劳力士", "title": "劳力士潜航者 126610LN 4.0cm"},
+            bypass_cache=True,
+        )
+        r_lv = await svc.process_single(
+            profile_id=pid,
+            item={"category_name": "腕表", "brand_name": "劳力士", "title": "劳力士绿水鬼 126610LV 4.0cm"},
+            bypass_cache=True,
+        )
+        r_ln_dash = await svc.process_single(
+            profile_id=pid,
+            item={"category_name": "腕表", "brand_name": "劳力士", "title": "劳力士黑水鬼 126610-ln 4.0cm"},
+            bypass_cache=True,
+        )
+        assert r_ln["groups"]["model_code"]["scopeKey"] == "brand:BRAND_ROLEX"
+        assert r_ln["groups"]["model_code"]["canonicalName"] == "126610LN"
+        assert r_lv["groups"]["model_code"]["canonicalName"] == "126610LV"
+        assert r_ln["groups"]["model_code"]["groupId"] != r_lv["groups"]["model_code"]["groupId"]
+        assert r_ln_dash["groups"]["model_code"]["groupId"] == r_ln["groups"]["model_code"]["groupId"]
+        assert r_ln_dash["trace"]["attributes"]["model_code"]["path"] == "dict_hit"
+        ln_aliases = svc.store.list_aliases(r_ln["groups"]["model_code"]["groupId"])
+        assert ln_aliases[0]["hitCount"] == 2
+        assert g_rolex["id"] == r_ln["groups"]["brand"]["groupId"]
+    finally:
+        srv.close()
+
+
+def test_v2_idempotent_legacy_db_migration_and_tree_rest_api(tmp_path: Path):
+    """Verify idempotent migration from a legacy V1 flat product_intel.db AND all new V2 REST APIs."""
+    import sqlite3
+
+    data_dir = tmp_path / "legacy_migrate_data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "product_intel.db"
+
+    # Build authentic legacy V1 SQLite schema (NO pi_tree_nodes, old UNIQUE(profile_id, code), no hit_count)
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE pi_settings (id TEXT PRIMARY KEY, config_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE pi_profiles (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                parent_profile_id TEXT, discover_undiscovered INTEGER NOT NULL DEFAULT 1,
+                ignored_discovery_keys_json TEXT NOT NULL DEFAULT '[]', version INTEGER NOT NULL DEFAULT 3,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE pi_attributes (
+                id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, code TEXT NOT NULL, label TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '', extraction_hint TEXT NOT NULL DEFAULT '',
+                required INTEGER NOT NULL DEFAULT 0, multi_value INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0,
+                value_type TEXT NOT NULL DEFAULT 'text', parse_config_json TEXT NOT NULL DEFAULT '{}',
+                image_policy TEXT NOT NULL DEFAULT 'never', image_config_json TEXT NOT NULL DEFAULT '{}',
+                grouping_mode TEXT NOT NULL DEFAULT 'none', grouping_config_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                UNIQUE (profile_id, code)
+            );
+            CREATE TABLE pi_attr_groups (
+                id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, attr_code TEXT NOT NULL,
+                scope_key TEXT NOT NULL DEFAULT '', group_code TEXT NOT NULL, canonical_name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active', merged_into_group_id TEXT, embedding_json TEXT,
+                version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                UNIQUE (profile_id, attr_code, scope_key, group_code)
+            );
+            CREATE TABLE pi_attr_aliases (
+                id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, attr_code TEXT NOT NULL,
+                scope_key TEXT NOT NULL DEFAULT '', group_id TEXT NOT NULL,
+                raw_alias TEXT NOT NULL, normalized_alias TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'manual', created_at TEXT NOT NULL,
+                UNIQUE (profile_id, attr_code, scope_key, normalized_alias)
+            );
+            CREATE TABLE pi_value_cache (
+                id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, attr_code TEXT NOT NULL,
+                scope_key TEXT NOT NULL DEFAULT '', normalized_value TEXT NOT NULL, group_id TEXT NOT NULL,
+                source_path TEXT NOT NULL DEFAULT 'llm_full', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                UNIQUE (profile_id, attr_code, scope_key, normalized_value)
+            );
+            CREATE TABLE pi_discoveries (
+                id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, suggested_code TEXT NOT NULL,
+                suggested_label TEXT NOT NULL, occurrence_count INTEGER NOT NULL DEFAULT 1,
+                sample_values_json TEXT NOT NULL DEFAULT '[]', sample_evidences_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'open', adopted_attr_code TEXT,
+                first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+                UNIQUE (profile_id, suggested_code)
+            );
+            CREATE TABLE pi_items (
+                id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, profile_version INTEGER NOT NULL DEFAULT 1,
+                source_dataset TEXT, source_record_id TEXT, input_text TEXT NOT NULL DEFAULT '',
+                input_images_json TEXT NOT NULL DEFAULT '[]', attributes_json TEXT NOT NULL DEFAULT '{}',
+                groups_json TEXT NOT NULL DEFAULT '{}', discovered_attributes_json TEXT NOT NULL DEFAULT '[]',
+                trace_json TEXT NOT NULL DEFAULT '{}', content_hash TEXT NOT NULL DEFAULT '',
+                image_triggered INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'completed',
+                error_message TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE pi_dataset_bindings (
+                id TEXT PRIMARY KEY, dataset_name TEXT NOT NULL, rule_id TEXT, profile_id TEXT NOT NULL,
+                text_fields_json TEXT NOT NULL DEFAULT '[]', image_fields_json TEXT NOT NULL DEFAULT '[]',
+                auto_trigger INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE pi_jobs (
+                id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, dataset_name TEXT NOT NULL, rule_id TEXT,
+                binding_id TEXT, trigger_source TEXT NOT NULL DEFAULT 'manual', status TEXT NOT NULL DEFAULT 'queued',
+                total INTEGER NOT NULL DEFAULT 0, processed INTEGER NOT NULL DEFAULT 0, succeeded INTEGER NOT NULL DEFAULT 0,
+                failed INTEGER NOT NULL DEFAULT 0, cache_hit_count INTEGER NOT NULL DEFAULT 0,
+                image_triggered_count INTEGER NOT NULL DEFAULT 0, dict_hit_count INTEGER NOT NULL DEFAULT 0,
+                llm_group_calls INTEGER NOT NULL DEFAULT 0, new_groups_created INTEGER NOT NULL DEFAULT 0,
+                discoveries_found INTEGER NOT NULL DEFAULT 0, error_message TEXT,
+                started_at TEXT, finished_at TEXT, created_at TEXT NOT NULL
+            );
+            """
+        )
+        now = "2026-12-09T00:00:00Z"
+        conn.execute(
+            "INSERT INTO pi_profiles VALUES ('prof_legacy_1', '旧奢品方案', '存量方案', NULL, 1, '[]', 3, ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO pi_attributes VALUES ('attr_cat', 'prof_legacy_1', 'category', '分类', '', '', 1, 0, 1, 10, 'enum', '{}', 'never', '{}', 'dict_then_llm_full', '{}', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO pi_attributes VALUES ('attr_mdl', 'prof_legacy_1', 'model_code', '型号', '', '', 0, 0, 1, 20, 'identifier', '{}', 'never', '{}', 'exact_dict', '{\"scopeAttrCode\":\"brand\"}', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO pi_attributes VALUES ('attr_dia', 'prof_legacy_1', 'diameter', '表径', '', '', 0, 0, 1, 30, 'numeric', '{}', 'never', '{}', 'none', '{}', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO pi_attr_groups VALUES ('grp_legacy_bag', 'prof_legacy_1', 'category', '', 'CAT_0001', '女包', 'active', NULL, NULL, 1, ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO pi_attr_aliases VALUES ('als_legacy_1', 'prof_legacy_1', 'category', '', 'grp_legacy_bag', '女包', '女包', 'manual', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO pi_attr_aliases VALUES ('als_legacy_2', 'prof_legacy_1', 'category', '', 'grp_legacy_bag', '箱包', '箱包', 'manual', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO pi_items VALUES ('item_legacy_1', 'prof_legacy_1', 3, NULL, NULL, 'legacy text', '[]', '{}', '{}', '[]', '{}', 'hash1', 0, 'completed', NULL, ?, ?)",
+            (now, now),
+        )
+
+    # Open store TWICE to guarantee idempotent migration!
+    store1 = ProductIntelStore(data_dir)
+    store2 = ProductIntelStore(data_dir)
+
+    tree = store2.get_profile_tree("prof_legacy_1")
+    assert tree["totalNodes"] == 1
+    root = tree["root"]
+    assert root["name"] == "根层"
+    attrs_by_code = {a["code"]: a for a in root["attributes"]}
+    assert set(attrs_by_code.keys()) == {"category", "model_code", "diameter"}
+    assert attrs_by_code["category"]["extractionStrategy"] == "standard_guided"
+    assert attrs_by_code["model_code"]["extractionStrategy"] == "exact_code"
+    assert attrs_by_code["model_code"]["scopeAttrCodes"] == ["brand"]
+    assert attrs_by_code["diameter"]["extractionStrategy"] == "raw_only"
+    assert store2.get_item("item_legacy_1")["matchedNodePath"] == []
+    assert store2.list_aliases("grp_legacy_bag")[0]["hitCount"] == 1
+    assert store1.get_profile("prof_legacy_1")["rootNodeId"] == root["id"]
+
+    # Exercise all new REST API endpoints on the migrated database!
+    app = create_desktop_app(data_dir=data_dir, dist_dir=REPO_ROOT / "dist-web")
+    with TestClient(app) as tc:
+        r_tree = tc.get("/desktop/product-intel/profiles/prof_legacy_1/tree")
+        assert r_tree.status_code == 200
+        assert r_tree.json()["totalNodes"] == 1
+
+        # Create child node with existing group
+        r_n1 = tc.post(
+            "/desktop/product-intel/profiles/prof_legacy_1/nodes",
+            json={
+                "parentNodeId": root["id"],
+                "routeAttrCode": "category",
+                "routeGroupId": "grp_legacy_bag",
+            },
+        )
+        assert r_n1.status_code == 201, r_n1.text
+        n1_id = r_n1.json()["node"]["id"]
+        assert r_n1.json()["node"]["name"] == "女包"
+
+        # Duplicate branch under same parent returns 422
+        r_dup = tc.post(
+            "/desktop/product-intel/profiles/prof_legacy_1/nodes",
+            json={
+                "parentNodeId": root["id"],
+                "routeAttrCode": "category",
+                "routeGroupId": "grp_legacy_bag",
+            },
+        )
+        assert r_dup.status_code == 422
+
+        # Create sibling child node with inline newGroupCanonicalName!
+        r_n2 = tc.post(
+            "/desktop/product-intel/profiles/prof_legacy_1/nodes",
+            json={
+                "parentNodeId": root["id"],
+                "routeAttrCode": "category",
+                "newGroupCanonicalName": "腕表",
+            },
+        )
+        assert r_n2.status_code == 201, r_n2.text
+        n2_id = r_n2.json()["node"]["id"]
+        assert r_n2.json()["node"]["routeCanonicalName"] == "腕表"
+
+        # Child node overrides root's `diameter` attribute cleanly (proves UNIQUE(profile_id, node_id, code)!)
+        r_ovr = tc.post(
+            "/desktop/product-intel/profiles/prof_legacy_1/attributes",
+            json={
+                "nodeId": n2_id,
+                "code": "diameter",
+                "label": "腕表表径",
+                "valueType": "numeric",
+                "extractionStrategy": "raw_only",
+            },
+        )
+        assert r_ovr.status_code == 200, r_ovr.text
+        assert r_ovr.json()["attribute"]["nodeId"] == n2_id
+
+        # Update node name & disabledAttrCodes
+        r_upd_node = tc.put(
+            f"/desktop/product-intel/profiles/prof_legacy_1/nodes/{n1_id}",
+            json={"name": "精品箱包", "disabledAttrCodes": ["diameter"]},
+        )
+        assert r_upd_node.status_code == 200
+        assert r_upd_node.json()["node"]["disabledAttrCodes"] == ["diameter"]
+
+        # Promote alias "箱包" on grp_legacy_bag via REST API -> tree routeCanonicalName updates immediately!
+        r_prom = tc.post("/desktop/product-intel/groups/grp_legacy_bag/promote-alias/als_legacy_2")
+        assert r_prom.status_code == 200, r_prom.text
+        assert r_prom.json()["canonicalName"] == "箱包"
+        tree_now = tc.get("/desktop/product-intel/profiles/prof_legacy_1/tree").json()
+        n1_view = next(c for c in tree_now["root"]["children"] if c["id"] == n1_id)
+        assert n1_view["routeCanonicalName"] == "箱包"
+
+        # Root node deletion rejected with 422
+        r_del_root = tc.delete(f"/desktop/product-intel/profiles/prof_legacy_1/nodes/{root['id']}")
+        assert r_del_root.status_code == 422
+
+        # Delete n2 node returns cascade deleted counts
+        r_del_n2 = tc.delete(f"/desktop/product-intel/profiles/prof_legacy_1/nodes/{n2_id}")
+        assert r_del_n2.status_code == 200
+        assert r_del_n2.json()["deletedNodeCount"] == 1
+        assert r_del_n2.json()["deletedAttributeCount"] == 1

@@ -182,8 +182,16 @@ def _parse_single_numeric(raw_val: Any, cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _parse_composite(raw_val: Any, cfg: dict[str, Any]) -> dict[str, Any]:
-    sub_defs = cfg.get("subFields") or []
-    if not isinstance(sub_defs, list) or not sub_defs:
+    raw_sub_defs = cfg.get("subFields") or []
+    sub_defs: list[dict[str, Any]] = []
+    if isinstance(raw_sub_defs, list):
+        for item in raw_sub_defs:
+            if isinstance(item, dict):
+                sub_defs.append(item)
+            elif isinstance(item, str) and item.strip():
+                key = item.strip()
+                sub_defs.append({"key": key, "label": key})
+    if not sub_defs:
         text = str(raw_val or "").strip()
         return {
             "rawValue": raw_val,
