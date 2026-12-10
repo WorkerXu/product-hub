@@ -784,6 +784,14 @@ class BrowserSession:
             with suppress(Exception):
                 saved_storage = await self.context.storage_state(indexed_db=True)
 
+        for p in list(self._page_stack):
+            if not p.is_closed():
+                with suppress(Exception):
+                    await asyncio.wait_for(p.close(), timeout=3.0)
+        self._page_stack.clear()
+        self._owned_pages.clear()
+        self._retained_pages.clear()
+
         old_ctx = self.context
         old_pending = dict(self._pending_browser_config or {})
         ctx_opts = dict(old_pending.get("ctx_opts") or {})
@@ -798,14 +806,6 @@ class BrowserSession:
             ctx_opts.pop("locale", None)
         if saved_storage is not None:
             ctx_opts["storage_state"] = saved_storage
-
-        for p in list(self._page_stack):
-            if not p.is_closed():
-                with suppress(Exception):
-                    await p.close()
-        self._page_stack.clear()
-        self._owned_pages.clear()
-        self._retained_pages.clear()
 
         if self.active_browser_proxy is not None:
             ctx_opts["proxy_spec"] = self.active_browser_proxy

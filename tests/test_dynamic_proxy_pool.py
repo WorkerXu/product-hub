@@ -1393,3 +1393,63 @@ def run(ctx):
         up_srv.server_close()
 
 
+@pytest.mark.asyncio
+async def test_local_proxy_bridge_close_does_not_deadlock_with_open_keepalive_client() -> None:
+    """Regression: Python 3.12 Server.wait_closed() must not deadlock when Chromium holds an open proxy socket."""
+    from geefox_actuator.browser.proxy import LocalProxyBridge
+
+    # Target echo server that keeps the TCP stream open indefinitely after CONNECT
+    async def _hold_open(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.read(1024)
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            writer.close()
+
+    # Minimal local HTTP proxy that accepts CONNECT to our hold-open target
+    hold_srv = await asyncio.start_server(_hold_open, "127.0.0.1", 0)
+    hold_port = hold_srv.sockets[0].getsockname()[1]
+
+    async def _connect_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        up_w: asyncio.StreamWriter | None = None
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            up_r, up_w = await asyncio.open_connection("127.0.0.1", hold_port)
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            await asyncio.sleep(60.0)
+            del up_r
+        except Exception:
+            pass
+        finally:
+            writer.close()
+            if up_w is not None:
+                up_w.close()
+
+    up_proxy_srv = await asyncio.start_server(_connect_proxy, "127.0.0.1", 0)
+    up_proxy_port = up_proxy_srv.sockets[0].getsockname()[1]
+
+    bridge = LocalProxyBridge(ProxySpec(protocol="http", host="127.0.0.1", port=up_proxy_port))
+    await bridge.start()
+    c_writer: asyncio.StreamWriter | None = None
+    try:
+        # Simulate Chromium opening a CONNECT tunnel and holding it open while bridge.close() is called
+        c_reader, c_writer = await asyncio.open_connection("127.0.0.1", bridge.port)
+        c_writer.write(f"CONNECT 127.0.0.1:{hold_port} HTTP/1.1\r\nHost: 127.0.0.1:{hold_port}\r\n\r\n".encode())
+        await c_writer.drain()
+        reply = await asyncio.wait_for(c_reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+        assert b"200 Connection Established" in reply
+
+        # MUST return promptly (< 2s) instead of deadlocking forever on Server.wait_closed()
+        await asyncio.wait_for(bridge.close(), timeout=2.0)
+        assert bridge.port == 0
+    finally:
+        if c_writer is not None:
+            c_writer.close()
+        up_proxy_srv.close()
+        hold_srv.close()
+
+
+

@@ -497,6 +497,7 @@ class LocalProxyBridge:
         self._server: asyncio.AbstractServer | None = None
         self.port: int = 0
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._writers: set[asyncio.StreamWriter] = set()
 
     @property
     def local_http_url(self) -> str:
@@ -585,6 +586,7 @@ class LocalProxyBridge:
         task = asyncio.current_task()
         if task is not None:
             self._tasks.add(task)
+        self._writers.add(c_writer)
         u_writer: asyncio.StreamWriter | None = None
         try:
             head_bytes = await asyncio.wait_for(c_reader.readuntil(b"\r\n\r\n"), timeout=10.0)
@@ -665,26 +667,45 @@ class LocalProxyBridge:
         finally:
             if task is not None:
                 self._tasks.discard(task)
-            c_writer.close()
+            self._writers.discard(c_writer)
+            with suppress(Exception):
+                c_writer.close()
             if u_writer is not None:
-                u_writer.close()
-                with suppress(OSError):
-                    await u_writer.wait_closed()
-            with suppress(OSError):
-                await c_writer.wait_closed()
+                with suppress(Exception):
+                    u_writer.close()
+                with suppress(BaseException):
+                    await asyncio.wait_for(u_writer.wait_closed(), timeout=0.5)
+            with suppress(BaseException):
+                await asyncio.wait_for(c_writer.wait_closed(), timeout=0.5)
 
     async def close(self) -> None:
-        if self._server is not None:
-            self._server.close()
-            with suppress(OSError):
-                await self._server.wait_closed()
-            self._server = None
+        server = self._server
+        self._server = None
         self.port = 0
-        for t in list(self._tasks):
+        if server is not None:
+            with suppress(OSError):
+                server.close()
+        # Abort open client transports & cancel handler tasks BEFORE server.wait_closed():
+        # on Python 3.12+, Server.wait_closed() blocks until all active client handlers exit,
+        # which otherwise deadlocks when Chromium still holds open keep-alive proxy sockets.
+        for w in list(self._writers):
+            with suppress(Exception):
+                transport = w.transport
+                if transport is not None:
+                    transport.abort()
+                else:
+                    w.close()
+        self._writers.clear()
+        tasks = list(self._tasks)
+        for t in tasks:
             t.cancel()
-        if self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        if tasks:
+            with suppress(BaseException):
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.0)
             self._tasks.clear()
+        if server is not None:
+            with suppress(BaseException):
+                await asyncio.wait_for(server.wait_closed(), timeout=2.0)
 
 
 @asynccontextmanager

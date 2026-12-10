@@ -808,7 +808,8 @@ class _ProfileContext:
             try:
                 if self.cdp_process is None:
                     if not self.closed:
-                        await self.context.close()
+                        with suppress(Exception):
+                            await asyncio.wait_for(self.context.close(), timeout=6.0)
                 else:
                     if self.cdp_browser is not None and self.cdp_browser.is_connected():
                         with suppress(Exception):
@@ -820,7 +821,7 @@ class _ProfileContext:
                         await _stop_managed_browser(self.cdp_process)
             finally:
                 with suppress(Exception):
-                    await self.playwright.stop()
+                    await asyncio.wait_for(self.playwright.stop(), timeout=5.0)
         finally:
             if self.ephemeral_dir is not None:
                 await asyncio.to_thread(_remove_dir_best_effort, self.ephemeral_dir)
@@ -1672,7 +1673,7 @@ class DesktopChromiumProvider(BrowserProvider):
                 finally:
                     if not direct_ctx:
                         with suppress(Exception):
-                            await context.close()
+                            await asyncio.wait_for(context.close(), timeout=5.0)
         finally:
             if bridge is not None:
                 with suppress(Exception):
