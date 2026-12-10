@@ -632,7 +632,7 @@ class ExtensionClient:
 
     async def rpc(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 25.0) -> Any:
         if not self.is_connected:
-            raise RuntimeError("「GeeFox」扩展已断开连接，请检查浏览器窗口后重试。")
+            raise RuntimeError("「Product Hub」扩展已断开连接，请检查浏览器窗口后重试。")
         rpc_id = f"rpc_{uuid4().hex[:12]}"
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
@@ -772,7 +772,7 @@ class ExtensionBrowserProvider(BrowserProvider):
         if self._browser is not None and self._browser.is_connected() and self._client and self._client.is_connected:
             return self._browser
         if self.hub is None:
-            raise RuntimeError("「GeeFox」扩展桥接服务未就绪，请通过 GeeFox Desktop 启动。")
+            raise RuntimeError("「Product Hub」扩展桥接服务未就绪，请通过 Product Hub 服务启动。")
         self._client = await self.hub.ensure_connected(
             target_browser=self.target_browser,
             profile_directory=self.profile_directory,
@@ -782,7 +782,7 @@ class ExtensionBrowserProvider(BrowserProvider):
         ws_url = await self._cdp_server.start()
         if not self._client.is_connected or not self._cdp_server.is_running:
             await self.close()
-            raise RuntimeError("「GeeFox」扩展连接已断开（浏览器可能已关闭），请确认浏览器窗口保持开启后重试。")
+            raise RuntimeError("「Product Hub」扩展连接已断开（浏览器可能已关闭），请确认浏览器窗口保持开启后重试。")
         self._pw = await async_playwright().start()
         try:
             try:
@@ -790,7 +790,7 @@ class ExtensionBrowserProvider(BrowserProvider):
             except Exception as exc:
                 if not self._client or not self._client.is_connected or not self._cdp_server or not self._cdp_server.is_running:
                     raise RuntimeError(
-                        "「GeeFox」扩展连接已断开（浏览器可能已关闭），请确认浏览器窗口保持开启后重试。"
+                        "「Product Hub」扩展连接已断开（浏览器可能已关闭），请确认浏览器窗口保持开启后重试。"
                     ) from exc
                 raise
             if not self._browser.contexts:
@@ -996,7 +996,7 @@ class ExtensionBridgeHub:
 <head>
   <meta charset="UTF-8" />
   <meta name="geefox-extension-wake" content="{escaped_payload}" />
-  <title>GeeFox — Auto Pair</title>
+  <title>Product Hub — Auto Pair</title>
   <style>
     :root {{ color-scheme: light dark; --bg: #f3f5fa; --surface: #fff; --line: #e3e8f0; --fg: #182235; --muted: #45536a; --accent: #2459e8; --accent-soft: #eaf0ff; --success: #22724f; --success-bg: #e3f2e8; --danger: #a73a32; --danger-bg: #faeeeb; }}
     @media (prefers-color-scheme: dark) {{ :root {{ --bg: #0f1624; --surface: #172133; --line: #28364f; --fg: #edf2fc; --muted: #a2b1c9; --accent: #5d87ff; --accent-soft: #1b2c4e; --success: #45b384; --success-bg: #163329; --danger: #e27870; --danger-bg: #3b1e21; }} }}
@@ -1015,9 +1015,9 @@ class ExtensionBridgeHub:
 </head>
 <body>
   <main class="card">
-    <h1>GeeFox · One-Click Pair</h1>
-    <p>GeeFox Desktop is connecting to your everyday browser.</p>
-    <div id="geefox-wake-status" class="status" data-state="waiting">Waiting for the "GeeFox" extension to respond…</div>
+    <h1>Product Hub · One-Click Pair</h1>
+    <p>Product Hub is connecting to your everyday browser.</p>
+    <div id="geefox-wake-status" class="status" data-state="waiting">Waiting for the "Product Hub" extension to respond…</div>
     <section class="guide">
       <strong>If it does not close automatically after 3 seconds, load the extension for first-time setup:</strong>
       <ol>
@@ -1035,7 +1035,7 @@ class ExtensionBridgeHub:
 <head>
   <meta charset="UTF-8" />
   <meta name="geefox-extension-wake" content="{escaped_payload}" />
-  <title>GeeFox — 自动配对</title>
+  <title>Product Hub — 自动配对</title>
   <style>
     :root {{ color-scheme: light dark; --bg: #f3f5fa; --surface: #fff; --line: #e3e8f0; --fg: #182235; --muted: #45536a; --accent: #2459e8; --accent-soft: #eaf0ff; --success: #22724f; --success-bg: #e3f2e8; --danger: #a73a32; --danger-bg: #faeeeb; }}
     @media (prefers-color-scheme: dark) {{ :root {{ --bg: #0f1624; --surface: #172133; --line: #28364f; --fg: #edf2fc; --muted: #a2b1c9; --accent: #5d87ff; --accent-soft: #1b2c4e; --success: #45b384; --success-bg: #163329; --danger: #e27870; --danger-bg: #3b1e21; }} }}
@@ -1054,9 +1054,9 @@ class ExtensionBridgeHub:
 </head>
 <body>
   <main class="card">
-    <h1>GeeFox · 一键配对</h1>
-    <p>GeeFox Desktop 正在连接您当前的日常浏览器环境。</p>
-    <div id="geefox-wake-status" class="status" data-state="waiting">正在等待「GeeFox」扩展自动响应…</div>
+    <h1>Product Hub · 一键配对</h1>
+    <p>Product Hub 正在连接您当前的日常浏览器环境。</p>
+    <div id="geefox-wake-status" class="status" data-state="waiting">正在等待「Product Hub」扩展自动响应…</div>
     <section class="guide">
       <strong>如果超过 3 秒仍未自动关闭，请按以下步骤首次加载扩展：</strong>
       <ol>
@@ -1133,8 +1133,8 @@ class ExtensionBridgeHub:
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(waiter.wait(), timeout=min(0.5, remaining))
             raise RuntimeError(
-                "已打开用户浏览器配对页，但未在超时时间内收到「GeeFox」扩展连接。"
-                "请确认已在浏览器扩展管理中加载并启用 GeeFox 扩展后重试。"
+                "已打开用户浏览器配对页，但未在超时时间内收到「Product Hub」扩展连接。"
+                "请确认已在浏览器扩展管理中加载并启用 Product Hub 扩展后重试。"
             )
         finally:
             with suppress(ValueError):
@@ -1148,7 +1148,7 @@ class ExtensionBridgeHub:
 
     async def close_all(self) -> None:
         for client in list(self._clients.values()):
-            await client.fail_all_pending("GeeFox Desktop 服务已关闭。")
+            await client.fail_all_pending("Product Hub 服务已关闭。")
             with suppress(Exception):
                 await client.websocket.close()
         self._clients.clear()

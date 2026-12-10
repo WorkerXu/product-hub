@@ -1251,7 +1251,7 @@ function runtimeShortName(kind: string, translate: (key: string) => string): str
   if (kind === "local-edge") return "Edge";
   if (kind === "local-chrome") return "Chrome";
   if (kind === "cloakbrowser") return "CloakBrowser";
-  if (kind === "extension-bridge") return translate("GeeFox 插件");
+  if (kind === "extension-bridge") return translate("Product Hub 插件");
   return translate("浏览器");
 }
 
@@ -1440,7 +1440,7 @@ export function RuntimeEnvView({
       : t("每次任务随机");
   const reportRows: Array<[string, string | undefined]> = report?.status === "online" ? [
     [t("实际模式"), report.mode === "local-cdp" ? t("本地CDP连接")
-      : report.mode === "connect" ? (isExtensionBridge ? t("GeeFox 扩展桥接") : t("连接已打开的浏览器")) : isLocalBrowser ? t("本地启动") : t("启动本机浏览器")],
+      : report.mode === "connect" ? (isExtensionBridge ? t("Product Hub 扩展桥接") : t("连接已打开的浏览器")) : isLocalBrowser ? t("本地启动") : t("启动本机浏览器")],
     [t("连接耗时"), report.latencyMs == null ? undefined : formatDuration(report.latencyMs)],
     [t("浏览器版本"), report.kernelVersion],
     ["navigator.webdriver", report.webdriver == null ? t("未暴露") : String(report.webdriver)],
@@ -1537,7 +1537,7 @@ export function RuntimeEnvView({
       onNotice({
         state: "success",
         title: t("已打开浏览器自动配对页"),
-        detail: t("若已加载「GeeFox」扩展，1 秒内将自动完成连接；否则请按页面指引首次加载扩展。"),
+        detail: t("若已加载「Product Hub」扩展，1 秒内将自动完成连接；否则请按页面指引首次加载扩展。"),
       });
       await refreshExtensionStatus();
       window.setTimeout(() => { void refreshExtensionStatus(); }, 1200);
@@ -1945,7 +1945,7 @@ export function RuntimeEnvView({
                                   product: `${activeClient.browserName.toUpperCase()} · ${activeClient.product}`,
                                   count: String(activeClient.managedTabCount),
                                 })
-                              : t("等待「GeeFox」扩展接入")}
+                              : t("等待「Product Hub」扩展接入")}
                           </div>
                           <p className="text-[var(--muted)] mt-0.5">
                             {extStatus?.connected
@@ -2049,7 +2049,7 @@ export function RuntimeEnvView({
                       <ol className="list-decimal pl-5 space-y-1 text-[var(--muted)] leading-relaxed">
                         <li>{t("在 Chrome 打开 chrome://extensions 或 Edge 打开 edge://extensions，开启右上角「开发者模式」。")}</li>
                         <li>{t("点击「加载已解压的扩展程序」，选择上方「打开扩展目录」指向的文件夹。")}</li>
-                        <li>{t("回到 GeeFox 点击「一键连接浏览器」，扩展将自动完成配对并建立长连接，全程无需输入任何地址或 Token。")}</li>
+                        <li>{t("回到 Product Hub 点击「一键连接浏览器」，扩展将自动完成配对并建立长连接，全程无需输入任何地址或 Token。")}</li>
                       </ol>
                       {extStatus?.extensionDir && (
                         <code className="block px-2.5 py-1.5 rounded-lg bg-[var(--surface)] border border-[var(--line)] text-[11px] break-all text-[var(--fg)]">

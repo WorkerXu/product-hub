@@ -350,7 +350,7 @@ def test_reject_cdp_on_extension_bridge_and_external_connect(tmp_path: Path):
             json={"workflow": wf_ext_inline, "runtimeId": "rt_extension_bridge"},
         )
         assert r_inline_ext.status_code == 422
-        assert "GeeFox 插件连接" in r_inline_ext.text
+        assert "Product Hub 插件连接" in r_inline_ext.text
 
 
 @pytest.mark.asyncio

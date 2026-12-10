@@ -61,7 +61,7 @@ RUNTIME_NAMES = {
     "rt_local_edge": "本地Edge环境",
     "rt_local_chrome": "本地Chrome环境",
     "rt_cloakbrowser": "本地CloakBrowser环境",
-    "rt_extension_bridge": "GeeFox 插件连接",
+    "rt_extension_bridge": "Product Hub 插件连接",
 }
 RUNTIME_TAGS = {
     "rt_local_edge": "默认推荐",
@@ -73,7 +73,7 @@ RUNTIME_DESCRIPTIONS = {
     "local-chrome": "使用本机安装的 Chrome，支持本地启动和本地 CDP 连接。",
     "local-edge": "使用本机安装的 Edge，支持本地启动和本地 CDP 连接。",
     "cloakbrowser": "CloakBrowser 是一款开源的指纹浏览器，可以随机/自定义指纹，适用于反爬对抗。",
-    "extension-bridge": "通过「GeeFox」扩展直接接管您日常使用的 Chrome/Edge 浏览器，保留真实登录态、Cookie 与扩展插件，零冲突执行自动化流程。",
+    "extension-bridge": "通过「Product Hub」扩展直接接管您日常使用的 Chrome/Edge 浏览器，保留真实登录态、Cookie 与扩展插件，零冲突执行自动化流程。",
 }
 LOCAL_RUNTIME_FEATURES = ("本地启动", "CDP连接")
 RUNTIME_FEATURES = {
@@ -1171,6 +1171,15 @@ class DesktopStore:
                         f"UPDATE {t('runtime_profiles')} SET tag = ? WHERE id = ? AND tag != ?",
                         (tag, runtime_id, tag),
                     )
+                conn.execute(
+                    f"""
+                    UPDATE {t('runtime_profiles')}
+                    SET name = ?, summary = ?
+                    WHERE id = 'rt_extension_bridge'
+                      AND (name = 'GeeFox 插件连接' OR summary LIKE '%GeeFox%')
+                    """,
+                    (RUNTIME_NAMES["rt_extension_bridge"], RUNTIME_DESCRIPTIONS["extension-bridge"]),
+                )
 
                 if seed_if_empty:
                     count = conn.execute(f"SELECT COUNT(*) FROM {t('runtime_profiles')}").fetchone()[0]

@@ -431,7 +431,7 @@ export function CodeFlowDetailView({
   const cdpUnsupportedReason = useMemo(() => {
     if (draft.browserMode !== "managed") return null;
     if (selectedRuntimeObj?.kind === "extension-bridge") {
-      return "GeeFox 插件连接不支持原生 Playwright CDP，请使用 ctx.browser.* API。";
+      return "Product Hub 插件连接不支持原生 Playwright CDP，请使用 ctx.browser.* API。";
     }
     if (selectedRuntimeObj?.connectionMode === "connect") {
       return "外部 CDP 连接模式不支持原生 Playwright CDP 逃生舱。";

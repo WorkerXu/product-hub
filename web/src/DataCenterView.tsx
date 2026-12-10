@@ -3,7 +3,6 @@ import { Checkbox, DatePicker, Modal, Switch } from "@arco-design/web-react";
 import {
   AlertTriangle,
   Braces,
-  CalendarDays,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -16,7 +15,6 @@ import {
   FileJson,
   FileSpreadsheet,
   FileText,
-  Layers,
   LayoutList,
   Loader2,
   RefreshCw,
@@ -62,8 +60,34 @@ const DATE_TIME_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = {
 const TRIGGER_LABELS: Record<string, string> = {
   manual: "任务中心",
   schedule: "计划任务",
-  studio: "编排器全量",
+  studio: "编排器",
 };
+
+function formatDataCount(value: number, locale: string): string {
+  const safe = Number.isFinite(value) ? value : 0;
+  try {
+    return new Intl.NumberFormat(locale).format(safe);
+  } catch {
+    return String(safe);
+  }
+}
+
+function formatDataTimeCompact(value: string | null | undefined, locale: string): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  try {
+    return date.toLocaleString(
+      locale,
+      sameYear
+        ? { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }
+        : { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false },
+    );
+  } catch {
+    return value;
+  }
+}
 
 function renderBoldValue(templateResultWithToken: string, value: ReactNode): ReactNode {
   const idx = templateResultWithToken.indexOf(BOLD_TOKEN);
@@ -112,7 +136,7 @@ export function DataCenterView({
   onStatsChange: (stats: DataCenterStats) => void;
   onNotice: (notice: OperationNotice) => void;
 }) {
-  const { t, formatDateTime, translateRuntimeMessage } = useI18n();
+  const { t, locale, formatDateTime, translateRuntimeMessage } = useI18n();
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [ruleFilter, setRuleFilter] = useState("all");
@@ -491,72 +515,88 @@ export function DataCenterView({
   const detailIndex = detailRecord ? data.records.findIndex((r) => r.id === detailRecord.id) : -1;
   const selectedProfile = outputTargets.find((target) => target.id === redeliverProfileId) ?? null;
 
+  const hasFilters = Boolean(
+    query.trim()
+    || ruleFilter !== "all"
+    || datasetFilter !== "all"
+    || triggerFilter !== "all"
+    || errorOnly
+    || dateFrom
+    || dateTo,
+  );
+
+  const resetAllFilters = () => {
+    setQuery("");
+    setDebouncedQuery("");
+    setRuleFilter("all");
+    setDatasetFilter("all");
+    setTriggerFilter("all");
+    setErrorOnly(false);
+    setDateFrom("");
+    setDateTo("");
+    setPage(1);
+  };
+
   return (
     <section className="desktop-page-view desktop-data-view" aria-label={t("数据中心")}>
       <div className="desktop-data-header-row">
         <DesktopPageHeading
           title={t("数据中心")}
-          description={t("集中查看并管理标准结果输出持久化数据，支持字段预览、跨页多选导出与外部连接器补推。")}
+          description={t("查看持久化采集数据，支持按字段展开、跨页勾选导出与外部连接器补推。")}
         />
         <div className="flex items-center gap-2 flex-wrap">
           <StudioButton className="studio-button" onClick={() => onOpenOutputTargets()}>
-            <Settings2 size={14} /><span>{t("连接器管理 ({count})", { count: outputTargets.length })}</span>
+            <Settings2 size={14} aria-hidden="true" /><span>{t("连接器管理 ({count})", { count: outputTargets.length })}</span>
           </StudioButton>
           <StudioButton className="studio-button" disabled={loading} onClick={() => void fetchRecords()}>
-            <RefreshCw size={14} className={loading ? "animate-spin" : undefined} /><span>{t("刷新")}</span>
+            <RefreshCw size={14} className={loading ? "animate-spin" : undefined} aria-hidden="true" /><span>{t("刷新")}</span>
           </StudioButton>
         </div>
       </div>
 
-      {/* 4 KPI Summary Cards */}
-      <div className="desktop-kpi-grid">
-        <div className="desktop-surface-card desktop-kpi-card">
-          <div className="desktop-kpi-body">
-            <div className="desktop-kpi-label">{t("累计采集记录")}</div>
-            <div className="desktop-kpi-value text-[var(--accent-ink)]">{data.stats.totalRecords}</div>
-          </div>
-          <span className="desktop-kpi-icon" data-tone="accent" aria-hidden="true">
-            <Database size={18} />
+      {/* Compact 4-column Summary Strip */}
+      <div className="desktop-surface-card cf-summary-strip" data-cols="4" role="region" aria-label={t("数据中心概览")}>
+        <div className="cf-task-stat" data-tone={data.stats.totalRecords > 0 ? "default" : "muted"}>
+          <span className="cf-task-stat-label">
+            <span>{t("累计采集条数")}</span>
           </span>
+          <strong className="cf-task-stat-value tabular-nums">{formatDataCount(data.stats.totalRecords, locale)}</strong>
         </div>
-        <div className="desktop-surface-card desktop-kpi-card">
-          <div className="desktop-kpi-body">
-            <div className="desktop-kpi-label">{t("今日新增入库")}</div>
-            <div className="desktop-kpi-value text-[var(--success)]">{data.stats.todayRecords}</div>
-          </div>
-          <span className="desktop-kpi-icon" data-tone="success" aria-hidden="true">
-            <CalendarDays size={18} />
+
+        <div className="cf-task-stat" data-tone={data.stats.todayRecords > 0 ? "success" : "muted"}>
+          <span className="cf-task-stat-label">
+            <span className="cf-task-stat-dot" data-tone={data.stats.todayRecords > 0 ? "success" : "idle"} aria-hidden="true" />
+            <span>{t("今日新增")}</span>
           </span>
+          <strong className="cf-task-stat-value tabular-nums">{formatDataCount(data.stats.todayRecords, locale)}</strong>
         </div>
-        <div className="desktop-surface-card desktop-kpi-card">
-          <div className="desktop-kpi-body">
-            <div className="desktop-kpi-label">{t("采集数据集")}</div>
-            <div className="desktop-kpi-value">{data.stats.datasetCount}</div>
-          </div>
-          <span className="desktop-kpi-icon" data-tone="neutral" aria-hidden="true">
-            <Layers size={18} />
+
+        <div className="cf-task-stat" data-tone={data.stats.datasetCount > 0 ? "default" : "muted"}>
+          <span className="cf-task-stat-label">
+            <span>{t("数据集")}</span>
           </span>
+          <strong className="cf-task-stat-value tabular-nums">{formatDataCount(data.stats.datasetCount, locale)}</strong>
         </div>
-        <div
-          className={`desktop-surface-card desktop-kpi-card ${data.stats.deliveryErrorCount > 0 ? "cursor-pointer" : ""}`}
+
+        <button
+          type="button"
+          className="cf-task-stat cf-task-stat-btn cf-task-stat-total"
+          data-active={errorOnly || undefined}
+          data-tone={data.stats.deliveryErrorCount > 0 ? "danger" : "muted"}
+          aria-pressed={errorOnly}
+          aria-label={errorOnly ? t("清除「推送异常」筛选") : t("仅查看推送异常记录")}
+          title={t("点击切换仅看外部推送异常记录")}
           onClick={() => {
-            if (data.stats.deliveryErrorCount > 0 || errorOnly) {
-              setErrorOnly((v) => !v);
-              setPage(1);
-            }
+            setErrorOnly((v) => !v);
+            setPage(1);
           }}
-          title={data.stats.deliveryErrorCount > 0 ? t("点击快速筛选外部推送异常记录") : undefined}
         >
-          <div className="desktop-kpi-body">
-            <div className="desktop-kpi-label">{t("外部推送异常")}</div>
-            <div className={`desktop-kpi-value ${data.stats.deliveryErrorCount > 0 ? "text-[var(--danger)]" : ""}`}>
-              {data.stats.deliveryErrorCount}
-            </div>
-          </div>
-          <span className="desktop-kpi-icon" data-tone={data.stats.deliveryErrorCount > 0 ? "danger" : "warning"} aria-hidden="true">
-            <AlertTriangle size={18} />
+          <span className="cf-task-stat-label">
+            <span className="cf-task-stat-dot" data-tone={data.stats.deliveryErrorCount > 0 ? "danger" : "idle"} aria-hidden="true" />
+            <span>{t("推送异常")}</span>
           </span>
-        </div>
+          <strong className="cf-task-stat-value tabular-nums">{formatDataCount(data.stats.deliveryErrorCount, locale)}</strong>
+        </button>
       </div>
 
       {/* Main Table Panel */}
@@ -564,14 +604,25 @@ export function DataCenterView({
         <div className="desktop-data-toolbar">
           <div className="desktop-data-filters">
             <div className="desktop-search-box desktop-data-search">
-              <Search size={14} />
+              <Search size={14} aria-hidden="true" />
               <input
                 type="text"
-                placeholder={t("搜索字段内容、流程、数据集或 Run ID...")}
+                placeholder={t("搜索内容、流程、数据集或 Run ID...")}
                 aria-label={t("搜索采集数据")}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
+              {query && (
+                <button
+                  type="button"
+                  className="cf-search-clear"
+                  aria-label={t("清空搜索")}
+                  title={t("清空搜索")}
+                  onClick={() => setQuery("")}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              )}
             </div>
 
             <StudioSelect
@@ -587,7 +638,7 @@ export function DataCenterView({
               <StudioSelect.Option value="all">{t("全部流程")}</StudioSelect.Option>
               {data.ruleOptions.map((opt) => (
                 <StudioSelect.Option key={opt.ruleId} value={opt.ruleId}>
-                  {opt.ruleName} ({opt.count})
+                  {opt.ruleName} ({formatDataCount(opt.count, locale)})
                 </StudioSelect.Option>
               ))}
             </StudioSelect>
@@ -604,7 +655,7 @@ export function DataCenterView({
               <StudioSelect.Option value="all">{t("全部数据集")}</StudioSelect.Option>
               {filteredDatasetOptions.map((opt) => (
                 <StudioSelect.Option key={`${opt.ruleId}:${opt.datasetName}`} value={opt.datasetName}>
-                  {opt.datasetName} ({opt.count})
+                  {opt.datasetName} ({formatDataCount(opt.count, locale)})
                 </StudioSelect.Option>
               ))}
             </StudioSelect>
@@ -621,7 +672,7 @@ export function DataCenterView({
               <StudioSelect.Option value="all">{t("全部来源")}</StudioSelect.Option>
               <StudioSelect.Option value="manual">{t("任务中心")}</StudioSelect.Option>
               <StudioSelect.Option value="schedule">{t("计划任务")}</StudioSelect.Option>
-              <StudioSelect.Option value="studio">{t("编排器全量")}</StudioSelect.Option>
+              <StudioSelect.Option value="studio">{t("编排器")}</StudioSelect.Option>
             </StudioSelect>
 
             <div className="desktop-data-date-group" aria-label={t("入库日期筛选")}>
@@ -646,6 +697,7 @@ export function DataCenterView({
             <button
               type="button"
               className={`desktop-data-chip ${errorOnly ? "is-active" : ""}`}
+              aria-pressed={errorOnly}
               onClick={() => { setErrorOnly((v) => !v); setPage(1); }}
             >
               {t("仅看推送异常")}
@@ -657,13 +709,15 @@ export function DataCenterView({
               <button
                 type="button"
                 className={activeViewMode === "summary" ? "is-active" : ""}
+                aria-pressed={activeViewMode === "summary"}
                 onClick={() => setViewMode("summary")}
               >
-                <LayoutList size={13} /><span>{t("摘要视图")}</span>
+                <LayoutList size={13} aria-hidden="true" /><span>{t("摘要视图")}</span>
               </button>
               <button
                 type="button"
                 className={activeViewMode === "table" ? "is-active" : ""}
+                aria-pressed={activeViewMode === "table"}
                 aria-disabled={!canUseTableView}
                 title={
                   !hasSchemaFilter
@@ -686,7 +740,7 @@ export function DataCenterView({
                   setViewMode("table");
                 }}
               >
-                <Table2 size={13} /><span>{t("结构化表格")}</span>
+                <Table2 size={13} aria-hidden="true" /><span>{t("结构化表格")}</span>
               </button>
             </div>
           </div>
@@ -697,22 +751,22 @@ export function DataCenterView({
           <div className="flex items-center gap-2.5 flex-wrap">
             {selectedIds.size > 0 ? (
               <>
-                <span className="text-xs">
+                <span className="text-xs tabular-nums">
                   {renderBoldValue(
                     t("已勾选 {count} 条数据（支持跨页保留）", { count: BOLD_TOKEN }),
-                    selectedIds.size,
+                    formatDataCount(selectedIds.size, locale),
                   )}
                 </span>
                 <StudioButton
                   className="studio-button desktop-clear-selection-btn"
                   onClick={() => setSelectedIds(new Set())}
                 >
-                  <X size={13} /><span>{t("清空勾选")}</span>
+                  <X size={13} aria-hidden="true" /><span>{t("清空勾选")}</span>
                 </StudioButton>
               </>
             ) : (
-              <span className="text-xs text-[var(--muted)]">
-                {t("共 {total} 条记录 · 请勾选数据后执行导出、补推或删除", { total: data.total })}
+              <span className="text-xs text-[var(--muted)] tabular-nums">
+                {t("共 {total} 条记录 · 勾选后可导出、补推或删除", { total: formatDataCount(data.total, locale) })}
               </span>
             )}
           </div>
@@ -729,7 +783,7 @@ export function DataCenterView({
                 openRedeliverModal(Array.from(selectedIds));
               }}
             >
-              <Send size={13} /><span>{t("批量补推")}</span>
+              <Send size={13} aria-hidden="true" /><span>{t("批量补推")}</span>
             </StudioButton>
 
             <div className="desktop-export-dropdown" ref={exportMenuRef}>
@@ -746,23 +800,23 @@ export function DataCenterView({
                   if (!exportingFmt) setExportMenuOpen((open) => !open);
                 }}
               >
-                <Download size={13} />
+                <Download size={13} aria-hidden="true" />
                 <span>{exportingFmt ? t("导出 {format} 中…", { format: exportingFmt.toUpperCase() }) : t("导出")}</span>
-                <ChevronDown size={13} />
+                <ChevronDown size={13} aria-hidden="true" />
               </StudioButton>
               {exportMenuOpen && selectedIds.size > 0 && (
                 <div className="desktop-export-menu" role="menu" aria-label={t("选择导出格式")}>
                   <button type="button" role="menuitem" onClick={() => { setExportMenuOpen(false); void handleExport("xlsx"); }}>
-                    <FileSpreadsheet size={14} /><span>{t("导出 Excel (.xlsx)")}</span>
+                    <FileSpreadsheet size={14} aria-hidden="true" /><span>{t("导出 Excel (.xlsx)")}</span>
                   </button>
                   <button type="button" role="menuitem" onClick={() => { setExportMenuOpen(false); void handleExport("csv"); }}>
-                    <FileText size={14} /><span>{t("导出 CSV (.csv)")}</span>
+                    <FileText size={14} aria-hidden="true" /><span>{t("导出 CSV (.csv)")}</span>
                   </button>
                   <button type="button" role="menuitem" onClick={() => { setExportMenuOpen(false); void handleExport("json"); }}>
-                    <FileJson size={14} /><span>{t("导出 JSON (.json)")}</span>
+                    <FileJson size={14} aria-hidden="true" /><span>{t("导出 JSON (.json)")}</span>
                   </button>
                   <button type="button" role="menuitem" onClick={() => { setExportMenuOpen(false); void handleExport("jsonl"); }}>
-                    <Braces size={14} /><span>{t("导出 JSONL (.jsonl)")}</span>
+                    <Braces size={14} aria-hidden="true" /><span>{t("导出 JSONL (.jsonl)")}</span>
                   </button>
                 </div>
               )}
@@ -779,14 +833,25 @@ export function DataCenterView({
                 openDeleteConfirm(Array.from(selectedIds), t("已勾选的 {count} 条采集记录", { count: selectedIds.size }));
               }}
             >
-              <Trash2 size={13} /><span>{t("删除")}</span>
+              <Trash2 size={13} aria-hidden="true" /><span>{t("删除")}</span>
             </StudioButton>
           </div>
         </div>
 
         {/* Data Records Table */}
         <div className="desktop-task-table-scroll" tabIndex={0} role="region" aria-label={t("数据中心列表")} data-empty={data.records.length === 0}>
-          <table className="desktop-task-table desktop-data-table">
+          <table className={`desktop-task-table desktop-data-table ${activeViewMode === "summary" ? "cf-data-summary-table" : ""}`}>
+            {activeViewMode === "summary" && (
+              <colgroup>
+                <col className="cf-dc-col-check" />
+                <col className="cf-dc-col-flow" />
+                <col className="cf-dc-col-preview" />
+                <col className="cf-dc-col-source" />
+                <col className="cf-dc-col-delivery" />
+                <col className="cf-dc-col-time" />
+                <col className="cf-dc-col-actions" />
+              </colgroup>
+            )}
             <thead>
               <tr>
                 <th style={{ width: 42 }}>
@@ -801,7 +866,7 @@ export function DataCenterView({
                 </th>
                 {activeViewMode === "summary" ? (
                   <>
-                    <th>{t("采集流程 / 数据集")}</th>
+                    <th>{t("流程与数据集")}</th>
                     <th>{t("数据摘要")}</th>
                     <th>{t("来源")}</th>
                     <th>{t("外部投递")}</th>
@@ -845,24 +910,34 @@ export function DataCenterView({
 
                     {activeViewMode === "summary" ? (
                       <>
-                        <td>
-                          <div className="desktop-task-title" title={rec.ruleName}>{rec.ruleName}</div>
-                          <div className="text-[11px] text-[var(--muted)] mt-0.5 flex items-center gap-1.5">
-                            <span className="desktop-badge desktop-badge-neutral">{rec.datasetName}</span>
-                            <span>#{rec.recordIndex + 1}</span>
+                        <td className="cf-cell-task">
+                          <div className="cf-task-primary-row">
+                            <button
+                              type="button"
+                              className="cf-task-name-btn"
+                              title={rec.ruleName}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDetailRecord(rec);
+                                setDetailTab("fields");
+                              }}
+                            >
+                              {rec.ruleName}
+                            </button>
+                          </div>
+                          <div className="cf-task-sub-row">
+                            <span className="cf-dataset-token cf-dc-dataset-token" title={rec.datasetName}>
+                              <Database size={10} aria-hidden="true" />
+                              <span>{rec.datasetName}</span>
+                            </span>
+                            <span className="cf-task-run-id tabular-nums">#{formatDataCount(rec.recordIndex + 1, locale)}</span>
                           </div>
                         </td>
-                        <td>
-                          <div className="desktop-data-preview" title={rec.previewText}>{rec.previewText || "—"}</div>
+                        <td className="cf-cell-progress">
+                          <div className="cf-dc-preview" title={rec.previewText}>{rec.previewText || "—"}</div>
                         </td>
                         <td>
-                          <span className={`desktop-badge ${
-                            rec.triggerSource === "schedule"
-                              ? "desktop-badge-accent"
-                              : rec.triggerSource === "studio"
-                                ? "desktop-badge-neutral"
-                                : "desktop-badge-success"
-                          }`}>
+                          <span className="cf-dc-source-text">
                             {TRIGGER_LABELS[rec.triggerSource] ? t(TRIGGER_LABELS[rec.triggerSource]) : rec.triggerSource}
                           </span>
                         </td>
@@ -882,7 +957,7 @@ export function DataCenterView({
 
                     <td>
                       {latestDeliveries.length === 0 ? (
-                        <span className="text-xs text-[var(--muted)]">{t("仅数据中心")}</span>
+                        <span className="cf-task-rows-empty">{t("仅本地")}</span>
                       ) : (
                         <div className="flex items-center gap-1 flex-wrap">
                           {latestDeliveries.map((d, idx) => {
@@ -908,12 +983,20 @@ export function DataCenterView({
                       )}
                     </td>
 
-                    <td className="tabular-nums text-[var(--muted)]">{formatDateTime(rec.emittedAt, DATE_TIME_FORMAT_OPTIONS)}</td>
+                    <td className="cf-cell-time tabular-nums">
+                      <time
+                        className="cf-task-time-primary"
+                        dateTime={rec.emittedAt || undefined}
+                        title={formatDateTime(rec.emittedAt, DATE_TIME_FORMAT_OPTIONS)}
+                      >
+                        {formatDataTimeCompact(rec.emittedAt, locale)}
+                      </time>
+                    </td>
 
-                    <td className="text-right" onClick={(e) => e.stopPropagation()}>
-                      <div className="inline-flex items-center justify-end gap-1">
+                    <td className="text-right cf-cell-actions" onClick={(e) => e.stopPropagation()}>
+                      <div className="cf-task-row-actions">
                         <StudioButton
-                          className="studio-icon-button desktop-action-accent"
+                          className="studio-icon-button cf-task-row-btn cf-task-row-detail"
                           title={t("查看详情")}
                           aria-label={t("查看详情 {id}", { id: rec.id })}
                           onClick={() => {
@@ -921,23 +1004,23 @@ export function DataCenterView({
                             setDetailTab("fields");
                           }}
                         >
-                          <Eye size={14} />
+                          <Eye size={14} aria-hidden="true" />
                         </StudioButton>
                         <StudioButton
-                          className="studio-icon-button"
+                          className="studio-icon-button cf-task-row-btn"
                           title={t("补推外部目标")}
                           aria-label={t("补推外部目标 {id}", { id: rec.id })}
                           onClick={() => openRedeliverModal([rec.id])}
                         >
-                          <Send size={14} />
+                          <Send size={14} aria-hidden="true" />
                         </StudioButton>
                         <StudioButton
-                          className="studio-icon-button desktop-action-danger"
+                          className="studio-icon-button cf-task-row-btn cf-task-row-danger"
                           title={t("删除记录")}
                           aria-label={t("删除记录 {id}", { id: rec.id })}
                           onClick={() => openDeleteConfirm([rec.id], t("该条采集记录 ({datasetName})", { datasetName: rec.datasetName }))}
                         >
-                          <Trash2 size={14} />
+                          <Trash2 size={14} aria-hidden="true" />
                         </StudioButton>
                       </div>
                     </td>
@@ -948,17 +1031,26 @@ export function DataCenterView({
           </table>
 
           {data.records.length === 0 && (
-            <div className="desktop-task-empty">
-              <div className="grid justify-items-center gap-2">
-                <Database size={26} className="text-[var(--muted-quiet)]" />
-                <p className="m-0">
-                  {loading
-                    ? t("正在读取采集数据…")
-                    : data.stats.totalRecords > 0
-                      ? t("当前筛选条件下暂无匹配数据。")
-                      : t("暂无持久化采集数据；在编排器「运行完整流程」、任务中心或计划任务执行含「标准结果输出」的流程后，结果将自动汇总至此。")}
-                </p>
-              </div>
+            <div className="cf-task-empty" role="status">
+              {loading ? (
+                <div className="cf-task-empty-loading">
+                  <Loader2 size={15} className="animate-spin" aria-hidden="true" />
+                  <span>{t("正在读取采集数据…")}</span>
+                </div>
+              ) : hasFilters || data.stats.totalRecords > 0 ? (
+                <>
+                  <p className="cf-task-empty-title">{t("没有找到匹配的采集记录")}</p>
+                  <p className="cf-task-empty-desc">{t("尝试更换关键词，或重置筛选条件查看全部数据。")}</p>
+                  <StudioButton className="studio-button" onClick={resetAllFilters}>
+                    <span>{t("重置筛选")}</span>
+                  </StudioButton>
+                </>
+              ) : (
+                <>
+                  <p className="cf-task-empty-title">{t("暂无采集数据")}</p>
+                  <p className="cf-task-empty-desc">{t("运行代码流或计划任务产出结果后，数据会自动汇总到这里。")}</p>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -975,8 +1067,8 @@ export function DataCenterView({
             itemUnit={t("条记录")}
             summary={t("第 {page} / {totalPages} 页 · 共 {total} 条记录", {
               page: safePage,
-              totalPages,
-              total: data.total,
+              totalPages: formatDataCount(totalPages, locale),
+              total: formatDataCount(data.total, locale),
             })}
             disabled={loading}
             onPageChange={setPage}

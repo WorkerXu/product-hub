@@ -1222,7 +1222,7 @@ class DesktopChromiumProvider(BrowserProvider):
             if self.mode == "connect" or self.kind == "extension-bridge":
                 raise ValueError(
                     "原生 Playwright CDP 逃生舱仅支持本机托管启动的 Chromium/CloakBrowser 运行环境，"
-                    "不支持外部 CDP 连接或 GeeFox 插件连接。"
+                    "不支持外部 CDP 连接或 Product Hub 插件连接。"
                 )
             _resolve_local_cdp_executable({
                 "executable_path": self.executable_path,
@@ -1697,7 +1697,7 @@ def create_provider_from_profile(
     if kind == "extension-bridge":
         if expose_cdp:
             raise ValueError(
-                "GeeFox 插件连接不支持原生 Playwright CDP 逃生舱（browserCdpEnabled=true），"
+                "Product Hub 插件连接不支持原生 Playwright CDP 逃生舱（browserCdpEnabled=true），"
                 "请使用 ctx.browser.* API 或切换为 Chromium/CloakBrowser 运行环境。"
             )
         from .extension_bridge import ExtensionBrowserProvider, normalize_extension_config

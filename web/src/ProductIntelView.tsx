@@ -80,6 +80,40 @@ const PATH_LABELS: Record<string, string> = {
   created_pending: "新建待审组",
 };
 
+const ATTR_STATUS_LABELS: Record<string, string> = {
+  ok: "已提取",
+  missing: "未提取",
+  unit_suspect: "单位存疑",
+  ambiguous: "待确认",
+  fallback: "回退值",
+  error: "异常",
+};
+
+const JOB_STATUS_LABELS: Record<string, string> = {
+  completed: "已完成",
+  running: "运行中",
+  queued: "排队中",
+  failed: "执行失败",
+  stopped: "已停止",
+  cancelled: "已取消",
+};
+
+const JOB_TRIGGER_LABELS: Record<string, string> = {
+  manual: "手动批跑",
+  auto_emit: "入库自动",
+  auto: "入库自动",
+  backfill: "历史回填",
+};
+
+function formatPiCount(value: number | null | undefined): string {
+  const safe = typeof value === "number" && Number.isFinite(value) ? value : 0;
+  try {
+    return new Intl.NumberFormat("zh-CN").format(safe);
+  } catch {
+    return String(safe);
+  }
+}
+
 interface SubFieldDraft {
   key: string;
   label: string;
@@ -837,43 +871,114 @@ export function ProductIntelView({
     [groups],
   );
 
+  const hasGroupFilters = Boolean(groupQuery.trim()) || groupAttrFilter !== "all" || groupStatusFilter !== "all";
+  const selectedProfileBindingsCount = useMemo(
+    () => (selectedProfile ? bindings.filter((b) => b.profileId === selectedProfile.id).length : 0),
+    [bindings, selectedProfile],
+  );
+
   return (
-    <section className="desktop-page-view pi-page">
-      <DesktopPageHeading
-        title="属性中心"
-        description="全可配置商品属性方案、按需看图补抽、属性归组治理与新属性发现"
-      >
+    <section className="desktop-page-view pi-page" aria-label="属性中心">
+      <div className="desktop-data-header-row">
+        <DesktopPageHeading
+          title="属性中心"
+          description="配置商品属性提取方案、归组别名词典、新属性发现与批跑调试。"
+        />
         <div className="pi-heading-actions">
           {profiles.length > 0 && (
             <StudioSelect
+              aria-label="当前属性方案"
               value={selectedProfile?.id ?? ""}
               onChange={(val: string) => {
                 setSelectedProfileId(val);
                 setGroupAttrFilter("all");
                 setSelectedGroupIds([]);
               }}
-              style={{ minWidth: 200 }}
+              style={{ minWidth: 210 }}
             >
               {profiles.map((p) => (
                 <StudioSelect.Option key={p.id} value={p.id}>
-                  {p.name} (v{p.version})
+                  {p.name} · v{p.version}
                 </StudioSelect.Option>
               ))}
             </StudioSelect>
           )}
-          <StudioButton className="studio-button" onClick={() => void refreshAll()}>
-            <RefreshCw size={14} />
+          <StudioButton className="studio-button" disabled={loading} onClick={() => void refreshAll()}>
+            <RefreshCw size={14} className={loading ? "animate-spin" : undefined} aria-hidden="true" />
             <span>刷新</span>
           </StudioButton>
         </div>
-      </DesktopPageHeading>
+      </div>
+
+      {!loading && selectedProfile && (
+        <div className="desktop-surface-card cf-summary-strip" data-cols="4" role="region" aria-label="当前方案概览">
+          <button
+            type="button"
+            className="cf-task-stat cf-task-stat-btn"
+            data-active={subTab === "profiles" || undefined}
+            data-tone={selectedProfile.stats.ownAttributeCount > 0 ? "default" : "muted"}
+            aria-pressed={subTab === "profiles"}
+            onClick={() => setSubTab("profiles")}
+          >
+            <span className="cf-task-stat-label">
+              <span>属性字段</span>
+              <span className="cf-task-stat-sub tabular-nums">v{selectedProfile.version}</span>
+            </span>
+            <strong className="cf-task-stat-value tabular-nums">{formatPiCount(selectedProfile.stats.ownAttributeCount)}</strong>
+          </button>
+
+          <button
+            type="button"
+            className="cf-task-stat cf-task-stat-btn"
+            data-active={subTab === "groups" || undefined}
+            data-tone={selectedProfile.stats.groupCount > 0 ? "default" : "muted"}
+            aria-pressed={subTab === "groups"}
+            onClick={() => setSubTab("groups")}
+          >
+            <span className="cf-task-stat-label">
+              <span className="cf-task-stat-dot" data-tone={selectedProfile.stats.groupCount > 0 ? "success" : "idle"} aria-hidden="true" />
+              <span>标准属性组</span>
+            </span>
+            <strong className="cf-task-stat-value tabular-nums">{formatPiCount(selectedProfile.stats.groupCount)}</strong>
+          </button>
+
+          <button
+            type="button"
+            className="cf-task-stat cf-task-stat-btn"
+            data-active={subTab === "discoveries" || undefined}
+            data-tone={selectedProfile.stats.openDiscoveryCount > 0 ? "accent" : "muted"}
+            aria-pressed={subTab === "discoveries"}
+            onClick={() => setSubTab("discoveries")}
+          >
+            <span className="cf-task-stat-label">
+              <span className="cf-task-stat-dot" data-tone={selectedProfile.stats.openDiscoveryCount > 0 ? "accent" : "idle"} aria-hidden="true" />
+              <span>待处理新发现</span>
+            </span>
+            <strong className="cf-task-stat-value tabular-nums">{formatPiCount(selectedProfile.stats.openDiscoveryCount)}</strong>
+          </button>
+
+          <button
+            type="button"
+            className="cf-task-stat cf-task-stat-btn cf-task-stat-total"
+            data-active={subTab === "debug" || undefined}
+            data-tone={selectedProfileBindingsCount > 0 ? "default" : "muted"}
+            aria-pressed={subTab === "debug"}
+            onClick={() => setSubTab("debug")}
+          >
+            <span className="cf-task-stat-label">
+              <span>已绑定数据集</span>
+            </span>
+            <strong className="cf-task-stat-value tabular-nums">{formatPiCount(selectedProfileBindingsCount)}</strong>
+          </button>
+        </div>
+      )}
 
       <div className="pi-subtabs" role="tablist" aria-label="属性中心功能区">
         {(
           [
-            { id: "profiles", label: "属性方案与字段配置", Icon: Layers },
-            { id: "groups", label: "属性组与别名管理", Icon: Tag },
-            { id: "discoveries", label: "新属性发现池", Icon: Sparkles, badge: totalOpenDiscoveries },
+            { id: "profiles", label: "方案与字段", Icon: Layers },
+            { id: "groups", label: "属性组与别名", Icon: Tag },
+            { id: "discoveries", label: "新属性发现", Icon: Sparkles, badge: totalOpenDiscoveries },
             { id: "debug", label: "试跑与批跑", Icon: Play },
           ] as const
         ).map(({ id, label, Icon, ...rest }) => {
@@ -887,17 +992,17 @@ export function ProductIntelView({
               className={`pi-subtab ${subTab === id ? "is-active" : ""}`}
               onClick={() => setSubTab(id)}
             >
-              <Icon size={14} />
+              <Icon size={14} aria-hidden="true" />
               <span>{label}</span>
-              {badge > 0 && <span className="pi-tab-badge">{badge}</span>}
+              {badge > 0 && <span className="pi-tab-badge tabular-nums">{formatPiCount(badge)}</span>}
             </button>
           );
         })}
       </div>
 
       {loading ? (
-        <div className="pi-empty-state">
-          <Loader2 size={18} className="desktop-studio-spin" />
+        <div className="pi-empty-state" role="status">
+          <Loader2 size={18} className="desktop-studio-spin" aria-hidden="true" />
           <span>正在加载属性中心…</span>
         </div>
       ) : (
@@ -916,8 +1021,8 @@ export function ProductIntelView({
                       onClick={() => void handleLoadExample()}
                       title="创建一个可选的演示方案"
                     >
-                      <Wand2 size={13} />
-                      <span>示例模板</span>
+                      <Wand2 size={13} aria-hidden="true" />
+                      <span>示例</span>
                     </StudioButton>
                     <StudioButton
                       className="studio-button primary-button"
@@ -930,15 +1035,16 @@ export function ProductIntelView({
                         })
                       }
                     >
-                      <Plus size={13} />
+                      <Plus size={13} aria-hidden="true" />
                       <span>新建</span>
                     </StudioButton>
                   </div>
                 </div>
 
                 {profiles.length === 0 ? (
-                  <div className="pi-empty-state">
-                    <p>暂无属性方案</p>
+                  <div className="cf-task-empty pi-empty-compact" role="status">
+                    <p className="cf-task-empty-title">暂无属性方案</p>
+                    <p className="cf-task-empty-desc">新建空白方案，或载入示例模板快速开始。</p>
                     <div className="pi-inline-actions">
                       <StudioButton
                         className="studio-button primary-button"
@@ -951,48 +1057,60 @@ export function ProductIntelView({
                           })
                         }
                       >
-                        <Plus size={13} />
-                        <span>新建属性方案</span>
+                        <Plus size={13} aria-hidden="true" />
+                        <span>新建方案</span>
                       </StudioButton>
                       <StudioButton className="studio-button" onClick={() => void handleLoadExample()}>
-                        <Wand2 size={13} />
-                        <span>载入示例方案</span>
+                        <Wand2 size={13} aria-hidden="true" />
+                        <span>载入示例</span>
                       </StudioButton>
                     </div>
                   </div>
                 ) : (
                   <ul className="pi-profile-list">
-                    {profiles.map((p) => (
-                      <li
-                        key={p.id}
-                        className={`pi-profile-item ${selectedProfile?.id === p.id ? "is-selected" : ""}`}
-                        onClick={() => setSelectedProfileId(p.id)}
-                      >
-                        <div className="pi-profile-item-top">
-                          <strong>{p.name}</strong>
-                          <span className="pi-chip">v{p.version}</span>
-                        </div>
-                        <div className="pi-profile-item-meta">
-                          <span>{p.stats.ownAttributeCount} 字段</span>
-                          <span>{p.stats.groupCount} 组</span>
-                          {p.stats.openDiscoveryCount > 0 && (
-                            <span className="pi-text-accent">{p.stats.openDiscoveryCount} 新发现</span>
-                          )}
-                        </div>
-                      </li>
-                    ))}
+                    {profiles.map((p) => {
+                      const active = selectedProfile?.id === p.id;
+                      return (
+                        <li key={p.id}>
+                          <button
+                            type="button"
+                            className={`pi-profile-item ${active ? "is-selected" : ""}`}
+                            aria-current={active ? "true" : undefined}
+                            onClick={() => setSelectedProfileId(p.id)}
+                          >
+                            <div className="pi-profile-item-top">
+                              <strong className="truncate">{p.name}</strong>
+                              <span className="pi-profile-ver tabular-nums">v{p.version}</span>
+                            </div>
+                            <div className="pi-profile-item-meta tabular-nums">
+                              <span>{formatPiCount(p.stats.ownAttributeCount)} 字段</span>
+                              <span>{formatPiCount(p.stats.groupCount)} 组</span>
+                              {p.stats.openDiscoveryCount > 0 && (
+                                <span className="pi-text-accent">{formatPiCount(p.stats.openDiscoveryCount)} 新发现</span>
+                              )}
+                            </div>
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </aside>
 
               <div className="pi-card pi-profile-detail">
                 {!selectedProfile ? (
-                  <div className="pi-empty-state">请选择或新建一个属性方案</div>
+                  <div className="cf-task-empty">
+                    <p className="cf-task-empty-title">尚未选择属性方案</p>
+                    <p className="cf-task-empty-desc">从左侧选择一个已有方案，或点击「新建」创建新方案。</p>
+                  </div>
                 ) : (
                   <>
                     <div className="pi-card-header">
-                      <div>
-                        <h3>{selectedProfile.name}</h3>
+                      <div className="min-w-0">
+                        <div className="pi-detail-title-row">
+                          <h3>{selectedProfile.name}</h3>
+                          <span className="pi-profile-ver tabular-nums">v{selectedProfile.version}</span>
+                        </div>
                         {selectedProfile.description && (
                           <p className="pi-muted-line">{selectedProfile.description}</p>
                         )}
@@ -1018,33 +1136,36 @@ export function ProductIntelView({
                             })
                           }
                         >
-                          <Pencil size={13} />
+                          <Pencil size={13} aria-hidden="true" />
                           <span>编辑方案</span>
                         </StudioButton>
                         <StudioButton
-                          className="studio-button"
+                          className="studio-icon-button cf-task-row-btn cf-task-row-danger"
+                          title="删除方案"
+                          aria-label={`删除方案 ${selectedProfile.name}`}
                           onClick={() => void handleDeleteProfile(selectedProfile)}
                         >
-                          <Trash2 size={13} />
+                          <Trash2 size={14} aria-hidden="true" />
                         </StudioButton>
                         <StudioButton
                           className="studio-button primary-button"
                           onClick={() => setAttrModal(emptyAttrDraft())}
                         >
-                          <Plus size={13} />
+                          <Plus size={13} aria-hidden="true" />
                           <span>新增属性</span>
                         </StudioButton>
                       </div>
                     </div>
 
                     {effectiveAttributes.length === 0 ? (
-                      <div className="pi-empty-state">
-                        <p>当前方案尚无属性字段</p>
+                      <div className="cf-task-empty">
+                        <p className="cf-task-empty-title">当前方案尚无属性字段</p>
+                        <p className="cf-task-empty-desc">添加品牌、类目、材质或尺寸等字段，定义提取与归组规则。</p>
                         <StudioButton
                           className="studio-button primary-button"
                           onClick={() => setAttrModal(emptyAttrDraft())}
                         >
-                          <Plus size={13} />
+                          <Plus size={13} aria-hidden="true" />
                           <span>添加第一个属性</span>
                         </StudioButton>
                       </div>
@@ -1053,9 +1174,9 @@ export function ProductIntelView({
                         <table className="pi-table">
                           <thead>
                             <tr>
-                              <th>属性编码 / 名称</th>
-                              <th>数据形态与解析</th>
-                              <th>看图补抽</th>
+                              <th>属性与编码</th>
+                              <th>类型与解析</th>
+                              <th>看图策略</th>
                               <th>归组策略</th>
                               <th>状态</th>
                               <th className="pi-col-actions">操作</th>
@@ -1067,18 +1188,18 @@ export function ProductIntelView({
                                 <td>
                                   <div className="pi-cell-title">
                                     <strong>{attr.label}</strong>
-                                    <span className="pi-code">{attr.code}</span>
+                                    <span className="pi-code-quiet">{attr.code}</span>
                                     {attr.required && <span className="pi-chip pi-chip-warn">必填</span>}
                                     {attr.multiValue && <span className="pi-chip">多值</span>}
                                   </div>
                                   {attr.extractionHint && (
-                                    <div className="pi-cell-sub">{attr.extractionHint}</div>
+                                    <div className="pi-cell-sub pi-hint-clamp" title={attr.extractionHint}>{attr.extractionHint}</div>
                                   )}
                                 </td>
                                 <td>
-                                  <span className="pi-chip">{VALUE_TYPE_LABELS[attr.valueType]}</span>
+                                  <div className="pi-cell-primary">{VALUE_TYPE_LABELS[attr.valueType]}</div>
                                   {attr.valueType === "numeric" && attr.parseConfig?.targetUnit && (
-                                    <div className="pi-cell-sub">
+                                    <div className="pi-cell-sub tabular-nums">
                                       单位 {attr.parseConfig.targetUnit}
                                       {attr.parseConfig.minValue != null || attr.parseConfig.maxValue != null
                                         ? ` · ${attr.parseConfig.minValue ?? "-∞"}~${attr.parseConfig.maxValue ?? "+∞"}`
@@ -1087,21 +1208,27 @@ export function ProductIntelView({
                                   )}
                                   {attr.valueType === "composite" && Array.isArray(attr.parseConfig?.subFields) && (
                                     <div className="pi-cell-sub">
-                                      子字段：{attr.parseConfig.subFields.map((s: any) => s.label || s.key).join(" / ")}
+                                      {attr.parseConfig.subFields.map((s: any) => s.label || s.key).join(" / ")}
                                     </div>
                                   )}
                                 </td>
                                 <td>
-                                  <span>{IMAGE_POLICY_LABELS[attr.imagePolicy]}</span>
-                                  {attr.imagePolicy !== "never" && attr.imageConfig?.requiresOcr && (
-                                    <span className="pi-chip pi-chip-accent" style={{ marginLeft: 6 }}>OCR</span>
-                                  )}
+                                  <div className="pi-cell-title">
+                                    <span className={attr.imagePolicy === "never" ? "pi-cell-muted" : "pi-cell-primary"}>
+                                      {IMAGE_POLICY_LABELS[attr.imagePolicy]}
+                                    </span>
+                                    {attr.imagePolicy !== "never" && attr.imageConfig?.requiresOcr && (
+                                      <span className="pi-chip pi-chip-accent">OCR</span>
+                                    )}
+                                  </div>
                                 </td>
                                 <td>
-                                  <span>{GROUPING_MODE_LABELS[attr.groupingMode]}</span>
+                                  <div className={attr.groupingMode === "none" ? "pi-cell-muted" : "pi-cell-primary"}>
+                                    {GROUPING_MODE_LABELS[attr.groupingMode]}
+                                  </div>
                                   {attr.groupingMode !== "none" && (
                                     <div className="pi-cell-sub">
-                                      {attr.groupingConfig?.scopeAttrCode ? `作用域:${attr.groupingConfig.scopeAttrCode} · ` : ""}
+                                      {attr.groupingConfig?.scopeAttrCode ? `作用域 ${attr.groupingConfig.scopeAttrCode} · ` : ""}
                                       {attr.groupingConfig?.strictness === "strict" ? "严格" : "常规"}
                                       {attr.groupingConfig?.newGroupStatus === "pending" ? " · 新组待审" : ""}
                                     </div>
@@ -1113,18 +1240,24 @@ export function ProductIntelView({
                                   </span>
                                 </td>
                                 <td className="pi-col-actions">
-                                  <StudioButton
-                                    className="studio-button"
-                                    onClick={() => setAttrModal(attrToDraft(attr))}
-                                  >
-                                    <Pencil size={13} />
-                                  </StudioButton>
-                                  <StudioButton
-                                    className="studio-button"
-                                    onClick={() => void handleDeleteAttribute(attr)}
-                                  >
-                                    <Trash2 size={13} />
-                                  </StudioButton>
+                                  <div className="cf-task-row-actions">
+                                    <StudioButton
+                                      className="studio-icon-button cf-task-row-btn cf-task-row-detail"
+                                      title="编辑属性"
+                                      aria-label={`编辑属性 ${attr.label}`}
+                                      onClick={() => setAttrModal(attrToDraft(attr))}
+                                    >
+                                      <Pencil size={13} aria-hidden="true" />
+                                    </StudioButton>
+                                    <StudioButton
+                                      className="studio-icon-button cf-task-row-btn cf-task-row-danger"
+                                      title="删除属性"
+                                      aria-label={`删除属性 ${attr.label}`}
+                                      onClick={() => void handleDeleteAttribute(attr)}
+                                    >
+                                      <Trash2 size={13} aria-hidden="true" />
+                                    </StudioButton>
+                                  </div>
                                 </td>
                               </tr>
                             ))}
@@ -1146,9 +1279,10 @@ export function ProductIntelView({
               <div className="pi-toolbar">
                 <div className="pi-toolbar-left">
                   <StudioSelect
+                    aria-label="按属性筛选"
                     value={groupAttrFilter}
                     onChange={setGroupAttrFilter}
-                    style={{ width: 160 }}
+                    style={{ width: 168 }}
                   >
                     <StudioSelect.Option value="all">全部属性</StudioSelect.Option>
                     {effectiveAttributes.map((a) => (
@@ -1158,23 +1292,36 @@ export function ProductIntelView({
                     ))}
                   </StudioSelect>
                   <StudioSelect
+                    aria-label="按状态筛选"
                     value={groupStatusFilter}
                     onChange={setGroupStatusFilter}
-                    style={{ width: 130 }}
+                    style={{ width: 126 }}
                   >
                     <StudioSelect.Option value="all">全部状态</StudioSelect.Option>
                     <StudioSelect.Option value="active">已生效</StudioSelect.Option>
                     <StudioSelect.Option value="pending">待审核</StudioSelect.Option>
                     <StudioSelect.Option value="merged">已合并</StudioSelect.Option>
                   </StudioSelect>
-                  <div className="pi-search-box">
-                    <Search size={14} />
+                  <div className="desktop-search-box pi-search-box-unified">
+                    <Search size={14} aria-hidden="true" />
                     <input
-                      className="desktop-field-input"
-                      placeholder="搜索组编码、标准名或别名"
+                      type="text"
+                      placeholder="搜索组编码、标准名或别名..."
+                      aria-label="搜索属性组"
                       value={groupQuery}
                       onChange={(e) => setGroupQuery(e.target.value)}
                     />
+                    {groupQuery && (
+                      <button
+                        type="button"
+                        className="cf-search-clear"
+                        aria-label="清空搜索"
+                        title="清空搜索"
+                        onClick={() => setGroupQuery("")}
+                      >
+                        <X size={12} aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="pi-inline-actions">
@@ -1188,8 +1335,8 @@ export function ProductIntelView({
                       });
                     }}
                   >
-                    <GitMerge size={13} />
-                    <span>合并重定向 ({selectedGroupIds.length})</span>
+                    <GitMerge size={13} aria-hidden="true" />
+                    <span className="tabular-nums">合并重定向 ({selectedGroupIds.length})</span>
                   </StudioButton>
                   <StudioButton
                     className="studio-button primary-button"
@@ -1203,22 +1350,44 @@ export function ProductIntelView({
                       })
                     }
                   >
-                    <Plus size={13} />
+                    <Plus size={13} aria-hidden="true" />
                     <span>新建属性组</span>
                   </StudioButton>
                 </div>
               </div>
 
               {groups.length === 0 ? (
-                <div className="pi-empty-state">暂无属性组记录</div>
+                <div className="cf-task-empty" role="status">
+                  {hasGroupFilters ? (
+                    <>
+                      <p className="cf-task-empty-title">没有找到匹配的属性组</p>
+                      <p className="cf-task-empty-desc">尝试更换关键词，或重置筛选查看全部标准属性组。</p>
+                      <StudioButton
+                        className="studio-button"
+                        onClick={() => {
+                          setGroupQuery("");
+                          setGroupAttrFilter("all");
+                          setGroupStatusFilter("all");
+                        }}
+                      >
+                        <span>重置筛选</span>
+                      </StudioButton>
+                    </>
+                  ) : (
+                    <>
+                      <p className="cf-task-empty-title">暂无属性组词典</p>
+                      <p className="cf-task-empty-desc">手动新建标准属性组，或通过试跑与批跑自动沉淀归组词典。</p>
+                    </>
+                  )}
+                </div>
               ) : (
                 <div className="pi-table-wrap">
                   <table className="pi-table">
                     <thead>
                       <tr>
                         <th style={{ width: 36 }} />
-                        <th>属性 / 作用域</th>
-                        <th>组编码 / 标准名</th>
+                        <th>属性与作用域</th>
+                        <th>标准名与编码</th>
                         <th>状态</th>
                         <th>别名词典</th>
                         <th className="pi-col-actions">操作</th>
@@ -1233,6 +1402,7 @@ export function ProductIntelView({
                               {g.status !== "merged" && (
                                 <input
                                   type="checkbox"
+                                  aria-label={`选择属性组 ${g.canonicalName}`}
                                   checked={checked}
                                   onChange={(e) => {
                                     setSelectedGroupIds((prev) =>
@@ -1245,13 +1415,13 @@ export function ProductIntelView({
                               )}
                             </td>
                             <td>
-                              <span className="pi-code">{g.attrCode}</span>
+                              <span className="pi-code-quiet">{g.attrCode}</span>
                               {g.scopeKey && <div className="pi-cell-sub">{g.scopeKey}</div>}
                             </td>
                             <td>
                               <div className="pi-cell-title">
                                 <strong>{g.canonicalName}</strong>
-                                <span className="pi-code">{g.groupCode}</span>
+                                <span className="pi-code-quiet">{g.groupCode}</span>
                               </div>
                               {g.status === "merged" && g.mergedIntoGroupCode && (
                                 <div className="pi-cell-sub">重定向至 {g.mergedIntoGroupCode}</div>
@@ -1267,22 +1437,23 @@ export function ProductIntelView({
                                       : ""
                                 }`}
                               >
-                                {g.status === "active" ? "生效" : g.status === "pending" ? "待审" : "已合并"}
+                                {g.status === "active" ? "已生效" : g.status === "pending" ? "待审核" : "已合并"}
                               </span>
                             </td>
                             <td>
                               <div className="pi-alias-list">
                                 {(g.aliases || []).map((a) => (
                                   <span key={a.id} className="pi-alias-chip">
-                                    {a.rawAlias}
+                                    <span>{a.rawAlias}</span>
                                     {g.status !== "merged" && (
                                       <button
                                         type="button"
                                         className="pi-alias-del"
                                         title="删除别名"
+                                        aria-label={`删除别名 ${a.rawAlias}`}
                                         onClick={() => void handleDeleteAlias(a.id)}
                                       >
-                                        <X size={11} />
+                                        <X size={11} aria-hidden="true" />
                                       </button>
                                     )}
                                   </span>
@@ -1292,6 +1463,7 @@ export function ProductIntelView({
                                     <input
                                       className="desktop-field-input pi-alias-input"
                                       placeholder="新增别名"
+                                      aria-label={`为 ${g.canonicalName} 新增别名`}
                                       value={aliasDraftByGroup[g.id] ?? ""}
                                       onChange={(e) =>
                                         setAliasDraftByGroup((prev) => ({ ...prev, [g.id]: e.target.value }))
@@ -1300,40 +1472,48 @@ export function ProductIntelView({
                                         if (e.key === "Enter") void handleAddAlias(g);
                                       }}
                                     />
-                                    <StudioButton className="studio-button" onClick={() => void handleAddAlias(g)}>
-                                      <Plus size={12} />
+                                    <StudioButton
+                                      className="studio-icon-button cf-task-row-btn pi-alias-add-btn"
+                                      title="添加别名"
+                                      aria-label={`添加别名到 ${g.canonicalName}`}
+                                      onClick={() => void handleAddAlias(g)}
+                                    >
+                                      <Plus size={12} aria-hidden="true" />
                                     </StudioButton>
                                   </div>
                                 )}
                               </div>
                             </td>
                             <td className="pi-col-actions">
-                              {g.status === "pending" && (
-                                <StudioButton
-                                  className="studio-button primary-button"
-                                  onClick={() => void handleApproveGroup(g)}
-                                >
-                                  <Check size={13} />
-                                  <span>转正</span>
-                                </StudioButton>
-                              )}
-                              {g.status !== "merged" && activeGroupsForMerge.length > 1 && (
-                                <StudioButton
-                                  className="studio-button"
-                                  onClick={() => {
-                                    const other = activeGroupsForMerge.find(
-                                      (x) => x.id !== g.id && x.attrCode === g.attrCode && x.scopeKey === g.scopeKey,
-                                    );
-                                    setMergeModal({
-                                      sourceIds: [g.id],
-                                      targetGroupId: other?.id ?? "",
-                                    });
-                                  }}
-                                  title="合并到其他组"
-                                >
-                                  <GitMerge size={13} />
-                                </StudioButton>
-                              )}
+                              <div className="cf-task-row-actions">
+                                {g.status === "pending" && (
+                                  <StudioButton
+                                    className="studio-button primary-button"
+                                    onClick={() => void handleApproveGroup(g)}
+                                  >
+                                    <Check size={13} aria-hidden="true" />
+                                    <span>转正</span>
+                                  </StudioButton>
+                                )}
+                                {g.status !== "merged" && activeGroupsForMerge.length > 1 && (
+                                  <StudioButton
+                                    className="studio-icon-button cf-task-row-btn"
+                                    onClick={() => {
+                                      const other = activeGroupsForMerge.find(
+                                        (x) => x.id !== g.id && x.attrCode === g.attrCode && x.scopeKey === g.scopeKey,
+                                      );
+                                      setMergeModal({
+                                        sourceIds: [g.id],
+                                        targetGroupId: other?.id ?? "",
+                                      });
+                                    }}
+                                    title="合并到其他组"
+                                    aria-label={`合并属性组 ${g.canonicalName}`}
+                                  >
+                                    <GitMerge size={13} aria-hidden="true" />
+                                  </StudioButton>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -1353,6 +1533,7 @@ export function ProductIntelView({
               <div className="pi-toolbar">
                 <div className="pi-toolbar-left">
                   <StudioSelect
+                    aria-label="按发现状态筛选"
                     value={discoveryStatusFilter}
                     onChange={setDiscoveryStatusFilter}
                     style={{ width: 140 }}
@@ -1363,20 +1544,34 @@ export function ProductIntelView({
                     <StudioSelect.Option value="all">全部状态</StudioSelect.Option>
                   </StudioSelect>
                 </div>
-                <span className="pi-muted-line">共 {discoveries.length} 条新属性候选</span>
+                <span className="pi-muted-line tabular-nums">共 {formatPiCount(discoveries.length)} 条候选属性</span>
               </div>
 
               {discoveries.length === 0 ? (
-                <div className="pi-empty-state">暂无未定义属性发现</div>
+                <div className="cf-task-empty" role="status">
+                  <p className="cf-task-empty-title">
+                    {discoveryStatusFilter === "open" ? "当前没有待处理的新属性" : "暂无该状态下的发现记录"}
+                  </p>
+                  <p className="cf-task-empty-desc">
+                    {discoveryStatusFilter === "open"
+                      ? "开启「开放新属性发现」并运行试跑或批跑后，未定义候选字段会自动汇总于此。"
+                      : "切换状态筛选查看其他候选记录。"}
+                  </p>
+                  {discoveryStatusFilter !== "all" && (
+                    <StudioButton className="studio-button" onClick={() => setDiscoveryStatusFilter("all")}>
+                      <span>查看全部状态</span>
+                    </StudioButton>
+                  )}
+                </div>
               ) : (
                 <div className="pi-table-wrap">
                   <table className="pi-table">
                     <thead>
                       <tr>
                         <th>建议属性</th>
-                        <th>频次</th>
+                        <th className="cf-th-num">出现频次</th>
                         <th>示例值</th>
-                        <th>原文 / 视觉证据</th>
+                        <th>原文与视觉证据</th>
                         <th>状态</th>
                         <th className="pi-col-actions">操作</th>
                       </tr>
@@ -1387,16 +1582,16 @@ export function ProductIntelView({
                           <td>
                             <div className="pi-cell-title">
                               <strong>{d.suggestedLabel}</strong>
-                              <span className="pi-code">{d.suggestedCode}</span>
+                              <span className="pi-code-quiet">{d.suggestedCode}</span>
                             </div>
                           </td>
-                          <td>
-                            <span className="pi-chip pi-chip-accent">{d.occurrenceCount} 次</span>
+                          <td className="cf-cell-num tabular-nums">
+                            <span className="cf-task-rows-value">{formatPiCount(d.occurrenceCount)}</span>
                           </td>
                           <td>
                             <div className="pi-alias-list">
                               {d.sampleValues.slice(0, 6).map((v, idx) => (
-                                <span key={idx} className="pi-chip">{v}</span>
+                                <span key={idx} className="pi-alias-chip">{v}</span>
                               ))}
                             </div>
                           </td>
@@ -1422,12 +1617,12 @@ export function ProductIntelView({
                           </td>
                           <td className="pi-col-actions">
                             {d.status === "open" && (
-                              <>
+                              <div className="cf-task-row-actions">
                                 <StudioButton
                                   className="studio-button primary-button"
                                   onClick={() => openAdoptModal(d)}
                                 >
-                                  <CheckCircle2 size={13} />
+                                  <CheckCircle2 size={13} aria-hidden="true" />
                                   <span>采纳并配置</span>
                                 </StudioButton>
                                 <StudioButton
@@ -1436,7 +1631,7 @@ export function ProductIntelView({
                                 >
                                   <span>忽略</span>
                                 </StudioButton>
-                              </>
+                              </div>
                             )}
                           </td>
                         </tr>
@@ -1471,7 +1666,7 @@ export function ProductIntelView({
                       disabled={debugRunning || !selectedProfile}
                       onClick={() => void handleRunSingleDebug()}
                     >
-                      {debugRunning ? <Loader2 size={13} className="desktop-studio-spin" /> : <Play size={13} />}
+                      {debugRunning ? <Loader2 size={13} className="desktop-studio-spin" aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
                       <span>{debugRunning ? "执行中…" : "开始试跑"}</span>
                     </StudioButton>
                   </div>
@@ -1500,16 +1695,16 @@ export function ProductIntelView({
                   </div>
                 </div>
 
-                {debugError && <div className="pi-error-banner">{debugError}</div>}
+                {debugError && <div className="pi-error-banner" role="alert">{debugError}</div>}
 
                 {debugResult && (
                   <div className="pi-trace-stack">
                     {/* Step 1 + 2 Summary */}
                     <div className="pi-trace-summary">
-                      <span className="pi-chip">方案 v{debugResult.profileVersion}</span>
+                      <span className="pi-chip tabular-nums">方案 v{debugResult.profileVersion}</span>
                       <span className="pi-chip">{debugResult.cacheHit ? "命中内容缓存" : "实时推理"}</span>
                       <span className={`pi-chip ${debugResult.trace.step2Image?.triggered ? "pi-chip-accent" : ""}`}>
-                        <ImageIcon size={12} />
+                        <ImageIcon size={12} aria-hidden="true" />
                         {debugResult.trace.step2Image?.triggered
                           ? `触发看图补抽 (${debugResult.trace.step2Image.budgetMode === "ocr" ? "OCR高预算" : "标准低预算"} · ${debugResult.trace.step2Image.imageCount}张 · 补全 ${debugResult.trace.step2Image.filledAttrCodes.length} 项)`
                           : `未触发看图 (${debugResult.trace.step2Image?.reason || "无需看图"})`}
@@ -1522,9 +1717,9 @@ export function ProductIntelView({
                         <thead>
                           <tr>
                             <th>属性</th>
-                            <th>提取原值 / 标准化</th>
-                            <th>来源 / 状态</th>
-                            <th>归组路径 / 组编码</th>
+                            <th>提取原值与标准化</th>
+                            <th>来源与状态</th>
+                            <th>归组结果</th>
                             <th>证据</th>
                           </tr>
                         </thead>
@@ -1536,7 +1731,7 @@ export function ProductIntelView({
                               <tr key={attr.code}>
                                 <td>
                                   <strong>{attr.label}</strong>
-                                  <div className="pi-code">{attr.code}</div>
+                                  <div className="pi-code-quiet">{attr.code}</div>
                                 </td>
                                 <td>
                                   <div>{formatVal(attr.rawValue)}</div>
@@ -1549,35 +1744,37 @@ export function ProductIntelView({
                                   )}
                                 </td>
                                 <td>
-                                  <span className={`pi-chip ${attr.source === "image" ? "pi-chip-accent" : ""}`}>
-                                    {attr.source === "image" ? "看图" : "文本"}
-                                  </span>{" "}
-                                  <span
-                                    className={`pi-chip ${
-                                      attr.status === "ok"
-                                        ? "pi-chip-ok"
-                                        : attr.status === "unit_suspect" || attr.status === "ambiguous"
-                                          ? "pi-chip-warn"
-                                          : ""
-                                    }`}
-                                  >
-                                    {attr.status}
-                                  </span>
+                                  <div className="pi-cell-title">
+                                    <span className={`pi-chip ${attr.source === "image" ? "pi-chip-accent" : ""}`}>
+                                      {attr.source === "image" ? "看图" : "文本"}
+                                    </span>
+                                    <span
+                                      className={`pi-chip ${
+                                        attr.status === "ok"
+                                          ? "pi-chip-ok"
+                                          : attr.status === "unit_suspect" || attr.status === "ambiguous"
+                                            ? "pi-chip-warn"
+                                            : ""
+                                      }`}
+                                    >
+                                      {ATTR_STATUS_LABELS[attr.status] || attr.status}
+                                    </span>
+                                  </div>
                                   {attr.warning && <div className="pi-cell-sub">{attr.warning}</div>}
                                 </td>
                                 <td>
                                   {gTrace ? (
                                     <>
-                                      <span className="pi-chip">{PATH_LABELS[gTrace.path] || gTrace.path}</span>
+                                      <div className="pi-cell-primary">{PATH_LABELS[gTrace.path] || gTrace.path}</div>
                                       {grp?.groupCode && (
                                         <div className="pi-cell-sub">
-                                          {grp.groupCode} · {grp.canonicalName}
+                                          {grp.canonicalName} · <span className="pi-code-quiet">{grp.groupCode}</span>
                                           {gTrace.candidatesCount > 0 ? ` (候选 ${gTrace.candidatesCount})` : ""}
                                         </div>
                                       )}
                                     </>
                                   ) : (
-                                    "—"
+                                    <span className="cf-task-rows-empty">—</span>
                                   )}
                                 </td>
                                 <td className="pi-cell-sub">{attr.evidence || "—"}</td>
@@ -1592,22 +1789,22 @@ export function ProductIntelView({
                     {debugResult.discoveredAttributes.length > 0 && (
                       <div className="pi-discovered-box">
                         <h4>
-                          <Sparkles size={14} /> 发现的未定义属性 ({debugResult.discoveredAttributes.length})
+                          <Sparkles size={14} aria-hidden="true" /> 发现的未定义属性 ({debugResult.discoveredAttributes.length})
                         </h4>
                         <div className="pi-discovered-list">
                           {debugResult.discoveredAttributes.map((d, idx) => (
                             <div key={idx} className="pi-discovered-row">
-                              <div>
-                                <strong>{d.suggestedLabel}</strong>{" "}
-                                <span className="pi-code">{d.suggestedCode}</span>
-                                <span className="pi-chip" style={{ marginLeft: 8 }}>{formatVal(d.rawValue)}</span>
-                                {d.evidence && <span className="pi-cell-sub" style={{ marginLeft: 8 }}>{d.evidence}</span>}
+                              <div className="pi-cell-title">
+                                <strong>{d.suggestedLabel}</strong>
+                                <span className="pi-code-quiet">{d.suggestedCode}</span>
+                                <span className="pi-alias-chip">{formatVal(d.rawValue)}</span>
+                                {d.evidence && <span className="pi-cell-sub">{d.evidence}</span>}
                               </div>
                               <StudioButton
                                 className="studio-button primary-button"
                                 onClick={() => openAdoptFromDebug(d)}
                               >
-                                <Plus size={12} />
+                                <Plus size={12} aria-hidden="true" />
                                 <span>直接采纳</span>
                               </StudioButton>
                             </div>
@@ -1629,6 +1826,7 @@ export function ProductIntelView({
                     className="desktop-field-input"
                     list="pi-dataset-options"
                     placeholder="数据中心数据集名称"
+                    aria-label="数据集名称"
                     value={bindingDataset}
                     onChange={(e) => setBindingDataset(e.target.value)}
                   />
@@ -1639,13 +1837,15 @@ export function ProductIntelView({
                   </datalist>
                   <input
                     className="desktop-field-input"
-                    placeholder="文本字段（逗号分隔，留空自动提取）"
+                    placeholder="文本字段（逗号分隔，留空自动）"
+                    aria-label="文本字段"
                     value={bindingTextFields}
                     onChange={(e) => setBindingTextFields(e.target.value)}
                   />
                   <input
                     className="desktop-field-input"
-                    placeholder="图片字段（逗号分隔，留空自动识别）"
+                    placeholder="图片字段（逗号分隔，留空自动）"
+                    aria-label="图片字段"
                     value={bindingImageFields}
                     onChange={(e) => setBindingImageFields(e.target.value)}
                   />
@@ -1658,7 +1858,7 @@ export function ProductIntelView({
                     disabled={!selectedProfile}
                     onClick={() => void handleCreateBinding()}
                   >
-                    <Plus size={13} />
+                    <Plus size={13} aria-hidden="true" />
                     <span>绑定当前方案</span>
                   </StudioButton>
                 </div>
@@ -1690,23 +1890,28 @@ export function ProductIntelView({
                                 <Switch
                                   size="small"
                                   checked={b.autoTrigger}
+                                  aria-label={`入库自动触发 ${b.datasetName}`}
                                   onChange={(v) => void handleToggleBindingAuto(b, v)}
                                 />
                               </td>
                               <td className="pi-col-actions">
-                                <StudioButton
-                                  className="studio-button"
-                                  onClick={() => void handleRunBindingBatch(b)}
-                                >
-                                  <Play size={12} />
-                                  <span>批跑</span>
-                                </StudioButton>
-                                <StudioButton
-                                  className="studio-button"
-                                  onClick={() => void handleDeleteBinding(b.id)}
-                                >
-                                  <Trash2 size={12} />
-                                </StudioButton>
+                                <div className="cf-task-row-actions">
+                                  <StudioButton
+                                    className="studio-button cf-card-btn-run"
+                                    onClick={() => void handleRunBindingBatch(b)}
+                                  >
+                                    <Play size={12} aria-hidden="true" />
+                                    <span>批跑</span>
+                                  </StudioButton>
+                                  <StudioButton
+                                    className="studio-icon-button cf-task-row-btn cf-task-row-danger"
+                                    title="解除绑定"
+                                    aria-label={`解除绑定 ${b.datasetName}`}
+                                    onClick={() => void handleDeleteBinding(b.id)}
+                                  >
+                                    <Trash2 size={13} aria-hidden="true" />
+                                  </StudioButton>
+                                </div>
                               </td>
                             </tr>
                           );
@@ -1725,37 +1930,55 @@ export function ProductIntelView({
                           <th>触发方式</th>
                           <th>状态</th>
                           <th>进度</th>
-                          <th>看图 / 词典命中 / 模型归组 / 新组 / 新发现</th>
+                          <th>命中与产出摘要</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {jobs.slice(0, 15).map((j) => (
-                          <tr key={j.id}>
-                            <td>
-                              <strong>{j.datasetName}</strong>
-                              <div className="pi-code">{j.id}</div>
-                            </td>
-                            <td>{j.triggerSource}</td>
-                            <td>
-                              <span
-                                className={`pi-chip ${
-                                  j.status === "completed"
-                                    ? "pi-chip-ok"
-                                    : j.status === "failed"
-                                      ? "pi-chip-danger"
-                                      : "pi-chip-warn"
-                                }`}
-                              >
-                                {j.status}
-                              </span>
-                            </td>
-                            <td>{j.processed}/{j.total}</td>
-                            <td className="pi-cell-sub">
-                              看图 {j.imageTriggeredCount} · 词典 {j.dictHitCount} · LLM归组 {j.llmGroupCalls} · 新组{" "}
-                              {j.newGroupsCreated} · 发现 {j.discoveriesFound}
-                            </td>
-                          </tr>
-                        ))}
+                        {jobs.slice(0, 15).map((j) => {
+                          const jobRatio = j.total > 0 ? Math.min(1, Math.max(0, j.processed / j.total)) : null;
+                          const jobTone = j.status === "completed" ? "success" : j.status === "failed" ? "danger" : "accent";
+                          return (
+                            <tr key={j.id}>
+                              <td>
+                                <strong>{j.datasetName}</strong>
+                                <div className="pi-code-quiet">{j.id}</div>
+                              </td>
+                              <td className="pi-cell-muted">{JOB_TRIGGER_LABELS[j.triggerSource] || j.triggerSource}</td>
+                              <td>
+                                <span
+                                  className={`pi-chip ${
+                                    j.status === "completed"
+                                      ? "pi-chip-ok"
+                                      : j.status === "failed"
+                                        ? "pi-chip-danger"
+                                        : "pi-chip-warn"
+                                  }`}
+                                >
+                                  {JOB_STATUS_LABELS[j.status] || j.status}
+                                </span>
+                              </td>
+                              <td>
+                                <div className="cf-task-progress">
+                                  <span className="cf-task-progress-text tabular-nums" data-tone={jobTone}>
+                                    {formatPiCount(j.processed)} / {formatPiCount(j.total)}
+                                  </span>
+                                  {jobRatio !== null && (
+                                    <div className="cf-task-progress-track" aria-hidden="true">
+                                      <div
+                                        className="cf-task-progress-fill"
+                                        data-tone={jobTone}
+                                        style={{ width: `${Math.round(jobRatio * 100)}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="pi-cell-sub tabular-nums">
+                                看图 {formatPiCount(j.imageTriggeredCount)} · 词典 {formatPiCount(j.dictHitCount)} · 模型归组 {formatPiCount(j.llmGroupCalls)} · 新组 {formatPiCount(j.newGroupsCreated)} · 新发现 {formatPiCount(j.discoveriesFound)}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1766,10 +1989,10 @@ export function ProductIntelView({
               {settings && (
                 <div className="pi-card">
                   <div className="pi-card-header" style={{ marginBottom: 0 }}>
-                    <div>
-                      <h3 style={{ marginBottom: 4 }}>
-                        <Settings2 size={15} style={{ display: "inline", marginRight: 6 }} />
-                        当前模型配置
+                    <div className="min-w-0">
+                      <h3 className="pi-model-heading">
+                        <Settings2 size={14} aria-hidden="true" />
+                        <span>当前模型配置</span>
                       </h3>
                       <div className="pi-cell-sub">
                         默认：{settings.defaultModel.model || "未配置"}（{settings.defaultModel.baseUrl || "未配置地址"}）
@@ -1779,7 +2002,7 @@ export function ProductIntelView({
                     </div>
                     {onOpenModelSettings && (
                       <StudioButton className="studio-button" onClick={onOpenModelSettings}>
-                        <Settings2 size={13} />
+                        <Settings2 size={13} aria-hidden="true" />
                         <span>前往设置配置模型</span>
                       </StudioButton>
                     )}

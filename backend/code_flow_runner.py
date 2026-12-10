@@ -487,10 +487,10 @@ class CodeFlowRunner:
             rt_conn = str(eff_runtime.get("connectionMode") or "")
             if cdp_enabled and (rt_kind == "extension-bridge" or rt_conn == "connect"):
                 raise ValueError(
-                    "原生 Playwright CDP 逃生舱不支持 GeeFox 插件连接或外部 CDP 连接模式，请使用托管启动的 Chromium/CloakBrowser 运行环境。"
+                    "原生 Playwright CDP 逃生舱不支持 Product Hub 插件连接或外部 CDP 连接模式，请使用托管启动的 Chromium/CloakBrowser 运行环境。"
                 )
             if dry_run and not allow_secrets and rt_kind == "extension-bridge":
-                raise ValueError("未保存的内联试跑禁止使用 GeeFox 插件连接，请先保存流程或改用托管 Chromium 环境。")
+                raise ValueError("未保存的内联试跑禁止使用 Product Hub 插件连接，请先保存流程或改用托管 Chromium 环境。")
 
             force_ephemeral = bool(dry_run)
             eff_load_snapshot = (

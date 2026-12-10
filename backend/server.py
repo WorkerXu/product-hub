@@ -214,7 +214,7 @@ def resolve_code_flow_runtime(
     if bool(workflow.get("browserCdpEnabled")):
         if rt.get("kind") == "extension-bridge" or rt.get("connectionMode") == "connect":
             raise ValueError(
-                "原生 Playwright CDP 逃生舱（browserCdpEnabled=true）不支持 GeeFox 插件连接或外部 CDP 连接模式。"
+                "原生 Playwright CDP 逃生舱（browserCdpEnabled=true）不支持 Product Hub 插件连接或外部 CDP 连接模式。"
             )
     return rt
 
@@ -2050,7 +2050,7 @@ def create_desktop_router(
                 )
                 if managed_rt.get("kind") == "extension-bridge":
                     raise ValueError(
-                        "未保存的内联试跑禁止使用 GeeFox 插件连接，请先保存流程或改用托管 Chromium 运行环境。"
+                        "未保存的内联试跑禁止使用 Product Hub 插件连接，请先保存流程或改用托管 Chromium 运行环境。"
                     )
                 check_rt = {**managed_rt, "headless": bool(req.headless)} if req.headless is not None else managed_rt
                 create_provider_from_profile(
