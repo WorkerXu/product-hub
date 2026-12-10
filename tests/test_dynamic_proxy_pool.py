@@ -1452,4 +1452,80 @@ async def test_local_proxy_bridge_close_does_not_deadlock_with_open_keepalive_cl
         hold_srv.close()
 
 
+@pytest.mark.asyncio
+async def test_profile_context_close_force_kills_wedged_playwright_driver_tree(tmp_path: Path) -> None:
+    """Regression: when playwright.stop() hangs/times out, _ProfileContext.close() must kill driver + child subtree and remove ephemeral_dir."""
+    import os
+    import sys
+    from backend.runtime_providers import _ProfileContext
+
+    eph_dir = tmp_path / "cloak-orphan-test"
+    eph_dir.mkdir(parents=True, exist_ok=True)
+    (eph_dir / "marker.txt").write_text("alive", encoding="utf-8")
+
+    # Spawn a dummy parent process that spawns a sleeping child process (simulating run-driver -> chrome)
+    child_pid_file = tmp_path / "child.pid"
+    script = (
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"open({str(child_pid_file)!r}, 'w').write(str(p.pid)); "
+        "time.sleep(60)"
+    )
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-c", script)
+    try:
+        for _ in range(40):
+            if child_pid_file.exists() and child_pid_file.read_text(encoding="utf-8").strip().isdigit():
+                break
+            await asyncio.sleep(0.05)
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+
+        class _FakeTransport:
+            _proc = proc
+
+        class _FakeClient:
+            _transport = _FakeTransport()
+
+        class _FakeCM:
+            _client = _FakeClient()
+
+            async def __aexit__(self, *args: Any) -> None:
+                # Simulate wedged playwright.stop()
+                raise RuntimeError("simulated stop hang")
+
+        cm = _FakeCM()
+
+        class _FakePlaywright:
+            stop = cm.__aexit__
+
+        class _FakeContext:
+            async def close(self) -> None:
+                raise RuntimeError("simulated context close failure")
+
+        pctx = _ProfileContext(
+            playwright=_FakePlaywright(),  # type: ignore[arg-type]
+            context=_FakeContext(),  # type: ignore[arg-type]
+            options={},
+            ephemeral_dir=eph_dir,
+            isolated=True,
+        )
+        await asyncio.wait_for(pctx.close(), timeout=5.0)
+
+        assert proc.returncode is not None
+        assert not eph_dir.exists()
+        # Child process must also be dead (give kernel brief moment to reap)
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+                await asyncio.sleep(0.05)
+            except ProcessLookupError:
+                break
+        else:
+            pytest.fail(f"Orphan child PID {child_pid} survived _ProfileContext.close()")
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+
 

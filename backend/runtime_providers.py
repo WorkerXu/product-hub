@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -753,6 +754,118 @@ def _protect_browser_storage(contents: bytes, *, encrypt: bool) -> bytes:
         kernel32.LocalFree(target.data)
 
 
+def _extract_playwright_driver_proc(playwright: Any) -> asyncio.subprocess.Process | None:
+    """Return the underlying Playwright Node driver subprocess if available."""
+    stop_fn = getattr(playwright, "stop", None)
+    cm = getattr(stop_fn, "__self__", None)
+    client = getattr(cm, "_client", None)
+    transport = getattr(client, "_transport", None)
+    proc = getattr(transport, "_proc", None)
+    if proc is not None and getattr(proc, "pid", None):
+        return proc
+    return None
+
+
+def _collect_descendant_pids_linux(root_pid: int) -> list[int]:
+    """Collect descendant PIDs (deepest children first) via /proc on Linux."""
+    if not sys.platform.startswith("linux") or root_pid <= 1:
+        return []
+    children_map: dict[int, list[int]] = {}
+    proc_root = Path("/proc")
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_text.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat_text[rparen + 2 :].split()
+                if len(fields) >= 2:
+                    ppid = int(fields[1])
+                    children_map.setdefault(ppid, []).append(pid)
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        return []
+
+    ordered: list[int] = []
+    stack = [root_pid]
+    visited: set[int] = {root_pid}
+    while stack:
+        cur = stack.pop()
+        for child in children_map.get(cur, ()):
+            if child not in visited:
+                visited.add(child)
+                ordered.append(child)
+                stack.append(child)
+    ordered.reverse()
+    return ordered
+
+
+def _kill_processes_using_profile_dir(directory: Path) -> int:
+    """Best-effort kill of any lingering Chromium process still bound to an ephemeral profile dir."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    needle = f"--user-data-dir={Path(directory).expanduser().resolve()}".encode("utf-8", errors="ignore")
+    my_pid = os.getpid()
+    killed = 0
+    proc_root = Path("/proc")
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == my_pid or pid <= 1:
+                continue
+            try:
+                raw_cmd = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if needle in raw_cmd:
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.kill(pid, signal.SIGKILL)
+                    killed += 1
+    except OSError:
+        return killed
+    return killed
+
+
+async def _force_kill_playwright_driver(
+    driver_proc: asyncio.subprocess.Process | None,
+    driver_pid: int | None,
+    ephemeral_dir: Path | None = None,
+) -> None:
+    """Force-kill a wedged Playwright driver and its Chromium subtree to prevent orphan RAM leaks."""
+    pid = int(driver_pid or getattr(driver_proc, "pid", 0) or 0)
+    if pid > 1 and pid != os.getpid():
+        if sys.platform == "win32":
+            with suppress(Exception):
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+        else:
+            descendants = await asyncio.to_thread(_collect_descendant_pids_linux, pid)
+            for child_pid in descendants:
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.kill(child_pid, signal.SIGKILL)
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, signal.SIGKILL)
+    if driver_proc is not None and driver_proc.returncode is None:
+        with suppress(ProcessLookupError, OSError):
+            driver_proc.kill()
+        with suppress(Exception):
+            await asyncio.wait_for(driver_proc.wait(), timeout=2.0)
+    if ephemeral_dir is not None:
+        await asyncio.to_thread(_kill_processes_using_profile_dir, ephemeral_dir)
+
+
 def _remove_dir_best_effort(directory: Path) -> None:
     if not directory.exists():
         return
@@ -804,6 +917,8 @@ class _ProfileContext:
                 and browser is not None and browser.is_connected())
 
     async def close(self) -> None:
+        driver_proc = _extract_playwright_driver_proc(self.playwright)
+        driver_pid = getattr(driver_proc, "pid", None)
         try:
             try:
                 if self.cdp_process is None:
@@ -820,8 +935,15 @@ class _ProfileContext:
                     except TimeoutError:
                         await _stop_managed_browser(self.cdp_process)
             finally:
-                with suppress(Exception):
+                stop_failed = False
+                try:
                     await asyncio.wait_for(self.playwright.stop(), timeout=5.0)
+                except Exception:
+                    stop_failed = True
+                if stop_failed or (driver_proc is not None and driver_proc.returncode is None):
+                    await _force_kill_playwright_driver(driver_proc, driver_pid, self.ephemeral_dir)
+                elif self.ephemeral_dir is not None:
+                    await asyncio.to_thread(_kill_processes_using_profile_dir, self.ephemeral_dir)
         finally:
             if self.ephemeral_dir is not None:
                 await asyncio.to_thread(_remove_dir_best_effort, self.ephemeral_dir)
@@ -903,8 +1025,19 @@ class DesktopBrowserPool:
                     await profile.close()
             else:
                 if playwright is not None:
-                    with suppress(Exception):
-                        await playwright.stop()
+                    driver_proc = _extract_playwright_driver_proc(playwright)
+                    driver_pid = getattr(driver_proc, "pid", None)
+                    stop_failed = False
+                    try:
+                        await asyncio.wait_for(playwright.stop(), timeout=5.0)
+                    except Exception:
+                        stop_failed = True
+                    if stop_failed or (driver_proc is not None and driver_proc.returncode is None):
+                        await _force_kill_playwright_driver(
+                            driver_proc,
+                            driver_pid,
+                            resolved_dir if cleanup_on_close else None,
+                        )
                 if cleanup_on_close:
                     await asyncio.to_thread(_remove_dir_best_effort, resolved_dir)
             raise
