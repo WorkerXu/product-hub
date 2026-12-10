@@ -31,6 +31,11 @@ from backend.code_flow_security import (
     SecretRedactor,
     collect_secret_values_from_inputs,
 )
+from backend.dynamic_proxy_pool import (
+    DynamicProxyPoolManager,
+    format_endpoint_key,
+    register_proxy_secrets,
+)
 from backend.runtime_providers import DesktopBrowserPool, create_provider_from_profile
 from backend.store import DesktopStore
 from geefox_actuator.browser.provider import NoBrowserProvider
@@ -286,6 +291,7 @@ class CodeFlowRunner:
         pi_service: Any = None,
         broadcaster: Any = None,
         proxy_context: ProxyResolverContext | None = None,
+        dynamic_proxy_pool: DynamicProxyPoolManager | None = None,
         hub: SessionHub | None = None,
         browsers: DesktopBrowserPool | None = None,
         extension_hub: Any = None,
@@ -298,6 +304,7 @@ class CodeFlowRunner:
         self.pi_service = pi_service
         self.broadcaster = broadcaster
         self.proxy_context = proxy_context
+        self.dynamic_proxy_pool = dynamic_proxy_pool
         self.hub = hub
         self.browsers = browsers
         self.extension_hub = extension_hub
@@ -443,6 +450,34 @@ class CodeFlowRunner:
         managed_provider: Any = None
         ephemeral_artifact_dir: Path | None = None
         preview_started = False
+        active_browser_proxy_profile: dict[str, Any] | None = None
+
+        async def _resolve_profile_to_spec(
+            prof: dict[str, Any],
+            *,
+            session_key: str,
+            force_rotate: bool = False,
+        ) -> ProxySpec:
+            register_proxy_secrets(redactor, profile=prof)
+            if str(prof.get("sourceType") or "static") == "dynamic_pool":
+                if self.dynamic_proxy_pool is not None:
+                    spec = await self.dynamic_proxy_pool.acquire(
+                        prof,
+                        session_key=session_key,
+                        force_rotate=force_rotate,
+                    )
+                elif self.proxy_context is not None and self.proxy_context.acquire_dynamic is not None:
+                    spec = await self.proxy_context.acquire_dynamic(
+                        prof,
+                        session_key=session_key,
+                        force_rotate=force_rotate,
+                    )
+                else:
+                    raise RuntimeError("当前运行环境未启用动态代理池管理器。")
+            else:
+                spec = ProxySpec.from_dict(prof)
+            register_proxy_secrets(redactor, spec=spec)
+            return spec
 
         if is_managed_browser:
             if not isinstance(runtime, dict) or not runtime.get("id") or runtime.get("id") == "rt_none":
@@ -511,10 +546,23 @@ class CodeFlowRunner:
                 ov = self.proxy_context.default_override
                 if ov.get("direct") is True:
                     managed_session.explicit_direct_proxy = True
+                elif str(ov.get("sourceType") or "static") == "dynamic_pool":
+                    ov_spec = await _resolve_profile_to_spec(
+                        ov,
+                        session_key=f"browser:{effective_run_id}",
+                        force_rotate=False,
+                    )
+                    active_browser_proxy_profile = ov
+                    await managed_session.switch_proxy(
+                        ov_spec,
+                        apply_scope="all",
+                        preserve_state=False,
+                        reopen_url=False,
+                    )
                 elif ov.get("host") and ov.get("port"):
                     ov_spec = ProxySpec.from_dict(ov)
-                    if ov_spec.password:
-                        redactor.register(ov_spec.password)
+                    register_proxy_secrets(redactor, profile=ov, spec=ov_spec)
+                    active_browser_proxy_profile = ov
                     await managed_session.switch_proxy(
                         ov_spec,
                         apply_scope="all",
@@ -594,6 +642,7 @@ class CodeFlowRunner:
                     pass
 
         async def _handle_browser_rpc(method: str, params: dict[str, Any]) -> Any:
+            nonlocal active_browser_proxy_profile, preview_started
             sess = _require_managed_session()
 
             # Non-locking or pre-start-safe RPCs
@@ -767,23 +816,32 @@ class CodeFlowRunner:
                 if method == "browser.switch_proxy":
                     prof_raw = params.get("profile")
                     spec: ProxySpec | None = None
+                    chosen_prof: dict[str, Any] | None = None
                     if prof_raw is not None and str(prof_raw).strip() and str(prof_raw).strip().lower() != "direct":
                         text = str(prof_raw).strip()
                         if "://" in text:
                             spec = parse_proxy_url(text, name="动态切换代理")
+                            register_proxy_secrets(redactor, spec=spec)
                         else:
                             prof = await asyncio.to_thread(self.store.resolve_proxy, text)
                             if not prof:
                                 raise ValueError(f"找不到或已停用指定的代理配置：{text}")
-                            spec = ProxySpec.from_dict(prof)
-                        if spec.password:
-                            redactor.register(spec.password)
+                            chosen_prof = prof
+                            is_dynamic = str(prof.get("sourceType") or "static") == "dynamic_pool"
+                            spec = await _resolve_profile_to_spec(
+                                prof,
+                                session_key=f"browser:{effective_run_id}",
+                                force_rotate=is_dynamic,
+                            )
+                    active_browser_proxy_profile = chosen_prof
                     res = await sess.switch_proxy(
                         spec,
                         apply_scope="browser_only",
                         preserve_state=True,
                         reopen_url=False,
                     )
+                    if isinstance(res, dict) and spec is not None and chosen_prof is not None and chosen_prof.get("sourceType") == "dynamic_pool":
+                        res = {**res, "leasedEndpoint": format_endpoint_key(spec.host, spec.port)}
                     if cdp_enabled and managed_provider is not None:
                         _register_cdp_url_in_redactor(redactor, getattr(managed_provider, "cdp_ws_url", None))
                     return res
@@ -793,19 +851,45 @@ class CodeFlowRunner:
                         raise ValueError("ctx.browser.rotate_identity() 仅支持 CloakBrowser 运行环境。")
                     prof_raw = params.get("proxyProfile")
                     proxy_arg: Any = _SESSION_UNSET
+                    rotated_dynamic_spec: ProxySpec | None = None
                     if prof_raw is not None:
                         text = str(prof_raw).strip()
                         if not text or text.lower() == "direct":
                             proxy_arg = None
+                            active_browser_proxy_profile = None
                         elif "://" in text:
                             proxy_arg = parse_proxy_url(text, name="身份轮换代理")
+                            register_proxy_secrets(redactor, spec=proxy_arg)
+                            active_browser_proxy_profile = None
                         else:
                             prof = await asyncio.to_thread(self.store.resolve_proxy, text)
                             if not prof:
                                 raise ValueError(f"找不到或已停用指定的代理配置：{text}")
-                            proxy_arg = ProxySpec.from_dict(prof)
-                        if isinstance(proxy_arg, ProxySpec) and proxy_arg.password:
-                            redactor.register(proxy_arg.password)
+                            is_dynamic = str(prof.get("sourceType") or "static") == "dynamic_pool"
+                            proxy_arg = await _resolve_profile_to_spec(
+                                prof,
+                                session_key=f"browser:{effective_run_id}",
+                                force_rotate=is_dynamic,
+                            )
+                            active_browser_proxy_profile = prof
+                            if is_dynamic:
+                                rotated_dynamic_spec = proxy_arg
+                    elif (
+                        active_browser_proxy_profile is not None
+                        and str(active_browser_proxy_profile.get("sourceType") or "static") == "dynamic_pool"
+                    ):
+                        fresh_prof = await asyncio.to_thread(
+                            self.store.resolve_proxy,
+                            str(active_browser_proxy_profile.get("id") or ""),
+                        )
+                        if fresh_prof is not None:
+                            proxy_arg = await _resolve_profile_to_spec(
+                                fresh_prof,
+                                session_key=f"browser:{effective_run_id}",
+                                force_rotate=True,
+                            )
+                            active_browser_proxy_profile = fresh_prof
+                            rotated_dynamic_spec = proxy_arg
                     res = await sess.recreate_cloak_identity(
                         fingerprint_override={"seedMode": "random_per_run"},
                         proxy_spec=proxy_arg,
@@ -813,6 +897,8 @@ class CodeFlowRunner:
                         preserve_state=False,
                         reopen_url=False,
                     )
+                    if isinstance(res, dict) and rotated_dynamic_spec is not None:
+                        res = {**res, "leasedEndpoint": format_endpoint_key(rotated_dynamic_spec.host, rotated_dynamic_spec.port)}
                     if not preview_started and sess.is_started:
                         await sess.start_preview(effective_run_id)
                         preview_started = True
@@ -1652,20 +1738,83 @@ class CodeFlowRunner:
 
             if method == "proxy.resolve":
                 prof_name = str(params.get("profile") or "").strip()
+                force_rotate = bool(params.get("forceRotate", False))
+                req_session_key = str(params.get("sessionKey") or "").strip()
+                if prof_name.lower() == "direct":
+                    return {
+                        "proxyUrl": None,
+                        "sourceType": "direct",
+                        "rotationPolicy": None,
+                        "profileId": None,
+                    }
                 proxy_dict: dict[str, Any] | None = None
                 if prof_name:
                     proxy_dict = await asyncio.to_thread(self.store.resolve_proxy, prof_name)
                 elif self.proxy_context is not None and isinstance(self.proxy_context.default_override, dict):
                     ov = self.proxy_context.default_override
                     if ov.get("direct") is True:
-                        return {"proxyUrl": None}
+                        return {
+                            "proxyUrl": None,
+                            "sourceType": "direct",
+                            "rotationPolicy": None,
+                            "profileId": None,
+                        }
                     proxy_dict = ov
                 if not proxy_dict:
-                    return {"proxyUrl": None}
+                    return {
+                        "proxyUrl": None,
+                        "sourceType": None,
+                        "rotationPolicy": None,
+                        "profileId": None,
+                    }
+                source_type = str(proxy_dict.get("sourceType") or "static")
+                profile_id = str(proxy_dict.get("id") or "") or None
+                if source_type == "dynamic_pool":
+                    pool_cfg = proxy_dict.get("poolConfig") if isinstance(proxy_dict.get("poolConfig"), dict) else {}
+                    rotation_policy = str(pool_cfg.get("rotationPolicy") or "sticky_session")
+                    eff_session_key = req_session_key or f"http:{effective_run_id}:{profile_id or 'default'}"
+                    spec = await _resolve_profile_to_spec(
+                        proxy_dict,
+                        session_key=eff_session_key,
+                        force_rotate=force_rotate,
+                    )
+                    return {
+                        "proxyUrl": spec.as_url(),
+                        "sourceType": "dynamic_pool",
+                        "rotationPolicy": rotation_policy,
+                        "profileId": profile_id,
+                    }
                 spec = ProxySpec.from_dict(proxy_dict)
-                if spec.password:
-                    redactor.register(spec.password)
-                return {"proxyUrl": spec.httpx_url()}
+                register_proxy_secrets(redactor, profile=proxy_dict, spec=spec)
+                return {
+                    "proxyUrl": spec.as_url(),
+                    "sourceType": "static",
+                    "rotationPolicy": None,
+                    "profileId": profile_id,
+                }
+
+            if method == "proxy.report_failure":
+                target_pid = str(params.get("profileId") or "").strip()
+                prof_name = str(params.get("profile") or "").strip()
+                if not target_pid and prof_name and prof_name.lower() != "direct":
+                    resolved_p = await asyncio.to_thread(self.store.resolve_proxy, prof_name)
+                    if isinstance(resolved_p, dict):
+                        target_pid = str(resolved_p.get("id") or "").strip()
+                if not target_pid and self.proxy_context is not None and isinstance(self.proxy_context.default_override, dict):
+                    target_pid = str(self.proxy_context.default_override.get("id") or "").strip()
+                proxy_url_str = str(params.get("proxyUrl") or "").strip()
+                reason_str = str(params.get("reason") or "").strip()
+                evicted = False
+                if target_pid and proxy_url_str:
+                    if self.dynamic_proxy_pool is not None:
+                        evicted = self.dynamic_proxy_pool.report_failure(target_pid, proxy_url_str, reason=reason_str)
+                    elif self.proxy_context is not None and self.proxy_context.report_failure is not None:
+                        evicted = bool(self.proxy_context.report_failure(target_pid, proxy_url_str, reason_str))
+                return {
+                    "ok": True,
+                    "evicted": evicted,
+                    "profileId": target_pid or None,
+                }
 
             if method == "db.query":
                 node = GFlowNode(

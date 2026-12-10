@@ -2,6 +2,44 @@ import { t } from "@/i18n";
 
 export type ProxyProtocol = "http" | "https" | "socks5" | "socks5h" | "socks4";
 export type ProxyDispatchMode = "inherit" | "default" | "profile" | "direct";
+export type ProxySourceType = "static" | "dynamic_pool";
+export type DynamicProxyProviderKind = "" | "kdl_dps" | "generic_http_api";
+export type ProxyRotationPolicy = "sticky_session" | "per_task" | "per_request";
+
+export interface DynamicProxyPoolConfig {
+  baseUrl?: string;
+  poolSize?: number;
+  ttlSeconds?: number;
+  refreshBufferSeconds?: number;
+  rotationPolicy?: ProxyRotationPolicy;
+  quotaWarnThreshold?: number;
+  kdlPt?: 1 | 2;
+  fetchUrl?: string;
+  method?: "GET" | "POST";
+  headers?: Record<string, string>;
+  responseFormat?: "json" | "text_lines";
+  listJsonPath?: string;
+  quotaJsonPath?: string;
+  defaultProtocol?: ProxyProtocol;
+}
+
+export interface DynamicProxyLeaseSummary {
+  endpoint: string;
+  protocol?: string;
+  expiresAt?: string;
+  failCount?: number;
+}
+
+export interface DynamicProxyPoolStatus {
+  activeCount: number;
+  poolSize: number;
+  orderLeftCount?: number | null;
+  lowQuotaWarning?: boolean;
+  lastFetchAt?: string | null;
+  lastError?: string | null;
+  evictedCount?: number;
+  leases?: DynamicProxyLeaseSummary[];
+}
 
 export interface ProxyTestResult {
   ok: boolean;
@@ -16,11 +54,15 @@ export interface ProxyTestResult {
   timezone?: string | null;
   checkedAt?: string | null;
   error?: string | null;
+  orderLeftCount?: number | null;
+  leasedEndpoint?: string | null;
 }
 
 export interface DesktopProxyProfile {
   id: string;
   name: string;
+  sourceType?: ProxySourceType;
+  providerKind?: DynamicProxyProviderKind;
   protocol: ProxyProtocol;
   host: string;
   port: number;
@@ -31,6 +73,10 @@ export interface DesktopProxyProfile {
   groupName: string;
   enabled: boolean;
   isDefault: boolean;
+  poolConfig?: DynamicProxyPoolConfig | null;
+  providerSecretsMasked?: Record<string, string>;
+  configuredSecretFields?: string[];
+  poolStatus?: DynamicProxyPoolStatus | null;
   lastTest?: ProxyTestResult | null;
   createdAt: string;
   updatedAt: string;
@@ -43,6 +89,46 @@ export const PROXY_PROTOCOL_OPTIONS: ReadonlyArray<{ value: ProxyProtocol; label
   { value: "socks5h", label: "SOCKS5H (远程DNS)" },
   { value: "socks4", label: "SOCKS4" },
 ];
+
+export const KDL_PROTOCOL_OPTIONS: ReadonlyArray<{ value: ProxyProtocol; label: string }> = [
+  { value: "socks5", label: "SOCKS5 (pt=2)" },
+  { value: "socks5h", label: "SOCKS5H (远程DNS · pt=2)" },
+  { value: "http", label: "HTTP (pt=1)" },
+  { value: "https", label: "HTTPS (pt=1)" },
+];
+
+export const PROXY_SOURCE_TYPE_OPTIONS: ReadonlyArray<{ value: ProxySourceType; label: string }> = [
+  { value: "static", label: "静态代理" },
+  { value: "dynamic_pool", label: "动态代理池" },
+];
+
+export const DYNAMIC_PROVIDER_OPTIONS: ReadonlyArray<{ value: Exclude<DynamicProxyProviderKind, "">; label: string }> = [
+  { value: "kdl_dps", label: "快代理私密代理 (KDL DPS)" },
+  { value: "generic_http_api", label: "通用 HTTP 提取 API" },
+];
+
+export const PROXY_ROTATION_POLICY_OPTIONS: ReadonlyArray<{ value: ProxyRotationPolicy; label: string }> = [
+  { value: "sticky_session", label: "会话粘性" },
+  { value: "per_task", label: "按任务固定" },
+  { value: "per_request", label: "按请求轮换" },
+];
+
+export function isDynamicProxyPool(item?: Pick<DesktopProxyProfile, "sourceType"> | null): boolean {
+  return item?.sourceType === "dynamic_pool";
+}
+
+export function formatDynamicProviderShort(kind?: string | null): string {
+  if (kind === "kdl_dps") return "KDL DPS";
+  if (kind === "generic_http_api") return "HTTP API";
+  return t("动态池");
+}
+
+export function formatProxyEndpointLabel(item: Pick<DesktopProxyProfile, "sourceType" | "providerKind" | "protocol" | "host" | "port">): string {
+  if (item.sourceType === "dynamic_pool") {
+    return `${t("动态池")} · ${formatDynamicProviderShort(item.providerKind)} · ${item.protocol.toUpperCase()}`;
+  }
+  return `${item.protocol.toUpperCase()} ${item.host}:${item.port}`;
+}
 
 export const PROXY_DISPATCH_MODE_OPTIONS: ReadonlyArray<{ value: ProxyDispatchMode; label: string }> = [
   { value: "inherit", label: "跟随流程配置" },

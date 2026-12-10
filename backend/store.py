@@ -102,6 +102,158 @@ OUTPUT_TARGET_SECRET_FIELDS: dict[str, tuple[str, ...]] = {
     "redis_stream": ("password",),
     "webhook": ("authToken",),
 }
+VALID_PROXY_SOURCE_TYPES = ("static", "dynamic_pool")
+VALID_DYNAMIC_PROXY_PROVIDERS = ("kdl_dps", "generic_http_api")
+VALID_PROXY_ROTATION_POLICIES = ("sticky_session", "per_task", "per_request")
+DEFAULT_KDL_BASE_URL = "https://dps.kdlapi.com"
+DYNAMIC_PROXY_PROVIDER_LABELS: dict[str, str] = {
+    "kdl_dps": "快代理私密代理 (KDL DPS)",
+    "generic_http_api": "通用 HTTP 提取 API",
+}
+
+
+def normalize_proxy_source_type(raw: Any) -> str:
+    val = str(raw or "static").strip().lower()
+    if val not in VALID_PROXY_SOURCE_TYPES:
+        raise ValueError(f"不支持的代理来源类型：{raw!r}（仅支持 static / dynamic_pool）。")
+    return val
+
+
+def normalize_dynamic_pool_config(
+    provider_kind: str,
+    raw_config: dict[str, Any] | None,
+    *,
+    protocol: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Validate and normalize dynamic proxy pool config. Returns `(effective_protocol, config)`."""
+    from geefox_actuator.browser.proxy import normalize_proxy_protocol
+
+    provider = str(provider_kind or "").strip().lower()
+    if provider not in VALID_DYNAMIC_PROXY_PROVIDERS:
+        raise ValueError("动态代理池必须指定有效的提供商（kdl_dps 或 generic_http_api）。")
+
+    cfg = dict(raw_config or {}) if isinstance(raw_config, dict) else {}
+
+    def _int_in_range(field_name: str, default: int, lo: int, hi: int, label: str) -> int:
+        raw_val = cfg.get(field_name)
+        if raw_val is None or raw_val == "":
+            return default
+        try:
+            num = int(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{label}必须为整数。") from exc
+        if num < lo or num > hi:
+            raise ValueError(f"{label}必须在 {lo}–{hi} 之间。")
+        return num
+
+    pool_size = _int_in_range("poolSize", 5, 1, 50, "代理池容量")
+    ttl_seconds = _int_in_range("ttlSeconds", 1680, 60, 86400, "IP 有效期（秒）")
+    refresh_buffer = _int_in_range("refreshBufferSeconds", 30, 0, 600, "提前刷新缓冲（秒）")
+    if refresh_buffer >= ttl_seconds:
+        raise ValueError("提前刷新缓冲时间必须小于 IP 有效期。")
+    quota_warn = _int_in_range("quotaWarnThreshold", 100, 0, 10_000_000, "低额度预警阈值")
+
+    rotation_policy = str(cfg.get("rotationPolicy") or "sticky_session").strip().lower()
+    if rotation_policy not in VALID_PROXY_ROTATION_POLICIES:
+        raise ValueError(
+            f"不支持的轮换策略：{rotation_policy!r}（仅支持 sticky_session / per_task / per_request）。"
+        )
+
+    explicit_proto = normalize_proxy_protocol(protocol) if (protocol is not None and str(protocol).strip()) else None
+
+    if provider == "kdl_dps":
+        base_url = str(cfg.get("baseUrl") or DEFAULT_KDL_BASE_URL).strip().rstrip("/")
+        if not base_url:
+            base_url = DEFAULT_KDL_BASE_URL
+        parsed_base = urlsplit(base_url)
+        if parsed_base.scheme.lower() not in ("http", "https") or not parsed_base.netloc:
+            raise ValueError("KDL API 地址必须为有效的 http:// 或 https:// URL。")
+
+        raw_pt = cfg.get("kdlPt")
+        if raw_pt is not None and raw_pt != "":
+            try:
+                kdl_pt = int(raw_pt)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("KDL 协议类型 kdlPt 必须为 1（HTTP）或 2（SOCKS5）。") from exc
+            if kdl_pt not in (1, 2):
+                raise ValueError("KDL 协议类型 kdlPt 仅支持 1（HTTP）或 2（SOCKS5）。")
+        elif explicit_proto in ("http", "https"):
+            kdl_pt = 1
+        else:
+            kdl_pt = 2
+
+        if kdl_pt == 2:
+            eff_proto = "socks5h" if explicit_proto == "socks5h" else "socks5"
+        else:
+            eff_proto = "https" if explicit_proto == "https" else "http"
+
+        return eff_proto, {
+            "baseUrl": base_url,
+            "poolSize": pool_size,
+            "ttlSeconds": ttl_seconds,
+            "refreshBufferSeconds": refresh_buffer,
+            "rotationPolicy": rotation_policy,
+            "quotaWarnThreshold": quota_warn,
+            "kdlPt": kdl_pt,
+        }
+
+    # generic_http_api
+    fetch_url = str(cfg.get("fetchUrl") or "").strip()
+    if not fetch_url:
+        raise ValueError("通用 HTTP 提取 API 必须填写提取 URL（fetchUrl）。")
+    parsed_fetch = urlsplit(fetch_url)
+    if parsed_fetch.scheme.lower() not in ("http", "https") or not parsed_fetch.netloc:
+        raise ValueError("提取 URL 必须为有效的 http:// 或 https:// 地址。")
+
+    method = str(cfg.get("method") or "GET").strip().upper()
+    if method not in ("GET", "POST"):
+        raise ValueError("通用 HTTP 提取 API 仅支持 GET 或 POST 请求方法。")
+
+    raw_headers = cfg.get("headers")
+    clean_headers: dict[str, str] = {}
+    if raw_headers is not None:
+        if not isinstance(raw_headers, dict):
+            raise ValueError("自定义请求头 headers 必须为键值对对象。")
+        for hk, hv in raw_headers.items():
+            k = str(hk or "").strip()
+            if not k:
+                continue
+            clean_headers[k] = str(hv or "").strip()
+
+    list_json_path = str(cfg.get("listJsonPath") or "").strip()
+    quota_json_path = str(cfg.get("quotaJsonPath") or "").strip()
+    raw_fmt = str(cfg.get("responseFormat") or "").strip().lower()
+    if not raw_fmt:
+        response_format = "json" if list_json_path else "text_lines"
+    elif raw_fmt in ("json", "text_lines"):
+        response_format = raw_fmt
+    else:
+        raise ValueError("响应格式仅支持 json 或 text_lines。")
+
+    raw_default_proto = str(cfg.get("defaultProtocol") or "").strip()
+    if raw_default_proto:
+        default_proto = normalize_proxy_protocol(raw_default_proto)
+    elif explicit_proto:
+        default_proto = explicit_proto
+    else:
+        default_proto = "http"
+
+    eff_proto = explicit_proto or default_proto
+
+    return eff_proto, {
+        "fetchUrl": fetch_url,
+        "method": method,
+        "headers": clean_headers,
+        "responseFormat": response_format,
+        "listJsonPath": list_json_path,
+        "quotaJsonPath": quota_json_path,
+        "defaultProtocol": default_proto,
+        "poolSize": pool_size,
+        "ttlSeconds": ttl_seconds,
+        "refreshBufferSeconds": refresh_buffer,
+        "rotationPolicy": rotation_policy,
+        "quotaWarnThreshold": quota_warn,
+    }
 MIGRATION_TABLES: tuple[str, ...] = (
     "schema_meta",
     "runtime_profiles",
@@ -833,6 +985,10 @@ class DesktopStore:
                         enabled INTEGER NOT NULL DEFAULT 1,
                         is_default INTEGER NOT NULL DEFAULT 0,
                         last_test_json {l_txt} NOT NULL,
+                        source_type {pk} NOT NULL DEFAULT 'static',
+                        provider_kind {pk} NOT NULL DEFAULT '',
+                        pool_config_json {l_txt},
+                        encrypted_provider_secrets_json {l_txt},
                         created_at {pk} NOT NULL,
                         updated_at {pk} NOT NULL
                     )
@@ -913,6 +1069,38 @@ class DesktopStore:
                     conn.execute(f"ALTER TABLE {t('emitted_records')} ADD COLUMN business_key {pk}")
                 if "dedup_scope_key" not in rec_columns:
                     conn.execute(f"ALTER TABLE {t('emitted_records')} ADD COLUMN dedup_scope_key {pk}")
+
+                px_columns = adapter.table_columns(conn, "proxy_profiles")
+                adapter.add_column_safe(
+                    conn,
+                    "proxy_profiles",
+                    "source_type",
+                    f"{pk} NOT NULL DEFAULT 'static'",
+                    existing_columns=px_columns,
+                )
+                adapter.add_column_safe(
+                    conn,
+                    "proxy_profiles",
+                    "provider_kind",
+                    f"{pk} NOT NULL DEFAULT ''",
+                    existing_columns=px_columns,
+                )
+                adapter.add_column_safe(
+                    conn,
+                    "proxy_profiles",
+                    "pool_config_json",
+                    l_txt,
+                    existing_columns=px_columns,
+                    backfill_value="{}",
+                )
+                adapter.add_column_safe(
+                    conn,
+                    "proxy_profiles",
+                    "encrypted_provider_secrets_json",
+                    l_txt,
+                    existing_columns=px_columns,
+                    backfill_value="{}",
+                )
 
                 # Indexes across all 3 engines
                 adapter.create_index_safe(conn, "task_runs_status_idx", "task_runs", "status")
@@ -3366,12 +3554,82 @@ class DesktopStore:
         except Exception:
             return None
 
-    @classmethod
-    def _row_to_proxy(cls, row: Any, *, include_secrets: bool = False) -> dict[str, Any]:
+    @staticmethod
+    def _parse_json_dict(raw: Any) -> dict[str, Any]:
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    def _merge_encrypted_provider_secrets(
+        self,
+        existing_encrypted: dict[str, Any] | None,
+        incoming_secrets: dict[str, Any] | None,
+        clear_fields: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, str]:
+        encrypted: dict[str, str] = {
+            str(k): str(v)
+            for k, v in (existing_encrypted or {}).items()
+            if str(k).strip() and str(v or "")
+        }
+        for raw_ck in clear_fields or ():
+            ck = str(raw_ck or "").strip()
+            if not ck:
+                continue
+            if ck in ("*", "__all__", "all"):
+                encrypted.clear()
+                break
+            encrypted.pop(ck, None)
+        for raw_k, raw_v in (incoming_secrets or {}).items():
+            k = str(raw_k or "").strip()
+            if not k or len(k) > 64:
+                continue
+            if raw_v is None:
+                continue
+            val_str = str(raw_v)
+            if val_str == "" or is_masked_placeholder(val_str):
+                # Preserve existing stored secret unless explicitly cleared via clear_fields.
+                continue
+            encrypted[k] = self._secret_box.encrypt(val_str)
+        return encrypted
+
+    def _row_to_proxy(self, row: Any, *, include_secrets: bool = False) -> dict[str, Any]:
         pw = str(row["password"] or "")
-        return {
+        row_keys = set(row.keys()) if hasattr(row, "keys") else set()
+        source_type = str((row["source_type"] if "source_type" in row_keys else None) or "static").strip() or "static"
+        provider_kind = str((row["provider_kind"] if "provider_kind" in row_keys else None) or "").strip()
+        pool_config = self._parse_json_dict(row["pool_config_json"] if "pool_config_json" in row_keys else None)
+        encrypted_secrets = self._parse_json_dict(
+            row["encrypted_provider_secrets_json"] if "encrypted_provider_secrets_json" in row_keys else None
+        )
+        masked_secrets: dict[str, str] = {}
+        configured_secret_fields: list[str] = []
+        decrypted_secrets: dict[str, str] = {}
+        for fname, enc_val in encrypted_secrets.items():
+            k = str(fname or "").strip()
+            enc_s = str(enc_val or "")
+            if not k or not enc_s:
+                continue
+            try:
+                plain = self._secret_box.decrypt(enc_s)
+                masked_secrets[k] = mask_secret_value(plain)
+                if plain.strip():
+                    configured_secret_fields.append(k)
+                if include_secrets:
+                    decrypted_secrets[k] = plain
+            except ValueError:
+                masked_secrets[k] = "****(需重填)"
+                if include_secrets:
+                    decrypted_secrets[k] = ""
+
+        out: dict[str, Any] = {
             "id": row["id"],
             "name": row["name"],
+            "sourceType": source_type,
+            "providerKind": provider_kind,
             "protocol": row["protocol"],
             "host": row["host"],
             "port": int(row["port"]),
@@ -3383,10 +3641,16 @@ class DesktopStore:
             "groupName": row["group_name"] or "",
             "enabled": bool(row["enabled"]),
             "isDefault": bool(row["is_default"]),
-            "lastTest": cls._parse_proxy_test_json(row["last_test_json"]),
+            "poolConfig": pool_config if source_type == "dynamic_pool" else {},
+            "providerSecretsMasked": masked_secrets,
+            "configuredSecretFields": configured_secret_fields,
+            "lastTest": self._parse_proxy_test_json(row["last_test_json"]),
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
         }
+        if include_secrets:
+            out["providerSecrets"] = decrypted_secrets
+        return out
 
     def list_proxies(
         self,
@@ -3409,9 +3673,10 @@ class DesktopStore:
             pat = self._db.escape_like(q)
             criteria.append(
                 f"({self._db.like_expr('name')} OR {self._db.like_expr('host')} "
-                f"OR {self._db.like_expr('group_name')} OR {self._db.like_expr('protocol')})"
+                f"OR {self._db.like_expr('group_name')} OR {self._db.like_expr('protocol')} "
+                f"OR {self._db.like_expr('source_type')} OR {self._db.like_expr('provider_kind')})"
             )
-            params.extend((pat, pat, pat, pat))
+            params.extend((pat, pat, pat, pat, pat, pat))
         where = f"WHERE {' AND '.join(criteria)}" if criteria else ""
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
@@ -3443,6 +3708,11 @@ class DesktopStore:
                     f"SELECT * FROM {t_px} WHERE id = ? AND enabled = 1 LIMIT 1",
                     (pid,),
                 ).fetchone()
+                if row is None:
+                    row = conn.execute(
+                        f"SELECT * FROM {t_px} WHERE name = ? AND enabled = 1 ORDER BY is_default DESC, updated_at DESC LIMIT 1",
+                        (pid,),
+                    ).fetchone()
         return self._row_to_proxy(row, include_secrets=True) if row is not None else None
 
     def list_enabled_proxies_internal(self, group_name: str | None = None) -> list[dict[str, Any]]:
@@ -3452,7 +3722,7 @@ class DesktopStore:
         self,
         *,
         name: str = "",
-        protocol: str = "http",
+        protocol: str | None = None,
         host: str = "",
         port: int = 0,
         username: str = "",
@@ -3461,20 +3731,47 @@ class DesktopStore:
         group_name: str = "",
         enabled: bool = True,
         is_default: bool = False,
+        source_type: str = "static",
+        provider_kind: str = "",
+        pool_config: dict[str, Any] | None = None,
+        provider_secrets: dict[str, Any] | None = None,
+        clear_provider_secrets: list[str] | None = None,
     ) -> dict[str, Any]:
         from geefox_actuator.browser.proxy import normalize_proxy_protocol
 
-        norm_proto = normalize_proxy_protocol(protocol)
-        clean_host = str(host or "").strip()
-        if not clean_host:
-            raise ValueError("代理主机地址不能为空。")
-        try:
-            port_num = int(port)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("代理端口必须为整数。") from exc
-        if not (1 <= port_num <= 65535):
-            raise ValueError("代理端口必须在 1–65535 之间。")
-        clean_name = str(name or "").strip() or f"{clean_host}:{port_num}"
+        norm_source = normalize_proxy_source_type(source_type)
+        if norm_source == "dynamic_pool":
+            norm_provider = str(provider_kind or "").strip().lower()
+            norm_proto, norm_pool_cfg = normalize_dynamic_pool_config(
+                norm_provider,
+                pool_config,
+                protocol=protocol,
+            )
+            clean_host = ""
+            port_num = 0
+            encrypted_secrets = self._merge_encrypted_provider_secrets(
+                {},
+                provider_secrets,
+                clear_provider_secrets,
+            )
+            default_label = DYNAMIC_PROXY_PROVIDER_LABELS.get(norm_provider, "动态代理池")
+            clean_name = str(name or "").strip() or default_label
+        else:
+            norm_provider = ""
+            norm_proto = normalize_proxy_protocol(protocol or "http")
+            clean_host = str(host or "").strip()
+            if not clean_host:
+                raise ValueError("代理主机地址不能为空。")
+            try:
+                port_num = int(port)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("代理端口必须为整数。") from exc
+            if not (1 <= port_num <= 65535):
+                raise ValueError("代理端口必须在 1–65535 之间。")
+            norm_pool_cfg = {}
+            encrypted_secrets = {}
+            clean_name = str(name or "").strip() or f"{clean_host}:{port_num}"
+
         pid = f"px_{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
         t_px = self._db.t("proxy_profiles")
@@ -3498,6 +3795,10 @@ class DesktopStore:
                     "enabled": 1 if enabled else 0,
                     "is_default": 1 if is_default else 0,
                     "last_test_json": "{}",
+                    "source_type": norm_source,
+                    "provider_kind": norm_provider,
+                    "pool_config_json": json.dumps(norm_pool_cfg, ensure_ascii=False),
+                    "encrypted_provider_secrets_json": json.dumps(encrypted_secrets, ensure_ascii=False),
                     "created_at": now,
                     "updated_at": now,
                 },
@@ -3519,6 +3820,11 @@ class DesktopStore:
         group_name: str | None = None,
         enabled: bool | None = None,
         is_default: bool | None = None,
+        source_type: str | None = None,
+        provider_kind: str | None = None,
+        pool_config: dict[str, Any] | None = None,
+        provider_secrets: dict[str, Any] | None = None,
+        clear_provider_secrets: list[str] | None = None,
     ) -> dict[str, Any]:
         from geefox_actuator.browser.proxy import normalize_proxy_protocol
 
@@ -3527,32 +3833,96 @@ class DesktopStore:
             row = conn.execute(f"SELECT * FROM {t_px} WHERE id = ?", (proxy_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Proxy '{proxy_id}' not found.")
-            next_proto = row["protocol"] if protocol is None else normalize_proxy_protocol(protocol)
-            next_host = str(row["host"] if host is None else host).strip()
-            if not next_host:
-                raise ValueError("代理主机地址不能为空。")
-            next_port = int(row["port"]) if port is None else int(port)
-            if not (1 <= next_port <= 65535):
-                raise ValueError("代理端口必须在 1–65535 之间。")
+
+            row_keys = set(row.keys()) if hasattr(row, "keys") else set()
+            existing_source = str((row["source_type"] if "source_type" in row_keys else None) or "static")
+            existing_provider = str((row["provider_kind"] if "provider_kind" in row_keys else None) or "")
+            existing_pool_cfg = self._parse_json_dict(row["pool_config_json"] if "pool_config_json" in row_keys else None)
+            existing_enc_secrets = self._parse_json_dict(
+                row["encrypted_provider_secrets_json"] if "encrypted_provider_secrets_json" in row_keys else None
+            )
+
+            next_source = existing_source if source_type is None else normalize_proxy_source_type(source_type)
+
             next_user = str(row["username"] if username is None else username).strip()
             if clear_password:
                 next_pw = ""
-            elif password is not None and password != "":
+            elif password is not None and password != "" and not is_masked_placeholder(password):
                 next_pw = str(password)
             else:
                 next_pw = str(row["password"] or "")
-            next_name = str(row["name"] if name is None else name).strip() or f"{next_host}:{next_port}"
+
+            if next_source == "dynamic_pool":
+                next_provider = (
+                    existing_provider if provider_kind is None else str(provider_kind or "").strip().lower()
+                )
+                if pool_config is None:
+                    merged_pool_raw = dict(existing_pool_cfg) if next_provider == existing_provider else {}
+                elif next_provider == existing_provider:
+                    merged_pool_raw = {**existing_pool_cfg, **pool_config}
+                else:
+                    merged_pool_raw = dict(pool_config)
+                if (
+                    next_provider == "kdl_dps"
+                    and protocol is not None
+                    and (pool_config is None or "kdlPt" not in pool_config)
+                ):
+                    merged_pool_raw.pop("kdlPt", None)
+                if (
+                    next_provider == "generic_http_api"
+                    and protocol is not None
+                    and (pool_config is None or "defaultProtocol" not in pool_config)
+                ):
+                    merged_pool_raw["defaultProtocol"] = protocol
+                proto_arg = protocol if protocol is not None else (row["protocol"] if next_provider == existing_provider else None)
+                next_proto, next_pool_cfg = normalize_dynamic_pool_config(
+                    next_provider,
+                    merged_pool_raw,
+                    protocol=proto_arg,
+                )
+                next_host = ""
+                next_port = 0
+                base_secrets = existing_enc_secrets if existing_source == "dynamic_pool" else {}
+                next_enc_secrets = self._merge_encrypted_provider_secrets(
+                    base_secrets,
+                    provider_secrets,
+                    clear_provider_secrets,
+                )
+                default_label = DYNAMIC_PROXY_PROVIDER_LABELS.get(next_provider, "动态代理池")
+                next_name = str(row["name"] if name is None else name).strip() or default_label
+            else:
+                next_provider = ""
+                next_proto = row["protocol"] if protocol is None else normalize_proxy_protocol(protocol)
+                next_host = str(row["host"] if host is None else host).strip()
+                if not next_host:
+                    raise ValueError("代理主机地址不能为空。")
+                next_port = int(row["port"]) if port is None else int(port)
+                if not (1 <= next_port <= 65535):
+                    raise ValueError("代理端口必须在 1–65535 之间。")
+                next_pool_cfg = {}
+                next_enc_secrets = {}
+                next_name = str(row["name"] if name is None else name).strip() or f"{next_host}:{next_port}"
+
             next_bypass = str(row["bypass"] if bypass is None else bypass).strip()
             next_group = str(row["group_name"] if group_name is None else group_name).strip()
             next_enabled = bool(row["enabled"]) if enabled is None else bool(enabled)
             next_default = bool(row["is_default"]) if is_default is None else bool(is_default)
 
+            next_pool_json = json.dumps(next_pool_cfg, ensure_ascii=False)
+            next_secrets_json = json.dumps(next_enc_secrets, ensure_ascii=False)
+            existing_pool_json = json.dumps(existing_pool_cfg, ensure_ascii=False)
+            existing_secrets_json = json.dumps(existing_enc_secrets, ensure_ascii=False)
+
             endpoint_changed = (
-                next_proto != row["protocol"]
+                next_source != existing_source
+                or next_provider != existing_provider
+                or next_proto != row["protocol"]
                 or next_host != row["host"]
                 or next_port != int(row["port"])
                 or next_user != (row["username"] or "")
                 or next_pw != (row["password"] or "")
+                or next_pool_json != existing_pool_json
+                or next_secrets_json != existing_secrets_json
             )
             last_test_json = "{}" if endpoint_changed else (row["last_test_json"] or "{}")
 
@@ -3576,12 +3946,18 @@ class DesktopStore:
                     "enabled": 1 if next_enabled else 0,
                     "is_default": 1 if next_default else 0,
                     "last_test_json": last_test_json,
+                    "source_type": next_source,
+                    "provider_kind": next_provider,
+                    "pool_config_json": next_pool_json,
+                    "encrypted_provider_secrets_json": next_secrets_json,
                     "created_at": row["created_at"],
                     "updated_at": utc_now_iso(),
                 },
                 update_cols=(
                     "name", "protocol", "host", "port", "username", "password",
-                    "bypass", "group_name", "enabled", "is_default", "last_test_json", "updated_at",
+                    "bypass", "group_name", "enabled", "is_default", "last_test_json",
+                    "source_type", "provider_kind", "pool_config_json", "encrypted_provider_secrets_json",
+                    "updated_at",
                 ),
             )
         return self.get_proxy(proxy_id)

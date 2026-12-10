@@ -467,6 +467,31 @@ class DatabaseAdapter:
         ).fetchall()
         return {str(row["col_name"]) for row in rows}
 
+    def add_column_safe(
+        self,
+        conn: DBConnection,
+        table_name: str,
+        column_name: str,
+        column_ddl: str,
+        *,
+        existing_columns: set[str] | None = None,
+        backfill_value: Any = None,
+    ) -> bool:
+        """Idempotently add a column across SQLite, MySQL, and PostgreSQL with optional NULL backfill."""
+        cols = existing_columns if existing_columns is not None else self.table_columns(conn, table_name)
+        if column_name in cols:
+            return False
+        tbl = self.t(table_name)
+        col_ident = self._ident(column_name)
+        conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_ident} {column_ddl}")
+        if backfill_value is not None:
+            conn.execute(
+                f"UPDATE {tbl} SET {col_ident} = ? WHERE {col_ident} IS NULL",
+                (backfill_value,),
+            )
+        cols.add(column_name)
+        return True
+
     def create_index_safe(self, conn: DBConnection, index_name: str, table_name: str, columns_sql: str) -> None:
         tbl = self.t(table_name)
         idx = f"{self.table_prefix}{index_name}"

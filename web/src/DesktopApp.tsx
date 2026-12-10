@@ -73,6 +73,7 @@ import {
   type SharedModuleRecord,
 } from "./codeFlowTypes";
 import {
+  formatProxyEndpointLabel,
   PROXY_DISPATCH_MODE_OPTIONS,
   type DesktopProxyProfile,
   type ProxyDispatchMode,
@@ -1808,7 +1809,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
                       .filter((p) => p.enabled)
                       .map((p) => (
                         <StudioSelect.Option key={p.id} value={p.id}>
-                          {p.name} ({p.protocol.toUpperCase()} {p.host}:{p.port})
+                          {p.name} ({formatProxyEndpointLabel(p)})
                           {p.isDefault ? t(" · 默认") : ""}
                         </StudioSelect.Option>
                       ))}

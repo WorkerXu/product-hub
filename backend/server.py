@@ -61,9 +61,16 @@ from backend.code_flow_security import (
     SecretRedactor,
     collect_secret_values_from_inputs,
     find_redacted_secret_inputs,
+    is_masked_placeholder,
     is_sensitive_key,
 )
 from backend.db_adapter import DatabaseAdapter
+from backend.dynamic_proxy_pool import (
+    DynamicProxyPoolManager,
+    format_endpoint_key,
+    register_proxy_secrets,
+    sanitize_proxy_error,
+)
 from backend.events import ChangeBroadcaster
 from backend.extension_bridge import ExtensionBridgeHub, _resolve_wake_lang
 from backend.http_probe import HttpProbeRequest, probe_http_endpoint
@@ -99,6 +106,8 @@ from backend.store import (
     RuleVersionConflictError,
     SecretProfileConflictError,
     SharedModuleInUseError,
+    normalize_dynamic_pool_config,
+    normalize_proxy_source_type,
 )
 from backend.task_queue import DesktopTaskQueue, TaskExecution, own_task_queue
 from geefox_actuator.browser.fingerprint import reset_profile_seed
@@ -118,7 +127,7 @@ from geefox_actuator.engine.kernel import ActuatorRunner
 from geefox_actuator.engine.nodes.cache_nodes import delete_cache_refs, derive_cache_refs_from_workflow
 from geefox_actuator.engine.nodes.cloak_nodes import ensure_cloak_engine
 from geefox_actuator.engine.output_sinks import OutputEmitContext, deliver_to_profile, test_output_target
-from geefox_actuator.models.events import ActuatorEvent, StepTrace
+from geefox_actuator.models.events import ActuatorEvent, StepTrace, utc_now_iso
 from geefox_actuator.models.ir import GFlowWorkflow
 from geefox_actuator.node_packages import NodeRegistry, validate_output
 from geefox_actuator.protocol import get_node_spec_map
@@ -390,9 +399,11 @@ class ScheduleUpsertRequest(BaseModel):
 
 class ProxySaveRequest(BaseModel):
     name: str = ""
-    protocol: Literal["http", "https", "socks5", "socks5h", "socks4"] = "http"
-    host: str = Field(min_length=1, max_length=240)
-    port: int = Field(ge=1, le=65535)
+    sourceType: Literal["static", "dynamic_pool"] = "static"
+    providerKind: Literal["", "kdl_dps", "generic_http_api"] = ""
+    protocol: Literal["http", "https", "socks5", "socks5h", "socks4"] | None = None
+    host: str = Field(default="", max_length=240)
+    port: int = Field(default=0, ge=0, le=65535)
     username: str = ""
     password: str | None = None
     clearPassword: bool = False
@@ -400,13 +411,18 @@ class ProxySaveRequest(BaseModel):
     groupName: str = ""
     enabled: bool = True
     isDefault: bool = False
+    poolConfig: dict[str, Any] = Field(default_factory=dict)
+    providerSecrets: dict[str, Any] = Field(default_factory=dict)
+    clearProviderSecrets: list[str] = Field(default_factory=list)
 
 
 class ProxyUpdateRequest(BaseModel):
     name: str | None = None
+    sourceType: Literal["static", "dynamic_pool"] | None = None
+    providerKind: Literal["", "kdl_dps", "generic_http_api"] | None = None
     protocol: Literal["http", "https", "socks5", "socks5h", "socks4"] | None = None
     host: str | None = None
-    port: int | None = Field(default=None, ge=1, le=65535)
+    port: int | None = Field(default=None, ge=0, le=65535)
     username: str | None = None
     password: str | None = None
     clearPassword: bool = False
@@ -414,6 +430,9 @@ class ProxyUpdateRequest(BaseModel):
     groupName: str | None = None
     enabled: bool | None = None
     isDefault: bool | None = None
+    poolConfig: dict[str, Any] | None = None
+    providerSecrets: dict[str, Any] | None = None
+    clearProviderSecrets: list[str] | None = None
 
 
 class ProxyImportRequest(BaseModel):
@@ -426,12 +445,18 @@ class ProxyImportRequest(BaseModel):
 class ProxyTestRequest(BaseModel):
     proxyId: str | None = None
     rawLine: str | None = None
-    protocol: Literal["http", "https", "socks5", "socks5h", "socks4"] = "http"
+    sourceType: Literal["static", "dynamic_pool"] | None = None
+    providerKind: Literal["", "kdl_dps", "generic_http_api"] = ""
+    protocol: Literal["http", "https", "socks5", "socks5h", "socks4"] | None = None
     host: str = ""
     port: int = 0
     username: str = ""
     password: str | None = None
     clearPassword: bool = False
+    bypass: str = ""
+    poolConfig: dict[str, Any] = Field(default_factory=dict)
+    providerSecrets: dict[str, Any] = Field(default_factory=dict)
+    clearProviderSecrets: list[str] = Field(default_factory=list)
 
 
 class ProxyBatchIdsRequest(BaseModel):
@@ -623,6 +648,8 @@ def _resolve_dispatch_proxy(
 def _make_proxy_context(
     store: DesktopStore,
     request_override: dict[str, Any] | None = None,
+    *,
+    dynamic_proxy_pool: DynamicProxyPoolManager | None = None,
 ) -> ProxyResolverContext:
     default_override: dict[str, Any] | None = None
     if isinstance(request_override, dict) and request_override:
@@ -648,6 +675,8 @@ def _make_proxy_context(
         resolve_profile=store.resolve_proxy,
         list_enabled_profiles=store.list_enabled_proxies_internal,
         default_override=default_override,
+        acquire_dynamic=dynamic_proxy_pool.acquire if dynamic_proxy_pool is not None else None,
+        report_failure=dynamic_proxy_pool.report_failure if dynamic_proxy_pool is not None else None,
     )
 
 
@@ -803,6 +832,7 @@ async def execute_desktop_task(
     broadcaster: ChangeBroadcaster | None = None,
     queue: DesktopTaskQueue | None = None,
     emit_hook_getter: Callable[[], Any] | None = None,
+    dynamic_proxy_pool: DynamicProxyPoolManager | None = None,
 ) -> None:
     record = execution.record
     run_id = record["runId"]
@@ -879,13 +909,19 @@ async def execute_desktop_task(
                     workflow_snapshot,
                     explicit_runtime_id=record.get("runtimeId"),
                 )
-            proxy_ctx = await asyncio.to_thread(_make_proxy_context, store, execution.request)
+            proxy_ctx = await asyncio.to_thread(
+                _make_proxy_context,
+                store,
+                execution.request,
+                dynamic_proxy_pool=dynamic_proxy_pool,
+            )
             code_runner = CodeFlowRunner(
                 store=store,
                 node_manager=node_manager,
                 pi_service=pi_service,
                 broadcaster=broadcaster,
                 proxy_context=proxy_ctx,
+                dynamic_proxy_pool=dynamic_proxy_pool,
                 hub=hub,
                 browsers=browsers,
                 extension_hub=extension_hub,
@@ -1122,6 +1158,28 @@ async def execute_desktop_task(
     session_id = f"task_{run_id}"
     session = BrowserSession(session_id=session_id, provider=provider, headless=headless_flag, artifact_dir=hub.artifact_dir)
 
+    graph_proxy_ctx = _make_proxy_context(store, execution.request, dynamic_proxy_pool=dynamic_proxy_pool)
+    if (
+        isinstance(graph_proxy_ctx.default_override, dict)
+        and str(graph_proxy_ctx.default_override.get("sourceType") or "static") == "dynamic_pool"
+    ):
+        ov_prof = graph_proxy_ctx.default_override
+        register_proxy_secrets(graph_redactor, profile=ov_prof)
+        if dynamic_proxy_pool is None:
+            raise RuntimeError("动态代理池服务未初始化。")
+        leased = await dynamic_proxy_pool.acquire(ov_prof, session_key=f"task:{run_id}")
+        register_proxy_secrets(graph_redactor, spec=leased)
+        graph_proxy_ctx.default_override = {
+            "id": leased.id,
+            "name": leased.name,
+            "protocol": leased.protocol,
+            "host": leased.host,
+            "port": leased.port,
+            "username": leased.username,
+            "password": leased.password,
+            "bypass": leased.bypass,
+        }
+
     runner = DesktopTaskRunner(
         execution,
         headless=headless_flag,
@@ -1144,7 +1202,7 @@ async def execute_desktop_task(
             trigger_source=record.get("triggerSource") or "manual",
             pi_service=pi_service,
         ),
-        proxy_context=_make_proxy_context(store, execution.request),
+        proxy_context=graph_proxy_ctx,
     )
 
     execution.session_id = session_id
@@ -1223,13 +1281,86 @@ def create_desktop_router(
     extension_hub: ExtensionBridgeHub | None = None,
     broadcaster: ChangeBroadcaster | None = None,
     hub: SessionHub | None = None,
+    dynamic_proxy_pool: DynamicProxyPoolManager | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/desktop", tags=["desktop"])
     installer = cloak_installer if cloak_installer is not None else CloakBrowserInstaller()
     geoip_mgr = geoip_manager if geoip_manager is not None else GeoIpDbManager(store.data_dir)
     ext_hub = extension_hub if extension_hub is not None else ExtensionBridgeHub(store=store)
     events = broadcaster if broadcaster is not None else ChangeBroadcaster()
+    proxy_pool = dynamic_proxy_pool if dynamic_proxy_pool is not None else DynamicProxyPoolManager(store=store)
     dry_run_semaphore = asyncio.Semaphore(2)
+
+    def _attach_pool_status(proxy_item: dict[str, Any]) -> dict[str, Any]:
+        if str(proxy_item.get("sourceType") or "static") == "dynamic_pool":
+            pid = str(proxy_item.get("id") or "")
+            return {
+                **proxy_item,
+                "poolStatus": proxy_pool.get_pool_status(
+                    pid,
+                    pool_config=proxy_item.get("poolConfig"),
+                ),
+            }
+        return proxy_item
+
+    def _list_proxies_with_status(
+        *,
+        enabled_only: bool = False,
+        group_name: str | None = None,
+        query: str = "",
+    ) -> list[dict[str, Any]]:
+        items = store.list_proxies(
+            enabled_only=enabled_only,
+            group_name=group_name,
+            query=query,
+        )
+        return [_attach_pool_status(item) for item in items]
+
+    async def _probe_proxy_profile(
+        saved: dict[str, Any],
+        *,
+        ephemeral: bool = False,
+    ) -> dict[str, Any]:
+        if str(saved.get("sourceType") or "static") == "dynamic_pool":
+            try:
+                spec, order_left = await proxy_pool.acquire_for_test(saved, ephemeral=ephemeral)
+            except ValueError:
+                raise
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "ipv4": None,
+                    "ipv6": None,
+                    "ipv4LatencyMs": None,
+                    "ipv6LatencyMs": None,
+                    "latencyMs": None,
+                    "countryCode": None,
+                    "region": None,
+                    "city": None,
+                    "timezone": None,
+                    "checkedAt": utc_now_iso(),
+                    "error": sanitize_proxy_error(exc, saved),
+                    "orderLeftCount": None,
+                    "leasedEndpoint": None,
+                }
+            endpoint = format_endpoint_key(spec.host, spec.port)
+            res = await test_proxy_egress(spec)
+            if res.get("error"):
+                res["error"] = sanitize_proxy_error(res["error"], saved, spec)
+            res["orderLeftCount"] = order_left
+            res["leasedEndpoint"] = endpoint
+            if not res.get("ok") and not ephemeral and saved.get("id"):
+                proxy_pool.report_failure(
+                    str(saved["id"]),
+                    endpoint,
+                    reason=str(res.get("error") or "connectivity test failed"),
+                )
+            return res
+        spec = ProxySpec.from_dict(saved)
+        res = await test_proxy_egress(spec)
+        if res.get("error"):
+            res["error"] = sanitize_proxy_error(res["error"], saved, spec)
+        return res
 
     @router.get("/health")
     async def desktop_health() -> dict[str, Any]:
@@ -1281,7 +1412,7 @@ def create_desktop_router(
             raise HTTPException(status_code=422, detail="浏览器侦察需要有效的浏览器运行环境（不能为 rt_none）。")
         return {**rt, "headless": bool(headless)}
 
-    def _resolve_recon_proxy(proxy_profile: str | None) -> ProxySpec | None:
+    async def _resolve_recon_proxy(proxy_profile: str | None) -> ProxySpec | None:
         raw = str(proxy_profile or "").strip()
         if not raw or raw.lower() == "direct":
             return None
@@ -1293,12 +1424,20 @@ def create_desktop_router(
         prof = store.resolve_proxy(raw)
         if not prof:
             raise HTTPException(status_code=404, detail=f"找不到或已停用指定的代理配置：{raw}")
+        if str(prof.get("sourceType") or "static") == "dynamic_pool":
+            try:
+                return await proxy_pool.acquire(prof, session_key=f"recon:{uuid.uuid4().hex[:8]}")
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"动态代理池获取节点失败：{sanitize_proxy_error(exc, prof)}",
+                ) from exc
         return ProxySpec.from_dict(prof)
 
     @router.post("/browser/recon")
     async def browser_recon_page(req: BrowserReconRequest) -> dict[str, Any]:
         rt = _resolve_recon_runtime(req.runtimeId, headless=req.headless)
-        proxy_spec = _resolve_recon_proxy(req.proxyProfile)
+        proxy_spec = await _resolve_recon_proxy(req.proxyProfile)
         try:
             provider = create_provider_from_profile(
                 rt,
@@ -1396,7 +1535,7 @@ def create_desktop_router(
     @router.post("/browser/inspect")
     async def browser_inspect_dom(req: BrowserInspectRequest) -> dict[str, Any]:
         rt = _resolve_recon_runtime(req.runtimeId, headless=req.headless)
-        proxy_spec = _resolve_recon_proxy(req.proxyProfile)
+        proxy_spec = await _resolve_recon_proxy(req.proxyProfile)
         try:
             provider = create_provider_from_profile(
                 rt,
@@ -1584,7 +1723,7 @@ def create_desktop_router(
                 "scheduleStats": schedule_data["stats"],
                 "storageStatus": store.storage_status(),
                 "outputTargets": store.list_output_targets(),
-                "proxies": store.list_proxies(),
+                "proxies": _list_proxies_with_status(),
                 "dataStats": store.emitted_data_summary()["stats"],
                 "runtimes": runtimes,
                 "activeRuntime": active_rt,
@@ -1829,7 +1968,8 @@ def create_desktop_router(
                     node_manager=node_manager,
                     pi_service=None,
                     broadcaster=events,
-                    proxy_context=_make_proxy_context(store, None),
+                    proxy_context=_make_proxy_context(store, None, dynamic_proxy_pool=proxy_pool),
+                    dynamic_proxy_pool=proxy_pool,
                     hub=hub,
                     browsers=browsers,
                     extension_hub=ext_hub,
@@ -1869,7 +2009,7 @@ def create_desktop_router(
                 auto_skip_human_checkpoint=True,
                 allow_output_delivery=False,
                 dry_run=True,
-                proxy_context=_make_proxy_context(store, None),
+                proxy_context=_make_proxy_context(store, None, dynamic_proxy_pool=proxy_pool),
             )
             try:
                 async with asyncio.timeout(effective_timeout):
@@ -1943,7 +2083,8 @@ def create_desktop_router(
                 node_manager=node_manager,
                 pi_service=None,
                 broadcaster=events,
-                proxy_context=_make_proxy_context(store, None),
+                proxy_context=_make_proxy_context(store, None, dynamic_proxy_pool=proxy_pool),
+                dynamic_proxy_pool=proxy_pool,
                 hub=hub,
                 browsers=browsers,
                 extension_hub=ext_hub,
@@ -3058,7 +3199,7 @@ def create_desktop_router(
         q: str = Query("", max_length=200),
     ) -> dict[str, Any]:
         return {
-            "proxies": store.list_proxies(
+            "proxies": _list_proxies_with_status(
                 enabled_only=enabledOnly,
                 group_name=groupName,
                 query=q,
@@ -3079,42 +3220,112 @@ def create_desktop_router(
                 group_name=req.groupName,
                 enabled=req.enabled,
                 is_default=req.isDefault,
+                source_type=req.sourceType,
+                provider_kind=req.providerKind,
+                pool_config=req.poolConfig,
+                provider_secrets=req.providerSecrets,
+                clear_provider_secrets=req.clearProviderSecrets,
             )
-            return {"proxy": proxy, "proxies": store.list_proxies()}
+            return {
+                "proxy": _attach_pool_status(proxy),
+                "proxies": _list_proxies_with_status(),
+            }
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proxies/import", status_code=201)
     async def import_proxies(req: ProxyImportRequest) -> dict[str, Any]:
         try:
-            return store.bulk_create_proxies(
+            res = store.bulk_create_proxies(
                 req.text,
                 default_protocol=req.defaultProtocol,
                 group_name=req.groupName,
                 enabled=req.enabled,
             )
+            res["proxies"] = _list_proxies_with_status()
+            return res
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/proxies/test")
     async def test_proxy_draft(req: ProxyTestRequest) -> dict[str, Any]:
         try:
+            saved: dict[str, Any] | None = None
+            if req.proxyId:
+                try:
+                    saved = store.get_proxy(req.proxyId, include_secrets=True)
+                except KeyError as exc:
+                    raise HTTPException(status_code=404, detail=f"找不到代理网络 '{req.proxyId}'。") from exc
+
+            eff_source = (
+                normalize_proxy_source_type(req.sourceType)
+                if req.sourceType is not None
+                else (str(saved.get("sourceType") or "static") if saved is not None else "static")
+            )
+
+            if eff_source == "dynamic_pool":
+                existing_pw = str(saved.get("password") or "") if saved is not None else ""
+                pw = "" if req.clearPassword else (req.password if req.password not in (None, "") else existing_pw)
+                existing_psec = (
+                    dict(saved.get("providerSecrets") or {})
+                    if saved is not None and isinstance(saved.get("providerSecrets"), dict)
+                    else {}
+                )
+                merged_psec = dict(existing_psec)
+                for ck in req.clearProviderSecrets or ():
+                    ck_s = str(ck or "").strip()
+                    if ck_s in ("*", "__all__", "all"):
+                        merged_psec.clear()
+                        break
+                    merged_psec.pop(ck_s, None)
+                for sk, sv in (req.providerSecrets or {}).items():
+                    k = str(sk or "").strip()
+                    if not k or sv is None:
+                        continue
+                    v_s = str(sv)
+                    if v_s != "" and not is_masked_placeholder(v_s):
+                        merged_psec[k] = v_s
+                provider_kind = str(req.providerKind or (saved.get("providerKind") if saved else "") or "").strip().lower()
+                existing_cfg = (
+                    dict(saved.get("poolConfig") or {})
+                    if saved is not None and saved.get("providerKind") == provider_kind
+                    else {}
+                )
+                merged_cfg_raw = {**existing_cfg, **(req.poolConfig or {})}
+                if provider_kind == "kdl_dps" and req.protocol is not None and "kdlPt" not in (req.poolConfig or {}):
+                    merged_cfg_raw.pop("kdlPt", None)
+                eff_proto, norm_cfg = normalize_dynamic_pool_config(
+                    provider_kind,
+                    merged_cfg_raw,
+                    protocol=req.protocol or (saved.get("protocol") if saved and saved.get("providerKind") == provider_kind else None),
+                )
+                draft_profile = {
+                    "id": saved["id"] if saved is not None else "",
+                    "name": (saved.get("name") if saved else "") or provider_kind,
+                    "sourceType": "dynamic_pool",
+                    "providerKind": provider_kind,
+                    "protocol": eff_proto,
+                    "host": "",
+                    "port": 0,
+                    "username": req.username.strip() if req.username else (str(saved.get("username") or "") if saved else ""),
+                    "password": pw,
+                    "bypass": req.bypass.strip() if req.bypass else (str(saved.get("bypass") or "") if saved else ""),
+                    "poolConfig": norm_cfg,
+                    "providerSecrets": merged_psec,
+                }
+                result = await _probe_proxy_profile(draft_profile, ephemeral=True)
+                return {"result": result}
+
             if req.rawLine and req.rawLine.strip():
-                spec = parse_proxy_url(req.rawLine.strip(), default_protocol=req.protocol)
+                spec = parse_proxy_url(req.rawLine.strip(), default_protocol=req.protocol or "http")
             else:
-                existing_pw = ""
-                if req.proxyId:
-                    try:
-                        saved = store.get_proxy(req.proxyId, include_secrets=True)
-                        existing_pw = str(saved.get("password") or "")
-                    except KeyError as exc:
-                        raise HTTPException(status_code=404, detail=f"找不到代理网络 '{req.proxyId}'。") from exc
+                existing_pw = str(saved.get("password") or "") if saved is not None else ""
                 pw = "" if req.clearPassword else (req.password if req.password not in (None, "") else existing_pw)
                 host = req.host.strip()
                 if not host or not (1 <= int(req.port) <= 65535):
                     raise ValueError("请填写有效的代理主机和端口（1–65535）。")
                 spec = ProxySpec(
-                    protocol=normalize_proxy_protocol(req.protocol),
+                    protocol=normalize_proxy_protocol(req.protocol or "http"),
                     host=host,
                     port=int(req.port),
                     username=req.username.strip(),
@@ -3123,6 +3334,8 @@ def create_desktop_router(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         result = await test_proxy_egress(spec)
+        if result.get("error"):
+            result["error"] = sanitize_proxy_error(result["error"], spec=spec)
         return {"result": result}
 
     @router.post("/proxies/test-all")
@@ -3132,21 +3345,29 @@ def create_desktop_router(
 
         async def _probe(item: dict[str, Any]) -> None:
             async with sem:
-                res = await test_proxy_egress(ProxySpec.from_dict(item))
+                try:
+                    res = await _probe_proxy_profile(item)
+                except Exception as exc:
+                    res = {"ok": False, "error": sanitize_proxy_error(exc, item), "checkedAt": utc_now_iso()}
                 store.save_proxy_test_result(item["id"], res)
 
         await asyncio.gather(*(_probe(item) for item in saved_list), return_exceptions=True)
-        return {"proxies": store.list_proxies()}
+        return {"proxies": _list_proxies_with_status()}
 
     @router.post("/proxies/batch/enabled")
     async def batch_set_proxies_enabled(req: ProxyBatchEnabledRequest) -> dict[str, Any]:
         updated = store.bulk_set_proxies_enabled(req.ids, req.enabled)
-        return {"updated": updated, "enabled": req.enabled, "proxies": store.list_proxies()}
+        if not req.enabled:
+            for pid in req.ids:
+                proxy_pool.clear_pool(str(pid).strip())
+        return {"updated": updated, "enabled": req.enabled, "proxies": _list_proxies_with_status()}
 
     @router.post("/proxies/batch/delete")
     async def batch_delete_proxies(req: ProxyBatchIdsRequest) -> dict[str, Any]:
         deleted = store.bulk_delete_proxies(req.ids)
-        return {"deleted": deleted, "proxies": store.list_proxies()}
+        for pid in req.ids:
+            proxy_pool.clear_pool(str(pid).strip(), drop_state=True)
+        return {"deleted": deleted, "proxies": _list_proxies_with_status()}
 
     @router.post("/proxies/batch/test")
     async def batch_test_proxies(req: ProxyBatchIdsRequest) -> dict[str, Any]:
@@ -3160,9 +3381,9 @@ def create_desktop_router(
             nonlocal ok_count, failed_count
             async with sem:
                 try:
-                    res = await test_proxy_egress(ProxySpec.from_dict(item))
+                    res = await _probe_proxy_profile(item)
                 except Exception as exc:
-                    res = {"ok": False, "error": str(exc)}
+                    res = {"ok": False, "error": sanitize_proxy_error(exc, item), "checkedAt": utc_now_iso()}
                 store.save_proxy_test_result(item["id"], res)
                 if res.get("ok"):
                     ok_count += 1
@@ -3174,7 +3395,7 @@ def create_desktop_router(
             "tested": len(saved_list),
             "okCount": ok_count,
             "failedCount": failed_count,
-            "proxies": store.list_proxies(),
+            "proxies": _list_proxies_with_status(),
         }
 
     @router.put("/proxies/{proxy_id}")
@@ -3193,8 +3414,17 @@ def create_desktop_router(
                 group_name=req.groupName,
                 enabled=req.enabled,
                 is_default=req.isDefault,
+                source_type=req.sourceType,
+                provider_kind=req.providerKind,
+                pool_config=req.poolConfig,
+                provider_secrets=req.providerSecrets,
+                clear_provider_secrets=req.clearProviderSecrets,
             )
-            return {"proxy": proxy, "proxies": store.list_proxies()}
+            proxy_pool.clear_pool(proxy_id, drop_state=True)
+            return {
+                "proxy": _attach_pool_status(proxy),
+                "proxies": _list_proxies_with_status(),
+            }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"找不到代理网络 '{proxy_id}'。") from exc
         except ValueError as exc:
@@ -3204,13 +3434,14 @@ def create_desktop_router(
     async def delete_proxy(proxy_id: str) -> dict[str, Any]:
         if not store.delete_proxy(proxy_id):
             raise HTTPException(status_code=404, detail=f"找不到代理网络 '{proxy_id}'。")
-        return {"deleted": True, "id": proxy_id, "proxies": store.list_proxies()}
+        proxy_pool.clear_pool(proxy_id, drop_state=True)
+        return {"deleted": True, "id": proxy_id, "proxies": _list_proxies_with_status()}
 
     @router.post("/proxies/{proxy_id}/default")
     async def set_default_proxy(proxy_id: str) -> dict[str, Any]:
         try:
-            proxies = store.set_default_proxy(proxy_id)
-            return {"proxies": proxies}
+            store.set_default_proxy(proxy_id)
+            return {"proxies": _list_proxies_with_status()}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"找不到代理网络 '{proxy_id}'。") from exc
 
@@ -3220,9 +3451,49 @@ def create_desktop_router(
             saved = store.get_proxy(proxy_id, include_secrets=True)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"找不到代理网络 '{proxy_id}'。") from exc
-        result = await test_proxy_egress(ProxySpec.from_dict(saved))
+        try:
+            result = await _probe_proxy_profile(saved)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         updated = store.save_proxy_test_result(proxy_id, result)
-        return {"proxy": updated, "result": result}
+        return {"proxy": _attach_pool_status(updated), "result": result}
+
+    @router.post("/proxies/{proxy_id}/pool/refresh")
+    async def refresh_proxy_pool(proxy_id: str) -> dict[str, Any]:
+        try:
+            saved = store.get_proxy(proxy_id, include_secrets=True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"找不到代理网络 '{proxy_id}'。") from exc
+        if str(saved.get("sourceType") or "static") != "dynamic_pool":
+            raise HTTPException(status_code=422, detail="仅动态代理池配置支持刷新池操作。")
+        try:
+            status = await proxy_pool.refresh_pool(saved)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=sanitize_proxy_error(exc, saved)) from exc
+        public_proxy = _attach_pool_status(store.get_proxy(proxy_id))
+        return {
+            "proxy": public_proxy,
+            "poolStatus": status,
+            "proxies": _list_proxies_with_status(),
+        }
+
+    @router.post("/proxies/{proxy_id}/pool/clear")
+    async def clear_proxy_pool(proxy_id: str) -> dict[str, Any]:
+        try:
+            saved = store.get_proxy(proxy_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"找不到代理网络 '{proxy_id}'。") from exc
+        if str(saved.get("sourceType") or "static") != "dynamic_pool":
+            raise HTTPException(status_code=422, detail="仅动态代理池配置支持清空池操作。")
+        status = proxy_pool.clear_pool(proxy_id, pool_config=saved.get("poolConfig"))
+        public_proxy = _attach_pool_status(saved)
+        return {
+            "proxy": public_proxy,
+            "poolStatus": status,
+            "proxies": _list_proxies_with_status(),
+        }
 
     return router
 
@@ -3256,6 +3527,7 @@ def create_desktop_app(
     extension_hub.set_listen_port(listen_port)
     cloak_installer = CloakBrowserInstaller()
     geoip_manager = GeoIpDbManager(resolved_data)
+    dynamic_proxy_pool = DynamicProxyPoolManager(store=store)
 
     pi_service = ProductIntelService(data_dir=resolved_data, desktop_store=store)
     pi_service.set_change_callback(
@@ -3279,7 +3551,11 @@ def create_desktop_app(
             trigger_source=src,
             pi_service=pi_service,
         ),
-        proxy_context_factory=lambda override=None: _make_proxy_context(store, override),
+        proxy_context_factory=lambda override=None: _make_proxy_context(
+            store,
+            override,
+            dynamic_proxy_pool=dynamic_proxy_pool,
+        ),
     )
     hub: SessionHub = core_app.state.hub
     bind_editor_runtime(hub, store, browsers, extension_hub=extension_hub)
@@ -3324,6 +3600,7 @@ def create_desktop_app(
             broadcaster=broadcaster,
             queue=queue_ref[0] if queue_ref else None,
             emit_hook_getter=lambda: getattr(core_app.state, "code_flow_emit_hook", None),
+            dynamic_proxy_pool=dynamic_proxy_pool,
         ),
     )
     queue_ref.append(queue)
@@ -3380,6 +3657,7 @@ def create_desktop_app(
         extension_hub=extension_hub,
         broadcaster=broadcaster,
         hub=hub,
+        dynamic_proxy_pool=dynamic_proxy_pool,
     )
     core_app.include_router(desktop_router)
     core_app.include_router(create_product_intel_router(pi_service, desktop_store=store))
@@ -3399,6 +3677,7 @@ def create_desktop_app(
         )
     core_app.state.desktop_store = store
     core_app.state.desktop_queue = queue
+    core_app.state.dynamic_proxy_pool = dynamic_proxy_pool
     core_app.state.code_flow_emit_hook = None
     core_app.state.desktop_scheduler = scheduler
     core_app.state.extension_hub = extension_hub

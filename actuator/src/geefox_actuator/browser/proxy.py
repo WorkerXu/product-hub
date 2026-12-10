@@ -12,7 +12,7 @@ import re
 import socket
 import ssl
 import time
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
@@ -66,6 +66,10 @@ class ProxySpec:
         """Return an httpx-compatible proxy URL for non-SOCKS4 transports."""
         return proxy_spec_to_httpx_url(self)
 
+    def httpx_url(self) -> str:
+        """Alias for `as_url()`."""
+        return self.as_url()
+
     def to_summary_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
@@ -86,6 +90,8 @@ class ProxyResolverContext:
     resolve_profile: Callable[[str | None], dict[str, Any] | None]
     list_enabled_profiles: Callable[[str | None], list[dict[str, Any]]] = field(default=lambda _g=None: [])
     default_override: dict[str, Any] | None = None
+    acquire_dynamic: Callable[..., Awaitable[ProxySpec]] | None = None
+    report_failure: Callable[[str, str, str], Any] | None = None
 
 
 def normalize_proxy_protocol(raw: str) -> str:

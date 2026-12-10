@@ -612,6 +612,7 @@
 .desktop-badge-danger { background: var(--danger-bg); color: var(--danger); }
 .desktop-badge-accent { background: var(--accent-soft); color: var(--accent-ink); }
 .desktop-badge-warning { background: color-mix(in srgb, var(--warning) 12%, var(--surface)); color: var(--warning); }
+.desktop-badge-info { background: color-mix(in srgb, var(--accent) 13%, var(--surface)); color: var(--accent-ink); border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line)); }
 .desktop-badge-neutral { background: var(--surface-inset); color: var(--muted); border: 1px solid var(--line); }
 
 .desktop-kpi-grid {
@@ -2429,12 +2430,78 @@ textarea.desktop-field-input {
   }
 }
 .desktop-proxy-modal.arco-modal {
-  width: min(620px, 92vw);
+  width: min(640px, 94vw);
+}
+.desktop-proxy-modal .arco-modal-content {
+  max-height: min(74vh, 680px);
+  overflow-y: auto;
+  padding-bottom: 16px;
+}
+.desktop-proxy-modal .arco-modal-footer {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
 }
 .desktop-proxy-form {
   display: grid;
   gap: 12px;
   font-family: var(--desktop-font-sans);
+}
+.desktop-proxy-source-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-inset);
+}
+.desktop-proxy-source-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--desktop-body-size);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.desktop-proxy-source-tab:hover {
+  color: var(--fg);
+}
+.desktop-proxy-source-tab.is-active {
+  background: var(--surface);
+  color: var(--accent-ink);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.desktop-proxy-pool-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 600px) {
+  .desktop-proxy-pool-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.desktop-proxy-headers-textarea {
+  font-family: var(--desktop-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+  min-height: 54px;
+}
+.desktop-proxy-modal-footer-wrap {
+  display: grid;
+  gap: 10px;
+  width: 100%;
 }
 .desktop-proxy-quick-paste {
   display: grid;

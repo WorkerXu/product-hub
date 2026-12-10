@@ -5,7 +5,7 @@ import { StudioButton } from "@/components/ui/StudioButton";
 import { StudioSelect } from "@/components/ui/StudioSelect";
 import { useI18n } from "@/i18n";
 import type { DesktopRuleRecord, DesktopRuntimeProfile } from "./DesktopViews";
-import { PROXY_DISPATCH_MODE_OPTIONS, type DesktopProxyProfile, type ProxyDispatchMode } from "./proxyTypes";
+import { formatProxyEndpointLabel, PROXY_DISPATCH_MODE_OPTIONS, type DesktopProxyProfile, type ProxyDispatchMode } from "./proxyTypes";
 import type { FieldSchema } from "@/protocol/types";
 import {
   formatGraceMinutesLabel,
@@ -922,7 +922,7 @@ export function ScheduleEditorModal({
               >
                 {proxies.filter((p) => p.enabled).map((p) => (
                   <StudioSelect.Option key={p.id} value={p.id}>
-                    {p.name} ({p.protocol.toUpperCase()} {p.host}:{p.port}){p.isDefault ? ` · ${t("默认")}` : ""}
+                    {p.name} ({formatProxyEndpointLabel(p)}){p.isDefault ? ` · ${t("默认")}` : ""}
                   </StudioSelect.Option>
                 ))}
               </StudioSelect>

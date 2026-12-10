@@ -2,11 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Input, InputNumber, Modal, Switch } from "@arco-design/web-react";
 import {
   Activity,
+  AlertTriangle,
   Check,
   CheckCircle2,
   ClipboardPaste,
+  Eraser,
   Globe,
   Info,
+  Layers,
   Loader2,
   Lock,
   PauseCircle,
@@ -28,16 +31,29 @@ import { useI18n } from "@/i18n";
 import { DesktopPageHeading } from "./DesktopPageHeading";
 import type { OperationNotice } from "./DesktopNotice";
 import {
+  DYNAMIC_PROVIDER_OPTIONS,
+  formatDynamicProviderShort,
+  formatProxyEndpointLabel,
   formatProxyGeo,
+  isDynamicProxyPool,
+  KDL_PROTOCOL_OPTIONS,
   parseSingleProxyLine,
   PROXY_PROTOCOL_OPTIONS,
+  PROXY_ROTATION_POLICY_OPTIONS,
+  PROXY_SOURCE_TYPE_OPTIONS,
   type DesktopProxyProfile,
+  type DynamicProxyPoolConfig,
+  type DynamicProxyProviderKind,
   type ProxyProtocol,
+  type ProxyRotationPolicy,
+  type ProxySourceType,
   type ProxyTestResult,
 } from "./proxyTypes";
 
 interface ProxyFormDraft {
   id?: string;
+  sourceType: ProxySourceType;
+  providerKind: Exclude<DynamicProxyProviderKind, "">;
   name: string;
   protocol: ProxyProtocol;
   host: string;
@@ -50,10 +66,64 @@ interface ProxyFormDraft {
   groupName: string;
   enabled: boolean;
   isDefault: boolean;
+  // Dynamic pool config fields
+  baseUrl: string;
+  poolSize: number;
+  ttlMinutes: number;
+  originalTtlSeconds: number;
+  ttlTouched: boolean;
+  refreshBufferSeconds: number;
+  rotationPolicy: ProxyRotationPolicy;
+  quotaWarnThreshold: number;
+  // Generic HTTP API fields
+  fetchUrl: string;
+  method: "GET" | "POST";
+  responseFormat: "json" | "text_lines";
+  listJsonPath: string;
+  quotaJsonPath: string;
+  headersText: string;
+  // Dynamic provider secrets (NEVER prefilled with plaintext defaults)
+  secretId: string;
+  secretKey: string;
+  apiToken: string;
+  authHeader: string;
+  clearProviderSecrets: Record<string, boolean>;
+  existingSecretsMasked: Record<string, string>;
+  existingSecretFields: string[];
+}
+
+function serializeHeadersText(headers?: Record<string, string>): string {
+  if (!headers) return "";
+  return Object.entries(headers)
+    .filter(([k]) => Boolean(k.trim()))
+    .map(([k, v]) => `${k}: ${v}`)
+    .join("\n");
+}
+
+function parseHeadersText(text: string): { headers: Record<string, string>; error?: string } {
+  const out: Record<string, string> = {};
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const idx = line.indexOf(":");
+    if (idx <= 0) {
+      return { headers: out, error: `第 ${i + 1} 行请求头格式无效，请使用 "Header-Name: Value"` };
+    }
+    const key = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    if (!key) {
+      return { headers: out, error: `第 ${i + 1} 行请求头名称不能为空` };
+    }
+    out[key] = val;
+  }
+  return { headers: out };
 }
 
 function emptyDraft(): ProxyFormDraft {
   return {
+    sourceType: "static",
+    providerKind: "kdl_dps",
     name: "",
     protocol: "http",
     host: "",
@@ -66,16 +136,44 @@ function emptyDraft(): ProxyFormDraft {
     groupName: "",
     enabled: true,
     isDefault: false,
+    baseUrl: "https://dps.kdlapi.com",
+    poolSize: 5,
+    ttlMinutes: 28,
+    originalTtlSeconds: 1680,
+    ttlTouched: false,
+    refreshBufferSeconds: 30,
+    rotationPolicy: "sticky_session",
+    quotaWarnThreshold: 100,
+    fetchUrl: "",
+    method: "GET",
+    responseFormat: "json",
+    listJsonPath: "data.proxy_list",
+    quotaJsonPath: "",
+    headersText: "",
+    secretId: "",
+    secretKey: "",
+    apiToken: "",
+    authHeader: "",
+    clearProviderSecrets: {},
+    existingSecretsMasked: {},
+    existingSecretFields: [],
   };
 }
 
 function draftFromProfile(item: DesktopProxyProfile): ProxyFormDraft {
+  const src: ProxySourceType = item.sourceType === "dynamic_pool" ? "dynamic_pool" : "static";
+  const provider: Exclude<DynamicProxyProviderKind, ""> =
+    item.providerKind === "generic_http_api" ? "generic_http_api" : "kdl_dps";
+  const cfg: DynamicProxyPoolConfig = item.poolConfig ?? {};
+  const ttlSec = typeof cfg.ttlSeconds === "number" && cfg.ttlSeconds >= 60 ? cfg.ttlSeconds : 1680;
   return {
     id: item.id,
+    sourceType: src,
+    providerKind: provider,
     name: item.name,
     protocol: item.protocol,
     host: item.host,
-    port: item.port,
+    port: item.port || 7890,
     username: item.username,
     password: "",
     clearPassword: false,
@@ -84,6 +182,27 @@ function draftFromProfile(item: DesktopProxyProfile): ProxyFormDraft {
     groupName: item.groupName || "",
     enabled: item.enabled,
     isDefault: item.isDefault,
+    baseUrl: cfg.baseUrl || "https://dps.kdlapi.com",
+    poolSize: typeof cfg.poolSize === "number" ? cfg.poolSize : 5,
+    ttlMinutes: Math.max(1, Math.round(ttlSec / 60)),
+    originalTtlSeconds: ttlSec,
+    ttlTouched: false,
+    refreshBufferSeconds: typeof cfg.refreshBufferSeconds === "number" ? cfg.refreshBufferSeconds : 30,
+    rotationPolicy: cfg.rotationPolicy || "sticky_session",
+    quotaWarnThreshold: typeof cfg.quotaWarnThreshold === "number" ? cfg.quotaWarnThreshold : 100,
+    fetchUrl: cfg.fetchUrl || "",
+    method: cfg.method === "POST" ? "POST" : "GET",
+    responseFormat: cfg.responseFormat === "text_lines" ? "text_lines" : "json",
+    listJsonPath: cfg.listJsonPath || "",
+    quotaJsonPath: cfg.quotaJsonPath || "",
+    headersText: serializeHeadersText(cfg.headers),
+    secretId: "",
+    secretKey: "",
+    apiToken: "",
+    authHeader: "",
+    clearProviderSecrets: {},
+    existingSecretsMasked: { ...(item.providerSecretsMasked ?? {}) },
+    existingSecretFields: [...(item.configuredSecretFields ?? [])],
   };
 }
 
@@ -112,6 +231,7 @@ export function ProxyManagerView({
   const [page, setPage] = useState(1);
 
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<null | "test" | "refresh" | "clear" | "toggle" | "default">(null);
   const [testingAll, setTestingAll] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -124,6 +244,7 @@ export function ProxyManagerView({
   const [quickPasteText, setQuickPasteText] = useState("");
   const [editorSaving, setEditorSaving] = useState(false);
   const [editorTesting, setEditorTesting] = useState(false);
+  const [editorError, setEditorError] = useState<string | null>(null);
   const [editorTestResult, setEditorTestResult] = useState<ProxyTestResult | null>(null);
 
   // Bulk import modal
@@ -177,6 +298,9 @@ export function ProxyManagerView({
           String(p.port),
           p.protocol,
           p.groupName,
+          p.sourceType || "static",
+          p.providerKind || "",
+          isDynamicProxyPool(p) ? "动态池 dynamic" : "静态 static",
           p.lastTest?.ipv4 || "",
           p.lastTest?.ipv6 || "",
           p.lastTest?.countryCode || "",
@@ -258,14 +382,127 @@ export function ProxyManagerView({
 
   const openCreateModal = () => {
     setQuickPasteText("");
+    setEditorError(null);
     setEditorTestResult(null);
     setEditorDraft(emptyDraft());
   };
 
   const openEditModal = (item: DesktopProxyProfile) => {
     setQuickPasteText("");
+    setEditorError(null);
     setEditorTestResult(item.lastTest ?? null);
     setEditorDraft(draftFromProfile(item));
+  };
+
+  const buildDynamicPayload = (draft: ProxyFormDraft): {
+    poolConfig: DynamicProxyPoolConfig;
+    providerSecrets: Record<string, string>;
+    clearProviderSecrets: string[];
+    error?: string;
+  } => {
+    const ttlSeconds = draft.ttlTouched
+      ? Math.max(60, Math.min(86400, Math.round(Number(draft.ttlMinutes || 28) * 60)))
+      : draft.originalTtlSeconds;
+    const poolSize = Math.round(Number(draft.poolSize || 5));
+    const refreshBufferSeconds = Math.round(Number(draft.refreshBufferSeconds ?? 30));
+    const quotaWarnThreshold = Math.max(0, Math.round(Number(draft.quotaWarnThreshold ?? 100)));
+
+    if (!Number.isInteger(poolSize) || poolSize < 1 || poolSize > 50) {
+      return { poolConfig: {}, providerSecrets: {}, clearProviderSecrets: [], error: t("代理池容量必须在 1–50 之间") };
+    }
+    if (!Number.isInteger(ttlSeconds) || ttlSeconds < 60 || ttlSeconds > 86400) {
+      return { poolConfig: {}, providerSecrets: {}, clearProviderSecrets: [], error: t("IP 有效期必须在 1–1440 分钟之间") };
+    }
+    if (!Number.isInteger(refreshBufferSeconds) || refreshBufferSeconds < 0 || refreshBufferSeconds > 600 || refreshBufferSeconds >= ttlSeconds) {
+      return { poolConfig: {}, providerSecrets: {}, clearProviderSecrets: [], error: t("提前刷新缓冲必须在 0–600 秒之间且小于 IP 有效期") };
+    }
+
+    const providerSecrets: Record<string, string> = {};
+    const clearProviderSecrets: string[] = [];
+
+    if (draft.providerKind === "kdl_dps") {
+      if (draft.clearProviderSecrets.secretId) {
+        clearProviderSecrets.push("secretId");
+      } else if (draft.secretId.trim()) {
+        providerSecrets.secretId = draft.secretId.trim();
+      }
+      if (draft.clearProviderSecrets.secretKey) {
+        clearProviderSecrets.push("secretKey");
+      } else if (draft.secretKey.trim()) {
+        providerSecrets.secretKey = draft.secretKey.trim();
+      }
+
+      const hasSecretId = Boolean(providerSecrets.secretId)
+        || (draft.existingSecretFields.includes("secretId") && !draft.clearProviderSecrets.secretId);
+      const hasSecretKey = Boolean(providerSecrets.secretKey)
+        || (draft.existingSecretFields.includes("secretKey") && !draft.clearProviderSecrets.secretKey);
+      if (!hasSecretId || !hasSecretKey) {
+        return {
+          poolConfig: {},
+          providerSecrets,
+          clearProviderSecrets,
+          error: t("请填写快代理 Secret ID 与 Secret Key"),
+        };
+      }
+
+      const kdlPt: 1 | 2 = draft.protocol === "http" || draft.protocol === "https" ? 1 : 2;
+      return {
+        poolConfig: {
+          baseUrl: draft.baseUrl.trim() || "https://dps.kdlapi.com",
+          poolSize,
+          ttlSeconds,
+          refreshBufferSeconds,
+          rotationPolicy: draft.rotationPolicy,
+          quotaWarnThreshold,
+          kdlPt,
+        },
+        providerSecrets,
+        clearProviderSecrets,
+      };
+    }
+
+    // generic_http_api
+    const fetchUrl = draft.fetchUrl.trim();
+    if (!fetchUrl || !/^https?:\/\//i.test(fetchUrl)) {
+      return {
+        poolConfig: {},
+        providerSecrets,
+        clearProviderSecrets,
+        error: t("请填写有效的提取 URL（以 http:// 或 https:// 开头）"),
+      };
+    }
+    const parsedHeaders = parseHeadersText(draft.headersText);
+    if (parsedHeaders.error) {
+      return { poolConfig: {}, providerSecrets, clearProviderSecrets, error: parsedHeaders.error };
+    }
+    if (draft.clearProviderSecrets.apiToken) {
+      clearProviderSecrets.push("apiToken");
+    } else if (draft.apiToken.trim()) {
+      providerSecrets.apiToken = draft.apiToken.trim();
+    }
+    if (draft.clearProviderSecrets.authHeader) {
+      clearProviderSecrets.push("authHeader");
+    } else if (draft.authHeader.trim()) {
+      providerSecrets.authHeader = draft.authHeader.trim();
+    }
+    return {
+      poolConfig: {
+        fetchUrl,
+        method: draft.method,
+        headers: parsedHeaders.headers,
+        responseFormat: draft.responseFormat,
+        listJsonPath: draft.responseFormat === "json" ? draft.listJsonPath.trim() : "",
+        quotaJsonPath: draft.responseFormat === "json" ? draft.quotaJsonPath.trim() : "",
+        defaultProtocol: draft.protocol,
+        poolSize,
+        ttlSeconds,
+        refreshBufferSeconds,
+        rotationPolicy: draft.rotationPolicy,
+        quotaWarnThreshold,
+      },
+      providerSecrets,
+      clearProviderSecrets,
+    };
   };
 
   const applyQuickPaste = (rawValue: string) => {
@@ -282,6 +519,7 @@ export function ProxyManagerView({
         password: parsed.password,
         clearPassword: false,
       } : prev);
+      setEditorError(null);
       setEditorTestResult(null);
       onNotice({ state: "success", title: t("已解析代理地址并填充字段") });
     } catch (err) {
@@ -291,24 +529,50 @@ export function ProxyManagerView({
 
   const handleTestDraft = async () => {
     if (!editorDraft || editorTesting) return;
-    if (!editorDraft.host.trim() || !editorDraft.port) {
-      onNotice({ state: "error", title: t("请先填写代理主机与端口") });
-      return;
+    setEditorError(null);
+    let bodyPayload: Record<string, unknown>;
+    if (editorDraft.sourceType === "dynamic_pool") {
+      const built = buildDynamicPayload(editorDraft);
+      if (built.error) {
+        setEditorError(built.error);
+        return;
+      }
+      bodyPayload = {
+        proxyId: editorDraft.id || null,
+        sourceType: "dynamic_pool",
+        providerKind: editorDraft.providerKind,
+        protocol: editorDraft.protocol,
+        username: editorDraft.username.trim(),
+        password: editorDraft.password || undefined,
+        clearPassword: editorDraft.clearPassword,
+        bypass: editorDraft.bypass.trim(),
+        poolConfig: built.poolConfig,
+        providerSecrets: built.providerSecrets,
+        clearProviderSecrets: built.clearProviderSecrets,
+      };
+    } else {
+      if (!editorDraft.host.trim() || !editorDraft.port) {
+        setEditorError(t("请先填写代理主机与端口"));
+        return;
+      }
+      bodyPayload = {
+        proxyId: editorDraft.id || null,
+        sourceType: "static",
+        protocol: editorDraft.protocol,
+        host: editorDraft.host.trim(),
+        port: Number(editorDraft.port),
+        username: editorDraft.username.trim(),
+        password: editorDraft.password || undefined,
+        clearPassword: editorDraft.clearPassword,
+      };
     }
+
     setEditorTesting(true);
     try {
       const resp = await fetch("/api/actuator/desktop/proxies/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          proxyId: editorDraft.id || null,
-          protocol: editorDraft.protocol,
-          host: editorDraft.host.trim(),
-          port: Number(editorDraft.port),
-          username: editorDraft.username.trim(),
-          password: editorDraft.password || undefined,
-          clearPassword: editorDraft.clearPassword,
-        }),
+        body: JSON.stringify(bodyPayload),
       });
       const data = await resp.json().catch(() => null);
       if (!resp.ok) {
@@ -324,7 +588,9 @@ export function ProxyManagerView({
           }
         : { state: "error", title: t("代理连通测试失败"), detail: res.error ? translateRuntimeMessage(res.error) : undefined });
     } catch (err) {
-      onNotice({ state: "error", title: t("测试失败"), detail: err instanceof Error ? translateRuntimeMessage(err.message) : undefined });
+      const msg = err instanceof Error ? translateRuntimeMessage(err.message) : t("测试失败");
+      setEditorError(msg);
+      onNotice({ state: "error", title: t("测试失败"), detail: msg });
     } finally {
       setEditorTesting(false);
     }
@@ -332,14 +598,58 @@ export function ProxyManagerView({
 
   const handleSaveDraft = async () => {
     if (!editorDraft || editorSaving) return;
-    if (!editorDraft.host.trim()) {
-      onNotice({ state: "error", title: t("代理主机地址不能为空") });
-      return;
+    setEditorError(null);
+    let bodyPayload: Record<string, unknown>;
+    if (editorDraft.sourceType === "dynamic_pool") {
+      const built = buildDynamicPayload(editorDraft);
+      if (built.error) {
+        setEditorError(built.error);
+        return;
+      }
+      bodyPayload = {
+        name: editorDraft.name.trim(),
+        sourceType: "dynamic_pool",
+        providerKind: editorDraft.providerKind,
+        protocol: editorDraft.protocol,
+        host: "",
+        port: 0,
+        username: editorDraft.username.trim(),
+        password: editorDraft.password || undefined,
+        clearPassword: editorDraft.clearPassword,
+        bypass: editorDraft.bypass.trim(),
+        groupName: editorDraft.groupName.trim(),
+        enabled: editorDraft.enabled,
+        isDefault: editorDraft.isDefault,
+        poolConfig: built.poolConfig,
+        providerSecrets: built.providerSecrets,
+        clearProviderSecrets: built.clearProviderSecrets,
+      };
+    } else {
+      if (!editorDraft.host.trim()) {
+        setEditorError(t("代理主机地址不能为空"));
+        return;
+      }
+      if (!Number.isInteger(Number(editorDraft.port)) || Number(editorDraft.port) < 1 || Number(editorDraft.port) > 65535) {
+        setEditorError(t("代理端口必须在 1–65535 之间"));
+        return;
+      }
+      bodyPayload = {
+        name: editorDraft.name.trim(),
+        sourceType: "static",
+        providerKind: "",
+        protocol: editorDraft.protocol,
+        host: editorDraft.host.trim(),
+        port: Number(editorDraft.port),
+        username: editorDraft.username.trim(),
+        password: editorDraft.password || undefined,
+        clearPassword: editorDraft.clearPassword,
+        bypass: editorDraft.bypass.trim(),
+        groupName: editorDraft.groupName.trim(),
+        enabled: editorDraft.enabled,
+        isDefault: editorDraft.isDefault,
+      };
     }
-    if (!Number.isInteger(Number(editorDraft.port)) || Number(editorDraft.port) < 1 || Number(editorDraft.port) > 65535) {
-      onNotice({ state: "error", title: t("代理端口必须在 1–65535 之间") });
-      return;
-    }
+
     setEditorSaving(true);
     try {
       const isEdit = Boolean(editorDraft.id);
@@ -349,19 +659,7 @@ export function ProxyManagerView({
       const resp = await fetch(url, {
         method: isEdit ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: editorDraft.name.trim(),
-          protocol: editorDraft.protocol,
-          host: editorDraft.host.trim(),
-          port: Number(editorDraft.port),
-          username: editorDraft.username.trim(),
-          password: editorDraft.password || undefined,
-          clearPassword: editorDraft.clearPassword,
-          bypass: editorDraft.bypass.trim(),
-          groupName: editorDraft.groupName.trim(),
-          enabled: editorDraft.enabled,
-          isDefault: editorDraft.isDefault,
-        }),
+        body: JSON.stringify(bodyPayload),
       });
       const data = await resp.json().catch(() => null);
       if (!resp.ok) {
@@ -372,16 +670,89 @@ export function ProxyManagerView({
       }
       broadcastProxyUpdate();
       setEditorDraft(null);
+      setEditorError(null);
       onNotice({ state: "success", title: isEdit ? t("代理配置已更新") : t("已新增代理配置") });
     } catch (err) {
-      onNotice({ state: "error", title: t("保存代理失败"), detail: err instanceof Error ? translateRuntimeMessage(err.message) : undefined });
+      const msg = err instanceof Error ? translateRuntimeMessage(err.message) : t("保存代理失败");
+      setEditorError(msg);
+      onNotice({ state: "error", title: t("保存代理失败"), detail: msg });
     } finally {
       setEditorSaving(false);
     }
   };
 
+  const handleRefreshPool = async (item: DesktopProxyProfile) => {
+    setBusyId(item.id);
+    setBusyAction("refresh");
+    try {
+      const resp = await fetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/pool/refresh`, {
+        method: "POST",
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        throw new Error(typeof data?.detail === "string" && data.detail ? translateRuntimeMessage(data.detail) : t("刷新代理池失败"));
+      }
+      if (Array.isArray(data?.proxies)) {
+        onProxiesChange(data.proxies);
+      } else if (data?.proxy) {
+        onProxiesChange(proxies.map((p) => (p.id === data.proxy.id ? data.proxy : p)));
+      }
+      broadcastProxyUpdate();
+      const st = data?.poolStatus;
+      onNotice({
+        state: "success",
+        title: t("{name} 代理池已刷新").replace("{name}", () => item.name),
+        detail: st
+          ? [
+              t("在线 {active}/{size}")
+                .replace("{active}", () => String(st.activeCount ?? 0))
+                .replace("{size}", () => String(st.poolSize ?? 0)),
+              st.orderLeftCount != null
+                ? t("剩余额度 {count}").replace("{count}", () => String(st.orderLeftCount))
+                : null,
+            ].filter(Boolean).join(" · ")
+          : undefined,
+      });
+    } catch (err) {
+      onNotice({ state: "error", title: t("刷新代理池失败"), detail: err instanceof Error ? translateRuntimeMessage(err.message) : undefined });
+    } finally {
+      setBusyId(null);
+      setBusyAction(null);
+    }
+  };
+
+  const handleClearPool = async (item: DesktopProxyProfile) => {
+    setBusyId(item.id);
+    setBusyAction("clear");
+    try {
+      const resp = await fetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/pool/clear`, {
+        method: "POST",
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        throw new Error(typeof data?.detail === "string" && data.detail ? translateRuntimeMessage(data.detail) : t("清空代理池失败"));
+      }
+      if (Array.isArray(data?.proxies)) {
+        onProxiesChange(data.proxies);
+      } else if (data?.proxy) {
+        onProxiesChange(proxies.map((p) => (p.id === data.proxy.id ? data.proxy : p)));
+      }
+      broadcastProxyUpdate();
+      onNotice({
+        state: "success",
+        title: t("已清空「{name}」在线缓存节点").replace("{name}", () => item.name),
+      });
+    } catch (err) {
+      onNotice({ state: "error", title: t("清空代理池失败"), detail: err instanceof Error ? translateRuntimeMessage(err.message) : undefined });
+    } finally {
+      setBusyId(null);
+      setBusyAction(null);
+    }
+  };
+
   const handleTestSaved = async (item: DesktopProxyProfile) => {
     setBusyId(item.id);
+    setBusyAction("test");
     try {
       const resp = await fetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/test`, {
         method: "POST",
@@ -400,7 +771,13 @@ export function ProxyManagerView({
             title: t("{name} 出口可用（{latency} ms）")
               .replace("{name}", () => item.name)
               .replace("{latency}", () => String(res.latencyMs ?? "—")),
-            detail: [res.ipv4 || res.ipv6, formatProxyGeo(res)].filter((x) => x && x !== "—").join(" · "),
+            detail: [
+              res.ipv4 || res.ipv6,
+              formatProxyGeo(res),
+              res.orderLeftCount != null
+                ? t("剩余额度 {count}").replace("{count}", () => String(res.orderLeftCount))
+                : null,
+            ].filter((x) => x && x !== "—").join(" · "),
           }
         : {
             state: "error",
@@ -411,6 +788,7 @@ export function ProxyManagerView({
       onNotice({ state: "error", title: t("代理测试失败"), detail: err instanceof Error ? translateRuntimeMessage(err.message) : undefined });
     } finally {
       setBusyId(null);
+      setBusyAction(null);
     }
   };
 
@@ -882,9 +1260,14 @@ export function ProxyManagerView({
             <tbody>
               {visibleProxies.map((item) => {
                 const lt = item.lastTest;
-                const busy = busyId === item.id || Boolean(batchBusy);
+                const isDynamic = isDynamicProxyPool(item);
+                const ps = item.poolStatus;
+                const rowBusy = busyId === item.id;
+                const busy = rowBusy || Boolean(batchBusy);
                 const checked = selectedIds.has(item.id);
                 const hasAuth = Boolean(item.username || item.hasPassword);
+                const activeCount = ps?.activeCount ?? 0;
+                const poolSize = ps?.poolSize ?? item.poolConfig?.poolSize ?? 5;
                 return (
                   <tr key={item.id}>
                     <td onClick={(e) => e.stopPropagation()}>
@@ -898,6 +1281,16 @@ export function ProxyManagerView({
                     <td>
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="desktop-task-title" title={item.name}>{item.name}</span>
+                        {isDynamic && (
+                          <span className="desktop-badge desktop-badge-info">
+                            <Layers size={10} /><span>{t("动态池")}</span>
+                          </span>
+                        )}
+                        {isDynamic && (
+                          <span className="desktop-badge desktop-badge-neutral">
+                            {formatDynamicProviderShort(item.providerKind)}
+                          </span>
+                        )}
                         {item.isDefault && (
                           <span className="desktop-badge desktop-badge-accent">
                             <Star size={10} /><span>{t("默认代理")}</span>
@@ -911,19 +1304,64 @@ export function ProxyManagerView({
                       )}
                     </td>
                     <td>
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="desktop-badge desktop-badge-neutral uppercase">{item.protocol}</span>
-                        <code className="text-xs text-[var(--fg)]">{item.host}:{item.port}</code>
-                        {hasAuth && (
+                      {isDynamic ? (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="desktop-badge desktop-badge-neutral uppercase">{item.protocol}</span>
                           <span
-                            className="desktop-badge desktop-badge-neutral"
-                            title={item.username ? t("认证用户: {username}").replace("{username}", () => item.username) : t("已配置认证密码")}
+                            className={`desktop-badge tabular-nums ${activeCount > 0 ? "desktop-badge-success" : "desktop-badge-neutral"}`}
+                            title={
+                              ps?.leases?.length
+                                ? ps.leases.map((l) => l.endpoint).join(", ")
+                                : t("当前无在线缓存节点，执行或刷新时自动提取")
+                            }
                           >
-                            <Lock size={10} />
-                            <span>{item.username || t("认证")}</span>
+                            {t("在线 {active}/{size}")
+                              .replace("{active}", () => String(activeCount))
+                              .replace("{size}", () => String(poolSize))}
                           </span>
-                        )}
-                      </div>
+                          {ps?.orderLeftCount != null && (
+                            <span
+                              className={`desktop-badge tabular-nums ${ps.lowQuotaWarning ? "desktop-badge-warning" : "desktop-badge-neutral"}`}
+                              title={ps.lowQuotaWarning ? t("剩余额度低于预警阈值") : undefined}
+                            >
+                              {ps.lowQuotaWarning && <AlertTriangle size={10} />}
+                              <span>{t("剩余额度 {count}").replace("{count}", () => String(ps.orderLeftCount))}</span>
+                            </span>
+                          )}
+                          {ps?.lastError && (
+                            <span
+                              className="desktop-badge desktop-badge-danger"
+                              title={translateRuntimeMessage(ps.lastError)}
+                            >
+                              <XCircle size={10} />
+                              <span>{t("提取异常")}</span>
+                            </span>
+                          )}
+                          {hasAuth && (
+                            <span
+                              className="desktop-badge desktop-badge-neutral"
+                              title={item.username ? t("认证用户: {username}").replace("{username}", () => item.username) : t("已配置认证密码")}
+                            >
+                              <Lock size={10} />
+                              <span>{item.username || t("认证")}</span>
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="desktop-badge desktop-badge-neutral uppercase">{item.protocol}</span>
+                          <code className="text-xs text-[var(--fg)]">{item.host}:{item.port}</code>
+                          {hasAuth && (
+                            <span
+                              className="desktop-badge desktop-badge-neutral"
+                              title={item.username ? t("认证用户: {username}").replace("{username}", () => item.username) : t("已配置认证密码")}
+                            >
+                              <Lock size={10} />
+                              <span>{item.username || t("认证")}</span>
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td>
                       <Switch
@@ -979,6 +1417,28 @@ export function ProxyManagerView({
                     </td>
                     <td className="text-right">
                       <div className="inline-flex items-center justify-end gap-1">
+                        {isDynamic && (
+                          <>
+                            <StudioButton
+                              className="studio-icon-button"
+                              title={t("刷新池")}
+                              aria-label={t("刷新池 {name}").replace("{name}", () => item.name)}
+                              disabled={busy || testingAll}
+                              onClick={() => void handleRefreshPool(item)}
+                            >
+                              <RefreshCw size={14} className={rowBusy && busyAction === "refresh" ? "animate-spin" : undefined} />
+                            </StudioButton>
+                            <StudioButton
+                              className="studio-icon-button"
+                              title={t("清空池")}
+                              aria-label={t("清空池 {name}").replace("{name}", () => item.name)}
+                              disabled={busy || testingAll}
+                              onClick={() => void handleClearPool(item)}
+                            >
+                              {rowBusy && busyAction === "clear" ? <Loader2 size={14} className="animate-spin" /> : <Eraser size={14} />}
+                            </StudioButton>
+                          </>
+                        )}
                         <StudioButton
                           className="studio-icon-button desktop-action-accent"
                           title={t("测试 IP 出口")}
@@ -986,7 +1446,7 @@ export function ProxyManagerView({
                           disabled={busy || testingAll}
                           onClick={() => void handleTestSaved(item)}
                         >
-                          {busy ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
+                          {rowBusy && busyAction === "test" ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
                         </StudioButton>
                         <StudioButton
                           className={`studio-icon-button ${item.isDefault ? "desktop-action-accent" : ""}`}
@@ -1065,141 +1525,583 @@ export function ProxyManagerView({
           focusLock
           autoFocus
           footer={(
-            <div className="desktop-proxy-modal-footer">
-              <StudioButton
-                className="studio-button"
-                disabled={editorSaving || editorTesting}
-                onClick={() => void handleTestDraft()}
-              >
-                {editorTesting ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
-                <span>{editorTesting ? t("正在探测…") : t("测试连通性")}</span>
-              </StudioButton>
-              <div className="flex items-center gap-2">
-                <StudioButton className="studio-button" disabled={editorSaving} onClick={() => setEditorDraft(null)}>
-                  {t("取消")}
-                </StudioButton>
+            <div className="desktop-proxy-modal-footer-wrap">
+              {editorError && (
+                <div className="desktop-connector-test-banner is-error text-left" role="alert">
+                  <XCircle size={14} className="shrink-0" />
+                  <div className="min-w-0 flex-1">{editorError}</div>
+                </div>
+              )}
+              <div className="desktop-proxy-modal-footer">
                 <StudioButton
-                  className="studio-button primary-button"
-                  disabled={editorSaving}
-                  onClick={() => void handleSaveDraft()}
+                  className="studio-button"
+                  disabled={editorSaving || editorTesting}
+                  onClick={() => void handleTestDraft()}
                 >
-                  {editorSaving ? t("保存中…") : t("保存")}
+                  {editorTesting ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
+                  <span>{editorTesting ? t("正在探测…") : t("测试连通性")}</span>
                 </StudioButton>
+                <div className="flex items-center gap-2">
+                  <StudioButton className="studio-button" disabled={editorSaving} onClick={() => setEditorDraft(null)}>
+                    {t("取消")}
+                  </StudioButton>
+                  <StudioButton
+                    className="studio-button primary-button"
+                    disabled={editorSaving}
+                    onClick={() => void handleSaveDraft()}
+                  >
+                    {editorSaving ? t("保存中…") : t("保存")}
+                  </StudioButton>
+                </div>
               </div>
             </div>
           )}
         >
           <div className="desktop-proxy-form">
-            <div className="desktop-proxy-quick-paste">
-              <label htmlFor="proxy-quick-paste">
-                <ClipboardPaste size={13} />
-                <span>{t("快捷导入一行")}</span>
-              </label>
-              <div className="desktop-proxy-quick-paste-row">
-                <Input
-                  id="proxy-quick-paste"
-                  value={quickPasteText}
-                  placeholder={t("粘贴 socks5://user:pass@1.2.3.4:1080 或 host:port:user:pass 自动填充")}
-                  onChange={setQuickPasteText}
-                  onPressEnter={() => applyQuickPaste(quickPasteText)}
-                />
-                <StudioButton
-                  className="studio-button"
-                  disabled={!quickPasteText.trim()}
-                  onClick={() => applyQuickPaste(quickPasteText)}
-                >
-                  {t("解析填充")}
-                </StudioButton>
+            <div className="desktop-connector-field">
+              <label>{t("来源类型")}</label>
+              <div className="desktop-proxy-source-tabs" role="radiogroup" aria-label={t("来源类型")}>
+                {PROXY_SOURCE_TYPE_OPTIONS.map((opt) => {
+                  const active = editorDraft.sourceType === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={`desktop-proxy-source-tab ${active ? "is-active" : ""}`}
+                      onClick={() => {
+                        setEditorError(null);
+                        setEditorTestResult(null);
+                        setEditorDraft((p) => {
+                          if (!p || p.sourceType === opt.value) return p;
+                          const nextProto: ProxyProtocol =
+                            opt.value === "dynamic_pool" && p.providerKind === "kdl_dps" && p.protocol === "socks4"
+                              ? "socks5"
+                              : opt.value === "dynamic_pool" && p.providerKind === "kdl_dps" && !p.id && p.protocol === "http"
+                                ? "socks5"
+                                : p.protocol;
+                          return { ...p, sourceType: opt.value, protocol: nextProto };
+                        });
+                      }}
+                    >
+                      {opt.value === "dynamic_pool" ? <Layers size={13} /> : <Globe size={13} />}
+                      <span>{t(opt.label)}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            <div className="desktop-connector-two-col">
-              <div className="desktop-connector-field">
-                <label htmlFor="proxy-name-input">{t("名称（可选）")}</label>
-                <Input
-                  id="proxy-name-input"
-                  value={editorDraft.name}
-                  placeholder={t("留空则按主机:端口命名")}
-                  onChange={(v) => setEditorDraft((p) => p ? { ...p, name: v } : p)}
-                />
-              </div>
-              <div className="desktop-connector-field">
-                <label htmlFor="proxy-protocol-select">{t("协议 *")}</label>
-                <StudioSelect
-                  id="proxy-protocol-select"
-                  value={editorDraft.protocol}
-                  style={{ width: "100%" }}
-                  getPopupContainer={() => document.body}
-                  onChange={(v: ProxyProtocol) => setEditorDraft((p) => p ? { ...p, protocol: v } : p)}
-                >
-                  {PROXY_PROTOCOL_OPTIONS.map((opt) => (
-                    <StudioSelect.Option key={opt.value} value={opt.value}>{t(opt.label)}</StudioSelect.Option>
-                  ))}
-                </StudioSelect>
-              </div>
-            </div>
-
-            <div className="desktop-connector-two-col">
-              <div className="desktop-connector-field">
-                <label htmlFor="proxy-host-input">{t("主机 / IP *")}</label>
-                <Input
-                  id="proxy-host-input"
-                  value={editorDraft.host}
-                  placeholder={t("127.0.0.1 或 proxy.example.com")}
-                  onChange={(v) => setEditorDraft((p) => p ? { ...p, host: v } : p)}
-                />
-              </div>
-              <div className="desktop-connector-field">
-                <label htmlFor="proxy-port-input">{t("端口 *")}</label>
-                <InputNumber
-                  id="proxy-port-input"
-                  min={1}
-                  max={65535}
-                  precision={0}
-                  style={{ width: "100%" }}
-                  value={editorDraft.port}
-                  onChange={(v) => setEditorDraft((p) => p ? { ...p, port: Number(v || 0) } : p)}
-                />
-              </div>
-            </div>
-
-            <div className="desktop-connector-two-col">
-              <div className="desktop-connector-field">
-                <label htmlFor="proxy-user-input">{t("用户名（可选）")}</label>
-                <Input
-                  id="proxy-user-input"
-                  value={editorDraft.username}
-                  placeholder={t("留空表示免认证")}
-                  onChange={(v) => setEditorDraft((p) => p ? { ...p, username: v } : p)}
-                />
-              </div>
-              <div className="desktop-connector-field">
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="proxy-pass-input">{t("密码（可选）")}</label>
-                  {editorDraft.hasExistingPassword && (
-                    <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={editorDraft.clearPassword}
-                        onChange={(e) => setEditorDraft((p) => p ? {
-                          ...p,
-                          clearPassword: e.target.checked,
-                          password: e.target.checked ? "" : p.password,
-                        } : p)}
-                      />
-                      <span>{t("清空已有密码")}</span>
-                    </label>
-                  )}
+            {editorDraft.sourceType === "static" ? (
+              <>
+                <div className="desktop-proxy-quick-paste">
+                  <label htmlFor="proxy-quick-paste">
+                    <ClipboardPaste size={13} />
+                    <span>{t("快捷导入一行")}</span>
+                  </label>
+                  <div className="desktop-proxy-quick-paste-row">
+                    <Input
+                      id="proxy-quick-paste"
+                      value={quickPasteText}
+                      placeholder={t("粘贴 socks5://user:pass@1.2.3.4:1080 或 host:port:user:pass 自动填充")}
+                      onChange={setQuickPasteText}
+                      onPressEnter={() => applyQuickPaste(quickPasteText)}
+                    />
+                    <StudioButton
+                      className="studio-button"
+                      disabled={!quickPasteText.trim()}
+                      onClick={() => applyQuickPaste(quickPasteText)}
+                    >
+                      {t("解析填充")}
+                    </StudioButton>
+                  </div>
                 </div>
-                <Input.Password
-                  id="proxy-pass-input"
-                  value={editorDraft.password}
-                  disabled={editorDraft.clearPassword}
-                  placeholder={editorDraft.hasExistingPassword && !editorDraft.clearPassword ? t("已保存密码（留空则保留）") : t("输入密码")}
-                  onChange={(v) => setEditorDraft((p) => p ? { ...p, password: v } : p)}
-                />
-              </div>
-            </div>
+
+                <div className="desktop-connector-two-col">
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-name-input">{t("名称（可选）")}</label>
+                    <Input
+                      id="proxy-name-input"
+                      value={editorDraft.name}
+                      placeholder={t("留空则按主机:端口命名")}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, name: v } : p)}
+                    />
+                  </div>
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-protocol-select">{t("协议 *")}</label>
+                    <StudioSelect
+                      id="proxy-protocol-select"
+                      value={editorDraft.protocol}
+                      style={{ width: "100%" }}
+                      getPopupContainer={() => document.body}
+                      onChange={(v: ProxyProtocol) => setEditorDraft((p) => p ? { ...p, protocol: v } : p)}
+                    >
+                      {PROXY_PROTOCOL_OPTIONS.map((opt) => (
+                        <StudioSelect.Option key={opt.value} value={opt.value}>{t(opt.label)}</StudioSelect.Option>
+                      ))}
+                    </StudioSelect>
+                  </div>
+                </div>
+
+                <div className="desktop-connector-two-col">
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-host-input">{t("主机 / IP *")}</label>
+                    <Input
+                      id="proxy-host-input"
+                      value={editorDraft.host}
+                      placeholder={t("127.0.0.1 或 proxy.example.com")}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, host: v } : p)}
+                    />
+                  </div>
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-port-input">{t("端口 *")}</label>
+                    <InputNumber
+                      id="proxy-port-input"
+                      min={1}
+                      max={65535}
+                      precision={0}
+                      style={{ width: "100%" }}
+                      value={editorDraft.port}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, port: Number(v || 0) } : p)}
+                    />
+                  </div>
+                </div>
+
+                <div className="desktop-connector-two-col">
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-user-input">{t("用户名（可选）")}</label>
+                    <Input
+                      id="proxy-user-input"
+                      value={editorDraft.username}
+                      placeholder={t("留空表示免认证")}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, username: v } : p)}
+                    />
+                  </div>
+                  <div className="desktop-connector-field">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="proxy-pass-input">{t("密码（可选）")}</label>
+                      {editorDraft.hasExistingPassword && (
+                        <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editorDraft.clearPassword}
+                            onChange={(e) => setEditorDraft((p) => p ? {
+                              ...p,
+                              clearPassword: e.target.checked,
+                              password: e.target.checked ? "" : p.password,
+                            } : p)}
+                          />
+                          <span>{t("清空已有密码")}</span>
+                        </label>
+                      )}
+                    </div>
+                    <Input.Password
+                      id="proxy-pass-input"
+                      value={editorDraft.password}
+                      disabled={editorDraft.clearPassword}
+                      placeholder={editorDraft.hasExistingPassword && !editorDraft.clearPassword ? t("已保存密码（留空则保留）") : t("输入密码")}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, password: v } : p)}
+                    />
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="desktop-connector-two-col">
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-name-input">{t("名称（可选）")}</label>
+                    <Input
+                      id="proxy-name-input"
+                      value={editorDraft.name}
+                      placeholder={t("例如：快代理私密池")}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, name: v } : p)}
+                    />
+                  </div>
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-provider-select">{t("动态代理提供商 *")}</label>
+                    <StudioSelect
+                      id="proxy-provider-select"
+                      value={editorDraft.providerKind}
+                      style={{ width: "100%" }}
+                      getPopupContainer={() => document.body}
+                      onChange={(v: Exclude<DynamicProxyProviderKind, "">) => {
+                        setEditorError(null);
+                        setEditorDraft((p) => {
+                          if (!p) return p;
+                          const nextProto: ProxyProtocol =
+                            v === "kdl_dps" && p.protocol === "socks4" ? "socks5" : p.protocol;
+                          return { ...p, providerKind: v, protocol: nextProto };
+                        });
+                      }}
+                    >
+                      {DYNAMIC_PROVIDER_OPTIONS.map((opt) => (
+                        <StudioSelect.Option key={opt.value} value={opt.value}>{t(opt.label)}</StudioSelect.Option>
+                      ))}
+                    </StudioSelect>
+                  </div>
+                </div>
+
+                {editorDraft.providerKind === "kdl_dps" ? (
+                  <>
+                    <div className="desktop-connector-two-col">
+                      <div className="desktop-connector-field">
+                        <label htmlFor="proxy-kdl-proto-select">{t("协议 *")}</label>
+                        <StudioSelect
+                          id="proxy-kdl-proto-select"
+                          value={editorDraft.protocol === "socks4" ? "socks5" : editorDraft.protocol}
+                          style={{ width: "100%" }}
+                          getPopupContainer={() => document.body}
+                          onChange={(v: ProxyProtocol) => setEditorDraft((p) => p ? { ...p, protocol: v } : p)}
+                        >
+                          {KDL_PROTOCOL_OPTIONS.map((opt) => (
+                            <StudioSelect.Option key={opt.value} value={opt.value}>{t(opt.label)}</StudioSelect.Option>
+                          ))}
+                        </StudioSelect>
+                      </div>
+                      <div className="desktop-connector-field">
+                        <label htmlFor="proxy-kdl-base-url">{t("API 地址")}</label>
+                        <Input
+                          id="proxy-kdl-base-url"
+                          value={editorDraft.baseUrl}
+                          placeholder="https://dps.kdlapi.com"
+                          onChange={(v) => setEditorDraft((p) => p ? { ...p, baseUrl: v } : p)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="desktop-connector-two-col">
+                      <div className="desktop-connector-field">
+                        <div className="flex items-center justify-between gap-2">
+                          <label htmlFor="proxy-kdl-secret-id">{t("Secret ID *")}</label>
+                          {editorDraft.existingSecretFields.includes("secretId") && (
+                            <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(editorDraft.clearProviderSecrets.secretId)}
+                                onChange={(e) => setEditorDraft((p) => p ? {
+                                  ...p,
+                                  clearProviderSecrets: { ...p.clearProviderSecrets, secretId: e.target.checked },
+                                  secretId: e.target.checked ? "" : p.secretId,
+                                } : p)}
+                              />
+                              <span>{t("清空")}</span>
+                            </label>
+                          )}
+                        </div>
+                        <Input.Password
+                          id="proxy-kdl-secret-id"
+                          autoComplete="off"
+                          value={editorDraft.secretId}
+                          disabled={Boolean(editorDraft.clearProviderSecrets.secretId)}
+                          placeholder={
+                            editorDraft.existingSecretFields.includes("secretId") && !editorDraft.clearProviderSecrets.secretId
+                              ? t("已保存 {mask}（留空保留）").replace("{mask}", () => editorDraft.existingSecretsMasked.secretId || "••••")
+                              : t("输入 Secret ID")
+                          }
+                          onChange={(v) => setEditorDraft((p) => p ? { ...p, secretId: v } : p)}
+                        />
+                      </div>
+                      <div className="desktop-connector-field">
+                        <div className="flex items-center justify-between gap-2">
+                          <label htmlFor="proxy-kdl-secret-key">{t("Secret Key *")}</label>
+                          {editorDraft.existingSecretFields.includes("secretKey") && (
+                            <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(editorDraft.clearProviderSecrets.secretKey)}
+                                onChange={(e) => setEditorDraft((p) => p ? {
+                                  ...p,
+                                  clearProviderSecrets: { ...p.clearProviderSecrets, secretKey: e.target.checked },
+                                  secretKey: e.target.checked ? "" : p.secretKey,
+                                } : p)}
+                              />
+                              <span>{t("清空")}</span>
+                            </label>
+                          )}
+                        </div>
+                        <Input.Password
+                          id="proxy-kdl-secret-key"
+                          autoComplete="off"
+                          value={editorDraft.secretKey}
+                          disabled={Boolean(editorDraft.clearProviderSecrets.secretKey)}
+                          placeholder={
+                            editorDraft.existingSecretFields.includes("secretKey") && !editorDraft.clearProviderSecrets.secretKey
+                              ? t("已保存 {mask}（留空保留）").replace("{mask}", () => editorDraft.existingSecretsMasked.secretKey || "••••")
+                              : t("输入 Secret Key")
+                          }
+                          onChange={(v) => setEditorDraft((p) => p ? { ...p, secretKey: v } : p)}
+                        />
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="desktop-connector-two-col">
+                      <div className="desktop-connector-field">
+                        <label htmlFor="proxy-generic-fetch-url">{t("提取 URL *")}</label>
+                        <Input
+                          id="proxy-generic-fetch-url"
+                          value={editorDraft.fetchUrl}
+                          placeholder="https://api.example.com/proxies?num={num}"
+                          onChange={(v) => setEditorDraft((p) => p ? { ...p, fetchUrl: v } : p)}
+                        />
+                      </div>
+                      <div className="desktop-connector-field">
+                        <label htmlFor="proxy-generic-method">{t("请求方法")}</label>
+                        <StudioSelect
+                          id="proxy-generic-method"
+                          value={editorDraft.method}
+                          style={{ width: "100%" }}
+                          getPopupContainer={() => document.body}
+                          onChange={(v: "GET" | "POST") => setEditorDraft((p) => p ? { ...p, method: v } : p)}
+                        >
+                          <StudioSelect.Option value="GET">GET</StudioSelect.Option>
+                          <StudioSelect.Option value="POST">POST</StudioSelect.Option>
+                        </StudioSelect>
+                      </div>
+                    </div>
+
+                    <div className="desktop-connector-two-col">
+                      <div className="desktop-connector-field">
+                        <label htmlFor="proxy-generic-format">{t("响应格式")}</label>
+                        <StudioSelect
+                          id="proxy-generic-format"
+                          value={editorDraft.responseFormat}
+                          style={{ width: "100%" }}
+                          getPopupContainer={() => document.body}
+                          onChange={(v: "json" | "text_lines") => setEditorDraft((p) => p ? { ...p, responseFormat: v } : p)}
+                        >
+                          <StudioSelect.Option value="json">JSON</StudioSelect.Option>
+                          <StudioSelect.Option value="text_lines">{t("纯文本（每行一条）")}</StudioSelect.Option>
+                        </StudioSelect>
+                      </div>
+                      <div className="desktop-connector-field">
+                        <label htmlFor="proxy-generic-proto">{t("默认协议")}</label>
+                        <StudioSelect
+                          id="proxy-generic-proto"
+                          value={editorDraft.protocol}
+                          style={{ width: "100%" }}
+                          getPopupContainer={() => document.body}
+                          onChange={(v: ProxyProtocol) => setEditorDraft((p) => p ? { ...p, protocol: v } : p)}
+                        >
+                          {PROXY_PROTOCOL_OPTIONS.map((opt) => (
+                            <StudioSelect.Option key={opt.value} value={opt.value}>{t(opt.label)}</StudioSelect.Option>
+                          ))}
+                        </StudioSelect>
+                      </div>
+                    </div>
+
+                    {editorDraft.responseFormat === "json" && (
+                      <div className="desktop-connector-two-col">
+                        <div className="desktop-connector-field">
+                          <label htmlFor="proxy-generic-list-path">{t("代理列表 JSON 路径")}</label>
+                          <Input
+                            id="proxy-generic-list-path"
+                            value={editorDraft.listJsonPath}
+                            placeholder="data.proxy_list"
+                            onChange={(v) => setEditorDraft((p) => p ? { ...p, listJsonPath: v } : p)}
+                          />
+                        </div>
+                        <div className="desktop-connector-field">
+                          <label htmlFor="proxy-generic-quota-path">{t("剩余额度 JSON 路径（可选）")}</label>
+                          <Input
+                            id="proxy-generic-quota-path"
+                            value={editorDraft.quotaJsonPath}
+                            placeholder="data.order_left_count"
+                            onChange={(v) => setEditorDraft((p) => p ? { ...p, quotaJsonPath: v } : p)}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="desktop-connector-two-col">
+                      <div className="desktop-connector-field">
+                        <div className="flex items-center justify-between gap-2">
+                          <label htmlFor="proxy-generic-api-token">{t("API Token（可选）")}</label>
+                          {editorDraft.existingSecretFields.includes("apiToken") && (
+                            <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(editorDraft.clearProviderSecrets.apiToken)}
+                                onChange={(e) => setEditorDraft((p) => p ? {
+                                  ...p,
+                                  clearProviderSecrets: { ...p.clearProviderSecrets, apiToken: e.target.checked },
+                                  apiToken: e.target.checked ? "" : p.apiToken,
+                                } : p)}
+                              />
+                              <span>{t("清空")}</span>
+                            </label>
+                          )}
+                        </div>
+                        <Input.Password
+                          id="proxy-generic-api-token"
+                          autoComplete="off"
+                          value={editorDraft.apiToken}
+                          disabled={Boolean(editorDraft.clearProviderSecrets.apiToken)}
+                          placeholder={
+                            editorDraft.existingSecretFields.includes("apiToken") && !editorDraft.clearProviderSecrets.apiToken
+                              ? t("已保存 {mask}（留空保留）").replace("{mask}", () => editorDraft.existingSecretsMasked.apiToken || "••••")
+                              : t("输入 Token")
+                          }
+                          onChange={(v) => setEditorDraft((p) => p ? { ...p, apiToken: v } : p)}
+                        />
+                      </div>
+                      <div className="desktop-connector-field">
+                        <div className="flex items-center justify-between gap-2">
+                          <label htmlFor="proxy-generic-auth-header">{t("认证请求头（可选）")}</label>
+                          {editorDraft.existingSecretFields.includes("authHeader") && (
+                            <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(editorDraft.clearProviderSecrets.authHeader)}
+                                onChange={(e) => setEditorDraft((p) => p ? {
+                                  ...p,
+                                  clearProviderSecrets: { ...p.clearProviderSecrets, authHeader: e.target.checked },
+                                  authHeader: e.target.checked ? "" : p.authHeader,
+                                } : p)}
+                              />
+                              <span>{t("清空")}</span>
+                            </label>
+                          )}
+                        </div>
+                        <Input.Password
+                          id="proxy-generic-auth-header"
+                          autoComplete="off"
+                          value={editorDraft.authHeader}
+                          disabled={Boolean(editorDraft.clearProviderSecrets.authHeader)}
+                          placeholder={
+                            editorDraft.existingSecretFields.includes("authHeader") && !editorDraft.clearProviderSecrets.authHeader
+                              ? t("已保存 {mask}（留空保留）").replace("{mask}", () => editorDraft.existingSecretsMasked.authHeader || "••••")
+                              : "X-API-Key: ..."
+                          }
+                          onChange={(v) => setEditorDraft((p) => p ? { ...p, authHeader: v } : p)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="desktop-connector-field">
+                      <label htmlFor="proxy-generic-headers">{t("自定义请求头（可选，每行 Key: Value）")}</label>
+                      <textarea
+                        id="proxy-generic-headers"
+                        rows={2}
+                        className="desktop-field-input desktop-proxy-headers-textarea"
+                        placeholder="Accept: application/json"
+                        value={editorDraft.headersText}
+                        onChange={(e) => setEditorDraft((p) => p ? { ...p, headersText: e.target.value } : p)}
+                      />
+                    </div>
+                  </>
+                )}
+
+                <div className="desktop-connector-two-col">
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-user-input">{t("代理认证用户名（可选）")}</label>
+                    <Input
+                      id="proxy-user-input"
+                      value={editorDraft.username}
+                      placeholder={t("留空表示免认证")}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, username: v } : p)}
+                    />
+                  </div>
+                  <div className="desktop-connector-field">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="proxy-pass-input">{t("代理认证密码（可选）")}</label>
+                      {editorDraft.hasExistingPassword && (
+                        <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editorDraft.clearPassword}
+                            onChange={(e) => setEditorDraft((p) => p ? {
+                              ...p,
+                              clearPassword: e.target.checked,
+                              password: e.target.checked ? "" : p.password,
+                            } : p)}
+                          />
+                          <span>{t("清空已有密码")}</span>
+                        </label>
+                      )}
+                    </div>
+                    <Input.Password
+                      id="proxy-pass-input"
+                      autoComplete="off"
+                      value={editorDraft.password}
+                      disabled={editorDraft.clearPassword}
+                      placeholder={editorDraft.hasExistingPassword && !editorDraft.clearPassword ? t("已保存密码（留空则保留）") : t("输入密码")}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, password: v } : p)}
+                    />
+                  </div>
+                </div>
+
+                <div className="desktop-proxy-pool-grid">
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-pool-size">{t("池容量 (1–50)")}</label>
+                    <InputNumber
+                      id="proxy-pool-size"
+                      min={1}
+                      max={50}
+                      precision={0}
+                      style={{ width: "100%" }}
+                      value={editorDraft.poolSize}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, poolSize: Number(v || 1) } : p)}
+                    />
+                  </div>
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-pool-ttl">{t("IP 有效期（分钟）")}</label>
+                    <InputNumber
+                      id="proxy-pool-ttl"
+                      min={1}
+                      max={1440}
+                      precision={0}
+                      style={{ width: "100%" }}
+                      value={editorDraft.ttlMinutes}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, ttlMinutes: Number(v || 1), ttlTouched: true } : p)}
+                    />
+                  </div>
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-pool-buffer">{t("提前刷新缓冲（秒）")}</label>
+                    <InputNumber
+                      id="proxy-pool-buffer"
+                      min={0}
+                      max={600}
+                      precision={0}
+                      style={{ width: "100%" }}
+                      value={editorDraft.refreshBufferSeconds}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, refreshBufferSeconds: Number(v ?? 0) } : p)}
+                    />
+                  </div>
+                </div>
+
+                <div className="desktop-connector-two-col">
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-rotation-policy">{t("轮换策略")}</label>
+                    <StudioSelect
+                      id="proxy-rotation-policy"
+                      value={editorDraft.rotationPolicy}
+                      style={{ width: "100%" }}
+                      getPopupContainer={() => document.body}
+                      onChange={(v: ProxyRotationPolicy) => setEditorDraft((p) => p ? { ...p, rotationPolicy: v } : p)}
+                    >
+                      {PROXY_ROTATION_POLICY_OPTIONS.map((opt) => (
+                        <StudioSelect.Option key={opt.value} value={opt.value}>{t(opt.label)}</StudioSelect.Option>
+                      ))}
+                    </StudioSelect>
+                  </div>
+                  <div className="desktop-connector-field">
+                    <label htmlFor="proxy-quota-warn">{t("低额度预警阈值")}</label>
+                    <InputNumber
+                      id="proxy-quota-warn"
+                      min={0}
+                      max={10000000}
+                      precision={0}
+                      style={{ width: "100%" }}
+                      value={editorDraft.quotaWarnThreshold}
+                      onChange={(v) => setEditorDraft((p) => p ? { ...p, quotaWarnThreshold: Number(v ?? 0) } : p)}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
 
             <div className="desktop-connector-two-col">
               <div className="desktop-connector-field">
@@ -1250,11 +2152,15 @@ export function ProxyManagerView({
                       <strong>{t("出口已连通")}</strong>
                       <span className="ml-2">
                         {[
+                          editorTestResult.leasedEndpoint ? `${t("节点")}: ${editorTestResult.leasedEndpoint}` : null,
                           editorTestResult.ipv4 ? `IPv4: ${editorTestResult.ipv4}` : null,
                           editorTestResult.ipv6 ? `IPv6: ${editorTestResult.ipv6}` : null,
                           formatProxyGeo(editorTestResult) !== "—" ? formatProxyGeo(editorTestResult) : null,
                           editorTestResult.timezone ? t("时区: {tz}").replace("{tz}", () => editorTestResult.timezone ?? "") : null,
                           editorTestResult.latencyMs != null ? `${editorTestResult.latencyMs} ms` : null,
+                          editorTestResult.orderLeftCount != null
+                            ? t("剩余额度 {count}").replace("{count}", () => String(editorTestResult.orderLeftCount))
+                            : null,
                         ].filter(Boolean).join(" · ")}
                       </span>
                     </div>
@@ -1390,7 +2296,7 @@ export function ProxyManagerView({
           <p className="break-words">
             {t("确认删除代理「{name}」（{endpoint}）？")
               .replace("{name}", () => pendingDelete.name)
-              .replace("{endpoint}", () => `${pendingDelete.protocol.toUpperCase()} ${pendingDelete.host}:${pendingDelete.port}`)}
+              .replace("{endpoint}", () => formatProxyEndpointLabel(pendingDelete))}
           </p>
         </Modal>
       )}

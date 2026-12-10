@@ -160,6 +160,8 @@ class _HostRpcClient:
         "browser.rotate_identity": 90.0,
         "browser.cdp_endpoint": 90.0,
         "browser.wait_for_human": 360.0,
+        "proxy.resolve": 30.0,
+        "proxy.report_failure": 10.0,
     }
 
     def __init__(self, rpc_url: str, rpc_token: str) -> None:
@@ -882,46 +884,125 @@ class _BrowserClient:
 
 
 class _HttpHelper:
-    """Sync HTTP client helper wrapping `httpx.Client` with retries, counters, and proxy resolution."""
+    """Sync HTTP client helper wrapping `httpx.Client` with retries, counters, and dynamic proxy resolution."""
 
     def __init__(
         self,
         rpc: _HostRpcClient,
         redactor: _WorkerRedactor,
         *,
+        run_id: str = "",
         default_timeout: float = 30.0,
         default_retries: int = 0,
         default_backoff: float = 0.5,
     ) -> None:
         self._rpc = rpc
         self._redactor = redactor
+        self._session_key_prefix = f"http:{run_id or 'worker'}"
         self.default_timeout = default_timeout
         self.default_retries = default_retries
         self.default_backoff = default_backoff
         self._stats = {"requests": 0, "errors": 0, "retries": 0}
         self._default_client = httpx.Client(timeout=default_timeout, follow_redirects=True)
         self._proxy_cache: dict[str, str | None] = {}
+        self._proxy_meta_cache: dict[str, dict[str, Any]] = {}
 
     @property
     def stats(self) -> dict[str, int]:
         return dict(self._stats)
 
-    def resolve_proxy_url(self, proxy_profile: str | None = None) -> str | None:
+    def _register_proxy_url_secret(self, proxy_url: str | None) -> None:
+        if not isinstance(proxy_url, str) or "@" not in proxy_url:
+            return
+        creds = proxy_url.split("://", 1)[-1].split("@", 1)[0]
+        if ":" in creds:
+            raw_pw = creds.split(":", 1)[1]
+            self._redactor.register(raw_pw)
+            with suppress(Exception):
+                from urllib.parse import unquote
+                decoded_pw = unquote(raw_pw)
+                if decoded_pw and decoded_pw != raw_pw:
+                    self._redactor.register(decoded_pw)
+
+    def _resolve_proxy_meta(
+        self,
+        proxy_profile: str | None = None,
+        *,
+        force_rotate: bool = False,
+    ) -> dict[str, Any]:
         key = str(proxy_profile or "__task__")
-        if key in self._proxy_cache:
-            return self._proxy_cache[key]
-        res = self._rpc.call("proxy.resolve", {"profile": proxy_profile or ""})
-        proxy_url = res.get("proxyUrl") if isinstance(res, dict) else None
-        if isinstance(proxy_url, str) and proxy_url.strip():
-            # Protect proxy credentials from logs if any
-            if "@" in proxy_url:
-                creds = proxy_url.split("://", 1)[-1].split("@", 1)[0]
-                if ":" in creds:
-                    self._redactor.register(creds.split(":", 1)[1])
+        if not force_rotate and key in self._proxy_meta_cache:
+            cached = self._proxy_meta_cache[key]
+            # Dynamic pools always ask the host so per_request rotates and sticky leases respect TTL/eviction.
+            if cached.get("sourceType") != "dynamic_pool":
+                return cached
+
+        res = self._rpc.call(
+            "proxy.resolve",
+            {
+                "profile": proxy_profile or "",
+                "forceRotate": bool(force_rotate),
+                "sessionKey": f"{self._session_key_prefix}:{key}",
+            },
+        )
+        raw_url = res.get("proxyUrl") if isinstance(res, dict) else None
+        proxy_url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip() else None
+        source_type = res.get("sourceType") if isinstance(res, dict) else None
+        rotation_policy = res.get("rotationPolicy") if isinstance(res, dict) else None
+        profile_id = res.get("profileId") if isinstance(res, dict) else None
+
+        self._register_proxy_url_secret(proxy_url)
+
+        meta = {
+            "proxyUrl": proxy_url,
+            "sourceType": source_type,
+            "rotationPolicy": rotation_policy,
+            "profileId": profile_id,
+        }
+        self._proxy_meta_cache[key] = meta
+        if source_type != "dynamic_pool":
             self._proxy_cache[key] = proxy_url
-            return proxy_url
-        self._proxy_cache[key] = None
-        return None
+        else:
+            self._proxy_cache.pop(key, None)
+        return meta
+
+    def resolve_proxy_url(
+        self,
+        proxy_profile: str | None = None,
+        *,
+        force_rotate: bool = False,
+    ) -> str | None:
+        meta = self._resolve_proxy_meta(proxy_profile, force_rotate=force_rotate)
+        return meta.get("proxyUrl")
+
+    def rotate_proxy(self, proxy_profile: str | None = None) -> str | None:
+        """Force-evict the current leased IP (if dynamic) and acquire a fresh proxy URL."""
+        key = str(proxy_profile or "__task__")
+        self._proxy_cache.pop(key, None)
+        self._proxy_meta_cache.pop(key, None)
+        meta = self._resolve_proxy_meta(proxy_profile, force_rotate=True)
+        return meta.get("proxyUrl")
+
+    def _report_proxy_failure(
+        self,
+        *,
+        proxy_profile: str | None,
+        meta: dict[str, Any],
+        proxy_url: str | None,
+        reason: str,
+    ) -> None:
+        if not proxy_url or meta.get("sourceType") != "dynamic_pool":
+            return
+        with suppress(Exception):
+            self._rpc.call(
+                "proxy.report_failure",
+                {
+                    "profile": proxy_profile or "",
+                    "profileId": meta.get("profileId"),
+                    "proxyUrl": proxy_url,
+                    "reason": self._redactor.redact_text(str(reason or ""))[:300],
+                },
+            )
 
     @contextmanager
     def client(
@@ -961,12 +1042,28 @@ class _HttpHelper:
         max_retries = self.default_retries if retries is None else max(0, int(retries))
         backoff = self.default_backoff if backoff_factor is None else float(backoff_factor)
         req_timeout = self.default_timeout if timeout is None else float(timeout)
-        resolved_proxy = proxy or (
-            self.resolve_proxy_url(proxy_profile) if proxy_profile is not None else self.resolve_proxy_url(None)
-        )
+
+        active_meta: dict[str, Any] = {}
+        resolved_proxy: str | None = None
+        force_next_rotate = False
 
         last_exc: Exception | None = None
         for attempt in range(max_retries + 1):
+            if proxy:
+                resolved_proxy = proxy
+                active_meta = {}
+            elif (
+                attempt == 0
+                or force_next_rotate
+                or active_meta.get("rotationPolicy") == "per_request"
+            ):
+                active_meta = self._resolve_proxy_meta(
+                    proxy_profile if proxy_profile is not None else None,
+                    force_rotate=force_next_rotate,
+                )
+                resolved_proxy = active_meta.get("proxyUrl")
+                force_next_rotate = False
+
             self._stats["requests"] += 1
             try:
                 if resolved_proxy or not follow_redirects:
@@ -981,12 +1078,41 @@ class _HttpHelper:
                 else:
                     resp = self._default_client.request(method, url, timeout=req_timeout, **kwargs)
 
+                if resp.status_code == 407 and resolved_proxy and active_meta.get("sourceType") == "dynamic_pool":
+                    self._report_proxy_failure(
+                        proxy_profile=proxy_profile,
+                        meta=active_meta,
+                        proxy_url=resolved_proxy,
+                        reason="HTTP 407 Proxy Authentication Required",
+                    )
+                    if attempt < max_retries:
+                        force_next_rotate = True
+                        self._stats["retries"] += 1
+                        time.sleep(backoff * (2 ** attempt))
+                        continue
+
                 if attempt < max_retries and (resp.status_code == 429 or resp.status_code >= 500):
                     self._stats["retries"] += 1
                     time.sleep(backoff * (2 ** attempt))
                     continue
                 return resp
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            except (httpx.ProxyError, httpx.ConnectError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                self._stats["errors"] += 1
+                if resolved_proxy and active_meta.get("sourceType") == "dynamic_pool":
+                    self._report_proxy_failure(
+                        proxy_profile=proxy_profile,
+                        meta=active_meta,
+                        proxy_url=resolved_proxy,
+                        reason=f"{type(exc).__name__}: {exc}",
+                    )
+                    force_next_rotate = True
+                if attempt < max_retries:
+                    self._stats["retries"] += 1
+                    time.sleep(backoff * (2 ** attempt))
+                    continue
+                raise
+            except httpx.NetworkError as exc:
                 last_exc = exc
                 self._stats["errors"] += 1
                 if attempt < max_retries:
@@ -1117,7 +1243,7 @@ class CodeFlowContext:
 
         self.secrets = _SecretsClient(rpc, redactor)
         self.browser = _BrowserClient(rpc, redactor)
-        self.http = _HttpHelper(rpc, redactor)
+        self.http = _HttpHelper(rpc, redactor, run_id=self.run_id)
         self.kv = _KvClient(rpc)
         self.checkpoint = _CheckpointClient(rpc)
         self.datasets = _DatasetsClient(rpc)

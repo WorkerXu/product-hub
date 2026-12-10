@@ -591,11 +591,18 @@ def create_mcp_server(
             {
                 "id": p.get("id"),
                 "name": p.get("name"),
+                "sourceType": p.get("sourceType") or "static",
+                "providerKind": p.get("providerKind") or "",
                 "protocol": p.get("protocol"),
                 "host": p.get("host"),
                 "port": p.get("port"),
                 "enabled": bool(p.get("enabled")),
                 "isDefault": bool(p.get("isDefault")),
+                **(
+                    {"poolStatus": p.get("poolStatus")}
+                    if p.get("sourceType") == "dynamic_pool" and isinstance(p.get("poolStatus"), dict)
+                    else {}
+                ),
             }
             for p in (proxies_data.get("proxies") or [])
             if isinstance(p, dict)
