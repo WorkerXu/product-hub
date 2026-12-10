@@ -229,7 +229,7 @@ class SchedulePreviewRequest(BaseModel):
     mode: str
     config: dict[str, Any] = Field(default_factory=dict)
     timezone: str = "local"
-    count: int = Field(default=5, ge=1, le=20)
+    count: int = Field(default=5, ge=1, le=100)
 
 
 class ScheduleUpsertRequest(BaseModel):

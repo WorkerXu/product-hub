@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+import functools
 import logging
 import os
 from pathlib import Path
@@ -36,6 +37,8 @@ import sys
 import time
 from typing import Any, Literal
 import uuid
+
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 # Ensure repository root is importable when launched from any working directory.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -263,6 +266,91 @@ def _resolve_confined_export_path(raw_output_path: str, exports_root: Path) -> P
     return candidate
 
 
+class ReviewCheckInput(BaseModel):
+    """Structured output check rule for `review_output` (exposes full schema to MCP clients)."""
+
+    source: Literal["dataset", "node"] = Field(
+        default="dataset",
+        description="Target source type: 'dataset' (default, for ctx.emit datasets) or 'node' (legacy extract nodes).",
+    )
+    name: str | None = Field(
+        default=None,
+        description=(
+            "Target dataset name (or node slug). Aliases 'dataset' / 'datasetName' / 'node' / 'slug' "
+            "are accepted automatically. May be omitted only when the run emitted exactly 1 dataset."
+        ),
+    )
+    minRecords: int = Field(
+        default=1,
+        ge=0,
+        le=10000,
+        description="Minimum valid records required (use 0 for no-change incremental runs).",
+    )
+    maxRecords: int | None = Field(
+        default=None,
+        ge=0,
+        le=10000,
+        description="Optional maximum valid records allowed.",
+    )
+    requiredFields: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Field paths that must be non-empty on every record.",
+    )
+    uniqueBy: str | None = Field(
+        default=None,
+        description="Field path that must be non-empty and unique across all records.",
+    )
+    urlFields: list[str] = Field(
+        default_factory=list,
+        max_length=10,
+        description="Field paths that must be valid absolute http(s) URLs.",
+    )
+    minTextLengths: dict[str, int] = Field(
+        default_factory=dict,
+        max_length=10,
+        description="Mapping of field path -> minimum stripped text length.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, raw: Any) -> Any:
+        if not isinstance(raw, dict):
+            return raw
+        data = dict(raw)
+        if not data.get("name"):
+            for key in ("dataset", "datasetName", "dataset_name"):
+                val = data.pop(key, None)
+                if val is not None and str(val).strip():
+                    data["name"] = str(val).strip()
+                    data.setdefault("source", "dataset")
+                    break
+            else:
+                for key in ("node", "nodeId", "slug", "stage"):
+                    val = data.pop(key, None)
+                    if val is not None and str(val).strip():
+                        data["name"] = str(val).strip()
+                        data.setdefault("source", "node")
+                        break
+        else:
+            for key in ("dataset", "datasetName", "dataset_name", "node", "nodeId", "slug", "stage"):
+                data.pop(key, None)
+        if not data.get("source"):
+            data["source"] = "dataset"
+        alias_map = {
+            "min_records": "minRecords",
+            "max_records": "maxRecords",
+            "required_fields": "requiredFields",
+            "unique_by": "uniqueBy",
+            "url_fields": "urlFields",
+            "min_text_lengths": "minTextLengths",
+        }
+        for old_k, new_k in alias_map.items():
+            if old_k in data and new_k not in data:
+                data[new_k] = data.pop(old_k)
+        return data
+
+
 def _normalize_schedule_args(mode: str, config: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Normalize schedule mode/config, accepting native modes plus daily/weekly shorthands."""
     cfg = dict(config or {})
@@ -278,6 +366,11 @@ def _normalize_schedule_args(mode: str, config: dict[str, Any]) -> tuple[str, di
         day_str = ",".join(str(0 if int(d) == 7 else int(d)) for d in days)
         cfg["expression"] = f"{minute} {hour} * * {day_str}"
         return "cron", cfg
+    if mode == "window_interval":
+        if "windows" in cfg and "timeWindows" not in cfg:
+            cfg["timeWindows"] = cfg.pop("windows")
+        if "daysOfWeek" in cfg and "weekdays" not in cfg:
+            cfg["weekdays"] = cfg.pop("daysOfWeek")
     return mode, cfg
 
 
@@ -306,11 +399,28 @@ def create_mcp_server(
         log_level="WARNING",
     )
 
+    def _tool(*, annotations: ToolAnnotations):
+        """Register an MCP tool and surface API/validation errors as actionable ToolError messages."""
+
+        def _decorator(fn):
+            @functools.wraps(fn)
+            async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    return await fn(*args, **kwargs)
+                except ToolError:
+                    raise
+                except (ProductHubApiError, ValidationError, ValueError) as exc:
+                    raise ToolError(str(exc)) from exc
+
+            return mcp.tool(annotations=annotations)(_wrapped)
+
+        return _decorator
+
     # =========================================================================
     # 1. Discovery & Capabilities (5 tools)
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY_NET)
+    @_tool(annotations=_READ_ONLY_NET)
     async def probe_http_api(
         url: str,
         method: str = "GET",
@@ -340,7 +450,7 @@ def create_mcp_server(
         }
         return await hub.request_json("POST", "/desktop/probe/http", json_body=payload, timeout=max(30.0, timeoutSeconds + 10.0))
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_capabilities() -> dict[str, Any]:
         """Discover all configured platform capabilities, masked API secret profiles, shared modules, runtimes, proxies, and output targets in one read-only call.
 
@@ -471,7 +581,7 @@ def create_mcp_server(
             response["errors"] = failed_sections
         return response
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_runtimes() -> dict[str, Any]:
         """List configured execution runtimes (sanitized; strips proxy credentials and tokenized CDP endpoints)."""
         data = await hub.request_json("GET", "/desktop/runtimes")
@@ -491,12 +601,12 @@ def create_mcp_server(
             "browserRuntimes": sanitized,
         }
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_proxies() -> dict[str, Any]:
         """List configured HTTP/SOCKS proxy profiles."""
         return await hub.request_json("GET", "/desktop/proxies")
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_output_targets() -> dict[str, Any]:
         """List configured Data Center output targets (sanitized; strips webhook URLs/headers and broker credentials)."""
         data = await hub.request_json("GET", "/desktop/output-targets")
@@ -519,17 +629,17 @@ def create_mcp_server(
     # 2. Shared Modules & Encrypted Secret Profiles (7 tools)
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_shared_modules() -> dict[str, Any]:
         """List all saved shared Python modules (`from shared.<name> import ...`) and referencing Code Flows."""
         return await hub.list_shared_modules()
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def get_shared_module(name: str) -> dict[str, Any]:
         """Get full source code, version, and referencing Code Flows for a shared Python module."""
         return await hub.get_shared_module(name)
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @_tool(annotations=_WRITE_IDEMPOTENT)
     async def save_shared_module(
         name: str,
         code: str,
@@ -544,17 +654,17 @@ def create_mcp_server(
             expected_version=expectedVersion,
         )
 
-    @mcp.tool(annotations=_DESTRUCTIVE)
+    @_tool(annotations=_DESTRUCTIVE)
     async def delete_shared_module(name: str, force: bool = False) -> dict[str, Any]:
         """Delete a shared Python module from Product Hub (returns 409 if still referenced unless force=True)."""
         return await hub.delete_shared_module(name, force=force)
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_secret_profiles() -> dict[str, Any]:
         """List saved encrypted API credential profiles (masked previews ONLY; raw secret values are NEVER returned)."""
         return await hub.list_secret_profiles()
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @_tool(annotations=_WRITE_IDEMPOTENT)
     async def save_secret_profile(
         name: str,
         fields: dict[str, Any] | None = None,
@@ -569,7 +679,7 @@ def create_mcp_server(
             delete_fields=deleteFields,
         )
 
-    @mcp.tool(annotations=_DESTRUCTIVE)
+    @_tool(annotations=_DESTRUCTIVE)
     async def delete_secret_profile(nameOrId: str) -> dict[str, Any]:
         """Delete a saved secret profile by name or ID."""
         return await hub.delete_secret_profile(nameOrId)
@@ -578,17 +688,17 @@ def create_mcp_server(
     # 3. Code Flows & Snapshots (8 tools)
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_workflows() -> dict[str, Any]:
         """List all saved Code Flows (and any legacy rules) in 流程管理."""
         return await hub.request_json("GET", "/desktop/rules")
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def get_workflow(ruleId: str) -> dict[str, Any]:
         """Fetch a single saved flow rule by ID, including full Code Flow source/contract and metadata."""
         return await hub.request_json("GET", f"/desktop/rules/{ruleId}")
 
-    @mcp.tool(annotations=_WRITE_CREATE)
+    @_tool(annotations=_WRITE_CREATE)
     async def create_code_flow(
         name: str,
         entryCode: str,
@@ -630,7 +740,7 @@ def create_mcp_server(
         )
         return {"ok": True, "rule": saved, "flowKind": "code", "requiresBrowser": False}
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @_tool(annotations=_WRITE_IDEMPOTENT)
     async def update_code_flow(
         ruleId: str,
         entryCode: str | None = None,
@@ -698,7 +808,7 @@ def create_mcp_server(
         saved = await hub.request_json("PUT", f"/desktop/rules/{ruleId}", json_body=body)
         return {"ok": True, "rule": saved, "flowKind": "code", "requiresBrowser": False}
 
-    @mcp.tool(annotations=_EXEC_SANDBOXED)
+    @_tool(annotations=_EXEC_SANDBOXED)
     async def dry_run_code_flow(
         ruleId: str | None = None,
         workflow: dict[str, Any] | None = None,
@@ -775,18 +885,18 @@ def create_mcp_server(
             "dryRun": True,
         }
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_flow_snapshots(ruleId: str) -> dict[str, Any]:
         """List immutable saved version snapshots for a Code Flow."""
         return await hub.list_flow_snapshots(ruleId)
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @_tool(annotations=_WRITE_IDEMPOTENT)
     async def rollback_flow_snapshot(ruleId: str, version: int) -> dict[str, Any]:
         """Roll back a Code Flow to a previous immutable snapshot version (creates a new version)."""
         rolled = await hub.rollback_flow_snapshot(ruleId, version)
         return {"ok": True, "rule": rolled, "rolledBackToVersion": int(version)}
 
-    @mcp.tool(annotations=_DESTRUCTIVE)
+    @_tool(annotations=_DESTRUCTIVE)
     async def delete_workflow(ruleId: str) -> dict[str, Any]:
         """Delete a flow rule from 流程管理."""
         return await hub.request_json("DELETE", f"/desktop/rules/{ruleId}")
@@ -795,7 +905,7 @@ def create_mcp_server(
     # 4. Dry-Run & Stage Verification (2 tools)
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def inspect_step(runId: str, nodeIdOrSlug: str) -> dict[str, Any]:
         """Inspect the full stage/step trace, metrics, datasets, redacted logs, duration, and error of a specific stage in a run."""
         run = dry_runs.get(runId)
@@ -849,16 +959,20 @@ def create_mcp_server(
             ],
         }
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def review_output(
         runId: str,
         decision: Literal["accept", "repair"],
         reason: str,
-        checks: list[dict[str, Any]] | None = None,
+        checks: list[ReviewCheckInput] | None = None,
         expectsData: bool = True,
     ) -> dict[str, Any]:
-        """Run structured quality checks (minRecords >= 0, optional maxRecords, requiredFields, uniqueBy, urlFields, minTextLengths)
-        on a dry_run_code_flow or Task Center runId using flow_kit.quality.review_output.
+        """Run structured quality checks on a dry_run_code_flow or Task Center runId using flow_kit.quality.review_output.
+
+        Each item in `checks` specifies:
+        - `source`: "dataset" (default) or "node"
+        - `name`: dataset name (or alias `dataset`/`datasetName`; auto-inferred when run emitted exactly 1 dataset)
+        - `minRecords` (>= 0, default 1), optional `maxRecords`, `requiredFields`, `uniqueBy`, `urlFields`, `minTextLengths`.
         Rejects runs whose status != 'completed' even if partial rows were emitted.
         """
         run = dry_runs.get(runId)
@@ -891,7 +1005,32 @@ def create_mcp_server(
                     }
                 raise ToolError(str(exc)) from exc
 
-        parsed_checks = [OutputCheck.model_validate(item) for item in (checks or [])]
+        available_datasets = list((run.get("datasets") or {}).keys())
+        parsed_checks: list[OutputCheck] = []
+        for idx, item in enumerate(checks or []):
+            check_in = item if isinstance(item, ReviewCheckInput) else ReviewCheckInput.model_validate(item)
+            resolved_name = (check_in.name or "").strip()
+            if not resolved_name:
+                if check_in.source == "dataset" and len(available_datasets) == 1:
+                    resolved_name = available_datasets[0]
+                else:
+                    raise ToolError(
+                        f"checks[{idx}] is missing required field 'name' (dataset name). "
+                        f"Available datasets in run {runId!r}: {available_datasets}. "
+                        f"Pass {{\"source\": \"dataset\", \"name\": \"<datasetName>\", \"minRecords\": 1, \"requiredFields\": [...]}}."
+                    )
+            parsed_checks.append(
+                OutputCheck(
+                    source=check_in.source,
+                    name=resolved_name,
+                    minRecords=check_in.minRecords,
+                    maxRecords=check_in.maxRecords,
+                    requiredFields=check_in.requiredFields,
+                    uniqueBy=check_in.uniqueBy,
+                    urlFields=check_in.urlFields,
+                    minTextLengths=check_in.minTextLengths,
+                )
+            )
         review = OutputReview(
             runId=runId,
             decision=decision,
@@ -904,7 +1043,7 @@ def create_mcp_server(
     # 5. Task Center (4 tools)
     # =========================================================================
 
-    @mcp.tool(annotations=_EXEC_SANDBOXED)
+    @_tool(annotations=_EXEC_SANDBOXED)
     async def run_workflow_task(
         ruleId: str,
         inputs: dict[str, Any] | None = None,
@@ -983,7 +1122,7 @@ def create_mcp_server(
             },
         }
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_tasks(
         page: int = 1,
         pageSize: int = 20,
@@ -1000,7 +1139,7 @@ def create_mcp_server(
             rule_id=ruleId,
         )
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def get_task(runId: str) -> dict[str, Any]:
         """Get detailed status, stages, traces, and dataset summary for a Task Center run."""
         detail = await hub.request_json("GET", f"/desktop/tasks/{runId}")
@@ -1026,7 +1165,7 @@ def create_mcp_server(
             "diagnostics": detail.get("diagnostics") or {},
         }
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @_tool(annotations=_WRITE_IDEMPOTENT)
     async def stop_task(runId: str) -> dict[str, Any]:
         """Stop/cancel a queued or running task in 任务中心."""
         return await hub.request_json("POST", f"/desktop/tasks/{runId}/stop")
@@ -1035,14 +1174,18 @@ def create_mcp_server(
     # 6. Scheduler (7 tools)
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def preview_schedule(
         mode: Literal["once", "interval", "window_interval", "cron", "daily", "weekly"],
         config: dict[str, Any],
         timezone: str = "local",
-        count: int = 5,
+        count: int = Field(default=5, ge=1, le=100, description="Number of upcoming triggers to preview (1-100)."),
     ) -> dict[str, Any]:
-        """Preview the next upcoming trigger timestamps for a schedule configuration."""
+        """Preview the next upcoming trigger timestamps (1-100) for a schedule configuration.
+
+        Supports standard 5-field Unix cron and ';'-separated multi-branch cron expressions
+        (e.g. '30 9 * * 1-5; 0 15 * * 1-5'), plus multi-window `window_interval` configs.
+        """
         norm_mode, norm_cfg = _normalize_schedule_args(mode, config)
         return await hub.request_json(
             "POST",
@@ -1050,12 +1193,12 @@ def create_mcp_server(
             json_body={"mode": norm_mode, "config": norm_cfg, "timezone": timezone, "count": count},
         )
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_schedules() -> dict[str, Any]:
         """List all scheduled tasks in 计划任务."""
         return await hub.request_json("GET", "/desktop/schedules")
 
-    @mcp.tool(annotations=_WRITE_CREATE)
+    @_tool(annotations=_WRITE_CREATE)
     async def create_schedule(
         ruleId: str,
         mode: Literal["once", "interval", "window_interval", "cron", "daily", "weekly"],
@@ -1105,7 +1248,7 @@ def create_mcp_server(
             payload["idempotencyKey"] = idempotencyKey.strip()
         return await hub.request_json("POST", "/desktop/schedules", json_body=payload)
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @_tool(annotations=_WRITE_IDEMPOTENT)
     async def update_schedule(
         scheduleId: str,
         ruleId: str,
@@ -1144,7 +1287,7 @@ def create_mcp_server(
         }
         return await hub.request_json("PUT", f"/desktop/schedules/{scheduleId}", json_body=payload)
 
-    @mcp.tool(annotations=_WRITE_IDEMPOTENT)
+    @_tool(annotations=_WRITE_IDEMPOTENT)
     async def toggle_schedule(scheduleId: str, enabled: bool) -> dict[str, Any]:
         """Enable or disable a schedule in 计划任务."""
         return await hub.request_json(
@@ -1153,7 +1296,7 @@ def create_mcp_server(
             json_body={"enabled": enabled},
         )
 
-    @mcp.tool(annotations=_EXEC_SANDBOXED)
+    @_tool(annotations=_EXEC_SANDBOXED)
     async def run_schedule_now(scheduleId: str, waitForCompletion: bool = False) -> dict[str, Any]:
         """Trigger a schedule immediately and enqueue its task in 任务中心."""
         res = await hub.request_json("POST", f"/desktop/schedules/{scheduleId}/run-now")
@@ -1170,7 +1313,7 @@ def create_mcp_server(
             await asyncio.sleep(0.35)
         return {"schedule": res.get("schedule"), "task": detail}
 
-    @mcp.tool(annotations=_DESTRUCTIVE)
+    @_tool(annotations=_DESTRUCTIVE)
     async def delete_schedule(scheduleId: str) -> dict[str, Any]:
         """Delete a schedule from 计划任务."""
         return await hub.request_json("DELETE", f"/desktop/schedules/{scheduleId}")
@@ -1179,7 +1322,7 @@ def create_mcp_server(
     # 7. Data Center (5 tools)
     # =========================================================================
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def query_data_records(
         query: str = "",
         ruleId: str | None = None,
@@ -1210,12 +1353,12 @@ def create_mcp_server(
             },
         )
 
-    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    @_tool(annotations=_READ_ONLY_LOCAL)
     async def get_data_record(recordId: str) -> dict[str, Any]:
         """Fetch a single Data Center record (full payload and delivery status) by ID."""
         return await hub.request_json("GET", f"/desktop/data/records/{recordId}")
 
-    @mcp.tool(annotations=_WRITE_CREATE)
+    @_tool(annotations=_WRITE_CREATE)
     async def export_data_records(
         format: Literal["json", "jsonl", "csv", "xlsx"] = "json",
         outputPath: str | None = None,
@@ -1274,7 +1417,7 @@ def create_mcp_server(
             result["truncated"] = len(text) > max_chars
         return result
 
-    @mcp.tool(annotations=_DESTRUCTIVE)
+    @_tool(annotations=_DESTRUCTIVE)
     async def delete_data_records(
         ids: list[str] | None = None,
         query: str = "",
@@ -1302,7 +1445,7 @@ def create_mcp_server(
         }
         return await hub.request_json("POST", "/desktop/data/records/delete", json_body=payload)
 
-    @mcp.tool(annotations=_EXEC_SANDBOXED)
+    @_tool(annotations=_EXEC_SANDBOXED)
     async def redeliver_data_records(
         targetId: str,
         ids: list[str] | None = None,

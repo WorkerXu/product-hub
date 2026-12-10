@@ -102,6 +102,8 @@ def _parse_hhmm(value: Any, label: str = "时间") -> tuple[int, int]:
     if not isinstance(value, str):
         raise ValueError(f"{label}格式无效（应为 HH:MM）。")
     raw = value.strip()
+    if len(raw) == 8 and raw.endswith(":00") and _HHMM_RE.match(raw[:5]):
+        raw = raw[:5]
     if not _HHMM_RE.match(raw):
         raise ValueError(f"{label}格式无效：{raw}（应为 HH:MM，例如 09:00）。")
     h, m = raw.split(":")
@@ -177,14 +179,16 @@ def _parse_cron_field(
     return frozenset(result), False
 
 
-class CronSchedule:
-    """Standard 5-field Unix Cron parser and fast next-fire calculator."""
+class _SingleCronSchedule:
+    """Single standard 5-field Unix Cron expression."""
 
     def __init__(self, expression: str) -> None:
         raw = " ".join(str(expression or "").strip().split())
         parts = raw.split(" ") if raw else []
         if len(parts) != 5:
-            raise ValueError("Cron 表达式必须包含 5 个空格分隔字段（分 时 日 月 周）。")
+            raise ValueError(
+                "Cron 表达式必须包含 5 个空格分隔字段（分 时 日 月 周）；如需多分支时间点，可用分号分隔多条标准 5 段 Cron（如 '30 9 * * 1-5; 0 15 * * 1-5'）。"
+            )
         self.expression = raw
         self.minutes, self.min_wild = _parse_cron_field(parts[0], 0, 59, field_label="分钟")
         self.hours, self.hour_wild = _parse_cron_field(parts[1], 0, 23, field_label="小时")
@@ -327,6 +331,65 @@ class CronSchedule:
         return None
 
 
+class CronSchedule:
+    """Standard 5-field Unix Cron parser supporting single or ';'-separated multi-branch expressions."""
+
+    def __init__(self, expression: str) -> None:
+        raw_text = str(expression or "").strip()
+        raw_branches = [seg.strip() for seg in re.split(r"[;\n]+", raw_text) if seg.strip()]
+        if not raw_branches:
+            raise ValueError("Cron 表达式不能为空，须包含 5 个空格分隔字段（分 时 日 月 周）。")
+        if len(raw_branches) > 12:
+            raise ValueError("多分支 Cron 表达式最多支持 12 条分支。")
+        self.branches = [_SingleCronSchedule(seg) for seg in raw_branches]
+        self.expression = "; ".join(b.expression for b in self.branches)
+        # Preserve single-branch attributes for callers inspecting CronSchedule directly.
+        first = self.branches[0]
+        self.minutes = first.minutes
+        self.min_wild = first.min_wild
+        self.hours = first.hours
+        self.hour_wild = first.hour_wild
+        self.doms = first.doms
+        self.dom_wild = first.dom_wild
+        self.months = first.months
+        self.month_wild = first.month_wild
+        self.dows = first.dows
+        self.dow_wild = first.dow_wild
+        self.sorted_minutes = first.sorted_minutes
+        self.sorted_hours = first.sorted_hours
+
+    def matches_day(self, d: date) -> bool:
+        return any(b.matches_day(d) for b in self.branches)
+
+    def next_after(
+        self,
+        after_local: datetime,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> datetime | None:
+        candidates = [
+            dt
+            for b in self.branches
+            if (dt := b.next_after(after_local, start_date=start_date, end_date=end_date)) is not None
+        ]
+        return min(candidates) if candidates else None
+
+    def prev_at_or_before(
+        self,
+        at_local: datetime,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> datetime | None:
+        candidates = [
+            dt
+            for b in self.branches
+            if (dt := b.prev_at_or_before(at_local, start_date=start_date, end_date=end_date)) is not None
+        ]
+        return max(candidates) if candidates else None
+
+
 def _clean_jitter(value: Any) -> int:
     if value is None or value == "":
         return 0
@@ -394,8 +457,8 @@ def normalize_schedule_config(mode: str, config: dict[str, Any] | None, timezone
                 raise ValueError(f"第 {idx} 个执行时间段格式无效。")
             sh, sm = _parse_hhmm(item.get("start"), f"第 {idx} 个时间段的开始时间")
             eh, em = _parse_hhmm(item.get("end"), f"第 {idx} 个时间段的结束时间")
-            if (eh, em) <= (sh, sm):
-                raise ValueError(f"第 {idx} 个时间段的结束时间必须晚于开始时间。")
+            if (eh, em) < (sh, sm):
+                raise ValueError(f"第 {idx} 个时间段的结束时间不能早于开始时间。")
             windows.append({"start": f"{sh:02d}:{sm:02d}", "end": f"{eh:02d}:{em:02d}"})
         windows.sort(key=lambda w: (w["start"], w["end"]))
 
@@ -407,10 +470,15 @@ def normalize_schedule_config(mode: str, config: dict[str, Any] | None, timezone
                 raise ValueError("星期配置格式无效。")
             cleaned: set[int] = set()
             for day in raw_weekdays:
-                try:
-                    d_int = int(day)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("星期数值必须为 1–7。") from exc
+                if isinstance(day, str) and day.strip().lower() in _DOW_ALIASES:
+                    d_int = _DOW_ALIASES[day.strip().lower()]
+                else:
+                    try:
+                        d_int = int(day)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("星期数值必须为 1–7。") from exc
+                if d_int == 0:
+                    d_int = 7
                 if d_int < 1 or d_int > 7:
                     raise ValueError("星期数值必须为 1–7（1 代表周一，7 代表周日）。")
                 cleaned.add(d_int)
@@ -451,6 +519,10 @@ def normalize_schedule_config(mode: str, config: dict[str, Any] | None, timezone
 
 
 def _describe_cron(expr: str) -> str:
+    branches = [seg.strip() for seg in re.split(r"[;\n]+", str(expr or "").strip()) if seg.strip()]
+    if len(branches) > 1:
+        head = _describe_cron(branches[0])
+        return f"{head} 等 {len(branches)} 段定时"
     parts = expr.split()
     if len(parts) != 5:
         return f"Cron {expr}"
@@ -647,7 +719,7 @@ def compute_preview_runs(
 ) -> dict[str, Any]:
     """Validate config and compute the next N deterministic trigger times (without random jitter)."""
     normalized = normalize_schedule_config(mode, config, timezone_name=timezone_name)
-    limit = min(20, max(1, int(count)))
+    limit = min(100, max(1, int(count)))
     cursor = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     anchor = cursor
     runs: list[str] = []

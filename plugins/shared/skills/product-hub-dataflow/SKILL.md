@@ -86,7 +86,7 @@ Entry code must define a top-level `def run(ctx):` (or `async def run(ctx):`):
 3. Store API credentials in a secret profile (`save_secret_profile("my_api", fields={...})`) and declare `requiredSecrets: ["my_api"]`.
 4. Split work into explicit `ctx.stage(...)` blocks so partial failures show exact stage status and row counts.
 5. For multi-batch/paginated pipelines, call `ctx.emit(dataset, batch, business_key="record_key", mode=mode)` **per batch** and call `ctx.checkpoint.set(...)` **only after** `ctx.emit` succeeds — guaranteeing zero data loss and zero duplicate rows across mid-run failures and retries.
-6. Verify with `dry_run_code_flow` -> `inspect_step` -> `review_output` (`minRecords >= 1` on data runs; `minRecords: 0, maxRecords: 0` on incremental no-change runs).
+6. Verify with `dry_run_code_flow` -> `inspect_step` -> `review_output`. Each item in `checks` takes `source` (`"dataset"`, default), `name` (dataset name; auto-inferred if the run emitted exactly 1 dataset), `minRecords` (`>= 1` on data runs; `minRecords: 0, maxRecords: 0` on incremental no-change runs), and at least one field check (`requiredFields`, `uniqueBy`, `urlFields`, `minTextLengths`).
 
 ## 4. Dry-Run Side-Effect Isolation Guarantees
 
@@ -97,11 +97,11 @@ Entry code must define a top-level `def run(ctx):` (or `async def run(ctx):`):
 
 ## 5. Schedule Modes (`create_schedule` / `preview_schedule`)
 
-- `cron`: `{"expression": "30 15 * * 1-5", "jitterSec": 0}`
+- `cron`: `{"expression": "30 15 * * 1-5", "jitterSec": 0}` (supports standard 5-field Unix cron or `;`-separated multi-branch 5-field expressions such as `"30 9 * * 1-5; 30 11 * * 1-5; 0 15 * * 1-5"`)
 - `interval`: `{"every": 30, "unit": "minutes", "jitterSec": 0}`
-- `window_interval`: `{"every": 15, "unit": "minutes", "timeWindows": [{"start": "09:30", "end": "15:00"}], "weekdays": [1, 2, 3, 4, 5]}`
+- `window_interval`: `{"every": 15, "unit": "minutes", "timeWindows": [{"start": "09:30", "end": "11:30"}, {"start": "13:00", "end": "15:00"}], "weekdays": [1, 2, 3, 4, 5]}`
 - `once`: `{"runAt": "2026-12-10T09:00:00"}`
-- Convenience aliases `daily` and `weekly` are normalized to `cron`. Pass `idempotencyKey` when retrying schedule creation.
+- `preview_schedule` supports `count` from 1 to 100. Convenience aliases `daily` and `weekly` are normalized to `cron`. Pass `idempotencyKey` when retrying schedule creation.
 
 ## 6. Product Attribute Center Scope
 

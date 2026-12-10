@@ -635,3 +635,119 @@ async def test_isolated_codex_cache_dir_launch_and_tool_call(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_review_output_checks_ergonomics_and_preview_schedule_edge_cases(tmp_path: Path):
+    """Verify review_output check aliases/inference and preview_schedule multi-branch cron, window_interval, and ToolError surfacing."""
+    from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+
+    app = create_desktop_app(data_dir=tmp_path / "hub_review_sched", dist_dir=tmp_path / "dist")
+    with TestClient(app) as tc:
+        hub_client = ProductHubClient(base_url="http://testserver", transport=_TestClientTransport(tc))
+        mcp = create_mcp_server(client=hub_client, export_dir=tmp_path / "hub_review_sched" / "exports")
+
+        # 1. review_output schema explicitly exposes ReviewCheckInput properties
+        tools = {t.name: t for t in await mcp.list_tools()}
+        review_schema_str = json.dumps(tools["review_output"].input_schema)
+        assert "source" in review_schema_str
+        assert "name" in review_schema_str
+        assert "minRecords" in review_schema_str
+
+        # Create a 1-dataset code flow and dry-run it
+        single_flow = await _call(mcp, "create_code_flow", {
+            "name": "Single DS Flow",
+            "entryCode": (
+                "def run(ctx):\n"
+                "    with ctx.stage('emit'):\n"
+                "        ctx.emit('items_one', [{'record_key': 'k1', 'title': 'A'}, {'record_key': 'k2', 'title': 'B'}], business_key='record_key')\n"
+                "    return {'ok': True}\n"
+            ),
+            "outputs": [{"datasetName": "items_one", "businessKey": "record_key"}],
+        })
+        dry1 = await _call(mcp, "dry_run_code_flow", {"ruleId": single_flow["rule"]["id"]})
+        assert dry1["ok"] is True
+
+        # Case A: datasetName alias without source/name
+        rev_alias = await _call(mcp, "review_output", {
+            "runId": dry1["runId"],
+            "decision": "accept",
+            "reason": "datasetName alias accepted",
+            "checks": [{"datasetName": "items_one", "minRecords": 2, "requiredFields": ["record_key", "title"], "uniqueBy": "record_key"}],
+        })
+        assert rev_alias["ok"] is True
+
+        # Case B: omit both source & name on single-dataset run -> auto-inferred
+        rev_inferred = await _call(mcp, "review_output", {
+            "runId": dry1["runId"],
+            "decision": "accept",
+            "reason": "single dataset auto-inferred",
+            "checks": [{"minRecords": 1, "maxRecords": 5, "uniqueBy": "record_key"}],
+        })
+        assert rev_inferred["ok"] is True
+        assert rev_inferred["checkedSources"][0]["name"] == "items_one"
+
+        # Case C: multi-dataset run omitting name -> actionable ToolError (NOT UnexpectedToolError!)
+        multi_flow = await _call(mcp, "create_code_flow", {
+            "name": "Multi DS Flow",
+            "entryCode": (
+                "def run(ctx):\n"
+                "    with ctx.stage('emit'):\n"
+                "        ctx.emit('ds_a', [{'id': '1'}], business_key='id')\n"
+                "        ctx.emit('ds_b', [{'id': '2'}], business_key='id')\n"
+                "    return {'ok': True}\n"
+            ),
+            "outputs": [{"datasetName": "ds_a", "businessKey": "id"}, {"datasetName": "ds_b", "businessKey": "id"}],
+        })
+        dry2 = await _call(mcp, "dry_run_code_flow", {"ruleId": multi_flow["rule"]["id"]})
+        assert dry2["ok"] is True
+        with pytest.raises(ToolError) as exc_multi:
+            await _call(mcp, "review_output", {
+                "runId": dry2["runId"],
+                "decision": "accept",
+                "reason": "ambiguous check without dataset name",
+                "checks": [{"minRecords": 1, "uniqueBy": "id"}],
+            })
+        assert not isinstance(exc_multi.value, UnexpectedToolError)
+        assert "ds_a" in str(exc_multi.value) and "ds_b" in str(exc_multi.value)
+
+        # 2. preview_schedule: multi-window window_interval with count=30, start==end point, aliases, Sunday=0
+        win_prev = await _call(mcp, "preview_schedule", {
+            "mode": "window_interval",
+            "config": {
+                "every": 15,
+                "unit": "minutes",
+                "windows": [
+                    {"start": "09:30", "end": "11:30"},
+                    {"start": "13:00", "end": "15:00"},
+                    {"start": "16:30", "end": "16:30"},
+                ],
+                "daysOfWeek": [1, 2, 3, 4, 5, 0],
+            },
+            "timezone": "Asia/Shanghai",
+            "count": 30,
+        })
+        assert win_prev["ok"] is True
+        assert len(win_prev["nextRuns"]) == 30
+
+        # 3. preview_schedule: multi-branch ';' cron with count=25
+        cron_prev = await _call(mcp, "preview_schedule", {
+            "mode": "cron",
+            "config": {"expression": "30 9 * * 1-5; 30 11 * * 1-5; 0 15 * * 1-5"},
+            "timezone": "Asia/Shanghai",
+            "count": 25,
+        })
+        assert cron_prev["ok"] is True
+        assert len(cron_prev["nextRuns"]) == 25
+        assert "3 段定时" in cron_prev["summary"]
+
+        # 4. preview_schedule: invalid cron raises actionable ToolError (NOT UnexpectedToolError!)
+        with pytest.raises(ToolError) as exc_cron:
+            await _call(mcp, "preview_schedule", {
+                "mode": "cron",
+                "config": {"expression": "0 9,11:30 * * 1-5"},
+                "timezone": "Asia/Shanghai",
+                "count": 5,
+            })
+        assert not isinstance(exc_cron.value, UnexpectedToolError)
+        assert "11:30" in str(exc_cron.value)
