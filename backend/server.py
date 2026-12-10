@@ -1559,35 +1559,38 @@ def create_desktop_router(
 
     @router.get("/bootstrap")
     async def desktop_bootstrap() -> dict[str, Any]:
-        await asyncio.to_thread(store.refresh_browser_installations)
-        runtimes = store.list_runtimes()
-        task_page = _enrich_task_page(store.task_page())
-        schedule_data = store.list_schedules()
-        active_rt = next((r for r in runtimes if r["isDefault"]), runtimes[0] if runtimes else None)
-        return {
-            "status": "ok",
-            "revision": events.revision,
-            "dataDir": str(store.data_dir),
-            "rules": store.list_rules(),
-            "sharedModules": store.list_shared_modules(),
-            "secretProfiles": store.list_secret_profiles(),
-            "tasks": task_page["tasks"],
-            "taskStats": task_page["stats"],
-            "taskTotal": task_page["total"],
-            "taskMaxParallel": task_page["maxParallel"],
-            "taskCaptureStepScreenshots": task_page["captureStepScreenshots"],
-            "schedulerSettings": store.scheduler_settings(),
-            "missedSchedules": store.list_missed_alerts(),
-            "pendingCheckpoints": task_page["pendingCheckpoints"],
-            "schedules": schedule_data["schedules"],
-            "scheduleStats": schedule_data["stats"],
-            "storageStatus": store.storage_status(),
-            "outputTargets": store.list_output_targets(),
-            "proxies": store.list_proxies(),
-            "dataStats": store.query_emitted_records(limit=1)["stats"],
-            "runtimes": runtimes,
-            "activeRuntime": active_rt,
-        }
+        def _build_bootstrap() -> dict[str, Any]:
+            store.refresh_browser_installations()
+            runtimes = store.list_runtimes()
+            task_page = _enrich_task_page(store.task_page())
+            schedule_data = store.list_schedules()
+            active_rt = next((r for r in runtimes if r["isDefault"]), runtimes[0] if runtimes else None)
+            return {
+                "status": "ok",
+                "revision": events.revision,
+                "dataDir": str(store.data_dir),
+                "rules": store.list_rules(),
+                "sharedModules": store.list_shared_modules(),
+                "secretProfiles": store.list_secret_profiles(),
+                "tasks": task_page["tasks"],
+                "taskStats": task_page["stats"],
+                "taskTotal": task_page["total"],
+                "taskMaxParallel": task_page["maxParallel"],
+                "taskCaptureStepScreenshots": task_page["captureStepScreenshots"],
+                "schedulerSettings": store.scheduler_settings(),
+                "missedSchedules": store.list_missed_alerts(),
+                "pendingCheckpoints": task_page["pendingCheckpoints"],
+                "schedules": schedule_data["schedules"],
+                "scheduleStats": schedule_data["stats"],
+                "storageStatus": store.storage_status(),
+                "outputTargets": store.list_output_targets(),
+                "proxies": store.list_proxies(),
+                "dataStats": store.emitted_data_summary()["stats"],
+                "runtimes": runtimes,
+                "activeRuntime": active_rt,
+            }
+
+        return await asyncio.to_thread(_build_bootstrap)
 
     # ── Generic Encrypted Secret Profiles ────────────────────────────────────
 
@@ -2737,7 +2740,8 @@ def create_desktop_router(
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        return store.query_emitted_records(
+        return await asyncio.to_thread(
+            store.query_emitted_records,
             query=query,
             rule_id=ruleId,
             dataset_name=datasetName,
@@ -2917,7 +2921,7 @@ def create_desktop_router(
                 "cacheDeleted": 0,
                 "cacheAttempted": 0,
                 "cacheErrors": [],
-                "stats": store.query_emitted_records(limit=1)["stats"],
+                "stats": (await asyncio.to_thread(store.emitted_data_summary))["stats"],
             }
 
         if req.ids is None and len(records) >= max_snapshot:
@@ -2964,7 +2968,7 @@ def create_desktop_router(
             "cacheDeleted": int(cache_res.get("deleted") or 0),
             "cacheAttempted": int(cache_res.get("attempted") or 0),
             "cacheErrors": list(cache_res.get("errors") or []),
-            "stats": store.query_emitted_records(limit=1)["stats"],
+            "stats": (await asyncio.to_thread(store.emitted_data_summary, force_refresh=True))["stats"],
         }
 
     @router.post("/data/records/redeliver")

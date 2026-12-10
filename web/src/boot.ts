@@ -88,21 +88,23 @@ async function waitForLiveBootstrap(maxWaitMs: number): Promise<{ payload: Initi
   let lastPayload: InitialBootstrapPayload | null = null;
   while (performance.now() < deadline) {
     try {
+      const remainingMs = Math.ceil(deadline - performance.now());
+      const reqTimeoutMs = Math.min(8000, Math.max(2500, remainingMs));
       const response = await fetch("/api/actuator/desktop/bootstrap", {
         cache: "no-store",
-        signal: AbortSignal.timeout(2500),
+        signal: AbortSignal.timeout(reqTimeoutMs),
       });
       if (response.ok) {
         const json = await response.json();
         lastPayload = { ...json, fromLive: true };
-        if (await probeActuatorHealth(1500)) {
+        if (await probeActuatorHealth(3000)) {
           return { payload: lastPayload, actuatorOnline: true };
         }
       }
     } catch {
       /* Service may still be starting. */
     }
-    await sleep(180);
+    await sleep(500);
   }
   return { payload: lastPayload, actuatorOnline: false };
 }

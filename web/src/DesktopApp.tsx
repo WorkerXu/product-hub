@@ -427,7 +427,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     try {
       const resp = await fetch("/api/actuator/desktop/bootstrap", {
         cache: "no-store",
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(15000),
       });
       if (!resp.ok) return false;
       const fromCache = resp.headers.get("X-Geefox-Source") === "cache";
@@ -478,7 +478,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     const poll = async () => {
       const isLive = await fetchBootstrap();
       if (!isLive && !cancelled) {
-        timer = window.setTimeout(poll, 450);
+        timer = window.setTimeout(poll, 1200);
       }
     };
     void poll();
@@ -522,7 +522,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
         );
         if (refreshTaskRows && taskStatus !== "all") params.set("status", taskStatus);
         const response = await fetch(`/api/actuator/desktop/tasks?${params}`, {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4500)]),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
           cache: "no-store",
         });
         await requireSuccess(response, t("任务列表读取失败"));
@@ -561,7 +561,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     const controller = new AbortController();
     let timer: number;
     const check = async () => {
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
       const actuator = await actuatorServiceOnline(signal);
       if (!controller.signal.aborted) {
         useWorkflowStore.getState().setServiceHealth(actuator, false);
@@ -661,7 +661,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     try {
       const resp = await fetch("/api/actuator/desktop/schedules", {
         cache: "no-store",
-        signal: AbortSignal.timeout(4500),
+        signal: AbortSignal.timeout(12000),
       });
       if (!resp.ok) return;
       const data = await resp.json();
@@ -1041,7 +1041,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
       setNavTab("task-detail");
       try {
         const resp = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(runId)}`, {
-          signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(4500)]),
+          signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(12000)]),
           cache: "no-store",
         });
         await requireSuccess(resp, t("任务详情读取失败"));

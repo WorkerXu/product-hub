@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -311,7 +312,7 @@ def create_product_intel_router(
     async def list_available_datasets() -> dict[str, Any]:
         if desktop_store is None:
             return {"datasets": []}
-        res = desktop_store.query_emitted_records(limit=1)
+        res = await asyncio.to_thread(desktop_store.emitted_data_summary)
         return {"datasets": res.get("datasetOptions") or []}
 
     @router.get("/bindings")

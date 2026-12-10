@@ -490,6 +490,8 @@ class DesktopStore:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "desktop.db"
         self._lock = threading.RLock()
+        self._emitted_summary_cache: tuple[float, str, dict[str, Any]] | None = None
+        self._emitted_summary_ttl_sec: float = 5.0
         self._secret_box = SecretBox(self.data_dir)
         self._change_cb: Callable[[str, str, str | None, dict[str, Any] | None], None] | None = None
         self._browser_installations: dict[str, dict[str, Any]] = {}
@@ -928,7 +930,10 @@ class DesktopStore:
                     where_sql="idempotency_key IS NOT NULL AND idempotency_key != ''",
                 )
                 adapter.create_index_safe(conn, "idx_emitted_records_time", "emitted_records", "emitted_at")
+                adapter.create_index_safe(conn, "idx_emitted_records_time_idx", "emitted_records", "emitted_at, record_index")
+                adapter.create_index_safe(conn, "idx_emitted_records_err", "emitted_records", "has_delivery_error, emitted_at")
                 adapter.create_index_safe(conn, "idx_emitted_records_rule_ds", "emitted_records", "rule_id, dataset_name, emitted_at")
+                adapter.create_index_safe(conn, "idx_emitted_records_ds_time", "emitted_records", "dataset_name, emitted_at, record_index")
                 adapter.create_index_safe(conn, "idx_emitted_records_run", "emitted_records", "run_id, record_index")
                 adapter.create_index_safe(conn, "idx_emitted_records_ds_bkey", "emitted_records", "dataset_name, business_key")
                 adapter.create_unique_index_safe(
@@ -1623,6 +1628,7 @@ class DesktopStore:
                         now,
                     ),
                 )
+        self._invalidate_emitted_summary()
         self._notify_change("rules", "saved", rule_id, {"name": name, "flowKind": flow_kind, "version": saved_version})
         return self.get_rule(rule_id)
 
@@ -1691,6 +1697,7 @@ class DesktopStore:
             cur = conn.execute(f"DELETE FROM {self._db.t('rules')} WHERE id = ?", (rule_id,))
             deleted = cur.rowcount > 0
         if deleted:
+            self._invalidate_emitted_summary()
             self._notify_change("rules", "deleted", rule_id)
         return deleted
 
@@ -4096,6 +4103,7 @@ class DesktopStore:
                     persisted_pairs.append((rec_id, item))
                     inserted_count += 1
 
+        self._invalidate_emitted_summary(only_if_small=True)
         self._notify_change(
             "data",
             "inserted",
@@ -4301,6 +4309,115 @@ class DesktopStore:
             "hasMore": (safe_offset + len(items)) < total,
         }
 
+    def _invalidate_emitted_summary(self, *, only_if_small: bool = False) -> None:
+        with self._lock:
+            if not only_if_small:
+                self._emitted_summary_cache = None
+                return
+            cached = self._emitted_summary_cache
+            if cached is None:
+                return
+            total_records = int(((cached[2].get("stats") or {}).get("totalRecords")) or 0)
+            if total_records < 5000:
+                self._emitted_summary_cache = None
+
+    def emitted_data_summary(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Fast index-only aggregate summary for Data Center / bootstrap with short TTL caching."""
+        local_today_utc = (
+            datetime.now()
+            .astimezone()
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .astimezone(timezone.utc)
+            .isoformat()
+        )
+        with self._lock:
+            cached = self._emitted_summary_cache
+            if (
+                not force_refresh
+                and cached is not None
+                and cached[1] == local_today_utc
+                and (time.monotonic() - cached[0]) < self._emitted_summary_ttl_sec
+            ):
+                data = cached[2]
+                return {
+                    "stats": dict(data["stats"]),
+                    "ruleOptions": [dict(r) for r in data["ruleOptions"]],
+                    "datasetOptions": [dict(d) for d in data["datasetOptions"]],
+                }
+
+        t_rec = self._db.t("emitted_records")
+        t_rules = self._db.t("rules")
+        with self._lock, closing(self._connect()) as conn:
+            ds_rows = conn.execute(
+                f"""
+                SELECT dataset_name, rule_id, count(*) AS cnt
+                FROM {t_rec}
+                GROUP BY dataset_name, rule_id
+                ORDER BY cnt DESC, dataset_name ASC
+                """
+            ).fetchall()
+            today_row = conn.execute(
+                f"SELECT count(*) AS cnt FROM {t_rec} WHERE emitted_at >= ?",
+                (local_today_utc,),
+            ).fetchone()
+            err_row = conn.execute(
+                f"SELECT count(*) AS cnt FROM {t_rec} WHERE has_delivery_error = 1"
+            ).fetchone()
+            rule_name_rows = conn.execute(f"SELECT id, name FROM {t_rules}").fetchall()
+            rule_names: dict[str, str] = {
+                str(r["id"]): str(r["name"] or r["id"])
+                for r in rule_name_rows
+                if r["id"]
+            }
+
+            total_records = 0
+            rule_counts: dict[str, int] = {}
+            dataset_options: list[dict[str, Any]] = []
+            for row in ds_rows:
+                cnt = int(row["cnt"] or 0)
+                rid = str(row["rule_id"] or "")
+                ds_name = str(row["dataset_name"] or "")
+                total_records += cnt
+                rule_counts[rid] = rule_counts.get(rid, 0) + cnt
+                dataset_options.append({"datasetName": ds_name, "ruleId": rid, "count": cnt})
+
+            for rid in rule_counts:
+                if rid and rid not in rule_names:
+                    fallback = conn.execute(
+                        f"SELECT rule_name FROM {t_rec} WHERE rule_id = ? LIMIT 1",
+                        (rid,),
+                    ).fetchone()
+                    rule_names[rid] = (
+                        str(fallback["rule_name"])
+                        if fallback is not None and fallback["rule_name"]
+                        else rid
+                    )
+
+            rule_options = [
+                {"ruleId": rid, "ruleName": rule_names.get(rid, rid), "count": cnt}
+                for rid, cnt in rule_counts.items()
+            ]
+            rule_options.sort(key=lambda item: (-item["count"], str(item["ruleName"])))
+
+            summary = {
+                "stats": {
+                    "totalRecords": total_records,
+                    "todayRecords": int(today_row["cnt"] or 0) if today_row else 0,
+                    "datasetCount": len(dataset_options),
+                    "deliveryErrorCount": int(err_row["cnt"] or 0) if err_row else 0,
+                    "storageEngine": self._db.engine,
+                    "storageSummary": describe_storage_engine(self._db.config),
+                },
+                "ruleOptions": rule_options,
+                "datasetOptions": dataset_options,
+            }
+            self._emitted_summary_cache = (time.monotonic(), local_today_utc, summary)
+            return {
+                "stats": dict(summary["stats"]),
+                "ruleOptions": [dict(r) for r in summary["ruleOptions"]],
+                "datasetOptions": [dict(d) for d in summary["datasetOptions"]],
+            }
+
     def query_emitted_records(
         self,
         *,
@@ -4326,37 +4443,32 @@ class DesktopStore:
             date_from=date_from,
             date_to=date_to,
         )
-        local_today_utc = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+        summary = self.emitted_data_summary()
+        norm_rule = rule_id if (rule_id and rule_id != "all") else None
+        norm_ds = dataset_name if (dataset_name and dataset_name != "all") else None
+        norm_trigger = trigger_source if (trigger_source and trigger_source != "all") else None
+        can_use_summary_total = (
+            not query.strip()
+            and not run_id
+            and not norm_trigger
+            and has_delivery_error is None
+            and not date_from
+            and not date_to
+        )
         with self._lock, closing(self._connect()) as conn:
-            stats_row = conn.execute(
-                f"""
-                SELECT count(*) AS total_records,
-                       coalesce(sum(case when emitted_at >= ? then 1 else 0 end), 0) AS today_records,
-                       coalesce(sum(case when has_delivery_error = 1 then 1 else 0 end), 0) AS delivery_errors
-                FROM {t_rec}
-                """,
-                (local_today_utc,),
-            ).fetchone()
-            ds_count_row = conn.execute(
-                f"SELECT count(*) AS cnt FROM (SELECT rule_id, dataset_name FROM {t_rec} GROUP BY rule_id, dataset_name) AS ds"
-            ).fetchone()
-            rule_rows = conn.execute(
-                f"""
-                SELECT rule_id, max(rule_name) AS rule_name, count(*) AS cnt
-                FROM {t_rec}
-                GROUP BY rule_id
-                ORDER BY cnt DESC, rule_name ASC
-                """
-            ).fetchall()
-            ds_rows = conn.execute(
-                f"""
-                SELECT dataset_name, rule_id, count(*) AS cnt
-                FROM {t_rec}
-                GROUP BY dataset_name, rule_id
-                ORDER BY cnt DESC, dataset_name ASC
-                """
-            ).fetchall()
-            total_row = conn.execute(f"SELECT count(*) AS cnt FROM {t_rec} {where}", params).fetchone()
+            if not where:
+                total = int(summary["stats"]["totalRecords"])
+            elif can_use_summary_total:
+                total = sum(
+                    int(opt["count"] or 0)
+                    for opt in summary["datasetOptions"]
+                    if (not norm_rule or opt["ruleId"] == norm_rule)
+                    and (not norm_ds or opt["datasetName"] == norm_ds)
+                )
+            else:
+                total_row = conn.execute(f"SELECT count(*) AS cnt FROM {t_rec} {where}", params).fetchone()
+                total = int(total_row["cnt"] or 0) if total_row else 0
+
             page_rows = conn.execute(
                 f"""
                 SELECT * FROM {t_rec}
@@ -4368,7 +4480,7 @@ class DesktopStore:
             ).fetchall()
 
             columns: list[str] = []
-            if rule_id or dataset_name:
+            if norm_rule or norm_ds:
                 sample_rows = page_rows[:100]
                 seen_cols: set[str] = set()
                 for row in sample_rows:
@@ -4389,24 +4501,11 @@ class DesktopStore:
 
         return {
             "records": [self._row_to_emitted_record(r, include_payload=True) for r in page_rows],
-            "total": int(total_row["cnt"] or 0),
+            "total": total,
             "columns": columns,
-            "stats": {
-                "totalRecords": int(stats_row["total_records"] or 0),
-                "todayRecords": int(stats_row["today_records"] or 0),
-                "datasetCount": int(ds_count_row["cnt"] or 0),
-                "deliveryErrorCount": int(stats_row["delivery_errors"] or 0),
-                "storageEngine": self._db.engine,
-                "storageSummary": describe_storage_engine(self._db.config),
-            },
-            "ruleOptions": [
-                {"ruleId": r["rule_id"], "ruleName": r["rule_name"], "count": int(r["cnt"] or 0)}
-                for r in rule_rows
-            ],
-            "datasetOptions": [
-                {"datasetName": r["dataset_name"], "ruleId": r["rule_id"], "count": int(r["cnt"] or 0)}
-                for r in ds_rows
-            ],
+            "stats": summary["stats"],
+            "ruleOptions": summary["ruleOptions"],
+            "datasetOptions": summary["datasetOptions"],
         }
 
     def get_emitted_record(self, record_id: str) -> dict[str, Any]:
@@ -4488,6 +4587,7 @@ class DesktopStore:
                     placeholders = ", ".join("?" for _ in chunk)
                     cur = conn.execute(f"DELETE FROM {t_rec} WHERE id IN ({placeholders})", chunk)
                     deleted += int(cur.rowcount or 0)
+                self._emitted_summary_cache = None
                 return deleted
             where, params = self._build_emitted_where(
                 query=query,
@@ -4500,6 +4600,7 @@ class DesktopStore:
                 date_to=date_to,
             )
             cur = conn.execute(f"DELETE FROM {t_rec} {where}", params)
+            self._emitted_summary_cache = None
             return int(cur.rowcount or 0)
 
     def append_record_delivery(self, record_id: str, receipt: dict[str, Any]) -> dict[str, Any]:
@@ -4520,6 +4621,7 @@ class DesktopStore:
                 f"UPDATE {t_rec} SET deliveries_json = ?, has_delivery_error = ? WHERE id = ?",
                 (json.dumps(deliveries, ensure_ascii=False, default=str), has_err, record_id),
             )
+            self._emitted_summary_cache = None
         return self.get_emitted_record(record_id)
 
     # ── Generic Encrypted API Secret Profiles ────────────────────────────────
@@ -5009,6 +5111,7 @@ class DesktopStore:
             self._db = DatabaseAdapter(self.data_dir, saved)
             self.db_path = self._db.db_path
             self.storage_warning = None
+            self._emitted_summary_cache = None
 
         status = self.storage_status()
         status["migratedCounts"] = migrated_counts
