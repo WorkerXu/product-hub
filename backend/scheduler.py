@@ -946,7 +946,18 @@ class DesktopScheduler:
         tz_name = sch.get("timezone") or "local"
 
         if mode == "once":
+            # One-shot schedules carry their own misfire policy and grace window (set per schedule by the
+            # Web editor and MCP create/update_schedule); 0 means "no time limit". Recurring schedules
+            # keep using the global recurringMisfirePolicy / misfireGraceMinutes settings below.
             policy = sch.get("misfirePolicy") or "skip"
+            raw_grace = sch.get("misfireGraceSec")
+            if raw_grace is not None:
+                try:
+                    own_grace = int(raw_grace)
+                except (TypeError, ValueError):
+                    own_grace = None
+                if own_grace is not None:
+                    grace_sec = None if own_grace <= 0 else float(own_grace)
             try:
                 scheduled_dt = _parse_dt(sch["config"]["runAt"], _resolve_tz(tz_name))
                 lateness = max(0.0, (ref - scheduled_dt).total_seconds())

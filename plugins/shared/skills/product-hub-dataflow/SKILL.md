@@ -1,108 +1,151 @@
 ---
 name: product-hub-dataflow
-description: Build, probe, dry-run, quality-check, run, inspect, and schedule Code-First dataflow pipelines in Product Hub using the product-hub MCP tools. Use whenever the user asks to inspect or fetch API/web/file/stock/market data, discover configured platform capabilities, design full + incremental deduplicated sync flows, manage shared Python modules and encrypted secret profiles, manage tasks in Task Center, inspect/export Data Center records, or configure recurring schedules.
+description: Build, probe, dry-run, quality-check, run, inspect, and schedule Code-First dataflow pipelines in Product Hub through the product-hub MCP tools. Use it whenever the user mentions Product Hub, 数据流 / 代码流 / Code Flow, 任务中心, 计划任务 / 定时 / 调度, 数据中心, full or incremental (全量 / 增量) sync, backfills, timeouts, shared modules or encrypted secret profiles — and also when they only ask whether some setting "can be changed", why a run stopped, or how to plan a long-running job, even if they never name a tool.
 ---
 
-# Product Hub Code-First Dataflow Orchestration
+# Product Hub Code-First Dataflow
 
-Use the `product-hub` MCP server (38 Code-First tools) to discover capabilities, probe endpoints, query stored datasets, or design, verify, persist, execute, and schedule reusable Python Code Flows on the standalone Product Hub Web platform.
+The `product-hub` MCP server exposes 38 tools for a standalone dataflow platform: probe APIs, write Python **Code Flows** that use a `ctx.*` SDK, dry-run and review them, run them in 任务中心 (Task Center), schedule them in 计划任务, and read the results in 数据中心 (Data Center).
 
-## 1. Choose the Right Path by User Intent
+## 0. Ground rules (read first)
 
-Match the workflow depth to what the user actually asked for — never force extra artifacts:
+These come from real mistakes made with this server.
 
-1. **Environment / capability discovery**
-   - Call `list_capabilities` once to inspect all configured platform capabilities (`ai.llm`, `doc.ocr`, `io.database`, `io.file`, `io.cache`, `net.notify`, `net.http_request`), masked API secret profiles, shared Python modules, runtimes, proxies, and output targets in a single read-only call.
+1. **A current value is not a platform limit.** When a flow shows `timeoutSeconds: 1800`, that is this flow's setting, not a cap. Before telling the user something "can't" be done, check the limits table in section 4 or the tool's parameters. If neither settles it, say you are unsure rather than inventing a constraint and designing around it.
+2. **Pick the lightest path that fits the request.** A one-off lookup needs no saved flow, no task and no schedule.
+3. **When the user asks for a plan or says "don't change anything", don't call write tools.** Read-only tools (`get_*`, `list_*`, `preview_schedule`, `probe_http_api`, `dry_run_code_flow`) are fine.
+4. **Confirm before destructive or production-affecting calls**: `delete_*`, `delete_data_records`, `stop_task`, `rollback_flow_snapshot`, pausing or enabling schedules the user didn't mention, or raising load on a rate-limited upstream.
+5. **State the timezone whenever you report a time.** The server returns UTC; users usually think in Asia/Shanghai.
 
-2. **Ad-hoc one-off data check or lookup**
-   - To inspect a live HTTP/REST/JSON/JSONP/CSV endpoint once: call `probe_http_api` directly and answer the user.
-   - To inspect or export data already stored in Product Hub: call `query_data_records` / `get_data_record` / `export_data_records` directly.
-   - **Do NOT** create a saved flow, run a Task Center job, or create a schedule unless the user asked for a reusable pipeline or recurring sync.
+## 1. Choose the path by intent
 
-3. **Reusable API / Sync / Cleaning / ETL Pipeline -> Code Flow**
-   - Probe the real endpoint first (`probe_http_api`) and discover existing modules/secrets/capabilities (`list_capabilities`).
-   - Put reusable API clients, signing/AES decryption, pagination helpers, and record normalizers into a **Shared Python Module** (`save_shared_module`), imported in Code Flows via `from shared.<module> import ...`.
-   - Store API tokens/keys in **Encrypted Secret Profiles** (`save_secret_profile`), accessed inside Code Flows via `ctx.secrets.get("<profile>")`. Raw secret values are encrypted at rest, NEVER returned by REST/MCP, and automatically redacted from logs/traces/errors.
-   - Create or update a first-class **Code Flow** (`create_code_flow` / `update_code_flow`, `flowKind: "code"`).
-     - `update_code_flow` and `save_shared_module` enforce optimistic concurrency via `expectedVersion` (HTTP 409 on conflict -> reload with `get_workflow` / `get_shared_module` first).
-     - Every Code Flow save creates an immutable version snapshot (`list_flow_snapshots` / `rollback_flow_snapshot`).
-   - Run `dry_run_code_flow` -> inspect stages via `inspect_step` -> run `review_output` until `ok: true`.
+| User intent | Do this | Don't |
+|---|---|---|
+| Look at a live API once | `probe_http_api` and answer | save a flow |
+| Look at or export stored data | `query_data_records` / `get_data_record` / `export_data_records` | run a task |
+| See what's configured | `list_capabilities` (one call covers capabilities, secret profiles, shared modules, runtimes, proxies, output targets) | call the 5 narrower list tools one by one |
+| Build a reusable sync / ETL | section 2 workflow | skip the dry-run review |
+| Run it for real now | `run_workflow_task` | create a schedule just to run once now |
+| Run it later or repeatedly | section 5 | |
 
-4. **Production execution & scheduling (ONLY when requested)**
-   - Run `run_workflow_task(ruleId=..., inputs={...})` to persist into Data Center and production cache.
-     - For short runs, `waitForCompletion=true` returns final status, stages, and `dataCenterRecordsForRun`.
-     - For long historical backfills, prefer `waitForCompletion=false` and poll `get_task(runId=...)` (or cancel with `stop_task`).
-   - Verify persisted rows with `query_data_records(ruleId=..., datasetName=...)`.
-   - Create schedules (`preview_schedule` -> `create_schedule`) **only when the user asks for recurring or scheduled execution**. Pass a deterministic `idempotencyKey` on `create_schedule` so retries never create duplicate schedules.
+## 2. Building a Code Flow
 
-## 2. First-Class Code Flow Platform SDK (`ctx.*`)
+1. `list_capabilities` to reuse existing shared modules, secret profiles and host capabilities.
+2. `probe_http_api` against the real endpoint so the code matches the real response shape.
+3. Put reusable logic (API client, signing, decryption, pagination, normalizers) in a **shared module**: `save_shared_module(name, code)`. Flows import it with `from shared.<name> import ...` and list it in `sharedModules`.
+4. Put credentials in a **secret profile**: `save_secret_profile(name, fields={...})`. Declare it in the flow's `requiredSecrets`; read it with `ctx.secrets.get("<name>")`. Raw values are encrypted at rest, never returned by MCP, and redacted from logs. Never put secrets in flow input defaults or schedule `inputs`.
+5. `create_code_flow(...)`. Set `timeoutSeconds` on purpose (section 4) rather than leaving the 1800 default on a long job.
+6. Verify: `dry_run_code_flow(ruleId=...)` → `inspect_step(runId, stageName)` for any failed or suspicious stage → `review_output(runId, decision, reason, checks)` until it returns `ok: true`.
+7. Only then run or schedule it.
 
-Code Flows run in an isolated child Python subprocess (never blocking the server event loop) with hard wall-clock timeouts (`timeoutSeconds`) and communicate with host capabilities over an authenticated loopback RPC bridge.
+### Flow contract fields
 
-Entry code must define a top-level `def run(ctx):` (or `async def run(ctx):`):
+```jsonc
+{
+  "name": "...", "entryCode": "def run(ctx): ...",
+  "inputs": [  // runtime parameters; schedules and run_workflow_task pass values for these
+    {"name": "syncMode", "type": "string", "default": "incremental", "options": ["full", "incremental"],
+     "required": false, "label": "", "description": ""}
+    // type: string | number | boolean | object | array | url | any
+    // secret: true  -> value is redacted; a non-empty default is rejected (use a secret profile instead)
+  ],
+  "outputs": [{"datasetName": "my_dataset", "businessKeyField": "record_key", "label": ""}],
+  "requiredSecrets": ["my_api"], "sharedModules": ["my_client"],
+  "dependsOn": ["wf_upstream"], "autoTriggerOnUpstream": false,
+  "timeoutSeconds": 1800
+}
+```
 
-- **Metadata**: `ctx.inputs`, `ctx.dry_run`, `ctx.run_id`, `ctx.flow_id`, `ctx.mode`
-- **Encrypted Secrets**: `creds = ctx.secrets.get("my_api")`
-  - Declare the profile in `requiredSecrets: ["my_api"]` so unauthorized profiles are blocked.
-  - All returned secret strings are automatically registered with the log/trace/error redactor.
-- **Observable Stages**:
-  ```python
-  with ctx.stage("sync_items", "同步商品") as st:
-      res = ctx.emit("my_dataset", items, business_key="record_key", mode=mode)
-      st.metric("inserted", res["inserted"])
-  ```
-  Each stage records `status` (`running` / `completed` / `failed` / `skipped`), `durationMs`, `metrics`, `datasets`, `logs`, and `error`, and streams live updates over SSE.
-- **Structured Logging**: `ctx.log("fetched page", level="info", page=1, count=50)` (auto-redacted).
-- **HTTP Client**: `ctx.http.get(url, params=..., headers=..., timeout=30, retries=2)` / `.post(...)` / `.client(...)` with request counters (`ctx.http.stats`) and optional proxy profile resolution.
-- **Persistent KV & Checkpoints** (isolated overlay during `dry_run=True`):
-  - `ctx.kv.get(namespace, key, default=None)` / `ctx.kv.set(namespace, key, value, ttl_seconds=None)`
-  - `ctx.checkpoint.get(name, default=None, namespace=None)` / `ctx.checkpoint.set(name, value, namespace=None)`
-- **Deduplication** (isolated overlay during `dry_run=True`):
-  - `ctx.dedupe.check_new(namespace, keys)` / `ctx.dedupe.commit(namespace, keys)`
-- **Atomic Data Center Emit (`ctx.emit`)**:
-  ```python
-  ctx.emit(
-      dataset="lxa_market_products",
-      items=batch_items,
-      business_key="record_key",  # field path or callable
-      mode="incremental",         # "full" | "incremental"
-      dedupe_namespace="dataset:lxa_market_products",  # defaults to f"dataset:{dataset}"
-  )
-  ```
-  - Uses **dataset-scoped deduplication** (`dedupScope="dataset"`): multiple Code Flows writing to the same `dataset` with the same `business_key` share ONE dedup namespace and never create duplicate business rows across `rule_id`s.
-  - Strictly enforces **post-persist commit**: in `incremental` mode it checks unseen keys read-only -> persists fresh items idempotently to Data Center -> commits dedupe keys **ONLY AFTER** persistence succeeds.
-  - In `dry_run=True`, never writes to Data Center or real dedupe cache and returns simulated counts + preview sample.
-- **Managed Capability Proxies** (run on host over RPC so raw DB/LLM/OCR/file credentials never enter the worker; discover configured profiles via `list_capabilities`):
-  - `ctx.db.query(sql, params=None, profile=None)` / `ctx.db.upsert_batch(table, rows, conflict_keys, profile=None)`
-  - `ctx.llm.complete(prompt, system=None, json_mode=False, temperature=None, model=None, profile=None)`
-  - `ctx.ocr.recognize(image_bytes_or_b64, language=None, profile=None)`
-  - `ctx.file.read_text(rel_path, profile=None)` / `ctx.file.write_text(rel_path, content, profile=None)`
-- **Upstream Auto-Trigger**: Set `dependsOn: ["wf_upstream"]` and `autoTriggerOnUpstream: true` on a downstream Code Flow to enqueue it automatically whenever the upstream rule succeeds on a non-dry-run execution (with cycle protection).
+- `update_code_flow` is a **partial** update: only the fields you pass change. It fills `expectedVersion` from the current rule if you omit it; a 409 means someone else saved first — reload with `get_workflow` and reapply. Every save creates a snapshot (`list_flow_snapshots`, `rollback_flow_snapshot`).
+- `dependsOn` + `autoTriggerOnUpstream: true` enqueues this flow whenever an upstream flow finishes a non-dry-run successfully. That chains flows without timing guesses.
+- A dry run of an **unsaved** inline `workflow` cannot read secret profiles. Save the flow first, then dry-run by `ruleId`.
 
-## 3. Recommended Full + Incremental Code Flow Pattern
+## 3. The `ctx` SDK
 
-1. Call `list_capabilities` to check existing shared modules, secret profiles, and host capabilities (`io.database`, `ai.llm`, `doc.ocr`, `io.file`, `io.cache`).
-2. Put API signing, decryption, retry/rate-limit handling, and record normalization into a shared module (`save_shared_module("my_client", ...)`).
-3. Store API credentials in a secret profile (`save_secret_profile("my_api", fields={...})`) and declare `requiredSecrets: ["my_api"]`.
-4. Split work into explicit `ctx.stage(...)` blocks so partial failures show exact stage status and row counts.
-5. For multi-batch/paginated pipelines, call `ctx.emit(dataset, batch, business_key="record_key", mode=mode)` **per batch** and call `ctx.checkpoint.set(...)` **only after** `ctx.emit` succeeds — guaranteeing zero data loss and zero duplicate rows across mid-run failures and retries.
-6. Verify with `dry_run_code_flow` -> `inspect_step` -> `review_output`. Each item in `checks` takes `source` (`"dataset"`, default), `name` (dataset name; auto-inferred if the run emitted exactly 1 dataset), `minRecords` (`>= 1` on data runs; `minRecords: 0, maxRecords: 0` on incremental no-change runs), and at least one field check (`requiredFields`, `uniqueBy`, `urlFields`, `minTextLengths`).
+Entry code defines a top-level `def run(ctx):` (or `async def`). It runs in an isolated subprocess and talks to the host over an authenticated RPC bridge.
 
-## 4. Dry-Run Side-Effect Isolation Guarantees
+- `ctx.inputs` (resolved inputs with defaults), `ctx.dry_run`, `ctx.run_id`, `ctx.flow_id`, `ctx.mode`. `ctx.mode` is how the run was **triggered** (`dry_run`, `manual`, `schedule`, `upstream`), not full/incremental. Read sync mode from your own input, e.g. `ctx.inputs.get("syncMode")`.
+- `ctx.secrets.get(profile) -> dict[str, str]`.
+- `with ctx.stage("sync_items", "同步商品") as st:` — `st.metric(key, value)`, `st.log(msg)`. Each stage records status, duration, metrics, datasets, logs and error. Repeated names get `_2`, `_3` suffixes. Stage names are what `inspect_step` looks up.
+- `ctx.log(message, level="info", **fields)` — redacted automatically.
+- `ctx.http.get/post/put/patch/delete/head(url, params=, headers=, json=, timeout=30, retries=0, backoff_factor=0.5, proxy_profile=None)` returns an `httpx.Response`. Retries cover 429, 5xx and network errors with exponential backoff; the default is **0 retries**. `ctx.http.stats` counts requests, errors and retries. `ctx.http.client(...)` gives a raw `httpx.Client`.
+- `ctx.kv.get/set/delete(namespace, key, ...)`, `ctx.checkpoint.get/set(name, value, namespace=None)`, `ctx.dedupe.check_new(namespace, keys)`, `ctx.dedupe.commit(namespace, keys, ttl_seconds=0)`.
+- `ctx.emit(dataset, items, business_key="record_key", mode="full"|"incremental", dedupe_namespace=None)` returns `{received, inserted, deduped, skipped, mode, dryRun}`.
+  - Dedup is **dataset-scoped**: every flow writing the same dataset shares one namespace (default `dataset:<name>`), so two flows never create duplicate business rows.
+  - In `incremental` mode it reads unseen keys, persists, and commits the dedupe keys only after persistence succeeds.
+- Host-proxied capabilities (raw credentials never enter the worker; check `list_capabilities` for configured profiles): `ctx.db.query(sql, params, profile)`, `ctx.db.upsert_batch(table, rows, conflict_keys, profile)`, `ctx.llm.complete(prompt, system=, json_mode=, temperature=, model=, max_tokens=2048, profile=)`, `ctx.ocr.recognize(image, language=, profile=)`, `ctx.file.read_text/write_text(rel_path, ..., profile=)`.
 
-- `dry_run_code_flow` executes in an isolated subprocess with `ctx.dry_run = True`:
-  - `ctx.emit` does not write to Data Center, does not trigger Product Intel ingestion, and does not commit real dedupe keys.
-  - `ctx.kv.set`, `ctx.checkpoint.set`, and `ctx.dedupe.commit` write only to an ephemeral per-run in-memory overlay (reads still inspect real persisted state read-only).
-  - `ctx.db.upsert_batch` and write SQL are blocked with simulated previews; `ctx.file.write_text` writes to a temporary sandbox cleaned up on exit.
+**Dry-run isolation:** `ctx.emit` doesn't write to Data Center. `kv.set`, `checkpoint.set` and `dedupe.commit` go to a throwaway overlay; reads still see real state. DB writes are blocked and file writes go to a temporary sandbox.
 
-## 5. Schedule Modes (`create_schedule` / `preview_schedule`)
+### Full + incremental pattern
 
-- `cron`: `{"expression": "30 15 * * 1-5", "jitterSec": 0}` (supports standard 5-field Unix cron or `;`-separated multi-branch 5-field expressions such as `"30 9 * * 1-5; 30 11 * * 1-5; 0 15 * * 1-5"`)
-- `interval`: `{"every": 30, "unit": "minutes", "jitterSec": 0}`
-- `window_interval`: `{"every": 15, "unit": "minutes", "timeWindows": [{"start": "09:30", "end": "11:30"}, {"start": "13:00", "end": "15:00"}], "weekdays": [1, 2, 3, 4, 5]}`
-- `once`: `{"runAt": "2026-12-10T09:00:00"}`
-- `preview_schedule` supports `count` from 1 to 100. Convenience aliases `daily` and `weekly` are normalized to `cron`. Pass `idempotencyKey` when retrying schedule creation.
+- Process in batches. For each batch, call `ctx.emit(...)` and **then** `ctx.checkpoint.set(...)`. A crash, timeout or stop then resumes from the last committed batch on the next run, with no loss and no duplicates.
+- Treat `timeoutSeconds` as a safety ceiling. Checkpoints are what make long jobs safe; slicing the work into many short scheduled runs is not.
+- Put the full/incremental switch and batch size in `inputs`, so different schedules can reuse one flow with different values.
+- Inputs like `maxSeriesBatch`, `maxPages` or `limit` usually cap how much **one run** processes, not how often it checkpoints. If you replace many short runs with one long run, also raise that cap to cover the whole job. Otherwise the single run stops after the first slice. If you aren't sure what an input does, read the code with `get_workflow`.
 
-## 6. Product Attribute Center Scope
+## 4. Limits and where each setting lives
 
-Attribute profiles, field definitions, single-item testing, group governance, discovery adoption, dataset batch runs, and WeMM model settings are managed in the Product Hub Web console («属性中心» and «设置 → 模型服务») rather than via MCP tools.
+| Setting | Default | Allowed | Where to change | Scope |
+|---|---|---|---|---|
+| Flow `timeoutSeconds` | 1800 (30 min) | 1–86400 (24 h) | `create_code_flow` / `update_code_flow`; Web: 代码流详情 → 源码与契约 → 上游依赖与超时 | **Per flow.** Applies to every run of that flow: manual, scheduled, upstream-triggered. Schedules have no timeout of their own. |
+| Dry-run timeout | 300 s | 1–86400 | `dry_run_code_flow(timeoutSeconds=...)` | That dry run only |
+| Run inputs (batch size, sync mode, ...) | flow input defaults | per input schema | `run_workflow_task(inputs=)`, schedule `inputs` | **Per run / per schedule** |
+| Task parallelism | 3 | 1–8 | Web settings (no MCP tool) | Global across all flows and schedules |
+| `jitterSec` | 0 | 0–3600 | schedule `config` | Per schedule |
+| `preview_schedule.count` | 5 | 1–100 | tool argument | — |
+| `query_data_records.limit` | 50 | 1–200 | tool argument; page with `offset` | — |
+| `run_workflow_task.pollTimeoutSec` | 120 | — | tool argument | Only how long the **tool waits**. The task keeps running. Poll `get_task`. |
+| `export_data_records` inline content | — | 64 KB | pass `outputPath` (relative; saved under the server's exports dir) for more or for xlsx | — |
+
+To size a long job, estimate requests × (latency + rate-limit sleep), then set `timeoutSeconds` to roughly 1.5–2× that. For example, 12k requests at about 1.3 s each is about 4.3 h, so set 28800. Raising the timeout of a flow shared by several schedules is usually harmless, because short runs still end early.
+
+## 5. Scheduling
+
+### Pick the mode from intent
+
+| Intent | Mode | config |
+|---|---|---|
+| Run **once** at a time (initial full backfill, one-off re-sync) | `once` | `{"runAt": "2026-12-10T10:00:00"}` (interpreted in the schedule `timezone`) |
+| Fixed calendar times | `cron` | `{"expression": "0 2,8,14,20 * * 1-6"}`. `;` joins branches: `"30 9 * * 1-5; 0 15 * * 1-5"` |
+| Every N minutes, hours or days | `interval` | `{"every": 30, "unit": "minutes"}`. Optional `startAt` / `endAt` datetimes. The interval counts from `startAt`, or from when the schedule was created if `startAt` is not set. |
+| Every N minutes inside daily windows | `window_interval` | `{"every": 15, "unit": "minutes", "timeWindows": [{"start": "09:30", "end": "11:30"}], "weekdays": [1,2,3,4,5]}` |
+| Shorthand | `daily` / `weekly` | `{"hour": 15, "minute": 30}` / `{"daysOfWeek": [1,5], "hour": 16, "minute": 0}`, both converted to cron |
+
+- **Need it once? Use `once`.** After it fires, the schedule becomes `completed` and disabled automatically, with nothing to clean up. If the job is long, raise the flow's `timeoutSeconds`. Don't spread it across a recurring window.
+- **Need it for a limited period?** `cron` and `window_interval` accept `startDate` / `endDate` (`YYYY-MM-DD`, inclusive, in the schedule timezone); `interval` accepts `startAt` / `endAt`. Past the end, the schedule becomes `completed` by itself. A temporary recurring schedule therefore never needs a "remember to disable it" step.
+- Need it right now? Use `run_workflow_task`, or `run_schedule_now(scheduleId)` for an existing schedule.
+- Weekday numbering differs by mode. In `window_interval.weekdays`, 1 is Monday and 7 is Sunday (0 is accepted as Sunday). In the cron day-of-week field, 0 or 7 is Sunday.
+- **Always pass `timezone` explicitly**, e.g. `"Asia/Shanghai"`. The default `"local"` means the server's timezone, which may not be the user's.
+- Run `preview_schedule` before `create_schedule` and show the user the next trigger times in their timezone.
+
+### Policies — what they do and don't do
+
+- `overlapPolicy` (`skip` | `queue`) only compares a schedule with **its own** previous run that is still active: `skip` drops the new trigger, `queue` enqueues it. It does **not** stop different schedules, manual runs, or upstream-triggered runs from running at the same time; up to 3 tasks run in parallel globally. To keep two jobs from hitting the same upstream together, stagger their times, use `endDate` to bound the temporary one, or chain them with `dependsOn` + `autoTriggerOnUpstream`.
+- Missed triggers (the server was down at trigger time) are handled differently by mode:
+  - **`once`** uses the schedule's own `misfirePolicy` and `misfireGraceSec`. `skip` (default) marks it `missed` and disables it. `run_once_if_within` runs it once if it is no later than `misfireGraceSec` (default 1800; `0` means no time limit). `ask` raises an alert in the Web UI. For an important one-off backfill, pass `misfirePolicy: "run_once_if_within"` with a grace that fits.
+  - **Recurring modes** ignore the per-schedule `misfirePolicy` / `misfireGraceSec`. They follow the global Web setting (设置 → 计划任务: recurring misfire policy, default skip; grace window, default 30 min) and simply wait for the next slot. There is no MCP tool for that setting.
+
+### Editing schedules
+
+- `update_schedule(scheduleId, ruleId, mode, config, ...)` **replaces the whole schedule.** Any field you omit resets to its default: `inputs` becomes `{}`, `enabled` becomes `true`, policies become `skip`, `timezone` becomes `"local"`. Call `list_schedules` first and resend every existing field you are not changing. To only pause or resume, use `toggle_schedule`.
+- Pass a deterministic `idempotencyKey` to `create_schedule` so a retry never creates a duplicate.
+- Schedule `inputs` override the flow's input defaults for that schedule only. Timeout, secrets and code belong to the flow.
+
+## 6. Running and checking results
+
+- `run_workflow_task(ruleId, inputs={...})` persists to Data Center and the real dedupe cache. For runs over about 2 minutes, pass `waitForCompletion=false` and poll `get_task(runId)`. `stop_task` cancels; the next run resumes from the last checkpoint if the code checkpoints per batch.
+- Task statuses: `queued`, `running`, `pausing`, `paused`, `completed`, `failed`, `stopped`. Schedule statuses: `active`, `paused`, `completed`, `missed`.
+- Check what was stored with `query_data_records(ruleId=, datasetName=, runId=)`. Check stage details with `inspect_step(runId, stageName)`. It works for Task Center runIds and for roughly the 40 most recent dry runs.
+- `review_output` checks: `[{"source": "dataset", "name": "<dataset>", "minRecords": 1, "requiredFields": [...], "uniqueBy": "record_key", "urlFields": [...], "minTextLengths": {"title": 2}}]` (`uniqueBy` is a single field name; `minRecords`/`maxRecords` ≤ 10000). `name` can be omitted when the run emitted exactly one dataset. For an incremental run that is expected to find nothing new, use `minRecords: 0, maxRecords: 0` with `expectsData=false`. A run whose status is not `completed` is always rejected.
+- `delete_data_records(deleteCache=true)` (the default) also purges the matching dedupe keys, so the next incremental run will **re-ingest** those records. Say so before calling it.
+- `redeliver_data_records(targetId, ...)` resends records to an external output target from `list_output_targets`.
+
+## 7. Out of scope for MCP
+
+Use the Web console for these and point the user to the page:
+
+- 属性中心 (attribute profiles, groups, dataset batch extraction) and the 设置 → 模型服务 model settings
+- Platform capability profiles (DB, cache/Redis, LLM, OCR, notify) under 能力与凭据 → 平台能力. MCP can only list them.
+- Kafka / RabbitMQ / webhook connectors under 设置 → 数据存储
+- Task parallelism
