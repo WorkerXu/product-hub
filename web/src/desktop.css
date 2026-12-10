@@ -3746,6 +3746,618 @@ textarea.desktop-field-input {
   }
 }
 
+/* ============================================================
+   Task Center (Distill -> Layout -> Typeset -> Clarify -> Polish)
+   ============================================================ */
+.desktop-task-view > .cf-task-summary {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  padding: 0;
+  overflow: hidden;
+}
+
+.cf-task-stat {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  padding: 10px 16px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--line);
+  color: var(--fg);
+  font: inherit;
+}
+
+.cf-task-stat:last-child {
+  border-right: 0;
+}
+
+.cf-task-stat-btn {
+  cursor: pointer;
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.cf-task-stat-btn:hover {
+  background: var(--surface-hover);
+}
+
+.cf-task-stat-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  z-index: 1;
+}
+
+.cf-task-stat-btn[data-active="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.cf-task-stat-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.cf-task-stat-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--line-strong);
+}
+
+.cf-task-stat-dot[data-tone="accent"] {
+  background: var(--accent);
+}
+
+.cf-task-stat-dot[data-tone="warning"] {
+  background: var(--warning);
+}
+
+.cf-task-stat-dot[data-tone="success"] {
+  background: var(--success);
+}
+
+.cf-task-stat-dot[data-tone="danger"] {
+  background: var(--danger);
+}
+
+.cf-task-stat-sub {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted-quiet);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cf-task-stat-sub-warn {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.cf-task-stat-value {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  color: var(--fg);
+}
+
+.cf-task-stat[data-tone="muted"] .cf-task-stat-value {
+  color: var(--muted-quiet);
+  font-weight: 600;
+}
+
+.cf-task-stat[data-tone="accent"] .cf-task-stat-value {
+  color: var(--accent-ink);
+}
+
+.cf-task-stat[data-tone="warning"] .cf-task-stat-value {
+  color: var(--warning);
+}
+
+.cf-task-stat[data-tone="danger"] .cf-task-stat-value {
+  color: var(--danger);
+}
+
+.cf-task-stat-total .cf-task-stat-value {
+  color: var(--fg);
+}
+
+.cf-search-clear {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--muted-quiet);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.cf-search-clear:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.cf-search-clear:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Task table overrides scoped strictly to .cf-tasks-table */
+.cf-tasks-table {
+  min-width: 960px;
+  table-layout: fixed;
+}
+
+.cf-tasks-table .cf-col-status { width: 100px; }
+.cf-tasks-table .cf-col-task { width: auto; }
+.cf-tasks-table .cf-col-runtime { width: 122px; }
+.cf-tasks-table .cf-col-progress { width: 152px; }
+.cf-tasks-table .cf-col-rows { width: 104px; }
+.cf-tasks-table .cf-col-time { width: 132px; }
+.cf-tasks-table .cf-col-actions { width: 84px; }
+
+.cf-tasks-table th {
+  padding: 9px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--muted);
+}
+
+.cf-tasks-table td {
+  padding: 11px 14px;
+  vertical-align: middle;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 82%, transparent);
+}
+
+.cf-tasks-table .cf-th-num,
+.cf-tasks-table .cf-cell-num {
+  text-align: right;
+  padding-right: 22px;
+}
+
+.desktop-task-view .desktop-badge {
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  gap: 4px;
+}
+
+.desktop-task-view .desktop-badge-success {
+  border: 1px solid color-mix(in srgb, var(--success) 20%, transparent);
+}
+
+.desktop-task-view .desktop-badge-danger {
+  border: 1px solid color-mix(in srgb, var(--danger) 22%, transparent);
+}
+
+.desktop-task-view .desktop-badge-accent {
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.desktop-task-view .desktop-badge-warning {
+  border: 1px solid color-mix(in srgb, var(--warning) 26%, transparent);
+}
+
+.desktop-task-view .desktop-badge-neutral {
+  background: var(--surface-inset);
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+
+.cf-cell-task,
+.cf-cell-runtime,
+.cf-cell-progress {
+  overflow: hidden;
+}
+
+.cf-task-primary-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cf-task-primary-row .cf-legacy-badge {
+  flex: none;
+  white-space: nowrap;
+}
+
+.cf-task-name-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.38;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 4px;
+  transition: color 140ms ease;
+}
+
+.cf-task-name-btn:hover,
+.cf-tasks-table tbody tr:hover .cf-task-name-btn {
+  color: var(--accent-ink);
+}
+
+.cf-task-name-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.cf-task-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted-quiet);
+}
+
+.cf-task-run-id {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: -0.01em;
+  color: var(--muted-quiet);
+}
+
+.cf-task-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 230px;
+  color: var(--muted);
+}
+
+.cf-task-meta-item svg {
+  flex: none;
+  opacity: 0.78;
+}
+
+.cf-task-meta-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-task-meta-schedule {
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
+.cf-task-meta-schedule svg {
+  opacity: 0.9;
+}
+
+.cf-task-runtime {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cf-task-runtime span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-task-runtime-browser {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.cf-task-runtime-browser svg {
+  flex: none;
+  color: var(--accent-ink);
+}
+
+.cf-task-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cf-task-progress-head {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.cf-task-progress-text {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-task-progress-text[data-tone="neutral"] {
+  color: var(--muted);
+}
+
+.cf-task-progress-text[data-tone="accent"] {
+  color: var(--accent-ink);
+}
+
+.cf-task-progress-text[data-tone="warning"] {
+  color: var(--warning);
+}
+
+.cf-task-progress-text[data-tone="danger"] {
+  color: var(--danger);
+}
+
+.cf-task-progress-track {
+  width: 100%;
+  max-width: 112px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--surface-inset);
+  overflow: hidden;
+}
+
+.cf-task-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--muted-quiet);
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cf-task-progress-fill[data-tone="success"] {
+  background: color-mix(in srgb, var(--success) 75%, transparent);
+}
+
+.cf-task-progress-fill[data-tone="accent"] {
+  background: var(--accent);
+}
+
+.cf-task-progress-fill[data-tone="warning"] {
+  background: var(--warning);
+}
+
+.cf-task-progress-fill[data-tone="danger"] {
+  background: var(--danger);
+}
+
+.cf-task-progress-note {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted-quiet);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-task-progress-note[data-tone="danger"] {
+  color: var(--danger);
+}
+
+.cf-task-rows-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.cf-task-rows-zero,
+.cf-task-rows-empty {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--muted-quiet);
+}
+
+.cf-task-time-primary {
+  display: block;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.cf-task-time-duration {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--muted-quiet);
+  white-space: nowrap;
+}
+
+.cf-task-time-duration[data-active="true"] {
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
+.cf-task-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.cf-tasks-table .studio-icon-button.cf-task-row-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-quiet);
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.cf-tasks-table .studio-icon-button.cf-task-row-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.cf-tasks-table tbody tr:hover .studio-icon-button.cf-task-row-detail {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+
+.cf-tasks-table .studio-icon-button.cf-task-row-detail:hover:not(:disabled),
+.cf-tasks-table .studio-icon-button.cf-task-row-detail:focus-visible {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--accent-ink);
+}
+
+.cf-tasks-table .studio-icon-button.cf-task-row-danger:hover:not(:disabled),
+.cf-tasks-table .studio-icon-button.cf-task-row-danger:focus-visible {
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+  color: var(--danger);
+}
+
+.cf-tasks-table .studio-icon-button.cf-task-row-human {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--warning) 32%, transparent);
+}
+
+.cf-tasks-table .studio-icon-button.cf-task-row-human:hover:not(:disabled),
+.cf-tasks-table .studio-icon-button.cf-task-row-human:focus-visible {
+  background: color-mix(in srgb, var(--warning) 20%, var(--surface));
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.cf-task-empty {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 40px 20px;
+  text-align: center;
+}
+
+.cf-task-empty-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.cf-task-empty-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.cf-task-empty-desc {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+  max-width: 48ch;
+  text-wrap: balance;
+}
+
+@media (max-width: 820px) {
+  .desktop-task-view > .cf-task-summary {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .cf-task-stat:nth-child(3) {
+    border-right: 0;
+  }
+
+  .cf-task-stat:nth-child(n + 4) {
+    border-top: 1px solid var(--line);
+  }
+
+  .cf-task-stat-total {
+    grid-column: span 2;
+  }
+}
+
+@media (max-width: 600px) {
+  .desktop-task-view > .cf-task-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cf-task-stat {
+    padding: 9px 12px;
+    border-right: 1px solid var(--line);
+  }
+
+  .cf-task-stat:nth-child(even) {
+    border-right: 0;
+  }
+
+  .cf-task-stat:nth-child(3) {
+    border-right: 1px solid var(--line);
+  }
+
+  .cf-task-stat:nth-child(n + 3) {
+    border-top: 1px solid var(--line);
+  }
+
+  .cf-task-stat-total {
+    grid-column: 1 / -1;
+    border-right: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cf-task-progress-fill,
+  .cf-task-stat-btn,
+  .cf-task-name-btn,
+  .cf-tasks-table .studio-icon-button.cf-task-row-btn {
+    transition: none;
+  }
+}
+
 /* Task Picker row override (no legacy thumbnail) */
 .desktop-task-picker-modal .workflow-file-row.cf-picker-row {
   grid-template-columns: 36px minmax(0, 1fr);

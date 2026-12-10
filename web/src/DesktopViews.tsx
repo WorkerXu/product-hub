@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Switch } from "@arco-design/web-react";
 import {
-  Activity, CalendarClock, Check, CheckCircle2, CircleAlert, Clock, Code2, Copy, Database, Download, ExternalLink, Eye,
+  CalendarClock, Check, CheckCircle2, CircleAlert, Clock, Code2, Copy, Database, Download, ExternalLink, Eye,
   FilePlus2, FolderOpen, Globe, KeyRound, Link2, Loader2, Pause, Play, RefreshCw, Search, ShieldAlert, SlidersHorizontal, Square, Trash2, Unplug, Wrench, X, XCircle,
 } from "lucide-react";
 import { StudioButton } from "@/components/ui/StudioButton";
@@ -280,22 +280,22 @@ export function taskProgressText(
 export function DesktopTaskStatusBadge({ task }: { task: DesktopTaskSummary }) {
   const { t } = useI18n();
   if ((task.status === "running" || task.status === "pausing") && task.activeCheckpoint) {
-    return <span className="desktop-badge desktop-badge-warning desktop-badge-human"><ShieldAlert size={12} />{t("等待人工介入")}</span>;
+    return <span className="desktop-badge desktop-badge-warning desktop-badge-human"><ShieldAlert size={12} aria-hidden="true" />{t("等待人工介入")}</span>;
   }
   switch (task.status) {
     case "completed":
-      return <span className="desktop-badge desktop-badge-success"><Check size={12} />{t("已完成")}</span>;
+      return <span className="desktop-badge desktop-badge-success"><Check size={12} aria-hidden="true" />{t("已完成")}</span>;
     case "running":
-      return <span className="desktop-badge desktop-badge-accent"><Loader2 size={12} className="animate-spin" />{t("运行中")}</span>;
+      return <span className="desktop-badge desktop-badge-accent"><Loader2 size={12} className="animate-spin" aria-hidden="true" />{t("运行中")}</span>;
     case "paused":
     case "pausing":
-      return <span className="desktop-badge desktop-badge-warning"><Pause size={11} />{task.status === "paused" ? t("已暂停") : t("正在暂停")}</span>;
+      return <span className="desktop-badge desktop-badge-warning"><Pause size={11} aria-hidden="true" />{task.status === "paused" ? t("已暂停") : t("正在暂停")}</span>;
     case "queued":
-      return <span className="desktop-badge desktop-badge-neutral"><Clock size={12} />{t("排队中")}</span>;
+      return <span className="desktop-badge desktop-badge-neutral"><Clock size={12} aria-hidden="true" />{t("排队中")}</span>;
     case "stopped":
-      return <span className="desktop-badge desktop-badge-neutral"><Square size={11} />{task.startedAt ? t("已停止") : t("已取消")}</span>;
+      return <span className="desktop-badge desktop-badge-neutral"><Square size={11} aria-hidden="true" />{task.startedAt ? t("已停止") : t("已取消")}</span>;
     case "failed":
-      return <span className="desktop-badge desktop-badge-danger"><XCircle size={12} />{t("执行失败")}</span>;
+      return <span className="desktop-badge desktop-badge-danger"><XCircle size={12} aria-hidden="true" />{t("执行失败")}</span>;
   }
 }
 
@@ -648,6 +648,147 @@ export function RulesManagerView({
   );
 }
 
+function formatTaskCount(value: number, locale: string): string {
+  const safe = Number.isFinite(value) ? value : 0;
+  try {
+    return new Intl.NumberFormat(locale).format(safe);
+  } catch {
+    return String(safe);
+  }
+}
+
+function formatTaskTimestampCompact(value: string | null | undefined, locale: string): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  try {
+    return date.toLocaleString(
+      locale,
+      sameYear
+        ? { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }
+        : { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false },
+    );
+  } catch {
+    return value;
+  }
+}
+
+function classifyTaskRuntime(
+  runtimeName: string,
+  runtimeId: string,
+  translateRuntime: (raw: string) => string,
+): { label: string; fullLabel: string; isBrowser: boolean } {
+  const fullLabel = translateRuntime(runtimeName || "");
+  const normalized = `${runtimeId || ""} ${runtimeName || ""}`.toLowerCase();
+  const isHeadlessCode =
+    runtimeId === "http-python"
+    || runtimeId === "code-http"
+    || runtimeId === "none"
+    || normalized.includes("无浏览器引擎")
+    || normalized.includes("http/python")
+    || normalized.includes("headless code");
+  if (isHeadlessCode) {
+    return {
+      label: "HTTP / Python",
+      fullLabel: fullLabel || "HTTP / Python",
+      isBrowser: false,
+    };
+  }
+  return {
+    label: fullLabel || "—",
+    fullLabel: fullLabel || "—",
+    isBrowser: Boolean(fullLabel),
+  };
+}
+
+type TaskProgressTone = "accent" | "success" | "danger" | "warning" | "neutral";
+
+function buildTaskProgressDisplay(
+  task: DesktopTaskSummary,
+  t: (key: string, vars?: Record<string, string | number>) => string,
+  translateRuntime: (raw: string) => string,
+): { label: string; fullLabel: string; ratio: number | null; tone: TaskProgressTone; detail: string | null } {
+  const hasSteps = task.totalSteps > 0;
+  const clampedCompleted = hasSteps ? Math.min(task.totalSteps, Math.max(0, task.completedSteps)) : 0;
+  const stepRatio = hasSteps ? clampedCompleted / task.totalSteps : null;
+  const stepText = hasSteps ? t("{completed} / {total} 步", { completed: clampedCompleted, total: task.totalSteps }) : "";
+
+  if (task.activeCheckpoint) {
+    const target = task.activeCheckpoint.title || task.activeCheckpoint.nodeLabel || t("请处理");
+    const label = t("等待人工 · {target}", { target });
+    return { label, fullLabel: label, ratio: stepRatio, tone: "warning", detail: null };
+  }
+
+  if (task.status === "queued") {
+    const label = task.queuePosition ? t("排队第 {position} 位", { position: task.queuePosition }) : t("等待调度");
+    return { label, fullLabel: label, ratio: null, tone: "neutral", detail: null };
+  }
+
+  if (task.status === "pausing") {
+    const label = t("当前步骤后暂停");
+    return { label, fullLabel: label, ratio: stepRatio, tone: "warning", detail: stepText || null };
+  }
+
+  if (task.status === "paused") {
+    const label = stepText || t("已暂停");
+    return { label, fullLabel: taskProgressText(task, t), ratio: stepRatio, tone: "warning", detail: null };
+  }
+
+  if (task.status === "completed") {
+    return {
+      label: stepText || "—",
+      fullLabel: translateRuntime(task.progressText) || stepText || t("已完成"),
+      ratio: hasSteps ? 1 : null,
+      tone: "success",
+      detail: null,
+    };
+  }
+
+  if (task.status === "stopped") {
+    if (!task.startedAt) {
+      const label = t("启动前取消");
+      return { label, fullLabel: label, ratio: null, tone: "neutral", detail: null };
+    }
+    return {
+      label: stepText || "—",
+      fullLabel: translateRuntime(task.progressText) || stepText || t("已停止"),
+      ratio: stepRatio,
+      tone: "neutral",
+      detail: null,
+    };
+  }
+
+  if (task.status === "failed") {
+    const err = task.errorMessage ? translateRuntime(task.errorMessage) : null;
+    const label = stepText || t("执行中断");
+    return {
+      label,
+      fullLabel: err || translateRuntime(task.progressText) || label,
+      ratio: hasSteps ? Math.max(0.08, stepRatio ?? 0) : null,
+      tone: "danger",
+      detail: err,
+    };
+  }
+
+  // running
+  const rawProgress = translateRuntime(task.progressText || "").trim();
+  const tailMatch = rawProgress.includes("·") ? rawProgress.split("·").slice(1).join("·").trim() : "";
+  const meaningfulDetail =
+    tailMatch && tailMatch !== t("运行中") && tailMatch !== "运行中" && tailMatch !== "Running"
+      ? tailMatch
+      : !hasSteps && rawProgress && rawProgress !== t("运行中") && rawProgress !== "运行中"
+        ? rawProgress
+        : null;
+  return {
+    label: stepText || rawProgress || t("进行中"),
+    fullLabel: rawProgress || stepText || t("进行中"),
+    ratio: stepRatio,
+    tone: "accent",
+    detail: hasSteps ? meaningfulDetail : null,
+  };
+}
+
 export function TaskCenterView({
   result,
   query,
@@ -675,67 +816,100 @@ export function TaskCenterView({
   pendingAction: { runId: string; action: DesktopTaskAction } | null;
   onCreateTask: () => void;
 }) {
-  const { t, formatDateTime, translateRuntimeMessage } = useI18n();
+  const { t, locale, formatDateTime, translateRuntimeMessage } = useI18n();
   const { tasks, stats, page, pageSize, total, pendingCheckpoints } = result;
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const tableScroll = useRef<HTMLDivElement>(null);
+  const hasFilters = Boolean(query.trim()) || status !== "all";
 
   useEffect(() => {
     if (tableScroll.current) tableScroll.current.scrollTop = 0;
   }, [page, query, status]);
 
+  const toggleStatusFilter = (target: DesktopTaskStatus) => {
+    onStatusChange(status === target ? "all" : target);
+  };
+
+  const queuedCount = stats.queued ?? 0;
+  const waitingHumanCount = stats.waitingHuman ?? 0;
+  const pausedCount = stats.paused ?? 0;
+
   return (
     <section className="desktop-page-view desktop-task-view" aria-label={t("任务中心")}>
       <DesktopPageHeading title={t("任务中心")} description={t("查看任务排队、执行进度和采集结果。")} />
-      <div className="desktop-kpi-grid">
-        <div className="desktop-surface-card desktop-kpi-card">
-          <div className="desktop-kpi-body">
-            <div className="desktop-kpi-label">{t("运行中任务")}</div>
-            <div className="flex items-baseline gap-2 mt-0.5 whitespace-nowrap">
-              <strong className="desktop-kpi-value text-[var(--accent-ink)]">{stats.running}</strong>
-              {(stats.waitingHuman ?? 0) > 0 && <span className="text-xs font-semibold text-[var(--warning)]">{t("待人工 {count}", { count: stats.waitingHuman ?? 0 })}</span>}
-              {(stats.paused ?? 0) > 0 && <span className="text-xs text-[var(--muted)]">{t("暂停 {count}", { count: stats.paused ?? 0 })}</span>}
-            </div>
-          </div>
-          <span className="desktop-kpi-icon" data-tone="accent" aria-hidden="true">
-            <Activity size={18} />
+
+      <div className="desktop-surface-card cf-task-summary" role="region" aria-label={t("任务概览")}>
+        <button
+          type="button"
+          className="cf-task-stat cf-task-stat-btn"
+          data-active={status === "running" || undefined}
+          data-tone={stats.running > 0 ? "accent" : "muted"}
+          aria-pressed={status === "running"}
+          aria-label={status === "running" ? t("清除「运行中」筛选") : t("仅查看运行中任务")}
+          onClick={() => toggleStatusFilter("running")}
+        >
+          <span className="cf-task-stat-label">
+            <span className="cf-task-stat-dot" data-tone={stats.running > 0 ? "accent" : "idle"} aria-hidden="true" />
+            <span>{t("运行中")}</span>
+            {waitingHumanCount > 0 && <span className="cf-task-stat-sub cf-task-stat-sub-warn">{t("待人工 {count}", { count: waitingHumanCount })}</span>}
+            {pausedCount > 0 && <span className="cf-task-stat-sub">{t("暂停 {count}", { count: pausedCount })}</span>}
           </span>
-        </div>
-        <div className="desktop-surface-card desktop-kpi-card">
-          <div className="desktop-kpi-body">
-            <div className="desktop-kpi-label">{t("排队中")}</div>
-            <div className="desktop-kpi-value">{stats.queued ?? 0}</div>
-          </div>
-          <span className="desktop-kpi-icon" data-tone="warning" aria-hidden="true">
-            <Clock size={18} />
+          <strong className="cf-task-stat-value tabular-nums">{formatTaskCount(stats.running, locale)}</strong>
+        </button>
+
+        <button
+          type="button"
+          className="cf-task-stat cf-task-stat-btn"
+          data-active={status === "queued" || undefined}
+          data-tone={queuedCount > 0 ? "warning" : "muted"}
+          aria-pressed={status === "queued"}
+          aria-label={status === "queued" ? t("清除「排队中」筛选") : t("仅查看排队中任务")}
+          onClick={() => toggleStatusFilter("queued")}
+        >
+          <span className="cf-task-stat-label">
+            <span className="cf-task-stat-dot" data-tone={queuedCount > 0 ? "warning" : "idle"} aria-hidden="true" />
+            <span>{t("排队中")}</span>
           </span>
-        </div>
-        <div className="desktop-surface-card desktop-kpi-card">
-          <div className="desktop-kpi-body">
-            <div className="desktop-kpi-label">{t("已完成任务")}</div>
-            <div className="desktop-kpi-value text-[var(--success)]">{stats.completed}</div>
-          </div>
-          <span className="desktop-kpi-icon" data-tone="success" aria-hidden="true">
-            <CheckCircle2 size={18} />
+          <strong className="cf-task-stat-value tabular-nums">{formatTaskCount(queuedCount, locale)}</strong>
+        </button>
+
+        <button
+          type="button"
+          className="cf-task-stat cf-task-stat-btn"
+          data-active={status === "completed" || undefined}
+          data-tone={stats.completed > 0 ? "success" : "muted"}
+          aria-pressed={status === "completed"}
+          aria-label={status === "completed" ? t("清除「已完成」筛选") : t("仅查看已完成任务")}
+          onClick={() => toggleStatusFilter("completed")}
+        >
+          <span className="cf-task-stat-label">
+            <span className="cf-task-stat-dot" data-tone={stats.completed > 0 ? "success" : "idle"} aria-hidden="true" />
+            <span>{t("已完成")}</span>
           </span>
-        </div>
-        <div className="desktop-surface-card desktop-kpi-card">
-          <div className="desktop-kpi-body">
-            <div className="desktop-kpi-label">{t("异常记录")}</div>
-            <div className="desktop-kpi-value text-[var(--danger)]">{stats.failed}</div>
-          </div>
-          <span className="desktop-kpi-icon" data-tone="danger" aria-hidden="true">
-            <XCircle size={18} />
+          <strong className="cf-task-stat-value tabular-nums">{formatTaskCount(stats.completed, locale)}</strong>
+        </button>
+
+        <button
+          type="button"
+          className="cf-task-stat cf-task-stat-btn"
+          data-active={status === "failed" || undefined}
+          data-tone={stats.failed > 0 ? "danger" : "muted"}
+          aria-pressed={status === "failed"}
+          aria-label={status === "failed" ? t("清除「执行失败」筛选") : t("仅查看执行失败任务")}
+          onClick={() => toggleStatusFilter("failed")}
+        >
+          <span className="cf-task-stat-label">
+            <span className="cf-task-stat-dot" data-tone={stats.failed > 0 ? "danger" : "idle"} aria-hidden="true" />
+            <span>{t("执行失败")}</span>
           </span>
-        </div>
-        <div className="desktop-surface-card desktop-kpi-card">
-          <div className="desktop-kpi-body">
-            <div className="desktop-kpi-label">{t("累计采集记录")}</div>
-            <div className="desktop-kpi-value">{stats.totalRows}</div>
-          </div>
-          <span className="desktop-kpi-icon" data-tone="neutral" aria-hidden="true">
-            <Database size={18} />
+          <strong className="cf-task-stat-value tabular-nums">{formatTaskCount(stats.failed, locale)}</strong>
+        </button>
+
+        <div className="cf-task-stat cf-task-stat-total" title={t("所有任务累计写入的采集数据条数")}>
+          <span className="cf-task-stat-label">
+            <span>{t("累计采集条数")}</span>
           </span>
+          <strong className="cf-task-stat-value tabular-nums">{formatTaskCount(stats.totalRows, locale)}</strong>
         </div>
       </div>
 
@@ -745,7 +919,7 @@ export function TaskCenterView({
             {pendingCheckpoints!.map((item) => (
               <div key={`${item.runId}:${item.checkpoint.checkpointId}`} className="desktop-human-banner-row">
                 <div className="desktop-human-banner-info">
-                  <ShieldAlert size={16} className="shrink-0 text-[var(--warning)]" />
+                  <ShieldAlert size={16} className="shrink-0 text-[var(--warning)]" aria-hidden="true" />
                   <div className="min-w-0">
                     <div className="desktop-human-banner-title">
                       <strong>{item.ruleName}</strong>
@@ -760,7 +934,7 @@ export function TaskCenterView({
                   className="studio-button primary-button"
                   onClick={() => onOpenTaskDetail(item.runId, { focusCheckpoint: true })}
                 >
-                  <ShieldAlert size={13} /><span>{t("立即处理")}</span>
+                  <ShieldAlert size={13} aria-hidden="true" /><span>{t("立即处理")}</span>
                 </StudioButton>
               </div>
             ))}
@@ -772,15 +946,26 @@ export function TaskCenterView({
         <div className="desktop-panel-toolbar">
           <div className="desktop-task-filters">
             <div className="desktop-search-box desktop-task-search">
-              <Search size={14} />
+              <Search size={14} aria-hidden="true" />
               <input
                 type="text"
-                placeholder={t("搜索任务 ID、流程名称或运行环境...")}
+                placeholder={t("搜索流程名称、任务 ID 或环境...")}
                 aria-label={t("搜索任务")}
                 maxLength={200}
                 value={query}
                 onChange={(e) => onSearch(e.target.value)}
               />
+              {query && (
+                <button
+                  type="button"
+                  className="cf-search-clear"
+                  aria-label={t("清空搜索")}
+                  title={t("清空搜索")}
+                  onClick={() => onSearch("")}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              )}
             </div>
             <StudioSelect aria-label={t("任务状态")} className="desktop-task-status-filter" value={status} onChange={onStatusChange}>
               {TASK_STATUS_OPTIONS.map(({ value, label }) => <StudioSelect.Option key={value} value={value}>{t(label)}</StudioSelect.Option>)}
@@ -792,15 +977,24 @@ export function TaskCenterView({
         </div>
 
         <div className="desktop-task-table-scroll" ref={tableScroll} tabIndex={0} role="region" aria-label={t("任务列表")} data-empty={tasks.length === 0}>
-          <table className="desktop-task-table">
+          <table className="desktop-task-table cf-tasks-table">
+            <colgroup>
+              <col className="cf-col-status" />
+              <col className="cf-col-task" />
+              <col className="cf-col-runtime" />
+              <col className="cf-col-progress" />
+              <col className="cf-col-rows" />
+              <col className="cf-col-time" />
+              <col className="cf-col-actions" />
+            </colgroup>
             <thead>
               <tr>
                 <th>{t("状态")}</th>
-                <th>{t("任务 ID / 流程名称")}</th>
+                <th>{t("流程与任务")}</th>
                 <th>{t("运行环境")}</th>
-                <th>{t("执行进度")}</th>
-                <th>{t("采集数据量")}</th>
-                <th>{t("提交 / 耗时")}</th>
+                <th>{t("进度")}</th>
+                <th className="cf-th-num">{t("采集条数")}</th>
+                <th>{t("提交与耗时")}</th>
                 <th className="text-right">{t("操作")}</th>
               </tr>
             </thead>
@@ -811,104 +1005,172 @@ export function TaskCenterView({
                 const paused = task.status === "paused" || task.status === "pausing";
                 const waitingHuman = Boolean(task.activeCheckpoint);
                 const busy = (action: DesktopTaskAction) => pendingAction?.runId === task.runId && pendingAction.action === action;
+                const runtimeInfo = classifyTaskRuntime(task.runtimeName, task.runtimeId, translateRuntimeMessage);
+                const progress = buildTaskProgressDisplay(task, t, translateRuntimeMessage);
+                const durationLabel = task.startedAt && !active
+                  ? formatDuration(task.durationMs)
+                  : task.status === "running"
+                    ? t("进行中")
+                    : task.status === "queued"
+                      ? t("排队等待")
+                      : paused
+                        ? t("已暂停")
+                        : "—";
+                const isPreStart = !task.startedAt && task.totalRows === 0;
+                const formattedRows = formatTaskCount(task.totalRows, locale);
+
                 return (
                   <tr
                     key={task.runId}
                     data-waiting-human={waitingHuman || undefined}
                     onClick={() => onOpenTaskDetail(task.runId, { focusCheckpoint: waitingHuman })}
                   >
-                    <td><DesktopTaskStatusBadge task={task} /></td>
-                    <td>
-                      <div className="desktop-task-title" title={task.ruleName}>{task.ruleName}</div>
-                      <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
-                        <span className="tabular-nums text-[11px] text-[var(--muted-quiet)]">#{task.runId}</span>
-                        {task.flowKind === "code" && (
-                          <span className="desktop-badge desktop-badge-accent">
-                            <Code2 size={10} />
-                            <span>{t("代码流")}</span>
-                          </span>
+                    <td className="cf-cell-status">
+                      <DesktopTaskStatusBadge task={task} />
+                    </td>
+                    <td className="cf-cell-task">
+                      <div className="cf-task-primary-row">
+                        <button
+                          type="button"
+                          className="cf-task-name-btn"
+                          title={task.ruleName}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenTaskDetail(task.runId, { focusCheckpoint: waitingHuman });
+                          }}
+                        >
+                          {task.ruleName}
+                        </button>
+                        {task.flowKind === "graph" && (
+                          <span className="cf-legacy-badge">{t("旧版流")}</span>
                         )}
+                      </div>
+                      <div className="cf-task-sub-row">
+                        <span className="cf-task-run-id tabular-nums" title={`#${task.runId}`}>#{task.runId}</span>
                         {task.triggerSource === "schedule" && (
-                          <span className="desktop-badge desktop-badge-schedule" title={task.scheduleName || t("由计划任务自动触发")}>
-                            <CalendarClock size={10} />
-                            <span>{t("计划")}{task.scheduleName ? ` · ${task.scheduleName}` : ""}</span>
+                          <span
+                            className="cf-task-meta-item cf-task-meta-schedule"
+                            title={task.scheduleName ? t("由计划「{name}」自动触发", { name: task.scheduleName }) : t("由计划任务自动触发")}
+                          >
+                            <CalendarClock size={11} aria-hidden="true" />
+                            <span>{task.scheduleName || t("计划触发")}</span>
                           </span>
                         )}
                         {task.proxyName && (
-                          <span className="desktop-badge desktop-badge-neutral" title={t("本次代理策略：{name}", { name: translateRuntimeMessage(task.proxyName) })}>
-                            <Globe size={10} />
+                          <span
+                            className="cf-task-meta-item"
+                            title={t("本次代理策略：{name}", { name: translateRuntimeMessage(task.proxyName) })}
+                          >
+                            <Globe size={11} aria-hidden="true" />
                             <span>{translateRuntimeMessage(task.proxyName)}</span>
                           </span>
                         )}
                       </div>
                     </td>
-                    <td>
-                      <span className="desktop-badge desktop-badge-neutral">{translateRuntimeMessage(task.runtimeName)}</span>
+                    <td className="cf-cell-runtime">
+                      <span
+                        className={runtimeInfo.isBrowser ? "cf-task-runtime cf-task-runtime-browser" : "cf-task-runtime"}
+                        title={runtimeInfo.fullLabel}
+                      >
+                        {runtimeInfo.isBrowser && <Globe size={12} aria-hidden="true" />}
+                        <span>{runtimeInfo.label}</span>
+                      </span>
                     </td>
-                    <td className={task.status === "failed" ? "text-[var(--danger)]" : undefined}>
-                      {task.activeCheckpoint || (task.status === "queued" && task.queuePosition) || task.status === "pausing" || task.status === "paused"
-                        ? taskProgressText(task, t)
-                        : translateRuntimeMessage(task.progressText)}
-                      {task.status === "failed" && task.errorMessage && (
-                        <div className="desktop-task-error" data-tooltip={translateRuntimeMessage(task.errorMessage)}>{translateRuntimeMessage(task.errorMessage)}</div>
+                    <td className="cf-cell-progress">
+                      <div className="cf-task-progress">
+                        <div className="cf-task-progress-head">
+                          <span className="cf-task-progress-text tabular-nums" data-tone={progress.tone} title={progress.fullLabel}>
+                            {progress.label}
+                          </span>
+                        </div>
+                        {progress.ratio !== null && (
+                          <div className="cf-task-progress-track" aria-hidden="true">
+                            <div
+                              className="cf-task-progress-fill"
+                              data-tone={progress.tone}
+                              style={{ width: `${Math.round(progress.ratio * 100)}%` }}
+                            />
+                          </div>
+                        )}
+                        {progress.detail && (
+                          <div className="cf-task-progress-note" data-tone={progress.tone} title={progress.detail}>
+                            {progress.detail}
+                          </div>
+                        )}
+                      </div>
+                    </td>
+                    <td className="cf-cell-num tabular-nums" aria-label={isPreStart ? undefined : t("{count} 条", { count: task.totalRows })}>
+                      {isPreStart ? (
+                        <span className="cf-task-rows-empty">—</span>
+                      ) : (
+                        <span className={task.totalRows > 0 ? "cf-task-rows-value" : "cf-task-rows-zero"}>{formattedRows}</span>
                       )}
                     </td>
-                    <td className="tabular-nums font-semibold">{t("{count} 条", { count: task.totalRows })}</td>
-                    <td className="tabular-nums text-[var(--muted)]">
-                      <div>{submissionTime ? formatDateTime(submissionTime) : "—"}</div>
-                      <div className="text-[11px]">{task.startedAt && !active ? formatDuration(task.durationMs) : "—"}</div>
+                    <td className="cf-cell-time tabular-nums">
+                      <time
+                        className="cf-task-time-primary"
+                        dateTime={submissionTime || undefined}
+                        title={submissionTime ? formatDateTime(submissionTime) : undefined}
+                      >
+                        {formatTaskTimestampCompact(submissionTime, locale)}
+                      </time>
+                      <div className="cf-task-time-duration" data-active={active || undefined}>{durationLabel}</div>
                     </td>
-                    <td className="text-right" onClick={(e) => e.stopPropagation()}>
-                      <div className="inline-flex items-center justify-end gap-1">
+                    <td className="text-right cf-cell-actions" onClick={(e) => e.stopPropagation()}>
+                      <div className="cf-task-row-actions">
                         {waitingHuman && (
                           <StudioButton
-                            className="studio-icon-button desktop-action-human"
+                            className="studio-icon-button cf-task-row-btn cf-task-row-human"
                             title={t("人工介入")}
                             aria-label={t("人工介入 {name}", { name: task.ruleName })}
                             onClick={() => onOpenTaskDetail(task.runId, { focusCheckpoint: true })}
                           >
-                            <ShieldAlert size={14} />
+                            <ShieldAlert size={14} aria-hidden="true" />
                           </StudioButton>
                         )}
                         {task.flowKind !== "code" && (task.status === "running" || paused) && (
                           <StudioButton
-                            className="studio-icon-button"
+                            className="studio-icon-button cf-task-row-btn"
                             title={paused ? t("继续运行") : t("暂停运行")}
                             aria-label={paused ? t("继续运行 {name}", { name: task.ruleName }) : t("暂停运行 {name}", { name: task.ruleName })}
                             disabled={pendingAction !== null}
                             onClick={() => onTaskAction(task, paused ? "resume" : "pause")}
                           >
-                            {busy(paused ? "resume" : "pause") ? <Loader2 size={14} className="animate-spin" /> : paused ? <Play size={14} /> : <Pause size={14} />}
+                            {busy(paused ? "resume" : "pause")
+                              ? <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+                              : paused
+                                ? <Play size={14} aria-hidden="true" />
+                                : <Pause size={14} aria-hidden="true" />}
                           </StudioButton>
                         )}
                         {active && (
                           <StudioButton
-                            className="studio-icon-button desktop-action-danger"
+                            className="studio-icon-button cf-task-row-btn cf-task-row-danger"
                             title={task.status === "queued" ? t("取消排队") : t("中断运行")}
                             aria-label={task.status === "queued" ? t("取消排队 {name}", { name: task.ruleName }) : t("中断运行 {name}", { name: task.ruleName })}
                             disabled={pendingAction !== null}
                             onClick={() => onTaskAction(task, "stop")}
                           >
-                            {busy("stop") ? <Loader2 size={14} className="animate-spin" /> : <Square size={14} />}
+                            {busy("stop") ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <Square size={13} aria-hidden="true" />}
                           </StudioButton>
                         )}
                         <StudioButton
-                          className="studio-icon-button desktop-action-accent"
+                          className="studio-icon-button cf-task-row-btn cf-task-row-detail"
                           title={t("查看详情")}
                           aria-label={t("查看详情 {name}", { name: task.ruleName })}
                           onClick={() => onOpenTaskDetail(task.runId)}
                         >
-                          <Eye size={14} />
+                          <Eye size={14} aria-hidden="true" />
                         </StudioButton>
                         {!active && (
                           <StudioButton
-                            className="studio-icon-button desktop-action-danger"
+                            className="studio-icon-button cf-task-row-btn cf-task-row-danger"
                             title={t("删除任务")}
                             aria-label={t("删除任务 {name}", { name: task.ruleName })}
                             disabled={pendingAction !== null}
                             onClick={() => onDeleteTask(task)}
                           >
-                            <Trash2 size={14} />
+                            <Trash2 size={14} aria-hidden="true" />
                           </StudioButton>
                         )}
                       </div>
@@ -918,9 +1180,38 @@ export function TaskCenterView({
               })}
             </tbody>
           </table>
-          {tasks.length === 0 && <p className="desktop-task-empty" role="status">
-            {loading ? t("正在读取任务") : query.trim() || status !== "all" ? t("没有匹配的任务") : t("暂无任务，选择流程即可发起任务。")}
-          </p>}
+          {tasks.length === 0 && (
+            <div className="cf-task-empty" role="status">
+              {loading ? (
+                <div className="cf-task-empty-loading">
+                  <Loader2 size={15} className="animate-spin" aria-hidden="true" />
+                  <span>{t("正在加载任务列表…")}</span>
+                </div>
+              ) : hasFilters ? (
+                <>
+                  <p className="cf-task-empty-title">{t("没有找到匹配的任务")}</p>
+                  <p className="cf-task-empty-desc">{t("尝试更换关键词，或清除状态筛选查看全部任务。")}</p>
+                  <StudioButton
+                    className="studio-button"
+                    onClick={() => {
+                      onSearch("");
+                      onStatusChange("all");
+                    }}
+                  >
+                    <span>{t("重置筛选")}</span>
+                  </StudioButton>
+                </>
+              ) : (
+                <>
+                  <p className="cf-task-empty-title">{t("暂无执行任务")}</p>
+                  <p className="cf-task-empty-desc">{t("发起新任务，或前往流程管理运行代码流。")}</p>
+                  <StudioButton className="studio-button primary-button" onClick={onCreateTask}>
+                    <Play size={13} aria-hidden="true" /><span>{t("发起任务")}</span>
+                  </StudioButton>
+                </>
+              )}
+            </div>
+          )}
         </div>
         <StudioPagination
           as="footer"
