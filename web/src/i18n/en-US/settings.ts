@@ -252,6 +252,7 @@ export const DESKTOP_SETTINGS_EN_US: Record<string, string> = {
   "Agent编排中": "Agent Authoring",
   "管理计划任务": "Manage schedules",
   "计划中": "Scheduled",
+  "托管浏览器": "Browser",
   "编辑流程 {name}": "Edit workflow {name}",
   "编辑流程": "Edit Workflow",
   "运行 {name}": "Run {name}",

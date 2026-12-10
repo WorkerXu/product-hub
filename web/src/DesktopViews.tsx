@@ -434,137 +434,199 @@ export function RulesManagerView({
           )}
           {visibleRules.map((rule) => {
             const isCode = rule.flowKind === "code" || isCodeFlowWorkflow(rule.workflow);
+            const isManagedBrowser = isCode && rule.workflow?.browserMode === "managed";
             const sharedMods = Array.isArray(rule.workflow?.sharedModules) ? rule.workflow.sharedModules : [];
             const reqSecrets = Array.isArray(rule.workflow?.requiredSecrets) ? rule.workflow.requiredSecrets : [];
             const outputs = Array.isArray(rule.workflow?.outputs) ? rule.workflow.outputs : [];
+            const visibleOutputs = outputs.slice(0, 2);
+            const hiddenOutputsCount = Math.max(0, outputs.length - visibleOutputs.length);
             const hasSchedule = (rule.activeScheduleCount ?? 0) > 0;
+            const hasFacts = hasSchedule || isManagedBrowser || sharedMods.length > 0 || reqSecrets.length > 0;
+            const versionLabel = `v${rule.version ?? 1}`;
+            const timeText = rule.lastRunAt
+              ? t("最近执行: {time}", { time: formatTime(rule.lastRunAt) })
+              : t("更新于 {time}", { time: formatTime(rule.updatedAt) });
+            const timeTooltip = rule.lastRunAt
+              ? `${t("最近执行: {time}", { time: formatTime(rule.lastRunAt) })} · ${t("更新于 {time}", { time: formatTime(rule.updatedAt) })}`
+              : t("更新于 {time}", { time: formatTime(rule.updatedAt) });
 
             const statusBadge =
               rule.lastRunStatus === "completed" ? (
-                <span className="desktop-badge desktop-badge-success">
-                  <CheckCircle2 size={11} />
+                <span className="cf-status-pill cf-status-success tabular-nums">
+                  <CheckCircle2 size={12} aria-hidden="true" />
                   <span>{t("{count} 条", { count: rule.lastRunRows })}</span>
                 </span>
               ) : rule.lastRunStatus === "running" ? (
-                <span className="desktop-badge desktop-badge-accent">
-                  <Loader2 size={11} className="animate-spin" />
+                <span className="cf-status-pill cf-status-accent">
+                  <Loader2 size={12} className="animate-spin" aria-hidden="true" />
                   <span>{t("运行中")}</span>
                 </span>
               ) : rule.lastRunStatus === "queued" ? (
-                <span className="desktop-badge desktop-badge-neutral"><Clock size={11} />{t("排队中")}</span>
+                <span className="cf-status-pill cf-status-neutral">
+                  <Clock size={12} aria-hidden="true" />
+                  <span>{t("排队中")}</span>
+                </span>
               ) : rule.lastRunStatus === "stopped" ? (
-                <span className="desktop-badge desktop-badge-neutral">{t("已停止")}</span>
+                <span className="cf-status-pill cf-status-neutral">
+                  <Square size={10} aria-hidden="true" />
+                  <span>{t("已停止")}</span>
+                </span>
               ) : rule.lastRunStatus === "failed" ? (
-                <span className="desktop-badge desktop-badge-danger">
-                  <XCircle size={11} />
+                <span className="cf-status-pill cf-status-danger">
+                  <XCircle size={12} aria-hidden="true" />
                   <span>{t("上次异常")}</span>
                 </span>
               ) : (
-                <span className="desktop-badge desktop-badge-neutral">{t("待运行")}</span>
+                <span className="cf-status-pill cf-status-idle">
+                  <span>{t("待运行")}</span>
+                </span>
               );
 
             return (
-              <article key={rule.id} className="cf-flow-card">
-                <div className="cf-flow-card-head">
-                  <div className="cf-flow-card-badges">
-                    <span className={`desktop-badge ${isCode ? "desktop-badge-accent" : "desktop-badge-warning"}`}>
-                      {isCode ? t("代码流") : t("旧版流")}
-                    </span>
-                    <span className="cf-chip-muted tabular-nums">v{rule.version ?? 1}</span>
-                    {hasSchedule && (
-                      <button
-                        type="button"
-                        className="desktop-badge desktop-badge-schedule desktop-rule-schedule-pill"
-                        title={rule.nextScheduleSummary ? translateRuntimeMessage(rule.nextScheduleSummary) : t("管理计划任务")}
-                        onClick={() => onScheduleRule(rule)}
-                      >
-                        <CalendarClock size={11} />
-                        <span>
-                          {t("计划中")}{rule.nextScheduledRunAt ? ` · ${formatScheduleTimeShort(rule.nextScheduledRunAt)}` : ""}
-                        </span>
-                      </button>
+              <article
+                key={rule.id}
+                className="cf-flow-card"
+                data-status={rule.lastRunStatus || "idle"}
+              >
+                <header className="cf-flow-card-head">
+                  <h3 className="cf-flow-card-heading">
+                    <button
+                      type="button"
+                      className="cf-flow-card-title"
+                      title={rule.name}
+                      onClick={() => onOpenRule(rule)}
+                    >
+                      {rule.name}
+                    </button>
+                    {!isCode && (
+                      <span className="cf-legacy-tag">{t("旧版流")}</span>
                     )}
-                  </div>
+                  </h3>
                   <div className="shrink-0">{statusBadge}</div>
-                </div>
+                </header>
 
                 <div className="cf-flow-card-body">
-                  <h3
-                    className="cf-flow-card-title"
-                    title={rule.name}
-                    onClick={() => onOpenRule(rule)}
-                  >
-                    {rule.name}
-                  </h3>
                   {rule.description && (
                     <p className="cf-flow-card-desc" title={rule.description}>{rule.description}</p>
                   )}
 
-                  {(sharedMods.length > 0 || reqSecrets.length > 0 || outputs.length > 0) && (
-                    <div className="cf-flow-card-chips">
-                      {sharedMods.map((m) => (
-                        <span key={`mod:${m}`} className="cf-meta-chip font-mono" title={`共享模块 shared.${m}`}>
-                          <Code2 size={10} />
-                          <span>{m}</span>
-                        </span>
-                      ))}
-                      {reqSecrets.map((s) => (
-                        <span key={`sec:${s}`} className="cf-meta-chip" title={`API 凭据 ${s}`}>
-                          <KeyRound size={10} />
-                          <span>{s}</span>
-                        </span>
-                      ))}
-                      {outputs.map((o) => (
-                        <span key={`out:${o.datasetName}`} className="cf-meta-chip cf-meta-chip-ds font-mono" title={`输出数据集 ${o.datasetName}`}>
-                          <Database size={10} />
-                          <span>{o.datasetName}</span>
-                        </span>
-                      ))}
+                  {(visibleOutputs.length > 0 || hasFacts) && (
+                    <div className="cf-flow-card-meta">
+                      {visibleOutputs.length > 0 && (
+                        <div className="cf-flow-card-outputs">
+                          {visibleOutputs.map((o) => (
+                            <span
+                              key={`out:${o.datasetName}`}
+                              className="cf-dataset-token font-mono"
+                              title={`${o.label ? `${o.label} · ` : ""}${o.datasetName}`}
+                            >
+                              <Database size={11} aria-hidden="true" />
+                              <span>{o.datasetName}</span>
+                            </span>
+                          ))}
+                          {hiddenOutputsCount > 0 && (
+                            <span
+                              className="cf-dataset-more tabular-nums"
+                              title={outputs.slice(2).map((o) => o.datasetName).join(", ")}
+                            >
+                              +{hiddenOutputsCount}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {hasFacts && (
+                        <div className="cf-flow-card-facts">
+                          {hasSchedule && (
+                            <button
+                              type="button"
+                              className="cf-fact-schedule"
+                              title={rule.nextScheduleSummary ? translateRuntimeMessage(rule.nextScheduleSummary) : t("管理计划任务")}
+                              onClick={() => onScheduleRule(rule)}
+                            >
+                              <CalendarClock size={11} aria-hidden="true" />
+                              <span className="tabular-nums">
+                                {t("计划中")}{rule.nextScheduledRunAt ? ` · ${formatScheduleTimeShort(rule.nextScheduledRunAt)}` : ""}
+                              </span>
+                            </button>
+                          )}
+                          {isManagedBrowser && (
+                            <span className="cf-fact-item">
+                              <Globe size={11} aria-hidden="true" />
+                              <span>{t("托管浏览器")}</span>
+                            </span>
+                          )}
+                          {sharedMods.length > 0 && (
+                            <span
+                              className="cf-fact-item font-mono"
+                              title={sharedMods.map((m) => `shared.${m}`).join(", ")}
+                            >
+                              <Code2 size={11} aria-hidden="true" />
+                              <span>
+                                {sharedMods[0]}
+                                {sharedMods.length > 1 ? ` +${sharedMods.length - 1}` : ""}
+                              </span>
+                            </span>
+                          )}
+                          {reqSecrets.length > 0 && (
+                            <span
+                              className="cf-fact-item"
+                              title={reqSecrets.join(", ")}
+                            >
+                              <KeyRound size={11} aria-hidden="true" />
+                              <span>
+                                {reqSecrets[0]}
+                                {reqSecrets.length > 1 ? ` +${reqSecrets.length - 1}` : ""}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
 
-                <div className="cf-flow-card-footer">
-                  <div className="cf-flow-card-times tabular-nums">
-                    <span>{rule.lastRunAt ? t("最近执行: {time}", { time: formatTime(rule.lastRunAt) }) : t("尚未执行")}</span>
-                    <time>{t("更新于 {time}", { time: formatTime(rule.updatedAt) })}</time>
+                <footer className="cf-flow-card-footer">
+                  <div className="cf-flow-card-stamp tabular-nums" title={timeTooltip}>
+                    <span className="cf-flow-card-ver">{versionLabel}</span>
+                    <span className="cf-flow-card-sep" aria-hidden="true">·</span>
+                    <span className="cf-flow-card-time">{timeText}</span>
                   </div>
                   <div className="cf-flow-card-actions">
                     <StudioButton
-                      className="studio-button !min-h-7 !px-2.5"
+                      className="studio-button cf-card-btn-detail"
                       aria-label={t("查看详情 {name}", { name: rule.name })}
                       onClick={() => onOpenRule(rule)}
                     >
-                      <Eye size={13} />
                       <span>{t("详情")}</span>
                     </StudioButton>
                     <StudioButton
-                      className="studio-button primary-button !min-h-7 !px-2.5"
+                      className="studio-button cf-card-btn-run"
                       aria-label={t("运行 {name}", { name: rule.name })}
                       onClick={() => onRunRule(rule)}
                     >
-                      <Play size={13} />
+                      <Play size={12} aria-hidden="true" />
                       <span>{t("运行")}</span>
                     </StudioButton>
                     <StudioButton
-                      className="studio-icon-button !w-7 !h-7 desktop-rule-schedule-btn"
+                      className="studio-icon-button cf-card-icon-btn desktop-rule-schedule-btn"
                       data-scheduled={hasSchedule ? "true" : undefined}
                       title={hasSchedule ? t("管理计划任务 ({count} 生效中)", { count: rule.activeScheduleCount ?? 0 }) : t("设置计划任务")}
                       aria-label={t("设置计划任务 {name}", { name: rule.name })}
                       onClick={() => onScheduleRule(rule)}
                     >
-                      <CalendarClock size={13} />
+                      <CalendarClock size={13} aria-hidden="true" />
                     </StudioButton>
                     <StudioButton
-                      className="studio-icon-button !w-7 !h-7 hover:!text-[var(--danger)]"
+                      className="studio-icon-button cf-card-icon-btn cf-card-icon-danger"
                       title={t("删除流程")}
                       aria-label={t("删除流程 {name}", { name: rule.name })}
                       onClick={() => onDeleteRule(rule)}
                     >
-                      <Trash2 size={13} />
+                      <Trash2 size={13} aria-hidden="true" />
                     </StudioButton>
                   </div>
-                </div>
+                </footer>
               </article>
             );
           })}
