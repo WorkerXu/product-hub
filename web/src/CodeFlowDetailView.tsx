@@ -16,9 +16,11 @@ import {
   EyeOff,
   FlaskConical,
   GitBranch,
+  Globe,
   History,
   KeyRound,
   Loader2,
+  Monitor,
   Play,
   Plus,
   RefreshCw,
@@ -30,11 +32,13 @@ import {
 import { StudioButton } from "@/components/ui/StudioButton";
 import { StudioSelect } from "@/components/ui/StudioSelect";
 import { useI18n } from "@/i18n";
+import type { HumanCheckpointPrompt } from "@/protocol/types";
 import type { OperationNotice } from "./DesktopNotice";
 import {
   DesktopTaskStatusBadge,
   isActiveTaskStatus,
   type DesktopRuleRecord,
+  type DesktopRuntimeProfile,
   type DesktopTaskDetail,
   type DesktopTaskSummary,
 } from "./DesktopViews";
@@ -49,7 +53,9 @@ import {
   type SharedModuleRecord,
 } from "./codeFlowTypes";
 import { formatDuration } from "./formatDuration";
+import { LiveBrowserPreview } from "./LiveBrowserPreview";
 import { StageTimeline } from "./StageTimeline";
+import { PendingCheckpointCard } from "./TaskDetailView";
 
 type DetailTab = "execute" | "source" | "history";
 
@@ -191,6 +197,7 @@ function computeSimpleDiffSummary(prevCode: string, curCode: string): string {
 
 function normalizeDraft(rule: DesktopRuleRecord): CodeFlowWorkflow {
   const wf = rule.workflow as unknown as Partial<CodeFlowWorkflow>;
+  const browserMode = wf.browserMode === "managed" ? "managed" : "none";
   return {
     kind: "code_flow",
     version: wf.version || "1.0",
@@ -205,8 +212,46 @@ function normalizeDraft(rule: DesktopRuleRecord): CodeFlowWorkflow {
     dependsOn: Array.isArray(wf.dependsOn) ? wf.dependsOn : [],
     autoTriggerOnUpstream: Boolean(wf.autoTriggerOnUpstream),
     timeoutSeconds: typeof wf.timeoutSeconds === "number" ? wf.timeoutSeconds : 1800,
-    browserMode: "none",
+    browserMode,
+    browserCdpEnabled: browserMode === "managed" && Boolean(wf.browserCdpEnabled),
   };
+}
+
+function runtimeStatusLabel(rt: DesktopRuntimeProfile): string {
+  if (rt.kind === "extension-bridge") {
+    return rt.probe?.extensionConnected ? "已连接" : "未连接";
+  }
+  if (rt.connectionMode === "connect") {
+    return rt.probe?.status === "online" ? "在线" : "外部 CDP";
+  }
+  if (rt.installation && !rt.installation.installed) {
+    return "未安装";
+  }
+  return rt.isDefault ? "默认" : "已就绪";
+}
+
+function generatePreviewSessionId(): string {
+  const bytes = new Uint8Array(12);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `dry_${hex.slice(0, 16)}`;
+}
+
+function resolveInitialRuntimeId(
+  rule: DesktopRuleRecord,
+  browserRuntimes: DesktopRuntimeProfile[],
+  activeRuntime: DesktopRuntimeProfile | null | undefined,
+): string {
+  const draft = normalizeDraft(rule);
+  if (draft.browserMode !== "managed") return "rt_none";
+  if (rule.runtimeId && rule.runtimeId !== "rt_none") return rule.runtimeId;
+  if (activeRuntime && activeRuntime.id !== "rt_none") return activeRuntime.id;
+  const def = browserRuntimes.find((r) => r.isDefault);
+  return def?.id ?? browserRuntimes[0]?.id ?? "";
 }
 
 export function CodeFlowDetailView({
@@ -214,6 +259,8 @@ export function CodeFlowDetailView({
   allRules,
   sharedModules,
   secretProfiles,
+  runtimes = [],
+  activeRuntime = null,
   onBack,
   onRuleSaved,
   onRunLegacyRule,
@@ -230,6 +277,8 @@ export function CodeFlowDetailView({
   allRules: DesktopRuleRecord[];
   sharedModules: SharedModuleRecord[];
   secretProfiles: SecretProfileRecord[];
+  runtimes?: DesktopRuntimeProfile[];
+  activeRuntime?: DesktopRuntimeProfile | null;
   onBack: () => void;
   onRuleSaved: (saved: DesktopRuleRecord) => void;
   onRunLegacyRule: (rule: DesktopRuleRecord) => void;
@@ -244,11 +293,33 @@ export function CodeFlowDetailView({
 }) {
   const { formatDateTime } = useI18n();
   const isCodeFlow = rule.flowKind === "code" || isCodeFlowWorkflow(rule.workflow);
+  const browserRuntimes = useMemo(
+    () => runtimes.filter((r) => r.id !== "rt_none" && r.kind !== "none"),
+    [runtimes],
+  );
+  const defaultBrowserRuntimeId = useMemo(() => {
+    if (activeRuntime && activeRuntime.id !== "rt_none") return activeRuntime.id;
+    const def = browserRuntimes.find((r) => r.isDefault);
+    return def?.id ?? browserRuntimes[0]?.id ?? "";
+  }, [activeRuntime, browserRuntimes]);
 
   const [tab, setTab] = useState<DetailTab>("execute");
   const [draft, setDraft] = useState<CodeFlowWorkflow>(() => normalizeDraft(rule));
-  const [savedSnapshotJson, setSavedSnapshotJson] = useState<string>(() => JSON.stringify(normalizeDraft(rule)));
+  const [selectedRuntimeId, setSelectedRuntimeId] = useState<string>(() =>
+    resolveInitialRuntimeId(rule, browserRuntimes, activeRuntime),
+  );
+  const [savedSnapshotJson, setSavedSnapshotJson] = useState<string>(() =>
+    JSON.stringify({
+      draft: normalizeDraft(rule),
+      runtimeId: resolveInitialRuntimeId(rule, browserRuntimes, activeRuntime),
+    }),
+  );
   const [loadedVersion, setLoadedVersion] = useState<number>(rule.version ?? 1);
+  const [browserAdvOpen, setBrowserAdvOpen] = useState(false);
+
+  // Live preview & dry-run checkpoint state
+  const [livePreviewSessionId, setLivePreviewSessionId] = useState<string | null>(null);
+  const [liveCheckpoint, setLiveCheckpoint] = useState<HumanCheckpointPrompt | null>(null);
 
   // Raw text buffer & inline errors for input schema default values (so typing JSON never breaks)
   const [defaultDraftTexts, setDefaultDraftTexts] = useState<Record<number, string>>({});
@@ -318,9 +389,14 @@ export function CodeFlowDetailView({
     draftRevRef.current += 1;
 
     const fresh = normalizeDraft(rule);
+    const freshRtId = resolveInitialRuntimeId(rule, browserRuntimes, activeRuntime);
     setDraft(fresh);
-    setSavedSnapshotJson(JSON.stringify(fresh));
+    setSelectedRuntimeId(freshRtId);
+    setSavedSnapshotJson(JSON.stringify({ draft: fresh, runtimeId: freshRtId }));
     setLoadedVersion(rule.version ?? 1);
+    setBrowserAdvOpen(Boolean(fresh.browserCdpEnabled));
+    setLivePreviewSessionId(null);
+    setLiveCheckpoint(null);
     setDefaultDraftTexts({});
     setDefaultDraftErrors({});
     setInputValues(initInputValues(fresh.inputs));
@@ -334,7 +410,7 @@ export function CodeFlowDetailView({
     setDryRunning(false);
     setRunLoading(false);
     setTab("execute");
-  }, [rule]);
+  }, [rule, browserRuntimes, activeRuntime]);
 
   // Abort in-flight timeline requests on unmount
   useEffect(() => {
@@ -344,10 +420,32 @@ export function CodeFlowDetailView({
     };
   }, [onDirtyChange]);
 
+  const effectiveRuntimeId =
+    draft.browserMode === "managed"
+      ? (selectedRuntimeId && selectedRuntimeId !== "rt_none" ? selectedRuntimeId : defaultBrowserRuntimeId)
+      : "rt_none";
+  const selectedRuntimeObj = useMemo(
+    () => browserRuntimes.find((r) => r.id === effectiveRuntimeId) ?? null,
+    [browserRuntimes, effectiveRuntimeId],
+  );
+  const cdpUnsupportedReason = useMemo(() => {
+    if (draft.browserMode !== "managed") return null;
+    if (selectedRuntimeObj?.kind === "extension-bridge") {
+      return "GeeFox 插件连接不支持原生 Playwright CDP，请使用 ctx.browser.* API。";
+    }
+    if (selectedRuntimeObj?.connectionMode === "connect") {
+      return "外部 CDP 连接模式不支持原生 Playwright CDP 逃生舱。";
+    }
+    return null;
+  }, [draft.browserMode, selectedRuntimeObj]);
+
   const hasInvalidDefaults = Object.values(defaultDraftErrors).some(Boolean);
   const isDirty = useMemo(
-    () => isCodeFlow && (JSON.stringify(draft) !== savedSnapshotJson || Object.keys(defaultDraftTexts).length > 0),
-    [isCodeFlow, draft, savedSnapshotJson, defaultDraftTexts],
+    () =>
+      isCodeFlow
+      && (JSON.stringify({ draft, runtimeId: effectiveRuntimeId }) !== savedSnapshotJson
+        || Object.keys(defaultDraftTexts).length > 0),
+    [isCodeFlow, draft, effectiveRuntimeId, savedSnapshotJson, defaultDraftTexts],
   );
 
   useEffect(() => {
@@ -422,11 +520,18 @@ export function CodeFlowDetailView({
         stages: detail.stages ?? [],
         datasets: detail.datasets ?? {},
         dryRun: false,
+        sessionId: detail.sessionId ?? null,
         startedAt: detail.startedAt,
         finishedAt: detail.finishedAt,
       });
       if (isActiveTaskStatus(detail.status)) {
+        if (detail.sessionId && detail.runtimeId !== "rt_none") {
+          setLivePreviewSessionId(detail.sessionId);
+        }
+        setLiveCheckpoint(detail.activeCheckpoint ?? null);
         setPollingTaskId(detail.runId);
+      } else {
+        setLiveCheckpoint(null);
       }
     } catch (err) {
       if (ctrl.signal.aborted || seq !== timelineSeqRef.current) return;
@@ -566,11 +671,17 @@ export function CodeFlowDetailView({
           stages: detail.stages ?? [],
           datasets: detail.datasets ?? {},
           dryRun: false,
+          sessionId: detail.sessionId ?? null,
           startedAt: detail.startedAt,
           finishedAt: detail.finishedAt,
         });
+        if (detail.sessionId && detail.runtimeId !== "rt_none" && isActiveTaskStatus(detail.status)) {
+          setLivePreviewSessionId(detail.sessionId);
+        }
+        setLiveCheckpoint(detail.activeCheckpoint ?? null);
         if (!isActiveTaskStatus(detail.status)) {
           setPollingTaskId(null);
+          setLiveCheckpoint(null);
           // Final completion refresh must not be aborted by clearing pollingTaskId
           void onRefreshBootstrap();
           void fetchHistoryData();
@@ -612,8 +723,10 @@ export function CodeFlowDetailView({
       if (activeRuleIdRef.current !== freshRule.id) return;
       draftRevRef.current += 1;
       const next = normalizeDraft(freshRule);
+      const nextRtId = resolveInitialRuntimeId(freshRule, browserRuntimes, activeRuntime);
       setDraft(next);
-      setSavedSnapshotJson(JSON.stringify(next));
+      setSelectedRuntimeId(nextRtId);
+      setSavedSnapshotJson(JSON.stringify({ draft: next, runtimeId: nextRtId }));
       setLoadedVersion(freshRule.version ?? 1);
       setDefaultDraftTexts({});
       setDefaultDraftErrors({});
@@ -666,7 +779,7 @@ export function CodeFlowDetailView({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           workflow: draft,
-          runtimeId: "rt_none",
+          runtimeId: draft.browserMode === "managed" ? (effectiveRuntimeId || null) : "rt_none",
           expectedVersion: loadedVersion,
         }),
       });
@@ -694,11 +807,13 @@ export function CodeFlowDetailView({
         return true;
       }
       const nextDraft = normalizeDraft(saved);
-      const nextJson = JSON.stringify(nextDraft);
+      const nextRtId = resolveInitialRuntimeId(saved, browserRuntimes, activeRuntime);
+      const nextJson = JSON.stringify({ draft: nextDraft, runtimeId: nextRtId });
       setSavedSnapshotJson(nextJson);
       setLoadedVersion(saved.version ?? loadedVersion + 1);
       if (draftRevRef.current === saveDraftRev) {
         setDraft(nextDraft);
+        setSelectedRuntimeId(nextRtId);
         setDefaultDraftTexts({});
         setDefaultDraftErrors({});
         onNotice({ state: "success", title: `已保存「${saved.name}」(v${saved.version ?? 1})。` });
@@ -746,10 +861,15 @@ export function CodeFlowDetailView({
     const seq = ++timelineSeqRef.current;
     activeTimelineRunIdRef.current = "dry_pending";
 
+    const isManaged = draft.browserMode === "managed";
+    const previewSessionId = isManaged ? generatePreviewSessionId() : null;
+
     setTab("execute");
     setPollingTaskId(null);
     setRunLoading(false);
     setDryRunning(true);
+    setLiveCheckpoint(null);
+    setLivePreviewSessionId(previewSessionId);
     setActiveRun({
       runId: "dry_pending",
       ruleId: rule.id,
@@ -757,6 +877,7 @@ export function CodeFlowDetailView({
       stages: [],
       datasets: {},
       dryRun: true,
+      sessionId: previewSessionId,
     });
 
     try {
@@ -764,8 +885,15 @@ export function CodeFlowDetailView({
         ? "/api/actuator/desktop/code-flows/dry-run"
         : `/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}/dry-run`;
       const payload = isDirty
-        ? { workflow: draft, inputs: parsedInputs }
-        : { inputs: parsedInputs };
+        ? {
+            workflow: draft,
+            inputs: parsedInputs,
+            ...(isManaged ? { runtimeId: effectiveRuntimeId || undefined, previewSessionId, autoSkipHuman: false } : {}),
+          }
+        : {
+            inputs: parsedInputs,
+            ...(isManaged ? { runtimeId: effectiveRuntimeId || undefined, previewSessionId, autoSkipHuman: false } : {}),
+          };
       const resp = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -778,11 +906,14 @@ export function CodeFlowDetailView({
         const msg = typeof body?.detail === "string" ? body.detail : `试跑失败（HTTP ${resp.status}）`;
         setExecError(msg);
         setActiveRun(null);
+        setLivePreviewSessionId(null);
+        setLiveCheckpoint(null);
         activeTimelineRunIdRef.current = null;
         return;
       }
       const nextRunId = String(body?.runId || "dry");
       activeTimelineRunIdRef.current = nextRunId;
+      setLiveCheckpoint(null);
       setActiveRun({
         ok: Boolean(body?.ok ?? body?.status === "completed"),
         runId: nextRunId,
@@ -795,6 +926,7 @@ export function CodeFlowDetailView({
         datasets: body?.datasets ?? {},
         logs: Array.isArray(body?.logs) ? body.logs : [],
         dryRun: true,
+        sessionId: typeof body?.sessionId === "string" ? body.sessionId : previewSessionId,
         httpStats: body?.httpStats ?? undefined,
       });
     } catch (err) {
@@ -832,6 +964,8 @@ export function CodeFlowDetailView({
     setTab("execute");
     setPollingTaskId(null);
     setDryRunning(false);
+    setLiveCheckpoint(null);
+    setLivePreviewSessionId(null);
     setSubmittingTask(true);
     try {
       const resp = await fetch("/api/actuator/desktop/tasks/run", {
@@ -839,7 +973,7 @@ export function CodeFlowDetailView({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ruleId: rule.id,
-          runtimeId: "rt_none",
+          runtimeId: draft.browserMode === "managed" ? (effectiveRuntimeId || undefined) : "rt_none",
           inputs: parsedInputs,
           proxyMode: "inherit",
         }),
@@ -851,7 +985,11 @@ export function CodeFlowDetailView({
       }
       const runId = String(body?.runId || "");
       if (runId) {
+        const taskSessionId = draft.browserMode === "managed" ? `task_${runId}` : null;
         activeTimelineRunIdRef.current = runId;
+        if (taskSessionId) {
+          setLivePreviewSessionId(taskSessionId);
+        }
         setActiveRun({
           runId,
           ruleId: rule.id,
@@ -859,6 +997,7 @@ export function CodeFlowDetailView({
           stages: [],
           datasets: {},
           dryRun: false,
+          sessionId: taskSessionId,
         });
         setPollingTaskId(runId);
       }
@@ -888,8 +1027,10 @@ export function CodeFlowDetailView({
       const rolled: DesktopRuleRecord = body;
       draftRevRef.current += 1;
       const next = normalizeDraft(rolled);
+      const nextRtId = resolveInitialRuntimeId(rolled, browserRuntimes, activeRuntime);
       setDraft(next);
-      setSavedSnapshotJson(JSON.stringify(next));
+      setSelectedRuntimeId(nextRtId);
+      setSavedSnapshotJson(JSON.stringify({ draft: next, runtimeId: nextRtId }));
       setLoadedVersion(rolled.version ?? loadedVersion + 1);
       setDefaultDraftTexts({});
       setDefaultDraftErrors({});
@@ -1307,6 +1448,27 @@ export function CodeFlowDetailView({
               </div>
             )}
 
+            {liveCheckpoint && (
+              <div className="mt-3">
+                <PendingCheckpointCard
+                  checkpoint={liveCheckpoint}
+                  onResolved={() => setLiveCheckpoint(null)}
+                />
+              </div>
+            )}
+
+            {livePreviewSessionId && (
+              <div className="mt-3">
+                <LiveBrowserPreview
+                  sessionId={livePreviewSessionId}
+                  active={isRunningNow}
+                  awaitingHuman={Boolean(liveCheckpoint)}
+                  title={activeRun?.dryRun ? "试跑实时画面" : "实时浏览器画面"}
+                  onCheckpointChange={(cp) => setLiveCheckpoint(cp)}
+                />
+              </div>
+            )}
+
             <div className="mt-3">
               <StageTimeline
                 stages={activeRun?.stages ?? []}
@@ -1353,6 +1515,134 @@ export function CodeFlowDetailView({
             </div>
 
             <div className="cf-contract-scroll">
+              {/* Browser Runtime Mode */}
+              <div className="cf-contract-group">
+                <div className="cf-contract-group-head">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-xs">
+                    <Monitor size={12} /> 浏览器配置
+                  </span>
+                  <span className="cf-meta-text">
+                    {draft.browserMode === "managed" ? "托管浏览器" : "无浏览器"}
+                  </span>
+                </div>
+
+                <div className="cf-field">
+                  <label>浏览器模式</label>
+                  <div className="cf-segmented-control" role="radiogroup" aria-label="浏览器模式">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={draft.browserMode === "none"}
+                      className="cf-segmented-btn"
+                      data-active={draft.browserMode === "none"}
+                      onClick={() => {
+                        setSelectedRuntimeId("rt_none");
+                        updateDraft((prev) => ({
+                          ...prev,
+                          browserMode: "none",
+                          browserCdpEnabled: false,
+                        }));
+                      }}
+                    >
+                      无浏览器
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={draft.browserMode === "managed"}
+                      className="cf-segmented-btn"
+                      data-active={draft.browserMode === "managed"}
+                      onClick={() => {
+                        const nextRt =
+                          (selectedRuntimeId && selectedRuntimeId !== "rt_none" ? selectedRuntimeId : "")
+                          || (rule.runtimeId && rule.runtimeId !== "rt_none" ? rule.runtimeId : "")
+                          || defaultBrowserRuntimeId;
+                        setSelectedRuntimeId(nextRt);
+                        updateDraft((prev) => ({ ...prev, browserMode: "managed" }));
+                      }}
+                    >
+                      托管浏览器
+                    </button>
+                  </div>
+                </div>
+
+                {draft.browserMode === "managed" && (
+                  <div className="space-y-2.5 mt-2">
+                    <div className="cf-field">
+                      <label htmlFor="cf-browser-runtime">运行环境</label>
+                      {browserRuntimes.length === 0 ? (
+                        <p className="cf-meta-text">暂无可用浏览器运行环境。</p>
+                      ) : (
+                        <StudioSelect
+                          id="cf-browser-runtime"
+                          size="small"
+                          value={effectiveRuntimeId}
+                          style={{ width: "100%" }}
+                          onChange={(val) => {
+                            const nextId = String(val);
+                            setSelectedRuntimeId(nextId);
+                            const nextRt = browserRuntimes.find((r) => r.id === nextId);
+                            const blocksCdp = nextRt?.kind === "extension-bridge" || nextRt?.connectionMode === "connect";
+                            if (blocksCdp && draft.browserCdpEnabled) {
+                              updateDraft((prev) => ({ ...prev, browserCdpEnabled: false }));
+                            }
+                          }}
+                        >
+                          {browserRuntimes.map((rt) => (
+                            <StudioSelect.Option key={rt.id} value={rt.id}>
+                              <span className="cf-rt-option">
+                                <span className="truncate">{rt.name}</span>
+                                <span className="cf-rt-option-tag">{runtimeStatusLabel(rt)}</span>
+                              </span>
+                            </StudioSelect.Option>
+                          ))}
+                        </StudioSelect>
+                      )}
+                    </div>
+
+                    <div className="cf-browser-adv">
+                      <button
+                        type="button"
+                        className="cf-disclosure-btn w-full justify-between"
+                        aria-expanded={browserAdvOpen}
+                        onClick={() => setBrowserAdvOpen((o) => !o)}
+                      >
+                        <span className="inline-flex items-center gap-1 text-xs text-[var(--muted)]">
+                          {browserAdvOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          <Globe size={11} />
+                          <span>高级选项</span>
+                        </span>
+                        {draft.browserCdpEnabled && <span className="cf-chip-muted">CDP</span>}
+                      </button>
+
+                      {browserAdvOpen && (
+                        <div className="mt-2 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs text-[var(--fg)]">允许原生 Playwright CDP 逃生舱</span>
+                            <Switch
+                              size="small"
+                              checked={Boolean(draft.browserCdpEnabled)}
+                              disabled={Boolean(cdpUnsupportedReason)}
+                              onChange={(checked) =>
+                                updateDraft((prev) => ({ ...prev, browserCdpEnabled: checked }))
+                              }
+                            />
+                          </div>
+                          {cdpUnsupportedReason && (
+                            <p className="cf-meta-text m-0">{cdpUnsupportedReason}</p>
+                          )}
+                          {!cdpUnsupportedReason && draft.browserCdpEnabled && (
+                            <p className="cf-meta-text m-0">
+                              将启动独立调试端口，仅本机回环可连，会略微增加指纹暴露面。
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Required Secrets & Shared Modules */}
               <div className="cf-contract-group">
                 <div className="cf-contract-group-head">

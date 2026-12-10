@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import datetime, timezone
 import inspect
 import io
@@ -154,6 +154,12 @@ class _HostRpcClient:
         "db.query": 120.0,
         "db.upsert_batch": 120.0,
         "data.emit": 120.0,
+        "browser.goto": 90.0,
+        "browser.reload": 90.0,
+        "browser.switch_proxy": 90.0,
+        "browser.rotate_identity": 90.0,
+        "browser.cdp_endpoint": 90.0,
+        "browser.wait_for_human": 360.0,
     }
 
     def __init__(self, rpc_url: str, rpc_token: str) -> None:
@@ -440,6 +446,441 @@ class _FileClient:
         )
 
 
+class _BrowserClient:
+    """Managed browser RPC SDK exposed as `ctx.browser` inside Code Flows."""
+
+    def __init__(self, rpc: _HostRpcClient, redactor: _WorkerRedactor) -> None:
+        self._rpc = rpc
+        self._redactor = redactor
+
+    def _register_cdp_url(self, ws_url: str) -> None:
+        if not ws_url:
+            return
+        self._redactor.register(ws_url)
+        marker = "/devtools/browser/"
+        if marker in ws_url:
+            token = ws_url.split(marker, 1)[1].split("?", 1)[0].strip()
+            if token:
+                self._redactor.register(token)
+
+    # 1. Navigation & Page Info
+    def goto(
+        self,
+        url: str,
+        *,
+        wait_until: str = "domcontentloaded",
+        timeout_ms: int = 30000,
+    ) -> dict[str, Any]:
+        req_timeout = max(60.0, (float(timeout_ms) / 1000.0) + 30.0)
+        res = self._rpc.call(
+            "browser.goto",
+            {"url": str(url), "waitUntil": str(wait_until), "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+        return res if isinstance(res, dict) else {"url": str(url), "title": "", "status": None}
+
+    def reload(
+        self,
+        *,
+        wait_until: str = "domcontentloaded",
+        timeout_ms: int = 30000,
+    ) -> dict[str, Any]:
+        req_timeout = max(60.0, (float(timeout_ms) / 1000.0) + 30.0)
+        res = self._rpc.call(
+            "browser.reload",
+            {"waitUntil": str(wait_until), "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+        return res if isinstance(res, dict) else {"url": "", "title": "", "status": None}
+
+    def back(self, *, timeout_ms: int = 15000) -> dict[str, Any]:
+        req_timeout = max(45.0, (float(timeout_ms) / 1000.0) + 20.0)
+        res = self._rpc.call("browser.back", {"timeoutMs": int(timeout_ms)}, timeout=req_timeout)
+        return res if isinstance(res, dict) else {"url": "", "title": ""}
+
+    def url(self) -> str:
+        res = self._rpc.call("browser.url", {})
+        return str(res.get("url") or "") if isinstance(res, dict) else str(res or "")
+
+    def title(self) -> str:
+        res = self._rpc.call("browser.title", {})
+        return str(res.get("title") or "") if isinstance(res, dict) else str(res or "")
+
+    def new_tab(
+        self,
+        url: str | None = None,
+        *,
+        wait_until: str = "domcontentloaded",
+        timeout_ms: int = 30000,
+    ) -> dict[str, Any]:
+        req_timeout = max(60.0, (float(timeout_ms) / 1000.0) + 30.0)
+        res = self._rpc.call(
+            "browser.new_tab",
+            {"url": url, "waitUntil": str(wait_until), "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+        return res if isinstance(res, dict) else {"index": 0, "url": str(url or "")}
+
+    def switch_tab(self, index: int) -> dict[str, Any]:
+        res = self._rpc.call("browser.switch_tab", {"index": int(index)})
+        return res if isinstance(res, dict) else {"index": int(index), "url": ""}
+
+    def close_tab(self) -> dict[str, Any]:
+        res = self._rpc.call("browser.close_tab", {})
+        return res if isinstance(res, dict) else {"closed": True, "remaining": 0}
+
+    # 2. Waiting
+    def wait_for(
+        self,
+        selector: str,
+        *,
+        state: str = "visible",
+        timeout_ms: int = 15000,
+    ) -> bool:
+        req_timeout = max(45.0, (float(timeout_ms) / 1000.0) + 20.0)
+        res = self._rpc.call(
+            "browser.wait_for",
+            {"selector": str(selector), "state": str(state), "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+        return bool(res.get("ok")) if isinstance(res, dict) else bool(res)
+
+    def wait_for_url(self, pattern: str, *, timeout_ms: int = 15000) -> str:
+        req_timeout = max(45.0, (float(timeout_ms) / 1000.0) + 20.0)
+        res = self._rpc.call(
+            "browser.wait_for_url",
+            {"pattern": str(pattern), "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+        return str(res.get("url") or "") if isinstance(res, dict) else str(res or "")
+
+    def sleep(self, ms: int | float) -> None:
+        ms_val = max(0, int(ms))
+        req_timeout = max(30.0, (ms_val / 1000.0) + 20.0)
+        self._rpc.call("browser.sleep", {"ms": ms_val}, timeout=req_timeout)
+
+    # 3. Interaction
+    def click(self, selector: str, *, timeout_ms: int = 10000, force: bool = False) -> None:
+        req_timeout = max(45.0, (float(timeout_ms) / 1000.0) + 20.0)
+        self._rpc.call(
+            "browser.click",
+            {"selector": str(selector), "timeoutMs": int(timeout_ms), "force": bool(force)},
+            timeout=req_timeout,
+        )
+
+    def fill(self, selector: str, value: Any, *, timeout_ms: int = 10000) -> None:
+        req_timeout = max(45.0, (float(timeout_ms) / 1000.0) + 20.0)
+        self._rpc.call(
+            "browser.fill",
+            {"selector": str(selector), "value": str(value), "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+
+    def type(self, selector: str, text: str, *, delay_ms: int = 30, timeout_ms: int = 10000) -> None:
+        est_sec = (len(str(text)) * max(0, int(delay_ms)) + int(timeout_ms)) / 1000.0
+        req_timeout = max(45.0, est_sec + 25.0)
+        self._rpc.call(
+            "browser.type",
+            {
+                "selector": str(selector),
+                "text": str(text),
+                "delayMs": int(delay_ms),
+                "timeoutMs": int(timeout_ms),
+            },
+            timeout=req_timeout,
+        )
+
+    def press(self, key: str, selector: str | None = None, *, timeout_ms: int = 10000) -> None:
+        req_timeout = max(45.0, (float(timeout_ms) / 1000.0) + 20.0)
+        self._rpc.call(
+            "browser.press",
+            {"key": str(key), "selector": selector, "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+
+    def select(self, selector: str, value: Any, *, timeout_ms: int = 10000) -> None:
+        req_timeout = max(45.0, (float(timeout_ms) / 1000.0) + 20.0)
+        self._rpc.call(
+            "browser.select",
+            {"selector": str(selector), "value": _json_safe(value), "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+
+    def hover(self, selector: str, *, timeout_ms: int = 10000) -> None:
+        req_timeout = max(45.0, (float(timeout_ms) / 1000.0) + 20.0)
+        self._rpc.call(
+            "browser.hover",
+            {"selector": str(selector), "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+
+    def scroll(
+        self,
+        delta_y: int | float = 800,
+        selector: str | None = None,
+        *,
+        to_bottom: bool = False,
+    ) -> None:
+        self._rpc.call(
+            "browser.scroll",
+            {"deltaY": float(delta_y), "selector": selector, "toBottom": bool(to_bottom)},
+        )
+
+    # 4. Extraction & JS
+    def text(self, selector: str, *, timeout_ms: int = 5000) -> str:
+        req_timeout = max(30.0, (float(timeout_ms) / 1000.0) + 15.0)
+        res = self._rpc.call(
+            "browser.text",
+            {"selector": str(selector), "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+        return str(res.get("text") or "") if isinstance(res, dict) else str(res or "")
+
+    def html(self, selector: str | None = None, *, timeout_ms: int = 5000) -> str:
+        req_timeout = max(30.0, (float(timeout_ms) / 1000.0) + 15.0)
+        res = self._rpc.call(
+            "browser.html",
+            {"selector": selector, "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+        return str(res.get("html") or "") if isinstance(res, dict) else str(res or "")
+
+    def attr(self, selector: str, name: str, *, timeout_ms: int = 5000) -> str | None:
+        req_timeout = max(30.0, (float(timeout_ms) / 1000.0) + 15.0)
+        res = self._rpc.call(
+            "browser.attr",
+            {"selector": str(selector), "name": str(name), "timeoutMs": int(timeout_ms)},
+            timeout=req_timeout,
+        )
+        if isinstance(res, dict):
+            val = res.get("value")
+            return None if val is None else str(val)
+        return None if res is None else str(res)
+
+    def query_all(
+        self,
+        selector: str,
+        fields: dict[str, str] | None = None,
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        res = self._rpc.call(
+            "browser.query_all",
+            {
+                "selector": str(selector),
+                "fields": dict(fields) if isinstance(fields, dict) else None,
+                "limit": max(1, int(limit or 200)),
+            },
+        )
+        if isinstance(res, dict) and isinstance(res.get("items"), list):
+            return res["items"]
+        return list(res) if isinstance(res, list) else []
+
+    def eval(self, expression: str, arg: Any = None) -> Any:
+        payload: dict[str, Any] = {"expression": str(expression)}
+        if arg is not None:
+            payload["arg"] = _json_safe(arg)
+            payload["hasArg"] = True
+        res = self._rpc.call("browser.eval", payload)
+        return res.get("value") if isinstance(res, dict) else res
+
+    # 5. Network Capture & Session State
+    def start_capture(
+        self,
+        url_pattern: str,
+        *,
+        methods: list[str] | None = None,
+        json_only: bool = True,
+    ) -> str:
+        res = self._rpc.call(
+            "browser.start_capture",
+            {
+                "urlPattern": str(url_pattern),
+                "methods": list(methods) if methods is not None else None,
+                "jsonOnly": bool(json_only),
+            },
+        )
+        return str(res.get("captureId") or "") if isinstance(res, dict) else str(res or "")
+
+    def read_captured(
+        self,
+        capture_id: str,
+        *,
+        clear: bool = True,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        res = self._rpc.call(
+            "browser.read_captured",
+            {"captureId": str(capture_id), "clear": bool(clear), "limit": max(1, int(limit or 100))},
+        )
+        if isinstance(res, dict) and isinstance(res.get("items"), list):
+            return res["items"]
+        return list(res) if isinstance(res, list) else []
+
+    def stop_capture(self, capture_id: str) -> None:
+        self._rpc.call("browser.stop_capture", {"captureId": str(capture_id)})
+
+    def wait_response(
+        self,
+        url_pattern: str,
+        *,
+        timeout_ms: int = 15000,
+        json_only: bool = True,
+    ) -> dict[str, Any]:
+        req_timeout = max(45.0, (float(timeout_ms) / 1000.0) + 25.0)
+        res = self._rpc.call(
+            "browser.wait_response",
+            {"urlPattern": str(url_pattern), "timeoutMs": int(timeout_ms), "jsonOnly": bool(json_only)},
+            timeout=req_timeout,
+        )
+        return res if isinstance(res, dict) else {}
+
+    def cookies(self, urls: list[str] | None = None) -> list[dict[str, Any]]:
+        res = self._rpc.call(
+            "browser.cookies",
+            {"urls": list(urls) if urls is not None else None},
+        )
+        if isinstance(res, dict):
+            for sec in res.get("secretsToRedact") or ():
+                self._redactor.register(sec)
+            items = res.get("cookies")
+            return list(items) if isinstance(items, list) else []
+        return list(res) if isinstance(res, list) else []
+
+    def set_cookies(self, cookies: list[dict[str, Any]]) -> None:
+        self._rpc.call("browser.set_cookies", {"cookies": _json_safe(list(cookies or []))})
+
+    # 6. Screenshot & Human-in-the-Loop
+    def screenshot(
+        self,
+        *,
+        full_page: bool = False,
+        selector: str | None = None,
+        label: str = "",
+    ) -> dict[str, Any]:
+        res = self._rpc.call(
+            "browser.screenshot",
+            {"fullPage": bool(full_page), "selector": selector, "label": str(label or "")},
+        )
+        return res if isinstance(res, dict) else {"path": "", "bytes": 0}
+
+    def wait_for_human(
+        self,
+        title: str,
+        instructions: str = "",
+        *,
+        input_fields: list[dict[str, Any]] | None = None,
+        timeout_seconds: int = 300,
+    ) -> dict[str, Any]:
+        t_sec = max(5, int(timeout_seconds or 300))
+        req_timeout = max(60.0, float(t_sec) + 30.0)
+        res = self._rpc.call(
+            "browser.wait_for_human",
+            {
+                "title": str(title),
+                "instructions": str(instructions or ""),
+                "inputFields": _json_safe(list(input_fields or [])),
+                "timeoutSeconds": t_sec,
+            },
+            timeout=req_timeout,
+        )
+        return res if isinstance(res, dict) else {}
+
+    # 7. Runtime & Anti-Bot Controls
+    def block_resources(self, types: list[str] | tuple[str, ...] = ("image", "media", "font")) -> None:
+        self._rpc.call("browser.block_resources", {"types": [str(t) for t in (types or ())]})
+
+    def switch_proxy(self, profile: str | None = None) -> dict[str, Any]:
+        res = self._rpc.call("browser.switch_proxy", {"profile": profile})
+        return res if isinstance(res, dict) else {}
+
+    def rotate_identity(self, *, proxy_profile: str | None = None) -> dict[str, Any]:
+        res = self._rpc.call("browser.rotate_identity", {"proxyProfile": proxy_profile})
+        return res if isinstance(res, dict) else {}
+
+    # 8. Controlled CDP Escape Hatch (Approach C)
+    def cdp_endpoint(self) -> str:
+        res = self._rpc.call("browser.cdp_endpoint", {})
+        ws_url = str(res.get("wsUrl") or "") if isinstance(res, dict) else str(res or "")
+        self._register_cdp_url(ws_url)
+        return ws_url
+
+    @staticmethod
+    def _pick_cdp_page(context: Any, page_index: int | None, current_url: str) -> Any:
+        pages = [p for p in getattr(context, "pages", ()) if not p.is_closed()]
+        if not pages:
+            return None
+        if isinstance(page_index, int) and 0 <= page_index < len(pages):
+            if not current_url or pages[page_index].url == current_url:
+                return pages[page_index]
+        if current_url:
+            for p in pages:
+                if p.url == current_url:
+                    return p
+        return pages[-1]
+
+    @contextmanager
+    def playwright(self):
+        try:
+            asyncio.get_running_loop()
+            in_loop = True
+        except RuntimeError:
+            in_loop = False
+        if in_loop:
+            raise RuntimeError(
+                "检测到当前处于 async 事件循环中，sync `ctx.browser.playwright()` 无法运行；"
+                "请改用 `async with ctx.browser.async_playwright() as (browser, context, page):`。"
+            )
+        meta = self._rpc.call("browser.cdp_endpoint", {})
+        ws_url = str(meta.get("wsUrl") or "") if isinstance(meta, dict) else str(meta or "")
+        if not ws_url:
+            raise RuntimeError("托管浏览器未返回本地 CDP 地址。")
+        self._register_cdp_url(ws_url)
+        page_index = meta.get("pageIndex") if isinstance(meta, dict) else None
+        current_url = str(meta.get("currentUrl") or "") if isinstance(meta, dict) else ""
+
+        from playwright.sync_api import sync_playwright as _sync_playwright
+
+        pw = _sync_playwright().start()
+        try:
+            browser = pw.chromium.connect_over_cdp(ws_url, timeout=15000)
+            if not browser.contexts:
+                raise RuntimeError("通过 CDP 连接托管浏览器失败：没有可用的默认上下文。")
+            context = browser.contexts[0]
+            page = self._pick_cdp_page(context, page_index, current_url) or context.new_page()
+            yield browser, context, page
+        finally:
+            # Disconnect client only — NEVER call browser.close() which would kill host's browser.
+            with suppress(Exception):
+                pw.stop()
+
+    @asynccontextmanager
+    async def async_playwright(self):
+        meta = await asyncio.to_thread(self._rpc.call, "browser.cdp_endpoint", {})
+        ws_url = str(meta.get("wsUrl") or "") if isinstance(meta, dict) else str(meta or "")
+        if not ws_url:
+            raise RuntimeError("托管浏览器未返回本地 CDP 地址。")
+        self._register_cdp_url(ws_url)
+        page_index = meta.get("pageIndex") if isinstance(meta, dict) else None
+        current_url = str(meta.get("currentUrl") or "") if isinstance(meta, dict) else ""
+
+        from playwright.async_api import async_playwright as _async_playwright
+
+        pw = await _async_playwright().start()
+        try:
+            browser = await pw.chromium.connect_over_cdp(ws_url, timeout=15000)
+            if not browser.contexts:
+                raise RuntimeError("通过 CDP 连接托管浏览器失败：没有可用的默认上下文。")
+            context = browser.contexts[0]
+            page = self._pick_cdp_page(context, page_index, current_url)
+            if page is None:
+                page = await context.new_page()
+            yield browser, context, page
+        finally:
+            with suppress(Exception):
+                await pw.stop()
+
+
 class _HttpHelper:
     """Sync HTTP client helper wrapping `httpx.Client` with retries, counters, and proxy resolution."""
 
@@ -675,6 +1116,7 @@ class CodeFlowContext:
         self.mode = str(mode)
 
         self.secrets = _SecretsClient(rpc, redactor)
+        self.browser = _BrowserClient(rpc, redactor)
         self.http = _HttpHelper(rpc, redactor)
         self.kv = _KvClient(rpc)
         self.checkpoint = _CheckpointClient(rpc)

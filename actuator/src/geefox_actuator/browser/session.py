@@ -50,6 +50,35 @@ _SENSITIVE_REQ_KEYS = {
     "apikey", "api_key", "sessionid",
 }
 _SAFE_REQ_HEADERS = {"content-type", "accept", "x-requested-with", "referer"}
+_SENSITIVE_HTTP_HEADERS = frozenset({
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "proxy-authorization",
+    "www-authenticate",
+    "proxy-authenticate",
+    "x-auth-token",
+    "x-csrf-token",
+})
+
+
+def sanitize_http_headers(raw_headers: dict[str, Any] | None) -> dict[str, str]:
+    """Strip sensitive auth/cookie/key HTTP headers case-insensitively."""
+    if not isinstance(raw_headers, dict):
+        return {}
+    clean: dict[str, str] = {}
+    for raw_k, raw_v in raw_headers.items():
+        k = str(raw_k or "").strip()
+        if not k:
+            continue
+        low = k.lower()
+        if low in _SENSITIVE_HTTP_HEADERS or any(
+            tok in low for tok in ("authorization", "cookie", "secret", "password", "api-key", "apikey", "auth-token")
+        ):
+            continue
+        clean[low] = str(raw_v or "")[:1000]
+    return clean
 
 
 def _redact_json_obj(val: Any, depth: int = 5) -> Any:
@@ -260,15 +289,51 @@ class ArtifactStore:
 class NetworkTapBuffer:
     """Race-free ring buffer capturing XHR/Fetch responses matching a URL pattern."""
 
-    def __init__(self, tap_name: str, url_pattern: str, max_items: int = 100) -> None:
+    def __init__(
+        self,
+        tap_name: str,
+        url_pattern: str,
+        max_items: int = 100,
+        *,
+        methods: list[str] | None = None,
+        json_only: bool = False,
+    ) -> None:
         self.tap_name = tap_name
         self.url_pattern = url_pattern
+        self.methods: set[str] | None = (
+            {str(m).strip().upper() for m in methods if str(m).strip()} if methods else None
+        )
+        self.json_only = bool(json_only)
         self.entries: deque[dict[str, Any]] = deque(maxlen=max_items)
         self._new_item_event = asyncio.Event()
 
     def push(self, item: dict[str, Any]) -> None:
         self.entries.append(item)
         self._new_item_event.set()
+
+    def pop_entries(self, *, clear: bool = True, limit: int = 100) -> list[dict[str, Any]]:
+        cap = max(1, int(limit or 100))
+        items = list(self.entries)[:cap]
+        if clear:
+            if len(items) >= len(self.entries):
+                self.entries.clear()
+            else:
+                for _ in range(len(items)):
+                    self.entries.popleft()
+        return items
+
+    async def wait_entry(self, timeout_ms: int = 15000) -> dict[str, Any] | None:
+        if self.entries:
+            return self.entries.popleft()
+        self._new_item_event.clear()
+        if timeout_ms > 0:
+            try:
+                await asyncio.wait_for(self._new_item_event.wait(), timeout=timeout_ms / 1000.0)
+            except TimeoutError:
+                return None
+        if self.entries:
+            return self.entries.popleft()
+        return None
 
     async def read(self, mode: str = "latest", wait_timeout_ms: int = 5000) -> Any:
         if not self.entries and wait_timeout_ms > 0:
@@ -319,6 +384,7 @@ class BrowserSession:
         self.artifacts = ArtifactStore(artifact_dir)
         self.context: BrowserContext | None = None
         self._page_stack: list[Page] = []
+        self._active_page: Page | None = None
         self._owned_pages: set[Page] = set()
         self._retained_pages: set[Page] = set()
         self._preview_sources: dict[str, BrowserSession] = {}
@@ -434,7 +500,7 @@ class BrowserSession:
                 page = await self.context.new_page()
                 self.push_page(page)
             else:
-                page = self._page_stack[-1]
+                page = self.current_page
             if pending is not None:
                 self._pending_browser_config = None
                 await self.apply_browser_config(page, pending)
@@ -460,7 +526,14 @@ class BrowserSession:
                 self._pending_force_geoip_refresh = False
         self.context = await self.provider.new_context(**merged_opts)
         self.active_fingerprint = getattr(self.provider, "active_fingerprint", None)
-        page = await self.context.new_page()
+        if getattr(self.provider, "reuse_existing_blank_page", False) and self.context.pages:
+            page = self.context.pages[0]
+            vp = merged_opts.get("viewport")
+            if isinstance(vp, dict) and not merged_opts.get("no_viewport") and not self._is_cloak_native_viewport():
+                with suppress(Exception):
+                    await page.set_viewport_size(vp)
+        else:
+            page = await self.context.new_page()
         self.push_page(page)
         self._started = True
         if pending is not None:
@@ -593,8 +666,13 @@ class BrowserSession:
                     self.active_fingerprint = getattr(self.provider, "active_fingerprint", None)
                     process_restarted = True
                 else:
+                    if spec is not None:
+                        ctx_opts["proxy_spec"] = spec
                     self.context = await self.provider.recreate_context(old_ctx, **ctx_opts)
-                new_page = await self.context.new_page()
+                if getattr(self.provider, "reuse_existing_blank_page", False) and self.context.pages:
+                    new_page = self.context.pages[0]
+                else:
+                    new_page = await self.context.new_page()
                 self.push_page(new_page)
                 self.browser_revision += 1
                 context_restarted = True
@@ -741,7 +819,10 @@ class BrowserSession:
 
         self.context = await self.provider.recreate_browser(old_ctx, **ctx_opts)
         self.active_fingerprint = getattr(self.provider, "active_fingerprint", None)
-        new_page = await self.context.new_page()
+        if getattr(self.provider, "reuse_existing_blank_page", False) and self.context.pages:
+            new_page = self.context.pages[0]
+        else:
+            new_page = await self.context.new_page()
         self.push_page(new_page)
         self.browser_revision += 1
 
@@ -764,15 +845,75 @@ class BrowserSession:
 
     @property
     def current_page(self) -> Page:
+        if self._active_page is not None and not self._active_page.is_closed() and self._active_page in self._page_stack:
+            return self._active_page
         for p in reversed(self._page_stack):
             if not p.is_closed():
+                self._active_page = p
                 return p
         raise RuntimeError("No active Page available in BrowserSession.")
 
     def push_page(self, page: Page) -> None:
         self.track_page(page)
         self._attach_page_listeners(page)
-        self._page_stack.append(page)
+        if page not in self._page_stack:
+            self._page_stack.append(page)
+        self._active_page = page
+
+    def list_open_pages(self) -> list[Page]:
+        self._page_stack = [p for p in self._page_stack if not p.is_closed()]
+        return list(self._page_stack)
+
+    async def new_tab(self, url: str | None = None, *, wait_until: str = "domcontentloaded", timeout_ms: int = 30000) -> dict[str, Any]:
+        await self.ensure_started()
+        assert self.context is not None
+        page = await self.context.new_page()
+        self.push_page(page)
+        if url:
+            target_url = url if url.startswith(("http://", "https://", "file://", "about:")) else f"https://{url}"
+            await page.goto(target_url, wait_until=wait_until, timeout=timeout_ms)  # type: ignore[arg-type]
+        pages = self.list_open_pages()
+        idx = pages.index(page) if page in pages else len(pages) - 1
+        self.browser_revision += 1
+        return {"index": idx, "url": page.url}
+
+    async def switch_tab(self, index: int) -> Page:
+        await self.ensure_started()
+        pages = self.list_open_pages()
+        if not pages:
+            raise RuntimeError("没有可切换的标签页。")
+        idx = int(index)
+        if idx < 0:
+            idx += len(pages)
+        if not (0 <= idx < len(pages)):
+            raise ValueError(f"标签页索引 {index} 超出范围（当前共 {len(pages)} 个标签页）。")
+        target = pages[idx]
+        self._active_page = target
+        with suppress(Exception):
+            await target.bring_to_front()
+        self.browser_revision += 1
+        return target
+
+    async def close_tab(self) -> dict[str, Any]:
+        pages = self.list_open_pages()
+        if not pages:
+            return {"closed": False, "remaining": 0}
+        cur = self.current_page
+        idx = pages.index(cur) if cur in pages else len(pages) - 1
+        self._page_stack = [p for p in self._page_stack if p is not cur]
+        if not cur.is_closed():
+            with suppress(Exception):
+                await cur.close()
+        remaining = self.list_open_pages()
+        if remaining:
+            next_idx = min(idx, len(remaining) - 1)
+            self._active_page = remaining[next_idx]
+            with suppress(Exception):
+                await self._active_page.bring_to_front()
+        else:
+            self._active_page = None
+        self.browser_revision += 1
+        return {"closed": True, "remaining": len(remaining)}
 
     def track_page(self, page: Page) -> None:
         if page.is_closed() or page in self._owned_pages:
@@ -831,6 +972,7 @@ class BrowserSession:
         if len(self._page_stack) <= 1:
             return
         top = self._page_stack.pop()
+        self._active_page = self._page_stack[-1] if self._page_stack else None
         if not close_tab and not top.is_closed():
             self._retained_pages.add(top)
         if close_tab and not top.is_closed():
@@ -839,10 +981,27 @@ class BrowserSession:
             except Exception:
                 pass
 
-    def register_network_tap(self, tap_name: str, url_pattern: str) -> NetworkTapBuffer:
-        buf = NetworkTapBuffer(tap_name=tap_name, url_pattern=url_pattern)
+    def register_network_tap(
+        self,
+        tap_name: str,
+        url_pattern: str,
+        *,
+        methods: list[str] | None = None,
+        json_only: bool = False,
+        max_items: int = 200,
+    ) -> NetworkTapBuffer:
+        buf = NetworkTapBuffer(
+            tap_name=tap_name,
+            url_pattern=url_pattern,
+            max_items=max_items,
+            methods=methods,
+            json_only=json_only,
+        )
         self.network_taps[tap_name] = buf
         return buf
+
+    def unregister_network_tap(self, tap_name: str) -> bool:
+        return self.network_taps.pop(tap_name, None) is not None
 
     def _attach_page_listeners(self, page: Page) -> None:
         if getattr(page, "_geefox_listeners_attached", False):
@@ -885,19 +1044,25 @@ class BrowserSession:
                         self._last_main_status = resp.status
                 rtype = req.resource_type
                 url = resp.url
+                req_method = str(req.method or "GET").upper()
                 content_type = (resp.headers.get("content-type") or "").lower()
 
                 is_api_candidate = rtype in ("xhr", "fetch") or "application/json" in content_type
                 matching_taps = [
-                    tap for tap in self.network_taps.values() if matches_url_pattern(url, tap.url_pattern)
+                    tap
+                    for tap in self.network_taps.values()
+                    if matches_url_pattern(url, tap.url_pattern)
+                    and (tap.methods is None or req_method in tap.methods)
                 ]
                 if not is_api_candidate and not matching_taps:
                     return
 
                 parsed_body: Any = None
+                is_json_body = False
                 if "json" in content_type:
                     try:
                         parsed_body = await resp.json()
+                        is_json_body = True
                     except Exception:
                         parsed_body = await resp.text()
                 elif matching_taps:
@@ -905,6 +1070,7 @@ class BrowserSession:
                         text_val = await resp.text()
                         try:
                             parsed_body = json.loads(text_val)
+                            is_json_body = True
                         except Exception:
                             parsed_body = text_val
                     except Exception:
@@ -920,12 +1086,14 @@ class BrowserSession:
                         for k, v in (req.headers or {}).items()
                         if str(k).lower() in _SAFE_REQ_HEADERS
                     }
+                safe_resp_headers = sanitize_http_headers(resp.headers)
 
                 entry = {
                     "url": url,
-                    "method": req.method,
+                    "method": req_method,
                     "status": resp.status,
                     "contentType": content_type,
+                    "headers": safe_resp_headers,
                     "body": parsed_body,
                     "postData": _redact_post_data(raw_post),
                     "requestHeaders": safe_headers,
@@ -934,6 +1102,8 @@ class BrowserSession:
                 if is_api_candidate and parsed_body is not None:
                     self.recent_api_log.append(entry)
                 for tap in matching_taps:
+                    if tap.json_only and not is_json_body:
+                        continue
                     tap.push(entry)
             except Exception:
                 pass
@@ -1335,12 +1505,14 @@ class BrowserSession:
                 await self.cancel_preview_pointer()
                 raise
             return
-        if action in ("back", "forward", "home"):
+        if action in ("back", "forward", "home", "reload"):
             await self.cancel_preview_pointer()
             self._preview_popup = None
             if action == "home":
                 if page.url != "about:blank":
                     await page.goto("about:blank", wait_until="commit", timeout=8000)
+            elif action == "reload":
+                await page.reload(wait_until="commit", timeout=15000)
             elif action == "forward":
                 await page.go_forward(wait_until="commit", timeout=8000)
             else:
@@ -1401,6 +1573,7 @@ class BrowserSession:
         await self._stop_proxy_bridge()
         await self.provider.close()
         self._page_stack.clear()
+        self._active_page = None
         self._started = False
         self._browser_disabled = False
         self._pending_browser_config = None

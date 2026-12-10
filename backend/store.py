@@ -23,6 +23,7 @@ from geefox_actuator.models.ir import GFlowWorkflow
 from backend.code_flow_schema import (
     detect_shared_module_references,
     is_code_flow_workflow,
+    is_managed_browser_code_flow,
     normalize_code_flow_workflow,
     validate_no_secret_input_defaults,
     validate_python_syntax,
@@ -1466,6 +1467,7 @@ class DesktopStore:
     ) -> dict[str, Any]:
         now = utc_now_iso()
         is_code = is_code_flow_workflow(workflow)
+        is_managed_code = is_managed_browser_code_flow(workflow)
         if is_code:
             validate_no_secret_input_defaults(workflow)
         flow_kind = "code" if is_code else "graph"
@@ -1476,7 +1478,13 @@ class DesktopStore:
         desc = str(workflow.get("description") or "").strip()
         domain = extract_target_domain(workflow)
         node_count = 0 if is_code else len(workflow.get("nodes", []))
-        default_rt = self.get_runtime("rt_none" if (is_code and not runtime_id) else runtime_id)
+        if is_code and not is_managed_code:
+            default_rt = self.get_runtime("rt_none")
+        elif is_code and is_managed_code:
+            explicit_rt = runtime_id if (runtime_id and runtime_id != "rt_none") else None
+            default_rt = self.get_runtime(explicit_rt)
+        else:
+            default_rt = self.get_runtime(runtime_id)
         tbl_rules = self._db.t("rules")
         tbl_snaps = self._db.t("rule_snapshots")
         wf_json = json.dumps(workflow, ensure_ascii=False)
@@ -1484,11 +1492,20 @@ class DesktopStore:
         with self._lock, closing(self._connect()) as conn, conn:
             conn.begin_immediate()
             existing = conn.execute(f"SELECT * FROM {tbl_rules} WHERE id = ?", (rule_id,)).fetchone()
-            effective_rt_id = (
-                "rt_none"
-                if is_code
-                else (runtime_id or (existing["runtime_id"] if existing else default_rt["id"]))
-            )
+            if is_code and not is_managed_code:
+                effective_rt_id = "rt_none"
+            elif is_code and is_managed_code:
+                if runtime_id and runtime_id != "rt_none":
+                    effective_rt_id = default_rt["id"]
+                elif existing and existing["runtime_id"] and existing["runtime_id"] != "rt_none":
+                    try:
+                        effective_rt_id = self.get_runtime(existing["runtime_id"])["id"]
+                    except KeyError:
+                        effective_rt_id = default_rt["id"]
+                else:
+                    effective_rt_id = default_rt["id"]
+            else:
+                effective_rt_id = runtime_id or (existing["runtime_id"] if existing else default_rt["id"])
             if existing:
                 try:
                     current_version = int(existing["version"] if existing["version"] is not None else 1)
@@ -1662,7 +1679,7 @@ class DesktopStore:
         wf["id"] = rule_id
         if not wf.get("name"):
             wf["name"] = snapshot["name"]
-        target_rt = "rt_none" if is_code_flow_workflow(wf) else None
+        target_rt = "rt_none" if (is_code_flow_workflow(wf) and not is_managed_browser_code_flow(wf)) else None
         return self.save_rule(wf, runtime_id=target_rt, snapshot_note=f"回滚至 v{int(version)}")
 
     def delete_rule(self, rule_id: str) -> bool:
@@ -1723,7 +1740,23 @@ class DesktopStore:
         except (KeyError, IndexError, TypeError):
             raw_flow_kind = ""
         flow_kind = "code" if (raw_flow_kind == "code" or is_code_flow_workflow(workflow)) else "graph"
-        if flow_kind == "code" or row["runtime_id"] == "rt_none":
+        if flow_kind == "code":
+            if is_managed_browser_code_flow(workflow):
+                stored_rt_id = row["runtime_id"]
+                rt = (
+                    (runtimes.get(stored_rt_id) if stored_rt_id and stored_rt_id != "rt_none" else None)
+                    or default_rt
+                    or {
+                        "id": "rt_local_chrome", "name": RUNTIME_NAMES["rt_local_chrome"], "logoKey": "chrome",
+                    }
+                )
+            else:
+                rt = {
+                    "id": "rt_none",
+                    "name": "无浏览器引擎 (HTTP/Python)",
+                    "logoKey": "none",
+                }
+        elif row["runtime_id"] == "rt_none":
             rt = {
                 "id": "rt_none",
                 "name": "无浏览器引擎 (HTTP/Python)",

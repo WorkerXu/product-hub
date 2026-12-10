@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -19,22 +20,33 @@ from typing import Any, Awaitable, Callable
 import uuid
 
 import httpx
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from backend.code_flow_schema import normalize_code_flow_workflow, validate_code_flow_inputs
+from backend.code_flow_schema import (
+    is_managed_browser_code_flow,
+    normalize_code_flow_workflow,
+    validate_code_flow_inputs,
+)
 from backend.code_flow_security import (
     SecretRedactor,
     collect_secret_values_from_inputs,
 )
+from backend.runtime_providers import DesktopBrowserPool, create_provider_from_profile
 from backend.store import DesktopStore
 from geefox_actuator.browser.provider import NoBrowserProvider
-from geefox_actuator.browser.proxy import ProxyResolverContext, ProxySpec
-from geefox_actuator.browser.session import BrowserSession
+from geefox_actuator.browser.proxy import ProxyResolverContext, ProxySpec, parse_proxy_url
+from geefox_actuator.browser.session import (
+    BrowserSession,
+    _UNSET as _SESSION_UNSET,
+    sanitize_http_headers,
+)
 from geefox_actuator.engine.nodes.ai_doc_nodes import _strip_json_fences, exec_doc_ocr
 from geefox_actuator.engine.nodes.cache_nodes import _build_cache_key, _open_cache_backend
 from geefox_actuator.engine.nodes.storage_system_nodes import exec_io_database, exec_io_file
 from geefox_actuator.engine.scope import ExecutionScope, StateStore
 from geefox_actuator.models.events import utc_now_iso
 from geefox_actuator.models.ir import GFlowNode
+from geefox_actuator.server.sessions import SessionActivity, SessionHub
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +59,75 @@ _STREAM_LINE_CAP_BYTES = 16 * 1024
 _RPC_MAX_BODY_BYTES = 16 * 1024 * 1024
 _RPC_HEADER_TIMEOUT_SEC = 15.0
 _RPC_BODY_TIMEOUT_SEC = 30.0
+
+_HIGH_RISK_COOKIE_NAME_RE = re.compile(
+    r"(?i)(session|sess|sid|token|auth|jwt|csrf|xsrf|clearance|secret|apikey|api_key|pass|ticket|credential|login|oauth|bearer|sso|remember|passport)"
+)
+
+_QUERY_ALL_JS = """([sel, fields, limit]) => {
+  const nodes = Array.from(document.querySelectorAll(sel)).slice(0, limit);
+  const extract = (root, spec) => {
+    const raw = String(spec || '').trim();
+    if (!raw || raw === 'text') return (root.innerText || root.textContent || '').trim();
+    if (raw === 'html') return root.innerHTML;
+    if (raw.startsWith('@')) return root.getAttribute(raw.slice(1));
+    const sep = raw.indexOf('::');
+    if (sep !== -1) {
+      const subSel = raw.slice(0, sep).trim();
+      const target = subSel ? root.querySelector(subSel) : root;
+      if (!target) return null;
+      const what = raw.slice(sep + 2).trim();
+      if (!what || what === 'text') return (target.innerText || target.textContent || '').trim();
+      if (what === 'html') return target.innerHTML;
+      if (what.startsWith('@')) return target.getAttribute(what.slice(1));
+      return (target.innerText || target.textContent || '').trim();
+    }
+    const sub = root.querySelector(raw);
+    return sub ? (sub.innerText || sub.textContent || '').trim() : null;
+  };
+  return nodes.map((el) => {
+    if (!fields || Object.keys(fields).length === 0) {
+      return {
+        text: (el.innerText || el.textContent || '').trim(),
+        html: el.innerHTML,
+        href: el.getAttribute('href'),
+        src: el.getAttribute('src'),
+      };
+    }
+    const row = {};
+    for (const [k, spec] of Object.entries(fields)) {
+      row[k] = extract(el, spec);
+    }
+    return row;
+  });
+}"""
+
+
+def is_high_risk_cookie(cookie: dict[str, Any]) -> bool:
+    """Return True only for auth/session/token/httpOnly or long opaque cookies (never trivial UI prefs)."""
+    val = str(cookie.get("value") or "")
+    stripped = val.strip()
+    if len(stripped) < 6:
+        return False
+    if bool(cookie.get("httpOnly")):
+        return True
+    name = str(cookie.get("name") or "").strip()
+    if name and _HIGH_RISK_COOKIE_NAME_RE.search(name):
+        return True
+    if len(stripped) >= 20 and " " not in stripped:
+        return True
+    return False
+
+
+def _register_cdp_url_in_redactor(redactor: SecretRedactor, ws_url: str | None) -> None:
+    if not ws_url:
+        return
+    redactor.register(ws_url)
+    marker = "/devtools/browser/"
+    if marker in ws_url:
+        token = ws_url.split(marker, 1)[1].split("?", 1)[0].strip()
+        if token:
+            redactor.register(token)
 
 
 async def _wait_for_leader_exit(
@@ -148,9 +229,10 @@ class CodeFlowRunResult:
     logs: list[dict[str, Any]] = field(default_factory=list)
     dryRun: bool = False
     httpStats: dict[str, int] = field(default_factory=dict)
+    sessionId: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "ok": self.status == "completed",
             "runId": self.runId,
             "ruleId": self.ruleId,
@@ -168,6 +250,9 @@ class CodeFlowRunResult:
             "dryRun": self.dryRun,
             "httpStats": self.httpStats,
         }
+        if self.sessionId:
+            out["sessionId"] = self.sessionId
+        return out
 
 
 class _NoOpReadonlyCache:
@@ -201,7 +286,11 @@ class CodeFlowRunner:
         pi_service: Any = None,
         broadcaster: Any = None,
         proxy_context: ProxyResolverContext | None = None,
+        hub: SessionHub | None = None,
+        browsers: DesktopBrowserPool | None = None,
+        extension_hub: Any = None,
         on_progress: Callable[[list[dict[str, Any]], dict[str, list[Any]], str], Awaitable[None] | None] | None = None,
+        on_human_checkpoint: Callable[[dict[str, Any] | None], Awaitable[None] | None] | None = None,
         emit_hook_after_persist: Callable[[str, list[Any], dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> None:
         self.store = store
@@ -209,7 +298,11 @@ class CodeFlowRunner:
         self.pi_service = pi_service
         self.broadcaster = broadcaster
         self.proxy_context = proxy_context
+        self.hub = hub
+        self.browsers = browsers
+        self.extension_hub = extension_hub
         self.on_progress = on_progress
+        self.on_human_checkpoint = on_human_checkpoint
         self.emit_hook_after_persist = emit_hook_after_persist
 
         self.live_stages: list[dict[str, Any]] = []
@@ -223,10 +316,13 @@ class CodeFlowRunner:
         self._stop_requested = False
         self._rpc_token_revoked = False
         self._kill_escalation_task: asyncio.Task[None] | None = None
+        self._active_checkpoint_id: str | None = None
 
     def request_stop(self, *, grace_sec: float = 2.0) -> None:
         self._stop_requested = True
         self._rpc_token_revoked = True
+        if self._active_checkpoint_id and self.hub is not None:
+            self.hub.resolve_human_checkpoint(self._active_checkpoint_id, action="cancel")
         proc = self._proc
         pgid = self._pgid
         if proc is not None and proc.returncode is None:
@@ -302,6 +398,12 @@ class CodeFlowRunner:
         schedule_id: str | None = None,
         timeout_seconds: float | None = None,
         allow_secrets: bool = True,
+        runtime: dict[str, Any] | None = None,
+        headless: bool | None = None,
+        browser_session_id: str | None = None,
+        load_storage_snapshot: bool | None = None,
+        auto_skip_human: bool | None = None,
+        browser_provider_factory: Callable[..., Any] | None = None,
     ) -> CodeFlowRunResult:
         workflow = normalize_code_flow_workflow(workflow_raw, validate_syntax=True)
         resolved_inputs = validate_code_flow_inputs(workflow, inputs)
@@ -315,6 +417,13 @@ class CodeFlowRunner:
             if timeout_seconds is not None
             else (workflow.get("timeoutSeconds") or 1800)
         )
+        is_managed_browser = is_managed_browser_code_flow(workflow)
+        cdp_enabled = bool(workflow.get("browserCdpEnabled", False))
+        effective_auto_skip_human = (
+            bool(auto_skip_human)
+            if auto_skip_human is not None
+            else (bool(dry_run) and not browser_session_id)
+        )
 
         # Ensure shared modules are materialized on disk before spawning worker.
         code_modules_dir = await asyncio.to_thread(self.store.materialize_shared_modules)
@@ -327,6 +436,91 @@ class CodeFlowRunner:
         self._rpc_token_revoked = False
         self._pgid = None
         self._kill_escalation_task = None
+        self._active_checkpoint_id = None
+
+        managed_session: BrowserSession | None = None
+        managed_session_id: str | None = None
+        managed_provider: Any = None
+        ephemeral_artifact_dir: Path | None = None
+        preview_started = False
+
+        if is_managed_browser:
+            if not isinstance(runtime, dict) or not runtime.get("id") or runtime.get("id") == "rt_none":
+                raise ValueError("托管浏览器模式需要配置有效的浏览器运行环境（不能为 rt_none）。")
+            eff_runtime = {**runtime, "headless": bool(headless)} if headless is not None else dict(runtime)
+            rt_kind = str(eff_runtime.get("kind") or "")
+            rt_conn = str(eff_runtime.get("connectionMode") or "")
+            if cdp_enabled and (rt_kind == "extension-bridge" or rt_conn == "connect"):
+                raise ValueError(
+                    "原生 Playwright CDP 逃生舱不支持 GeeFox 插件连接或外部 CDP 连接模式，请使用托管启动的 Chromium/CloakBrowser 运行环境。"
+                )
+            if dry_run and not allow_secrets and rt_kind == "extension-bridge":
+                raise ValueError("未保存的内联试跑禁止使用 GeeFox 插件连接，请先保存流程或改用托管 Chromium 环境。")
+
+            force_ephemeral = bool(dry_run)
+            eff_load_snapshot = (
+                bool(load_storage_snapshot)
+                if load_storage_snapshot is not None
+                else (bool(dry_run) and bool(allow_secrets))
+            )
+            if browser_provider_factory is not None:
+                managed_provider = browser_provider_factory(
+                    eff_runtime,
+                    force_ephemeral=force_ephemeral,
+                    load_storage_snapshot=eff_load_snapshot,
+                    expose_cdp=cdp_enabled,
+                )
+            else:
+                managed_provider = create_provider_from_profile(
+                    eff_runtime,
+                    pool=self.browsers,
+                    data_dir=self.store.data_dir,
+                    extension_hub=self.extension_hub,
+                    force_ephemeral=force_ephemeral,
+                    load_storage_snapshot=eff_load_snapshot,
+                    expose_cdp=cdp_enabled,
+                )
+            managed_provider.validate()
+
+            rt_proxy_raw = str(eff_runtime.get("proxyUrl") or "").strip()
+            if rt_proxy_raw and "@" in rt_proxy_raw:
+                with suppress(Exception):
+                    parsed_rt_px = parse_proxy_url(rt_proxy_raw)
+                    if parsed_rt_px.password:
+                        redactor.register(parsed_rt_px.password)
+
+            managed_session_id = browser_session_id or (
+                f"dry_{effective_run_id}" if dry_run else f"task_{effective_run_id}"
+            )
+            if dry_run:
+                ephemeral_artifact_dir = (
+                    self.store.data_dir / "ephemeral-artifacts" / f"{effective_run_id}_{uuid.uuid4().hex[:8]}"
+                )
+                ephemeral_artifact_dir.mkdir(parents=True, exist_ok=True)
+                run_artifact_dir = ephemeral_artifact_dir
+            else:
+                run_artifact_dir = self.hub.artifact_dir if self.hub is not None else (self.store.data_dir / "artifacts")
+
+            managed_session = BrowserSession(
+                session_id=managed_session_id,
+                provider=managed_provider,
+                headless=bool(eff_runtime.get("headless", True)),
+                artifact_dir=run_artifact_dir,
+            )
+            if self.proxy_context is not None and isinstance(self.proxy_context.default_override, dict):
+                ov = self.proxy_context.default_override
+                if ov.get("direct") is True:
+                    managed_session.explicit_direct_proxy = True
+                elif ov.get("host") and ov.get("port"):
+                    ov_spec = ProxySpec.from_dict(ov)
+                    if ov_spec.password:
+                        redactor.register(ov_spec.password)
+                    await managed_session.switch_proxy(
+                        ov_spec,
+                        apply_scope="all",
+                        preserve_state=False,
+                        reopen_url=False,
+                    )
 
         allowed_secrets: set[str] = (
             set()
@@ -369,6 +563,543 @@ class CodeFlowRunner:
             headless=True,
             artifact_dir=str(self.store.data_dir / "artifacts"),
         )
+
+        def _require_managed_session() -> BrowserSession:
+            if not is_managed_browser or managed_session is None:
+                raise RuntimeError(
+                    "当前代码流运行在无浏览器模式（browserMode='none'），无法调用 ctx.browser.*。"
+                    "请在流程契约中开启「托管浏览器」模式。"
+                )
+            return managed_session
+
+        async def _ensure_browser_page() -> Any:
+            nonlocal preview_started
+            sess = _require_managed_session()
+            was_started = sess.is_started
+            page = await sess.ensure_started()
+            if not was_started or not preview_started:
+                await sess.start_preview(effective_run_id)
+                preview_started = True
+            if cdp_enabled and managed_provider is not None:
+                _register_cdp_url_in_redactor(redactor, getattr(managed_provider, "cdp_ws_url", None))
+            return page
+
+        async def _notify_checkpoint(cp: dict[str, Any] | None) -> None:
+            if self.on_human_checkpoint is not None:
+                try:
+                    cb_res = self.on_human_checkpoint(cp)
+                    if asyncio.iscoroutine(cb_res):
+                        await cb_res
+                except Exception:
+                    pass
+
+        async def _handle_browser_rpc(method: str, params: dict[str, Any]) -> Any:
+            sess = _require_managed_session()
+
+            # Non-locking or pre-start-safe RPCs
+            if method == "browser.sleep":
+                total_sec = max(0.0, min(float(params.get("ms") or 0) / 1000.0, max(1.0, effective_timeout)))
+                deadline = time.monotonic() + total_sec
+                while not self._stop_requested and not self._rpc_token_revoked:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    await asyncio.sleep(min(0.1, rem))
+                return {"ok": True}
+
+            if method == "browser.start_capture":
+                url_pattern = str(params.get("urlPattern") or "")
+                methods_in = params.get("methods")
+                methods_list = [str(m).upper() for m in methods_in] if isinstance(methods_in, list) and methods_in else None
+                json_only = bool(params.get("jsonOnly", True))
+                capture_id = f"cap_{uuid.uuid4().hex[:10]}"
+                sess.register_network_tap(capture_id, url_pattern, methods=methods_list, json_only=json_only)
+                return {"captureId": capture_id}
+
+            if method == "browser.read_captured":
+                capture_id = str(params.get("captureId") or "")
+                tap = sess.network_taps.get(capture_id)
+                if tap is None:
+                    raise KeyError(f"未找到网络监听捕获 ID：{capture_id}")
+                clear = bool(params.get("clear", True))
+                limit = max(1, min(1000, int(params.get("limit") or 100)))
+                entries = tap.pop_entries(clear=clear, limit=limit)
+                return {
+                    "items": [
+                        {
+                            "url": e.get("url", ""),
+                            "method": e.get("method", "GET"),
+                            "status": e.get("status"),
+                            "headers": sanitize_http_headers(e.get("headers")),
+                            "body": e.get("body"),
+                            "contentType": e.get("contentType", ""),
+                            "timestamp": e.get("timestamp", ""),
+                        }
+                        for e in entries
+                    ]
+                }
+
+            if method == "browser.stop_capture":
+                capture_id = str(params.get("captureId") or "")
+                sess.unregister_network_tap(capture_id)
+                return {"ok": True}
+
+            if method == "browser.wait_for_human":
+                title = str(params.get("title") or "等待人工完成操作").strip() or "等待人工完成操作"
+                instructions = str(params.get("instructions") or "").strip()
+                input_fields = params.get("inputFields") if isinstance(params.get("inputFields"), list) else []
+                timeout_sec = max(5, min(3600, int(params.get("timeoutSeconds") or 300)))
+                if effective_auto_skip_human:
+                    _append_log(
+                        {
+                            "timestamp": utc_now_iso(),
+                            "level": "warning",
+                            "message": redactor.redact_text(f"试跑模式自动跳过人工介入等待点：{title}"),
+                            "fields": {"reason": "dry_run_auto_skip"},
+                        },
+                        active_stage_id,
+                    )
+                    return {"skipped": True, "reason": "dry_run_auto_skip", "userInputs": {}}
+
+                if self.hub is None:
+                    raise RuntimeError("当前运行器未绑定 SessionHub，无法挂起人工介入等待点。")
+
+                async with sess.execution_lock:
+                    page = await _ensure_browser_page()
+                    cur_url = page.url
+
+                checkpoint_id = f"cp_{uuid.uuid4().hex[:12]}"
+                evt = asyncio.Event()
+                res_payload: dict[str, Any] = {}
+                stage_label = (
+                    stages_by_id[active_stage_id]["label"]
+                    if active_stage_id and active_stage_id in stages_by_id
+                    else "人工介入"
+                )
+                cp_prompt = {
+                    "checkpointId": checkpoint_id,
+                    "title": redactor.redact_text(title),
+                    "instructions": redactor.redact_text(instructions),
+                    "inputFields": redactor.redact_obj(input_fields),
+                    "pageUrl": redactor.redact_text(cur_url),
+                    "nodeLabel": redactor.redact_text(str(stage_label)),
+                    "timeoutSeconds": timeout_sec,
+                    "createdAt": utc_now_iso(),
+                }
+                self.hub.human_checkpoints[checkpoint_id] = (evt, res_payload)
+                self._active_checkpoint_id = checkpoint_id
+                sess.awaiting_human = True
+                await _notify_checkpoint(cp_prompt)
+                await _notify_stage_progress(f"等待人工介入 · {title}")
+                if managed_session_id:
+                    await self.hub.broadcast_preview_event(
+                        managed_session_id,
+                        {"type": "checkpoint.waiting", "sessionId": managed_session_id, "checkpoint": cp_prompt},
+                    )
+                    await self.hub.broadcast(
+                        managed_session_id,
+                        {"event": "node.waiting_human", "sessionId": managed_session_id, "checkpointPrompt": cp_prompt},
+                    )
+                if self.broadcaster is not None:
+                    with suppress(Exception):
+                        self.broadcaster.publish(
+                            "tasks",
+                            "checkpoint_waiting",
+                            entity_id=effective_run_id,
+                            meta={"checkpointId": checkpoint_id, "title": cp_prompt["title"]},
+                        )
+                try:
+                    await asyncio.wait_for(evt.wait(), timeout=float(timeout_sec))
+                except TimeoutError as exc:
+                    raise TimeoutError(f"人工介入等待点「{title}」等待超时（超过 {timeout_sec} 秒）。") from exc
+                finally:
+                    sess.awaiting_human = False
+                    self._active_checkpoint_id = None
+                    self.hub.human_checkpoints.pop(checkpoint_id, None)
+                    await _notify_checkpoint(None)
+                    resolved_action = str(res_payload.get("action") or "timeout")
+                    if managed_session_id:
+                        await self.hub.broadcast_preview_event(
+                            managed_session_id,
+                            {
+                                "type": "checkpoint.resolved",
+                                "sessionId": managed_session_id,
+                                "checkpointId": checkpoint_id,
+                                "action": resolved_action,
+                            },
+                        )
+                        await self.hub.broadcast(
+                            managed_session_id,
+                            {
+                                "event": "node.resumed",
+                                "sessionId": managed_session_id,
+                                "checkpointId": checkpoint_id,
+                                "action": resolved_action,
+                            },
+                        )
+
+                action = str(res_payload.get("action") or "resume")
+                if action != "resume":
+                    raise RuntimeError(f"用户中止了人工介入等待点「{title}」。")
+                await _notify_stage_progress(f"继续执行 {stage_label}")
+                return {
+                    "skipped": False,
+                    "action": "resume",
+                    "userInputs": dict(res_payload.get("userInputs") or {}),
+                }
+
+            # Execution-locked browser operations
+            async with sess.execution_lock:
+                if method == "browser.block_resources":
+                    raw_types = params.get("types") or ["image", "media", "font"]
+                    blocked_set = {str(t).strip().lower() for t in raw_types if str(t).strip()}
+                    if not sess.is_started:
+                        pending = sess._pending_browser_config or {  # noqa: SLF001
+                            "ctx_opts": {}, "headers": {}, "cookies": [], "blocked_types": set(), "viewport": None,
+                        }
+                        pending["blocked_types"] = set(pending.get("blocked_types") or ()) | blocked_set
+                        sess._pending_browser_config = pending  # noqa: SLF001
+                    else:
+                        page = await _ensure_browser_page()
+                        await sess.apply_browser_config(page, {"blocked_types": blocked_set})
+                    return {"ok": True, "blockedTypes": sorted(blocked_set)}
+
+                if method == "browser.switch_proxy":
+                    prof_raw = params.get("profile")
+                    spec: ProxySpec | None = None
+                    if prof_raw is not None and str(prof_raw).strip() and str(prof_raw).strip().lower() != "direct":
+                        text = str(prof_raw).strip()
+                        if "://" in text:
+                            spec = parse_proxy_url(text, name="动态切换代理")
+                        else:
+                            prof = await asyncio.to_thread(self.store.resolve_proxy, text)
+                            if not prof:
+                                raise ValueError(f"找不到或已停用指定的代理配置：{text}")
+                            spec = ProxySpec.from_dict(prof)
+                        if spec.password:
+                            redactor.register(spec.password)
+                    res = await sess.switch_proxy(
+                        spec,
+                        apply_scope="browser_only",
+                        preserve_state=True,
+                        reopen_url=False,
+                    )
+                    if cdp_enabled and managed_provider is not None:
+                        _register_cdp_url_in_redactor(redactor, getattr(managed_provider, "cdp_ws_url", None))
+                    return res
+
+                if method == "browser.rotate_identity":
+                    if getattr(sess.provider, "kind", "") != "cloakbrowser":
+                        raise ValueError("ctx.browser.rotate_identity() 仅支持 CloakBrowser 运行环境。")
+                    prof_raw = params.get("proxyProfile")
+                    proxy_arg: Any = _SESSION_UNSET
+                    if prof_raw is not None:
+                        text = str(prof_raw).strip()
+                        if not text or text.lower() == "direct":
+                            proxy_arg = None
+                        elif "://" in text:
+                            proxy_arg = parse_proxy_url(text, name="身份轮换代理")
+                        else:
+                            prof = await asyncio.to_thread(self.store.resolve_proxy, text)
+                            if not prof:
+                                raise ValueError(f"找不到或已停用指定的代理配置：{text}")
+                            proxy_arg = ProxySpec.from_dict(prof)
+                        if isinstance(proxy_arg, ProxySpec) and proxy_arg.password:
+                            redactor.register(proxy_arg.password)
+                    res = await sess.recreate_cloak_identity(
+                        fingerprint_override={"seedMode": "random_per_run"},
+                        proxy_spec=proxy_arg,
+                        force_geoip_refresh=proxy_arg is not _SESSION_UNSET,
+                        preserve_state=False,
+                        reopen_url=False,
+                    )
+                    if not preview_started and sess.is_started:
+                        await sess.start_preview(effective_run_id)
+                        preview_started = True
+                    if cdp_enabled and managed_provider is not None:
+                        _register_cdp_url_in_redactor(redactor, getattr(managed_provider, "cdp_ws_url", None))
+                    return res
+
+                if method == "browser.cdp_endpoint":
+                    if not cdp_enabled:
+                        raise PermissionError(
+                            "当前代码流未开启原生 Playwright CDP 逃生舱（browserCdpEnabled=false）。"
+                            "请在流程契约中启用后再调用 ctx.browser.cdp_endpoint() / playwright()。"
+                        )
+                    if getattr(sess.provider, "kind", "") == "extension-bridge" or getattr(sess.provider, "mode", "") == "connect":
+                        raise PermissionError("当前运行环境不支持原生 Playwright CDP 逃生舱。")
+                    page = await _ensure_browser_page()
+                    ws_url = getattr(sess.provider, "cdp_ws_url", None)
+                    if not ws_url:
+                        raise RuntimeError("托管浏览器未暴露本地 CDP WebSocket 地址。")
+                    _register_cdp_url_in_redactor(redactor, ws_url)
+                    pages = sess.list_open_pages()
+                    page_idx = pages.index(page) if page in pages else 0
+                    return {"wsUrl": ws_url, "currentUrl": page.url, "pageIndex": page_idx}
+
+                # All page-level operations lazily start the browser and live preview
+                page = await _ensure_browser_page()
+
+                if method == "browser.goto":
+                    raw_url = str(params.get("url") or "").strip()
+                    if not raw_url:
+                        raise ValueError("ctx.browser.goto 需要提供 url。")
+                    target_url = (
+                        raw_url
+                        if raw_url.startswith(("http://", "https://", "file://", "about:", "data:"))
+                        else f"https://{raw_url}"
+                    )
+                    wait_until = str(params.get("waitUntil") or "domcontentloaded")
+                    timeout_ms = max(1000, int(params.get("timeoutMs") or 30000))
+                    resp = await page.goto(target_url, wait_until=wait_until, timeout=timeout_ms)  # type: ignore[arg-type]
+                    sess.browser_revision += 1
+                    return {
+                        "url": page.url,
+                        "title": await page.title(),
+                        "status": resp.status if resp is not None else None,
+                    }
+
+                if method == "browser.reload":
+                    wait_until = str(params.get("waitUntil") or "domcontentloaded")
+                    timeout_ms = max(1000, int(params.get("timeoutMs") or 30000))
+                    resp = await page.reload(wait_until=wait_until, timeout=timeout_ms)  # type: ignore[arg-type]
+                    sess.browser_revision += 1
+                    return {
+                        "url": page.url,
+                        "title": await page.title(),
+                        "status": resp.status if resp is not None else None,
+                    }
+
+                if method == "browser.back":
+                    timeout_ms = max(1000, int(params.get("timeoutMs") or 15000))
+                    await page.go_back(wait_until="domcontentloaded", timeout=timeout_ms)
+                    sess.browser_revision += 1
+                    return {"url": page.url, "title": await page.title()}
+
+                if method == "browser.url":
+                    return {"url": page.url}
+
+                if method == "browser.title":
+                    return {"title": await page.title()}
+
+                if method == "browser.new_tab":
+                    return await sess.new_tab(
+                        url=params.get("url"),
+                        wait_until=str(params.get("waitUntil") or "domcontentloaded"),
+                        timeout_ms=max(1000, int(params.get("timeoutMs") or 30000)),
+                    )
+
+                if method == "browser.switch_tab":
+                    target = await sess.switch_tab(int(params.get("index") or 0))
+                    return {"index": int(params.get("index") or 0), "url": target.url}
+
+                if method == "browser.close_tab":
+                    return await sess.close_tab()
+
+                if method == "browser.wait_for":
+                    selector = str(params.get("selector") or "").strip()
+                    if not selector:
+                        raise ValueError("ctx.browser.wait_for 需要提供 selector。")
+                    state = str(params.get("state") or "visible")
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 15000))
+                    try:
+                        await page.locator(selector).first.wait_for(state=state, timeout=timeout_ms)  # type: ignore[arg-type]
+                        return {"ok": True}
+                    except PlaywrightTimeoutError:
+                        return {"ok": False}
+
+                if method == "browser.wait_for_url":
+                    pattern = str(params.get("pattern") or "")
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 15000))
+                    if pattern.startswith("re:"):
+                        matcher: Any = re.compile(pattern[3:])
+                    elif "*" in pattern:
+                        matcher = pattern
+                    else:
+                        matcher = lambda u, sub=pattern: sub in str(u)
+                    await page.wait_for_url(matcher, timeout=timeout_ms)
+                    return {"url": page.url}
+
+                if method == "browser.click":
+                    selector = str(params.get("selector") or "").strip()
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 10000))
+                    force = bool(params.get("force", False))
+                    await page.locator(selector).first.click(timeout=timeout_ms, force=force)
+                    sess.browser_revision += 1
+                    return {"ok": True}
+
+                if method == "browser.fill":
+                    selector = str(params.get("selector") or "").strip()
+                    value = str(params.get("value") or "")
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 10000))
+                    await page.locator(selector).first.fill(value, timeout=timeout_ms)
+                    sess.browser_revision += 1
+                    return {"ok": True}
+
+                if method == "browser.type":
+                    selector = str(params.get("selector") or "").strip()
+                    text_val = str(params.get("text") or "")
+                    delay_ms = max(0, int(params.get("delayMs") or 30))
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 10000))
+                    loc = page.locator(selector).first
+                    await loc.click(timeout=timeout_ms)
+                    await loc.press_sequentially(text_val, delay=delay_ms, timeout=timeout_ms)
+                    sess.browser_revision += 1
+                    return {"ok": True}
+
+                if method == "browser.press":
+                    key = str(params.get("key") or "").strip()
+                    selector = params.get("selector")
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 10000))
+                    if selector:
+                        await page.locator(str(selector)).first.press(key, timeout=timeout_ms)
+                    else:
+                        await page.keyboard.press(key)
+                    sess.browser_revision += 1
+                    return {"ok": True}
+
+                if method == "browser.select":
+                    selector = str(params.get("selector") or "").strip()
+                    value = params.get("value")
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 10000))
+                    selected = await page.locator(selector).first.select_option(value, timeout=timeout_ms)
+                    sess.browser_revision += 1
+                    return {"selected": selected}
+
+                if method == "browser.hover":
+                    selector = str(params.get("selector") or "").strip()
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 10000))
+                    await page.locator(selector).first.hover(timeout=timeout_ms)
+                    sess.browser_revision += 1
+                    return {"ok": True}
+
+                if method == "browser.scroll":
+                    delta_y = float(params.get("deltaY") if params.get("deltaY") is not None else 800)
+                    selector = params.get("selector")
+                    to_bottom = bool(params.get("toBottom", False))
+                    if to_bottom:
+                        if selector:
+                            await page.locator(str(selector)).first.evaluate(
+                                "el => { el.scrollTop = el.scrollHeight; }"
+                            )
+                        else:
+                            await page.evaluate("() => window.scrollTo(0, document.documentElement.scrollHeight)")
+                    else:
+                        if selector:
+                            await page.locator(str(selector)).first.evaluate(
+                                "(el, dy) => { el.scrollTop += dy; }",
+                                delta_y,
+                            )
+                        else:
+                            await page.evaluate("(dy) => window.scrollBy(0, dy)", delta_y)
+                    sess.browser_revision += 1
+                    return {"ok": True}
+
+                if method == "browser.text":
+                    selector = str(params.get("selector") or "").strip()
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 5000))
+                    txt = await page.locator(selector).first.inner_text(timeout=timeout_ms)
+                    return {"text": txt}
+
+                if method == "browser.html":
+                    selector = params.get("selector")
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 5000))
+                    if selector:
+                        html_val = await page.locator(str(selector)).first.inner_html(timeout=timeout_ms)
+                    else:
+                        html_val = await page.content()
+                    return {"html": html_val}
+
+                if method == "browser.attr":
+                    selector = str(params.get("selector") or "").strip()
+                    attr_name = str(params.get("name") or "").strip()
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 5000))
+                    val = await page.locator(selector).first.get_attribute(attr_name, timeout=timeout_ms)
+                    return {"value": val}
+
+                if method == "browser.query_all":
+                    selector = str(params.get("selector") or "").strip()
+                    fields = params.get("fields") if isinstance(params.get("fields"), dict) else None
+                    limit = max(1, min(5000, int(params.get("limit") or 200)))
+                    items = await page.evaluate(_QUERY_ALL_JS, [selector, fields, limit])
+                    return {"items": items if isinstance(items, list) else []}
+
+                if method == "browser.eval":
+                    expression = str(params.get("expression") or "")
+                    if params.get("hasArg"):
+                        val = await page.evaluate(expression, params.get("arg"))
+                    else:
+                        val = await page.evaluate(expression)
+                    return {"value": val}
+
+                if method == "browser.wait_response":
+                    url_pattern = str(params.get("urlPattern") or "")
+                    timeout_ms = max(100, int(params.get("timeoutMs") or 15000))
+                    json_only = bool(params.get("jsonOnly", True))
+                    tmp_id = f"wait_{uuid.uuid4().hex[:10]}"
+                    tap = sess.register_network_tap(tmp_id, url_pattern, json_only=json_only, max_items=10)
+                    try:
+                        entry = await tap.wait_entry(timeout_ms=timeout_ms)
+                    finally:
+                        sess.unregister_network_tap(tmp_id)
+                    if entry is None:
+                        raise TimeoutError(f"等待匹配 '{url_pattern}' 的响应超时（{timeout_ms}ms）。")
+                    return {
+                        "url": entry.get("url", ""),
+                        "method": entry.get("method", "GET"),
+                        "status": entry.get("status"),
+                        "headers": sanitize_http_headers(entry.get("headers")),
+                        "body": entry.get("body"),
+                        "contentType": entry.get("contentType", ""),
+                        "timestamp": entry.get("timestamp", ""),
+                    }
+
+                if method == "browser.cookies":
+                    assert sess.context is not None
+                    urls = params.get("urls")
+                    raw_cookies = (
+                        await sess.context.cookies([str(u) for u in urls])
+                        if isinstance(urls, list) and urls
+                        else await sess.context.cookies()
+                    )
+                    secrets_to_redact: list[str] = []
+                    for ck in raw_cookies:
+                        if isinstance(ck, dict) and is_high_risk_cookie(ck):
+                            val = str(ck.get("value") or "")
+                            if val:
+                                redactor.register(val)
+                                secrets_to_redact.append(val)
+                    return {"cookies": raw_cookies, "secretsToRedact": secrets_to_redact}
+
+                if method == "browser.set_cookies":
+                    assert sess.context is not None
+                    raw_cookies = params.get("cookies") or []
+                    for ck in raw_cookies:
+                        if isinstance(ck, dict) and is_high_risk_cookie(ck):
+                            val = str(ck.get("value") or "")
+                            if val:
+                                redactor.register(val)
+                    await sess.context.add_cookies(raw_cookies)
+                    return {"ok": True}
+
+                if method == "browser.screenshot":
+                    full_page = bool(params.get("fullPage", False))
+                    selector = params.get("selector")
+                    label = str(params.get("label") or "").strip()
+                    if selector:
+                        raw_png = await page.locator(str(selector)).first.screenshot(type="png")
+                    else:
+                        raw_png = await page.screenshot(type="png", full_page=full_page)
+                    fname = f"{re.sub(r'[^a-zA-Z0-9_-]', '_', label)[:40] or 'shot'}.png"
+                    meta = sess.artifacts.save_bytes(raw_png, fname, mime_type="image/png")
+                    return {
+                        "path": meta["path"],
+                        "bytes": meta["sizeBytes"],
+                        "artifactId": meta["artifactId"],
+                        "url": meta["url"],
+                    }
+
+                raise ValueError(f"Unknown browser RPC method: {method}")
 
         completion_state: dict[str, Any] = {
             "completed": False,
@@ -1024,6 +1755,9 @@ class CodeFlowRunner:
                     res.setdefault("dryRun", True)
                 return res
 
+            if method.startswith("browser."):
+                return await _handle_browser_rpc(method, params)
+
             if method == "run.complete":
                 completion_state["completed"] = True
                 completion_state["result"] = redactor.redact_obj(params.get("result"))
@@ -1174,41 +1908,7 @@ class CodeFlowRunner:
                     writer.close()
                     await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
 
-        rpc_server = await asyncio.start_server(_handle_rpc_client, "127.0.0.1", 0, limit=1024 * 1024)
-        sock = rpc_server.sockets[0]
-        rpc_port = sock.getsockname()[1]
-        rpc_url = f"http://127.0.0.1:{rpc_port}/rpc"
-
-        worker_env: dict[str, str] = {}
-        for k in (
-            "PATH",
-            "HOME",
-            "USER",
-            "LANG",
-            "LC_ALL",
-            "TZ",
-            "VIRTUAL_ENV",
-            "SSL_CERT_FILE",
-            "REQUESTS_CA_BUNDLE",
-            "TMPDIR",
-            "TEMP",
-            "TMP",
-            "SYSTEMROOT",
-        ):
-            if k in os.environ:
-                worker_env[k] = os.environ[k]
-        if os.environ.get("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL") == "1":
-            worker_env["PRODUCT_HUB_ALLOW_LOCAL_TEST_URL"] = "1"
-        existing_py = os.environ.get("PYTHONPATH", "")
-        py_parts = [str(code_modules_dir), str(_REPO_ROOT)]
-        if existing_py:
-            py_parts.append(existing_py)
-        worker_env["PYTHONPATH"] = os.pathsep.join(py_parts)
-        worker_env["PYTHONUNBUFFERED"] = "1"
-        worker_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        worker_env["PH_RPC_URL"] = rpc_url
-        worker_env["PH_RPC_TOKEN"] = rpc_token
-
+        rpc_server: asyncio.AbstractServer | None = None
         t0 = time.perf_counter()
         stdout_task: asyncio.Task[None] | None = None
         stderr_task: asyncio.Task[None] | None = None
@@ -1273,6 +1973,47 @@ class CodeFlowRunner:
                 _emit_line(bytes(buf), truncated=discarding)
 
         try:
+            if managed_session is not None and managed_session_id and self.hub is not None:
+                async with self.hub.lock:
+                    self.hub.sessions[managed_session_id] = managed_session
+                    activity = self.hub.activity.setdefault(managed_session_id, SessionActivity())
+                    activity.pending += 1
+
+            rpc_server = await asyncio.start_server(_handle_rpc_client, "127.0.0.1", 0, limit=1024 * 1024)
+            sock = rpc_server.sockets[0]
+            rpc_port = sock.getsockname()[1]
+            rpc_url = f"http://127.0.0.1:{rpc_port}/rpc"
+
+            worker_env: dict[str, str] = {}
+            for k in (
+                "PATH",
+                "HOME",
+                "USER",
+                "LANG",
+                "LC_ALL",
+                "TZ",
+                "VIRTUAL_ENV",
+                "SSL_CERT_FILE",
+                "REQUESTS_CA_BUNDLE",
+                "TMPDIR",
+                "TEMP",
+                "TMP",
+                "SYSTEMROOT",
+            ):
+                if k in os.environ:
+                    worker_env[k] = os.environ[k]
+            if os.environ.get("PRODUCT_HUB_ALLOW_LOCAL_TEST_URL") == "1":
+                worker_env["PRODUCT_HUB_ALLOW_LOCAL_TEST_URL"] = "1"
+            existing_py = os.environ.get("PYTHONPATH", "")
+            py_parts = [str(code_modules_dir), str(_REPO_ROOT)]
+            if existing_py:
+                py_parts.append(existing_py)
+            worker_env["PYTHONPATH"] = os.pathsep.join(py_parts)
+            worker_env["PYTHONUNBUFFERED"] = "1"
+            worker_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            worker_env["PH_RPC_URL"] = rpc_url
+            worker_env["PH_RPC_TOKEN"] = rpc_token
+
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-B",
@@ -1354,6 +2095,7 @@ class CodeFlowRunner:
                 logs=redactor.redact_obj(run_logs),
                 dryRun=dry_run,
                 httpStats=dict(completion_state.get("httpStats") or {}),
+                sessionId=managed_session_id,
             )
         except asyncio.CancelledError:
             self._rpc_token_revoked = True
@@ -1361,6 +2103,9 @@ class CodeFlowRunner:
             raise
         finally:
             self._rpc_token_revoked = True
+            if self._active_checkpoint_id and self.hub is not None:
+                self.hub.resolve_human_checkpoint(self._active_checkpoint_id, action="cancel")
+            self._active_checkpoint_id = None
             esc_task = self._kill_escalation_task
             self._kill_escalation_task = None
             if esc_task is not None and not esc_task.done():
@@ -1374,7 +2119,8 @@ class CodeFlowRunner:
             for t in (stdout_task, stderr_task):
                 if t is not None and not t.done():
                     t.cancel()
-            rpc_server.close()
+            if rpc_server is not None:
+                rpc_server.close()
             for w in list(active_rpc_writers):
                 with suppress(Exception):
                     w.close()
@@ -1387,8 +2133,47 @@ class CodeFlowRunner:
                         asyncio.gather(*list(active_rpc_tasks), return_exceptions=True),
                         timeout=2.0,
                     )
-            with suppress(Exception):
-                await asyncio.wait_for(rpc_server.wait_closed(), timeout=2.0)
+            if rpc_server is not None:
+                with suppress(Exception):
+                    await asyncio.wait_for(rpc_server.wait_closed(), timeout=2.0)
+            # Guaranteed managed browser teardown (zero zombie browsers)
+            if managed_session is not None:
+                managed_session.awaiting_human = False
+                managed_session.clear_preview_source(effective_run_id)
+                if self.hub is not None and managed_session_id:
+                    async with self.hub.lock:
+                        if self.hub.sessions.get(managed_session_id) is managed_session:
+                            self.hub.sessions.pop(managed_session_id, None)
+                        self.hub.activity.pop(managed_session_id, None)
+                    with suppress(Exception):
+                        await self.hub.broadcast_preview_event(
+                            managed_session_id,
+                            {"type": "session.ended", "sessionId": managed_session_id},
+                        )
+                    with suppress(Exception):
+                        await self.hub.broadcast(
+                            managed_session_id,
+                            {
+                                "event": "browser.reclaimed",
+                                "sessionId": managed_session_id,
+                                "generation": managed_session.generation,
+                            },
+                        )
+                try:
+                    await asyncio.wait_for(managed_session.close(), timeout=15.0)
+                except Exception:
+                    # Bounded fallback: force-kill any underlying CDP browser process if graceful close timed out
+                    prof = getattr(managed_provider, "_profile", None)
+                    cdp_proc = getattr(prof, "cdp_process", None) if prof is not None else None
+                    if cdp_proc is not None and cdp_proc.returncode is None:
+                        with suppress(Exception):
+                            cdp_proc.kill()
+                        with suppress(Exception):
+                            await asyncio.wait_for(cdp_proc.wait(), timeout=2.0)
+                    with suppress(Exception):
+                        await asyncio.wait_for(managed_provider.close(), timeout=3.0)
+            if ephemeral_artifact_dir is not None:
+                shutil.rmtree(ephemeral_artifact_dir, ignore_errors=True)
             # Clean up any dry-run temporary file sandboxes created by ctx.file.write_text
             sandbox_dirs = getattr(proxy_scope.state_store, "_dryrun_sandbox_dirs", None)
             if sandbox_dirs:

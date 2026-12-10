@@ -324,6 +324,11 @@ export function ScheduleEditorModal({
     jitterSec,
   ]);
 
+  const resolvedTimezone = useMemo(
+    () => editingSchedule?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "local",
+    [editingSchedule?.timezone],
+  );
+
   useEffect(() => {
     if (!visible) return;
     const controller = new AbortController();
@@ -334,7 +339,7 @@ export function ScheduleEditorModal({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
-          body: JSON.stringify({ mode, config: currentConfig, timezone: "local", count: 5 }),
+          body: JSON.stringify({ mode, config: currentConfig, timezone: resolvedTimezone, count: 5 }),
         });
         const data = await resp.json();
         if (!controller.signal.aborted) {
@@ -363,7 +368,7 @@ export function ScheduleEditorModal({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [visible, mode, currentConfig, locale]);
+  }, [visible, mode, currentConfig, resolvedTimezone, locale]);
 
   const handleRuleChange = (nextRuleId: string) => {
     setRuleId(nextRuleId);
@@ -434,7 +439,7 @@ export function ScheduleEditorModal({
           enabled,
           mode,
           config: currentConfig,
-          timezone: "local",
+          timezone: resolvedTimezone,
           runtimeId: runtimeId || null,
           inputs: parsedInputs,
           headless: headlessMode === "default" ? null : headlessMode === "true",

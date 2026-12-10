@@ -7,7 +7,7 @@ import keyword
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 VALID_MODULE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -97,11 +97,24 @@ class CodeFlowWorkflow(BaseModel):
     dependsOn: list[str] = Field(default_factory=list)
     autoTriggerOnUpstream: bool = False
     timeoutSeconds: int = Field(default=1800, ge=1, le=86400)
-    browserMode: Literal["none"] = "none"
+    browserMode: Literal["none", "managed"] = "none"
+    browserCdpEnabled: bool = False
+
+    @model_validator(mode="after")
+    def _validate_browser_cdp(self) -> CodeFlowWorkflow:
+        if self.browserCdpEnabled and self.browserMode == "none":
+            raise ValueError(
+                "仅在托管浏览器模式（browserMode='managed'）下支持启用原生 Playwright CDP 逃生舱（browserCdpEnabled=true）。"
+            )
+        return self
 
 
 def is_code_flow_workflow(workflow: Any) -> bool:
     return isinstance(workflow, dict) and str(workflow.get("kind") or "").strip() == "code_flow"
+
+
+def is_managed_browser_code_flow(workflow: Any) -> bool:
+    return is_code_flow_workflow(workflow) and str(workflow.get("browserMode") or "none").strip() == "managed"
 
 
 def validate_no_secret_input_defaults(workflow: dict[str, Any]) -> None:
@@ -152,7 +165,8 @@ def normalize_code_flow_workflow(raw: dict[str, Any], *, validate_syntax: bool =
         if isinstance(inp, dict) and bool(inp.get("secret")) and inp.get("default") == "":
             inp["default"] = None
     dumped["kind"] = "code_flow"
-    dumped["browserMode"] = "none"
+    dumped["browserMode"] = model.browserMode
+    dumped["browserCdpEnabled"] = bool(model.browserCdpEnabled)
     dumped["sharedModules"] = clean_modules
     dumped["requiredSecrets"] = clean_secrets
     dumped["dependsOn"] = clean_deps

@@ -31,7 +31,8 @@ export interface CodeFlowWorkflow {
   dependsOn: string[];
   autoTriggerOnUpstream: boolean;
   timeoutSeconds: number;
-  browserMode: "none";
+  browserMode: "none" | "managed";
+  browserCdpEnabled?: boolean;
 }
 
 export type AnyRuleWorkflow = CodeFlowWorkflow | GFlowWorkflow;
@@ -85,6 +86,7 @@ export interface CodeFlowRunPayload {
   logs?: CodeFlowStageLog[];
   dryRun?: boolean;
   httpStats?: CodeFlowHttpStats;
+  sessionId?: string | null;
   startedAt?: string | null;
   finishedAt?: string | null;
 }
@@ -185,5 +187,6 @@ export function createStarterCodeFlow(name = "新建代码流"): CodeFlowWorkflo
     autoTriggerOnUpstream: false,
     timeoutSeconds: 1800,
     browserMode: "none",
+    browserCdpEnabled: false,
   };
 }

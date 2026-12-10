@@ -5,7 +5,7 @@ description: Build, probe, dry-run, quality-check, run, inspect, and schedule Co
 
 # Product Hub Code-First Dataflow
 
-The `product-hub` MCP server exposes 38 tools for a standalone dataflow platform: probe APIs, write Python **Code Flows** that use a `ctx.*` SDK, dry-run and review them, run them in 任务中心 (Task Center), schedule them in 计划任务, and read the results in 数据中心 (Data Center).
+The `product-hub` MCP server exposes 40 tools for a standalone dataflow platform: probe APIs and rendered web pages, write Python **Code Flows** that use a `ctx.*` SDK (including managed browser automation via `ctx.browser.*`), dry-run and review them, run them in 任务中心 (Task Center), schedule them in 计划任务, and read the results in 数据中心 (Data Center).
 
 ## 0. Ground rules (read first)
 
@@ -13,7 +13,7 @@ These come from real mistakes made with this server.
 
 1. **A current value is not a platform limit.** When a flow shows `timeoutSeconds: 1800`, that is this flow's setting, not a cap. Before telling the user something "can't" be done, check the limits table in section 4 or the tool's parameters. If neither settles it, say you are unsure rather than inventing a constraint and designing around it.
 2. **Pick the lightest path that fits the request.** A one-off lookup needs no saved flow, no task and no schedule.
-3. **When the user asks for a plan or says "don't change anything", don't call write tools.** Read-only tools (`get_*`, `list_*`, `preview_schedule`, `probe_http_api`, `dry_run_code_flow`) are fine.
+3. **When the user asks for a plan or says "don't change anything", don't call write tools.** Read-only tools (`get_*`, `list_*`, `preview_schedule`, `probe_http_api`, `recon_browser_page`, `inspect_browser_dom`, `dry_run_code_flow`) are fine.
 4. **Confirm before destructive or production-affecting calls**: `delete_*`, `delete_data_records`, `stop_task`, `rollback_flow_snapshot`, pausing or enabling schedules the user didn't mention, or raising load on a rate-limited upstream.
 5. **State the timezone whenever you report a time.** The server returns UTC; users usually think in Asia/Shanghai.
 
@@ -22,6 +22,7 @@ These come from real mistakes made with this server.
 | User intent | Do this | Don't |
 |---|---|---|
 | Look at a live API once | `probe_http_api` and answer | save a flow |
+| Inspect a JS-rendered / anti-bot / logged-in page | `recon_browser_page` → `inspect_browser_dom` | guess CSS selectors blindly |
 | Look at or export stored data | `query_data_records` / `get_data_record` / `export_data_records` | run a task |
 | See what's configured | `list_capabilities` (one call covers capabilities, secret profiles, shared modules, runtimes, proxies, output targets) | call the 5 narrower list tools one by one |
 | Build a reusable sync / ETL | section 2 workflow | skip the dry-run review |
@@ -30,11 +31,15 @@ These come from real mistakes made with this server.
 
 ## 2. Building a Code Flow
 
-1. `list_capabilities` to reuse existing shared modules, secret profiles and host capabilities.
-2. `probe_http_api` against the real endpoint so the code matches the real response shape.
+1. `list_capabilities` to reuse existing shared modules, secret profiles, browser runtimes, and host capabilities.
+2. **Choose browser vs HTTP in strict order**:
+   - Call `probe_http_api` first whenever an API endpoint might exist.
+   - If the target needs JS rendering, anti-bot fingerprints, or a logged-in session, call `recon_browser_page(url, runtimeId=...)` (read-only ephemeral snapshot; zero profile mutation; returns `finalUrl`, `title`, `antiBotHints`, `listCandidates`, `apiCandidates`, `cookiesCount`).
+   - If `recon_browser_page` reveals a clean XHR/JSON endpoint in `apiCandidates`, still prefer a fast `browserMode="none"` HTTP Code Flow.
+   - Otherwise, verify CSS selectors and pagination DOM with `inspect_browser_dom(url, selector=..., actions=[...])`, then author a `browserMode="managed"` Code Flow using `ctx.browser.*`.
 3. Put reusable logic (API client, signing, decryption, pagination, normalizers) in a **shared module**: `save_shared_module(name, code)`. Flows import it with `from shared.<name> import ...` and list it in `sharedModules`.
 4. Put credentials in a **secret profile**: `save_secret_profile(name, fields={...})`. Declare it in the flow's `requiredSecrets`; read it with `ctx.secrets.get("<name>")`. Raw values are encrypted at rest, never returned by MCP, and redacted from logs. Never put secrets in flow input defaults or schedule `inputs`.
-5. `create_code_flow(...)`. Set `timeoutSeconds` on purpose (section 4) rather than leaving the 1800 default on a long job.
+5. `create_code_flow(...)`. Set `timeoutSeconds` on purpose (section 4) rather than leaving the 1800 default on a long job. For browser flows, pass `browserMode="managed"` and optional `runtimeId` (`rt_cloakbrowser`, `rt_local_chrome`, `rt_local_edge`, or `rt_extension_bridge`); only set `browserCdpEnabled=true` if raw Playwright CDP is strictly required (not supported on `rt_extension_bridge` or external `connect` CDP runtimes).
 6. Verify: `dry_run_code_flow(ruleId=...)` → `inspect_step(runId, stageName)` for any failed or suspicious stage → `review_output(runId, decision, reason, checks)` until it returns `ok: true`.
 7. Only then run or schedule it.
 
@@ -52,13 +57,15 @@ These come from real mistakes made with this server.
   "outputs": [{"datasetName": "my_dataset", "businessKeyField": "record_key", "label": ""}],
   "requiredSecrets": ["my_api"], "sharedModules": ["my_client"],
   "dependsOn": ["wf_upstream"], "autoTriggerOnUpstream": false,
-  "timeoutSeconds": 1800
+  "timeoutSeconds": 1800,
+  "browserMode": "none",        // "none" (default, forces rt_none) | "managed" (uses rule runtimeId)
+  "browserCdpEnabled": false    // opt-in loopback CDP escape hatch; only valid when browserMode="managed" on Chromium/CloakBrowser
 }
 ```
 
-- `update_code_flow` is a **partial** update: only the fields you pass change. It fills `expectedVersion` from the current rule if you omit it; a 409 means someone else saved first — reload with `get_workflow` and reapply. Every save creates a snapshot (`list_flow_snapshots`, `rollback_flow_snapshot`).
+- `update_code_flow` is a **partial** update: only the fields you pass change (omitted `browserMode`, `runtimeId`, `browserCdpEnabled` are preserved). It fills `expectedVersion` from the current rule if you omit it; a 409 means someone else saved first — reload with `get_workflow` and reapply. Every save creates a snapshot (`list_flow_snapshots`, `rollback_flow_snapshot`).
 - `dependsOn` + `autoTriggerOnUpstream: true` enqueues this flow whenever an upstream flow finishes a non-dry-run successfully. That chains flows without timing guesses.
-- A dry run of an **unsaved** inline `workflow` cannot read secret profiles. Save the flow first, then dry-run by `ruleId`.
+- A dry run of an **unsaved** inline `workflow` cannot read secret profiles, runs in a clean ephemeral browser profile (no saved cookies/storage snapshot), and rejects `rt_extension_bridge`. Save the flow first, then dry-run by `ruleId`.
 
 ## 3. The `ctx` SDK
 
@@ -75,7 +82,19 @@ Entry code defines a top-level `def run(ctx):` (or `async def`). It runs in an i
   - In `incremental` mode it reads unseen keys, persists, and commits the dedupe keys only after persistence succeeds.
 - Host-proxied capabilities (raw credentials never enter the worker; check `list_capabilities` for configured profiles): `ctx.db.query(sql, params, profile)`, `ctx.db.upsert_batch(table, rows, conflict_keys, profile)`, `ctx.llm.complete(prompt, system=, json_mode=, temperature=, model=, max_tokens=2048, profile=)`, `ctx.ocr.recognize(image, language=, profile=)`, `ctx.file.read_text/write_text(rel_path, ..., profile=)`.
 
-**Dry-run isolation:** `ctx.emit` doesn't write to Data Center. `kv.set`, `checkpoint.set` and `dedupe.commit` go to a throwaway overlay; reads still see real state. DB writes are blocked and file writes go to a temporary sandbox.
+### Managed browser SDK (`ctx.browser`, requires `browserMode="managed"`)
+
+The host owns the `BrowserSession` (lazy-started on the first `ctx.browser.*` call, streamed to Web UI live preview, and torn down cleanly in `finally` on exit/error/stop/timeout):
+
+- **Navigation & tabs**: `goto(url, wait_until="domcontentloaded", timeout_ms=30000)`, `reload(...)`, `back(...)`, `url()`, `title()`, `new_tab(url=None)`, `switch_tab(index)`, `close_tab()`.
+- **Waiting & interaction**: `wait_for(selector, state="visible", timeout_ms=15000) -> bool`, `wait_for_url(pattern, timeout_ms=15000) -> str`, `sleep(ms)`, `click(selector, force=False)`, `fill(selector, value)`, `type(selector, text, delay_ms=30)`, `press(key, selector=None)`, `select(selector, value)`, `hover(selector)`, `scroll(delta_y=800, selector=None, to_bottom=False)`.
+- **Extraction & JS**: `text(selector)`, `html(selector=None)`, `attr(selector, name)`, `query_all(selector, fields={"title": "h3::text", "link": "a::@href"}, limit=200)`, `eval(expression, arg=None)`.
+- **Network capture & cookies**: `cap = ctx.browser.start_capture(url_pattern, methods=None, json_only=True)` (call before `goto`/click), `read_captured(cap, clear=True, limit=100)` (strips auth/cookie headers, keeps JSON `body`), `stop_capture(cap)`, `wait_response(url_pattern, timeout_ms=15000, json_only=True)`, `cookies(urls=None)` (high-risk auth cookies auto-redacted from logs/datasets), `set_cookies(cookies)`.
+- **Screenshots & human checkpoints**: `screenshot(full_page=False, selector=None, label="")`, `wait_for_human(title, instructions="", input_fields=None, timeout_seconds=300)` — in MCP/headless dry-runs it auto-skips immediately (`{"skipped": True, "reason": "dry_run_auto_skip"}`); in Web UI interactive dry-runs and Task Center runs it pauses for live browser takeover + checkpoint resolution.
+- **Anti-bot & proxies**: `block_resources(["image", "media", "font"])`, `switch_proxy(profile=None)`, `rotate_identity(proxy_profile=None)` (CloakBrowser only).
+- **Opt-in CDP escape hatch (`browserCdpEnabled=true`, host-launched Chromium/CloakBrowser only)**: `with ctx.browser.playwright() as (browser, context, page):` (sync) or `async with ctx.browser.async_playwright() as (browser, context, page):` (for `async def run(ctx)`), or `ctx.browser.cdp_endpoint()`. Shares the host's context/cookies/preview; exiting disconnects only the worker client. Calling `switch_proxy()` or `rotate_identity()` restarts the browser so re-enter `playwright()` afterward.
+
+**Dry-run isolation:** `ctx.emit` doesn't write to Data Center. `kv.set`, `checkpoint.set` and `dedupe.commit` go to a throwaway overlay; reads still see real state. DB writes are blocked and file writes go to a temporary sandbox. Saved-rule managed browser dry-runs use an ephemeral profile initialized from a read-only storage snapshot (never written back on close); inline unsaved dry-runs use a clean ephemeral profile.
 
 ### Full + incremental pattern
 

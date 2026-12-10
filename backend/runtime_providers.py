@@ -602,12 +602,38 @@ async def _stop_managed_browser(process: asyncio.subprocess.Process) -> None:
             await process.wait()
 
 
+def _resolve_local_cdp_executable(options: dict[str, Any]) -> str:
+    configured = str(options.get("executable_path") or "").strip()
+    if configured:
+        found = browser_executable_file(configured)
+        if found:
+            return found
+        raise ValueError(f"浏览器可执行文件不存在：{configured}")
+    channel = str(options.get("channel") or "").strip().lower()
+    if channel == "chrome":
+        found = detect_executable_path("local-chrome")
+        if found:
+            return found
+    elif channel == "msedge":
+        found = detect_executable_path("local-edge")
+        if found:
+            return found
+    kind = str(options.get("kind") or "").strip().lower()
+    if kind in ("local-chrome", "local-edge", "cloakbrowser"):
+        found = detect_executable_path(kind)
+        if found:
+            return found
+    raise ValueError("找不到配置的浏览器可执行文件，无法以 CDP 模式启动。")
+
+
 async def _open_local_cdp(
     playwright: Playwright, directory: Path, options: dict[str, Any], *, explicit_port: bool,
-) -> tuple[Browser, asyncio.subprocess.Process]:
+) -> tuple[Browser, asyncio.subprocess.Process, str]:
+    executable = _resolve_local_cdp_executable(options)
     port = _available_local_port() if explicit_port else 0
     port_file = directory / "DevToolsActivePort"
     previous = "" if port else _read_devtools_port_file(port_file)
+    ignore_set = {str(a).strip() for a in (options.get("ignore_default_args") or ()) if isinstance(a, str) and a.strip()}
     arguments = [
         f"--user-data-dir={directory}",
         "--remote-debugging-address=127.0.0.1",
@@ -615,15 +641,25 @@ async def _open_local_cdp(
         "--no-first-run",
         "--no-default-browser-check",
     ]
-    if sys.platform == "win32":
+    if sys.platform == "win32" and "--no-sandbox" not in ignore_set:
         # Electron-spawned Windows Chrome needs --no-sandbox (matching Playwright launch) so renderers initialize.
         arguments.append("--no-sandbox")
-    if options["headless"]:
+    if options.get("headless"):
         arguments.append("--headless=new")
-    if options.get("proxy"):
-        arguments.append(f"--proxy-server={options['proxy']['server']}")
+    proxy_cfg = options.get("proxy")
+    if isinstance(proxy_cfg, dict) and proxy_cfg.get("server"):
+        arguments.append(f"--proxy-server={proxy_cfg['server']}")
+        if proxy_cfg.get("bypass"):
+            arguments.append(f"--proxy-bypass-list={proxy_cfg['bypass']}")
+    for extra in (options.get("args") or ()):
+        arg = str(extra or "").strip()
+        if not arg or arg in ignore_set or arg in arguments:
+            continue
+        if arg.startswith(("--user-data-dir=", "--remote-debugging-port=", "--remote-debugging-address=")):
+            continue
+        arguments.append(arg)
     process = await asyncio.create_subprocess_exec(
-        options["executable_path"], *arguments, "about:blank",
+        executable, *arguments, "about:blank",
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
@@ -643,7 +679,7 @@ async def _open_local_cdp(
             await session.detach()
         if not any(item["type"] == "browser" and item["id"] == process.pid for item in details["processInfo"]):
             raise RuntimeError("调试接口与本次启动的浏览器进程不匹配。")
-        return browser, process
+        return browser, process, endpoint
     except BaseException:
         await _stop_managed_browser(process)
         raise
@@ -760,6 +796,7 @@ class _ProfileContext:
     storage: dict | None = None
     ephemeral_dir: Path | None = None
     isolated: bool = False
+    cdp_endpoint: str | None = None
 
     def is_connected(self) -> bool:
         browser = self.cdp_browser or self.context.browser
@@ -815,6 +852,8 @@ class DesktopBrowserPool:
         *,
         cleanup_on_close: bool = True,
         load_storage_from: Path | None = None,
+        use_local_cdp: bool = False,
+        explicit_cdp_port: bool = False,
     ) -> _ProfileContext:
         resolved_dir = Path(directory).expanduser().resolve()
         playwright: Playwright | None = None
@@ -822,16 +861,35 @@ class DesktopBrowserPool:
         try:
             await asyncio.to_thread(resolved_dir.mkdir, parents=True, exist_ok=True)
             playwright = await async_playwright().start()
-            context = await playwright.chromium.launch_persistent_context(
-                str(resolved_dir), **launch_options, timeout=25000,
-            )
-            profile = _ProfileContext(
-                playwright,
-                context,
-                {"mode": "launch", "isolated": True, **launch_options},
-                ephemeral_dir=resolved_dir if cleanup_on_close else None,
-                isolated=True,
-            )
+            if use_local_cdp:
+                browser, process, endpoint = await _open_local_cdp(
+                    playwright,
+                    resolved_dir,
+                    launch_options,
+                    explicit_port=explicit_cdp_port,
+                )
+                profile = _ProfileContext(
+                    playwright,
+                    browser.contexts[0],
+                    {"mode": "local-cdp", "isolated": True, **launch_options},
+                    cdp_browser=browser,
+                    cdp_process=process,
+                    ephemeral_dir=resolved_dir if cleanup_on_close else None,
+                    isolated=True,
+                    cdp_endpoint=endpoint,
+                )
+            else:
+                pw_options = {k: v for k, v in launch_options.items() if k != "kind"}
+                context = await playwright.chromium.launch_persistent_context(
+                    str(resolved_dir), **pw_options, timeout=25000,
+                )
+                profile = _ProfileContext(
+                    playwright,
+                    context,
+                    {"mode": "launch", "isolated": True, **pw_options},
+                    ephemeral_dir=resolved_dir if cleanup_on_close else None,
+                    isolated=True,
+                )
             if load_storage_from is not None:
                 profile.storage = self._load_protected_storage(load_storage_from)
             profile.context.on("close", lambda _: setattr(profile, "closed", True))
@@ -873,16 +931,18 @@ class DesktopBrowserPool:
             try:
                 if mode == "local-cdp":
                     try:
-                        browser, process = await _open_local_cdp(
+                        browser, process, endpoint = await _open_local_cdp(
                             playwright, directory, launch_options, explicit_port=explicit_cdp_port,
                         )
                     except LocalBrowserExited:
                         # Chromium can release a profile lock shortly after its previous process exits.
                         await asyncio.sleep(0.35)
-                        browser, process = await _open_local_cdp(
+                        browser, process, endpoint = await _open_local_cdp(
                             playwright, directory, launch_options, explicit_port=explicit_cdp_port,
                         )
-                    profile = _ProfileContext(playwright, browser.contexts[0], profile_options, browser, process)
+                    profile = _ProfileContext(
+                        playwright, browser.contexts[0], profile_options, browser, process, cdp_endpoint=endpoint,
+                    )
                 else:
                     context = await playwright.chromium.launch_persistent_context(
                         str(directory), **launch_options, timeout=20000,
@@ -900,6 +960,27 @@ class DesktopBrowserPool:
             profile.context.on("close", lambda _: setattr(profile, "closed", True))
             self._profiles[key] = profile
             return profile
+
+    async def persist_storage_to_dir(self, directory: Path, before: dict, after: dict) -> None:
+        if before == after:
+            return
+        async with self._lock:
+            directory.mkdir(parents=True, exist_ok=True)
+            current = self._load_protected_storage(directory) or before
+            merged = _merge_browser_storage(current, before, after)
+            key = os.path.normcase(str(directory))
+            if (existing := self._profiles.get(key)) is not None:
+                existing.storage = merged
+            target = directory / "geefox-storage.dat"
+            temporary = directory / f"geefox-storage-{uuid4().hex}.tmp"
+            try:
+                contents = json.dumps(merged, ensure_ascii=False).encode("utf-8")
+                protected = _protect_browser_storage(contents, encrypt=True)
+                with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600), "wb") as file:
+                    file.write(protected)
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     async def persist_storage(self, directory: Path, profile: _ProfileContext, before: dict, after: dict) -> None:
         if before == after or profile.isolated:
@@ -967,6 +1048,8 @@ class DesktopChromiumProvider(BrowserProvider):
         fingerprint_config: dict[str, Any] | None = None,
         data_dir: Path | None = None,
         force_ephemeral: bool = False,
+        load_storage_snapshot: bool = False,
+        expose_cdp: bool = False,
     ) -> None:
         self.mode = mode
         self.headless = headless
@@ -984,16 +1067,30 @@ class DesktopChromiumProvider(BrowserProvider):
         )
         self.data_dir = Path(data_dir).expanduser().resolve() if data_dir is not None else None
         self.force_ephemeral = force_ephemeral
+        self.load_storage_snapshot = load_storage_snapshot
+        self.expose_cdp = expose_cdp
         self.default_profile_name: str | None = None
         self.active_fingerprint: dict[str, Any] | None = None
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._profile: _ProfileContext | None = None
         self._directory: Path | None = None
+        self._storage_target_dir: Path | None = None
+        self._direct_context = False
         self._context: BrowserContext | None = None
         self._initial_storage: dict | None = None
         self._context_closed = False
         self._proxy_bridge: Any = None
+
+    @property
+    def cdp_ws_url(self) -> str | None:
+        if not self.expose_cdp or self._profile is None or not self._profile.is_connected():
+            return None
+        return self._profile.cdp_endpoint
+
+    @property
+    def reuse_existing_blank_page(self) -> bool:
+        return self._direct_context
 
     async def _resolve_runtime_playwright_proxy(self) -> dict[str, str] | None:
         raw = str(self.proxy_url or "").strip()
@@ -1009,10 +1106,104 @@ class DesktopChromiumProvider(BrowserProvider):
             return {"server": self._proxy_bridge.local_http_url}
         return proxy_spec_to_playwright_dict(spec)
 
+    async def _resolve_cdp_launch_proxy(
+        self,
+        *,
+        explicit_proxy: dict[str, Any] | None,
+        has_proxy_kwarg: bool,
+        proxy_spec: Any,
+    ) -> dict[str, str] | None:
+        from geefox_actuator.browser.proxy import (
+            LocalProxyBridge,
+            ProxySpec,
+            needs_local_proxy_bridge_for_cdp,
+            parse_proxy_url,
+            proxy_spec_to_playwright_dict,
+        )
+
+        spec: ProxySpec | None = None
+        if isinstance(proxy_spec, ProxySpec):
+            spec = proxy_spec
+        elif isinstance(explicit_proxy, dict) and explicit_proxy.get("server"):
+            server_raw = str(explicit_proxy["server"]).strip()
+            spec = parse_proxy_url(server_raw, name="代理")
+            if explicit_proxy.get("username") and not spec.username:
+                spec.username = str(explicit_proxy["username"])
+            if explicit_proxy.get("password") and not spec.password:
+                spec.password = str(explicit_proxy["password"])
+            if explicit_proxy.get("bypass") and not spec.bypass:
+                spec.bypass = str(explicit_proxy["bypass"]).strip()
+        elif not has_proxy_kwarg and str(self.proxy_url or "").strip():
+            spec = parse_proxy_url(str(self.proxy_url).strip(), name="运行环境代理")
+
+        if spec is None:
+            return None
+
+        if needs_local_proxy_bridge_for_cdp(spec):
+            if self._proxy_bridge is not None:
+                with suppress(Exception):
+                    await self._proxy_bridge.close()
+                self._proxy_bridge = None
+            bridge = LocalProxyBridge(spec)
+            await bridge.start()
+            self._proxy_bridge = bridge
+            cfg: dict[str, str] = {"server": bridge.local_http_url}
+            if spec.bypass:
+                cfg["bypass"] = spec.bypass
+            return cfg
+        return proxy_spec_to_playwright_dict(spec)
+
+    @staticmethod
+    async def _apply_initial_storage_to_context(context: BrowserContext, storage: dict[str, Any] | None) -> None:
+        if not isinstance(storage, dict):
+            return
+        cookies = [c for c in (storage.get("cookies") or []) if isinstance(c, dict) and c.get("name")]
+        if cookies:
+            try:
+                await context.add_cookies(cookies)
+            except Exception:
+                for ck in cookies:
+                    with suppress(Exception):
+                        await context.add_cookies([ck])
+        origin_map: dict[str, list[dict[str, str]]] = {}
+        for item in (storage.get("origins") or []):
+            if not isinstance(item, dict):
+                continue
+            origin = str(item.get("origin") or "").strip()
+            ls_items = [
+                {"name": str(e["name"]), "value": str(e.get("value") or "")}
+                for e in (item.get("localStorage") or [])
+                if isinstance(e, dict) and e.get("name") is not None
+            ]
+            if origin and ls_items:
+                origin_map[origin] = ls_items
+        if origin_map:
+            seed_json = json.dumps(origin_map, ensure_ascii=False)
+            script = (
+                "(() => {"
+                f"const seeds = {seed_json};"
+                "try {"
+                "  const entries = seeds[window.location.origin];"
+                "  if (!entries) return;"
+                "  const flag = '__ph_storage_seeded__';"
+                "  if (window.sessionStorage.getItem(flag)) return;"
+                "  for (const item of entries) {"
+                "    if (window.localStorage.getItem(item.name) === null) {"
+                "      window.localStorage.setItem(item.name, item.value);"
+                "    }"
+                "  }"
+                "  window.sessionStorage.setItem(flag, '1');"
+                "} catch (_) {}"
+                "})();"
+            )
+            with suppress(Exception):
+                await context.add_init_script(script)
+
     def can_reuse_for(self, provider: DesktopChromiumProvider) -> bool:
         fields = (
             "mode", "headless", "channel", "executable_path",
             "cdp_endpoint", "user_data_dir", "proxy_url", "kind", "fingerprint_config",
+            "force_ephemeral", "load_storage_snapshot", "expose_cdp",
         )
         if any(getattr(self, field) != getattr(provider, field) for field in fields):
             return False
@@ -1027,12 +1218,24 @@ class DesktopChromiumProvider(BrowserProvider):
         return context
 
     def validate(self) -> None:
+        if self.expose_cdp:
+            if self.mode == "connect" or self.kind == "extension-bridge":
+                raise ValueError(
+                    "原生 Playwright CDP 逃生舱仅支持本机托管启动的 Chromium/CloakBrowser 运行环境，"
+                    "不支持外部 CDP 连接或 GeeFox 插件连接。"
+                )
+            _resolve_local_cdp_executable({
+                "executable_path": self.executable_path,
+                "channel": self.channel,
+                "kind": self.kind,
+            })
+            return
         if self.mode == "connect":
             parsed = urlsplit(self.cdp_endpoint)
             if parsed.scheme not in ("http", "https", "ws", "wss") or not parsed.hostname:
                 raise ValueError("请输入有效的 HTTP 或 WebSocket CDP 地址。")
         elif self.mode in ("launch", "local-cdp"):
-            if not self.user_data_dir:
+            if not self.user_data_dir and not (self.force_ephemeral and self.data_dir is not None):
                 raise ValueError("请为启动模式配置独立的浏览器数据目录。")
             if self.executable_path and not browser_executable_file(self.executable_path):
                 raise ValueError("浏览器可执行文件不存在，请检查路径。")
@@ -1100,8 +1303,127 @@ class DesktopChromiumProvider(BrowserProvider):
         elif not self.executable_path:
             raise ValueError("找不到配置的浏览器，请选择已安装的可执行文件。")
 
-        raw_dir = custom_profile_dir or self.user_data_dir or str((self.data_dir or Path.home() / ".geefox-desktop") / "profiles" / "cloak-profile-01")
+        raw_dir = (
+            custom_profile_dir
+            or self.user_data_dir
+            or str((self.data_dir or Path.home() / ".geefox-desktop") / "profiles" / f"{self.kind}-profile-01")
+        )
         directory = Path(raw_dir).expanduser().resolve()
+        eph_base = self.data_dir or directory.parent
+
+        if self.expose_cdp:
+            self.validate()
+            cdp_proxy = await self._resolve_cdp_launch_proxy(
+                explicit_proxy=explicit_proxy if isinstance(explicit_proxy, dict) else None,
+                has_proxy_kwarg=has_proxy_kwarg,
+                proxy_spec=proxy_spec,
+            )
+            explicit_storage = context_kwargs.pop("storage_state", None)
+            context_kwargs.pop("proxy", None)
+
+            if self.kind == "cloakbrowser":
+                fp_cfg = merge_fingerprint_configs(self.fingerprint_config, fp_override)
+                effective_proxy_url = None
+                if proxy_spec is not None and hasattr(proxy_spec, "as_url"):
+                    effective_proxy_url = proxy_spec.as_url()
+                elif not has_proxy_kwarg and self.proxy_url:
+                    effective_proxy_url = self.proxy_url.strip() or None
+                elif isinstance(cdp_proxy, dict) and cdp_proxy.get("server"):
+                    effective_proxy_url = str(cdp_proxy["server"]).strip() or None
+
+                has_proxy = bool(effective_proxy_url or cdp_proxy)
+                geoip_mode = fp_cfg["geoipMode"]
+                webrtc_mode = fp_cfg["webrtcMode"]
+                need_geoip = (
+                    geoip_mode == "auto"
+                    or (geoip_mode == "proxy_only" and has_proxy)
+                    or (webrtc_mode == "auto" and has_proxy)
+                )
+                geoip_res = None
+                if need_geoip:
+                    geoip_res = await resolve_geoip(
+                        proxy_spec,
+                        proxy_url=effective_proxy_url,
+                        data_dir=self.data_dir,
+                        force_refresh=force_geoip_refresh,
+                    )
+
+                is_persistent_mode = (
+                    (not self.force_ephemeral)
+                    and (custom_profile_dir is not None or fp_cfg["seedMode"] == "profile_persistent")
+                )
+                cloak_launch, sanitized_ctx, resolved_fp = build_cloakbrowser_launch_plan(
+                    config=fp_cfg,
+                    headless=self.headless,
+                    base_context_kwargs=context_kwargs,
+                    geoip=geoip_res,
+                    persistent_dir=directory if is_persistent_mode else None,
+                    ephemeral=not is_persistent_mode,
+                    profile_name=profile_name,
+                )
+                self.active_fingerprint = resolved_fp.to_dict()
+                options: dict[str, Any] = {
+                    "headless": self.headless,
+                    "executable_path": self.executable_path,
+                    "kind": self.kind,
+                    **cloak_launch,
+                }
+                if cdp_proxy:
+                    options["proxy"] = cdp_proxy
+                should_load_from = (
+                    directory
+                    if (is_persistent_mode or (self.force_ephemeral and self.load_storage_snapshot))
+                    else None
+                )
+                storage_target = directory if is_persistent_mode else None
+                apply_ctx_opts = sanitized_ctx
+            else:
+                options = {
+                    "headless": self.headless,
+                    "kind": self.kind,
+                }
+                if self.executable_path:
+                    options["executable_path"] = self.executable_path
+                if self.channel:
+                    options["channel"] = self.channel
+                if cdp_proxy:
+                    options["proxy"] = cdp_proxy
+                should_load_from = (
+                    directory
+                    if (not self.force_ephemeral or self.load_storage_snapshot)
+                    else None
+                )
+                storage_target = None if self.force_ephemeral else directory
+                apply_ctx_opts = context_kwargs
+
+            eph_dir = eph_base / "ephemeral-profiles" / f"cdp-{self.kind}-{uuid4().hex[:12]}"
+            self._profile = await self._pool.acquire_isolated(
+                eph_dir,
+                options,
+                cleanup_on_close=True,
+                load_storage_from=should_load_from,
+                use_local_cdp=True,
+                explicit_cdp_port=True,
+            )
+            self._directory = eph_dir
+            self._storage_target_dir = storage_target
+            self._direct_context = True
+            self._initial_storage = (
+                explicit_storage
+                if isinstance(explicit_storage, dict)
+                else self._profile.storage
+            )
+            context = self._profile.context
+            try:
+                if self._initial_storage is not None:
+                    await self._apply_initial_storage_to_context(context, self._initial_storage)
+                extra_headers = apply_ctx_opts.get("extra_http_headers")
+                if isinstance(extra_headers, dict) and extra_headers:
+                    await context.set_extra_http_headers({str(k): str(v) for k, v in extra_headers.items()})
+                return self._track_context(context)
+            except BaseException:
+                await self.close()
+                raise
 
         if self.kind == "cloakbrowser":
             fp_cfg = merge_fingerprint_configs(self.fingerprint_config, fp_override)
@@ -1159,17 +1481,19 @@ class DesktopChromiumProvider(BrowserProvider):
                 profile_name=profile_name,
             )
             self.active_fingerprint = resolved_fp.to_dict()
-            options: dict[str, Any] = {
+            options = {
                 "headless": self.headless,
                 "executable_path": self.executable_path,
                 **cloak_launch,
             }
-            eph_base = self.data_dir or directory.parent
             if use_ephemeral:
                 eph_dir = eph_base / "ephemeral-profiles" / f"cloak-{uuid4().hex[:12]}"
-                self._profile = await self._pool.acquire_isolated(eph_dir, options, cleanup_on_close=True)
+                load_from = directory if (self.force_ephemeral and self.load_storage_snapshot) else None
+                self._profile = await self._pool.acquire_isolated(
+                    eph_dir, options, cleanup_on_close=True, load_storage_from=load_from,
+                )
                 self._directory = eph_dir
-                self._initial_storage = None
+                self._initial_storage = self._profile.storage
             else:
                 try:
                     self._profile = await self._pool.acquire(directory, self.mode, options, explicit_cdp_port=False)
@@ -1202,17 +1526,30 @@ class DesktopChromiumProvider(BrowserProvider):
             options["executable_path"] = self.executable_path
         elif self.channel:
             options["channel"] = self.channel
-        self._profile = await self._pool.acquire(
-            directory, self.mode, options,
-            explicit_cdp_port=self.mode == "local-cdp" and self.channel in ("chrome", "msedge") and not self.headless,
-        )
-        self._directory = directory
+        if self.force_ephemeral:
+            eph_dir = eph_base / "ephemeral-profiles" / f"{self.kind}-{uuid4().hex[:12]}"
+            load_from = directory if self.load_storage_snapshot else None
+            self._profile = await self._pool.acquire_isolated(
+                eph_dir,
+                options,
+                cleanup_on_close=True,
+                load_storage_from=load_from,
+            )
+            self._directory = eph_dir
+        else:
+            self._profile = await self._pool.acquire(
+                directory, self.mode, options,
+                explicit_cdp_port=self.mode == "local-cdp" and self.channel in ("chrome", "msedge") and not self.headless,
+            )
+            self._directory = directory
         browser = self._profile.cdp_browser or self._profile.context.browser
         self._initial_storage = self._profile.storage
         try:
             if browser is None:
                 raise RuntimeError("此 Chromium 浏览器无法创建独立的会话上下文。")
-            return self._track_context(await browser.new_context(**context_kwargs, storage_state=self._initial_storage))
+            if "storage_state" not in context_kwargs and self._initial_storage is not None:
+                context_kwargs["storage_state"] = self._initial_storage
+            return self._track_context(await browser.new_context(**context_kwargs))
         except BaseException:
             await self.close()
             raise
@@ -1224,7 +1561,7 @@ class DesktopChromiumProvider(BrowserProvider):
         custom_profile_dir = context_kwargs.pop("custom_profile_dir", None)
         profile_name = context_kwargs.pop("profile_name", None) or self.default_profile_name
 
-        if self.kind == "cloakbrowser" and self.mode != "connect":
+        if self.expose_cdp or (self.kind == "cloakbrowser" and self.mode != "connect"):
             return await self.recreate_browser(
                 old_context,
                 fingerprint_config=fp_override,
@@ -1311,22 +1648,31 @@ class DesktopChromiumProvider(BrowserProvider):
 
     async def close(self) -> None:
         profile, directory = self._profile, self._directory
+        storage_target, direct_ctx = self._storage_target_dir, self._direct_context
         playwright, context, initial = self._playwright, self._context, self._initial_storage
         bridge = self._proxy_bridge
         self._profile = self._directory = self._playwright = self._browser = None
+        self._storage_target_dir = None
+        self._direct_context = False
         self._context = self._initial_storage = None
         self._proxy_bridge = None
         try:
             if context is not None:
                 try:
-                    if profile is not None and directory is not None and initial is not None and not profile.closed:
-                        after = await context.storage_state(indexed_db=True)
-                        await self._pool.persist_storage(directory, profile, initial, after)
+                    if not self.force_ephemeral and profile is not None and not profile.closed:
+                        if direct_ctx and storage_target is not None:
+                            after = await context.storage_state(indexed_db=True)
+                            before = initial if isinstance(initial, dict) else {"cookies": [], "origins": []}
+                            await self._pool.persist_storage_to_dir(storage_target, before, after)
+                        elif not direct_ctx and directory is not None and initial is not None:
+                            after = await context.storage_state(indexed_db=True)
+                            await self._pool.persist_storage(directory, profile, initial, after)
                 except Exception as error:
                     logger.warning("Could not preserve browser storage: %s", type(error).__name__)
                 finally:
-                    with suppress(Exception):
-                        await context.close()
+                    if not direct_ctx:
+                        with suppress(Exception):
+                            await context.close()
         finally:
             if bridge is not None:
                 with suppress(Exception):
@@ -1343,9 +1689,17 @@ def create_provider_from_profile(
     pool: DesktopBrowserPool | None = None,
     data_dir: str | Path | None = None,
     extension_hub: Any = None,
+    force_ephemeral: bool = False,
+    load_storage_snapshot: bool = False,
+    expose_cdp: bool = False,
 ) -> BrowserProvider:
     kind = str(profile.get("kind") or "local-chrome")
     if kind == "extension-bridge":
+        if expose_cdp:
+            raise ValueError(
+                "GeeFox 插件连接不支持原生 Playwright CDP 逃生舱（browserCdpEnabled=true），"
+                "请使用 ctx.browser.* API 或切换为 Chromium/CloakBrowser 运行环境。"
+            )
         from .extension_bridge import ExtensionBrowserProvider, normalize_extension_config
 
         raw_ext = profile.get("extensionConfig")
@@ -1363,6 +1717,11 @@ def create_provider_from_profile(
     mode = runtime_connection_mode(kind, str(profile.get("connectionMode") or ("connect" if kind == "cdp" else "launch")))
     if mode == "local-cdp" and kind not in LOCAL_BROWSER_KINDS:
         raise ValueError("本地 CDP 启动适用于本机 Chrome 和 Edge。")
+    if expose_cdp and mode == "connect":
+        raise ValueError(
+            "外部 CDP 连接模式不支持原生 Playwright CDP 逃生舱（browserCdpEnabled=true），"
+            "请切换为托管启动的 Chromium/CloakBrowser 运行环境。"
+        )
     raw_fp = profile.get("fingerprintConfig")
     return DesktopChromiumProvider(
         mode=mode,
@@ -1376,6 +1735,9 @@ def create_provider_from_profile(
         kind=kind,
         fingerprint_config=raw_fp if isinstance(raw_fp, dict) else None,
         data_dir=Path(data_dir).expanduser().resolve() if data_dir is not None else None,
+        force_ephemeral=force_ephemeral,
+        load_storage_snapshot=load_storage_snapshot,
+        expose_cdp=expose_cdp,
     )
 
 

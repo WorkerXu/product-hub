@@ -32,9 +32,10 @@ import {
 } from "./DesktopViews";
 import { isCodeFlowWorkflow } from "./codeFlowTypes";
 import { formatDuration } from "./formatDuration";
+import { LiveBrowserPreview } from "./LiveBrowserPreview";
 import { StageTimeline } from "./StageTimeline";
 
-function PendingCheckpointCard({
+export function PendingCheckpointCard({
   checkpoint,
   onResolved,
 }: {
@@ -206,6 +207,7 @@ export function TaskDetailView({
   const { formatDateTime, translateRuntimeMessage } = useI18n();
   const [expandedTraceIdx, setExpandedTraceIdx] = useState<Record<number, boolean>>({});
   const [expandedDatasets, setExpandedDatasets] = useState<Record<string, boolean>>({});
+  const [retainedSessionId, setRetainedSessionId] = useState<string | null>(null);
 
   // Strictly block rendering or acting on stale Task A when targetRunId points to Task B
   const matchedTask = task && (!targetRunId || task.runId === targetRunId) ? task : null;
@@ -213,7 +215,14 @@ export function TaskDetailView({
   useEffect(() => {
     setExpandedTraceIdx({});
     setExpandedDatasets({});
+    setRetainedSessionId(null);
   }, [targetRunId]);
+
+  useEffect(() => {
+    if (matchedTask?.sessionId && matchedTask.runtimeId !== "rt_none" && isActiveTaskStatus(matchedTask.status)) {
+      setRetainedSessionId(matchedTask.sessionId);
+    }
+  }, [matchedTask?.sessionId, matchedTask?.runtimeId, matchedTask?.status]);
 
   if (loading && !matchedTask) {
     return (
@@ -284,6 +293,11 @@ export function TaskDetailView({
   const datasetEntries = Object.entries(matchedTask.datasets ?? {});
   const stopping = pendingAction?.runId === matchedTask.runId && pendingAction.action === "stop";
   const effectiveCheckpoint = matchedTask.activeCheckpoint ?? pendingCheckpoint ?? null;
+  const previewSessionId =
+    matchedTask.runtimeId !== "rt_none"
+      ? (active ? (matchedTask.sessionId || retainedSessionId) : retainedSessionId)
+      : null;
+  const showLivePreview = Boolean(previewSessionId && matchedTask.runtimeId !== "rt_none");
 
   const durationLabel =
     matchedTask.durationMs > 0
@@ -373,116 +387,129 @@ export function TaskDetailView({
         />
       )}
 
-      <div className="desktop-surface-card p-5 space-y-4">
-        {isCodeFlow ? (
-          <StageTimeline
-            stages={stages}
-            running={active}
-            status={matchedTask.status}
-            durationMs={matchedTask.durationMs}
-            error={matchedTask.errorMessage}
-            datasets={matchedTask.datasets}
-            emptyTitle={matchedTask.status === "queued" ? "任务排队中" : "暂无阶段记录"}
-            emptyHint={matchedTask.status === "queued" ? "等待执行队列调度…" : "该任务未上报业务阶段。"}
-          />
-        ) : (
-          <div className="space-y-4">
-            {matchedTask.errorMessage && (
-              <div className="cf-error-banner" role="alert">
-                <AlertTriangle size={15} className="shrink-0 mt-0.5" />
-                <div className="min-w-0 flex-1">
-                  <strong>执行异常</strong>
-                  <pre>{translateRuntimeMessage(matchedTask.errorMessage)}</pre>
-                </div>
-              </div>
-            )}
+      <div className={showLivePreview ? "cf-task-live-grid" : undefined}>
+        {showLivePreview && previewSessionId && (
+          <div className="cf-task-live-preview-col">
+            <LiveBrowserPreview
+              sessionId={previewSessionId}
+              active={active}
+              awaitingHuman={Boolean(effectiveCheckpoint)}
+              title={`实时浏览器画面 · ${matchedTask.runtimeName || matchedTask.runtimeId}`}
+            />
+          </div>
+        )}
 
-            <div>
-              <h3 className="text-sm font-semibold mb-2">执行步骤 ({traces.length})</h3>
-              {traces.length === 0 ? (
-                <div className="cf-inline-empty">
-                  {matchedTask.status === "queued"
-                    ? "任务排队中，等待调度…"
-                    : active
-                      ? "任务执行中…"
-                      : "暂无步骤记录。"}
+        <div className="desktop-surface-card p-5 space-y-4 min-w-0">
+          {isCodeFlow ? (
+            <StageTimeline
+              stages={stages}
+              running={active}
+              status={matchedTask.status}
+              durationMs={matchedTask.durationMs}
+              error={matchedTask.errorMessage}
+              datasets={matchedTask.datasets}
+              emptyTitle={matchedTask.status === "queued" ? "任务排队中" : "暂无阶段记录"}
+              emptyHint={matchedTask.status === "queued" ? "等待执行队列调度…" : "该任务未上报业务阶段。"}
+            />
+          ) : (
+            <div className="space-y-4">
+              {matchedTask.errorMessage && (
+                <div className="cf-error-banner" role="alert">
+                  <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+                  <div className="min-w-0 flex-1">
+                    <strong>执行异常</strong>
+                    <pre>{translateRuntimeMessage(matchedTask.errorMessage)}</pre>
+                  </div>
                 </div>
-              ) : (
-                <div className="space-y-2">
-                  {traces.map((tr, idx) => {
-                    const open = Boolean(expandedTraceIdx[idx]);
-                    const ok = tr.status === "success" || tr.status === "skipped";
-                    return (
-                      <div key={`${tr.nodeId}_${idx}`} className="cf-snapshot-item">
-                        <div className="cf-snapshot-head">
+              )}
+
+              <div>
+                <h3 className="text-sm font-semibold mb-2">执行步骤 ({traces.length})</h3>
+                {traces.length === 0 ? (
+                  <div className="cf-inline-empty">
+                    {matchedTask.status === "queued"
+                      ? "任务排队中，等待调度…"
+                      : active
+                        ? "任务执行中…"
+                        : "暂无步骤记录。"}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {traces.map((tr, idx) => {
+                      const open = Boolean(expandedTraceIdx[idx]);
+                      const ok = tr.status === "success" || tr.status === "skipped";
+                      return (
+                        <div key={`${tr.nodeId}_${idx}`} className="cf-snapshot-item">
+                          <div className="cf-snapshot-head">
+                            <button
+                              type="button"
+                              className="cf-disclosure-btn flex-1 min-w-0"
+                              aria-expanded={open}
+                              onClick={() => setExpandedTraceIdx((p) => ({ ...p, [idx]: !p[idx] }))}
+                            >
+                              {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                              {ok ? (
+                                <CheckCircle2 size={13} className="text-[var(--success)] shrink-0" />
+                              ) : (
+                                <XCircle size={13} className="text-[var(--danger)] shrink-0" />
+                              )}
+                              <strong className="truncate">{tr.slug || tr.nodeId}</strong>
+                              <code className="cf-meta-text">{tr.nodeType}</code>
+                            </button>
+                            <span className="cf-meta-text tabular-nums shrink-0">{formatDuration(tr.durationMs)}</span>
+                          </div>
+                          {open && (
+                            <div className="mt-2 space-y-2">
+                              {tr.error && <pre className="cf-stage-error-pre">{translateRuntimeMessage(tr.error)}</pre>}
+                              {tr.output !== undefined && (
+                                <pre className="cf-stage-log-pre">{JSON.stringify(tr.output, null, 2)}</pre>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {datasetEntries.length > 0 && (
+                <div>
+                  <h3 className="text-sm font-semibold mb-2 flex items-center gap-1.5">
+                    <Database size={14} /> 输出数据集 ({datasetEntries.length})
+                  </h3>
+                  <div className="space-y-2">
+                    {datasetEntries.map(([dsName, rows]) => {
+                      const open = Boolean(expandedDatasets[dsName]);
+                      const list = Array.isArray(rows) ? rows : [];
+                      return (
+                        <div key={dsName} className="cf-preview-card">
                           <button
                             type="button"
-                            className="cf-disclosure-btn flex-1 min-w-0"
+                            className="cf-disclosure-btn w-full justify-between"
                             aria-expanded={open}
-                            onClick={() => setExpandedTraceIdx((p) => ({ ...p, [idx]: !p[idx] }))}
+                            onClick={() => setExpandedDatasets((p) => ({ ...p, [dsName]: !p[dsName] }))}
                           >
-                            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                            {ok ? (
-                              <CheckCircle2 size={13} className="text-[var(--success)] shrink-0" />
-                            ) : (
-                              <XCircle size={13} className="text-[var(--danger)] shrink-0" />
-                            )}
-                            <strong className="truncate">{tr.slug || tr.nodeId}</strong>
-                            <code className="cf-meta-text">{tr.nodeType}</code>
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                              <strong className="truncate">{dsName}</strong>
+                            </span>
+                            <span className="cf-meta-text tabular-nums">{list.length} 条</span>
                           </button>
-                          <span className="cf-meta-text tabular-nums shrink-0">{formatDuration(tr.durationMs)}</span>
+                          {open && (
+                            <pre className="cf-stage-log-pre mt-1.5">
+                              {JSON.stringify(list.slice(0, 5), null, 2)}
+                            </pre>
+                          )}
                         </div>
-                        {open && (
-                          <div className="mt-2 space-y-2">
-                            {tr.error && <pre className="cf-stage-error-pre">{translateRuntimeMessage(tr.error)}</pre>}
-                            {tr.output !== undefined && (
-                              <pre className="cf-stage-log-pre">{JSON.stringify(tr.output, null, 2)}</pre>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
-
-            {datasetEntries.length > 0 && (
-              <div>
-                <h3 className="text-sm font-semibold mb-2 flex items-center gap-1.5">
-                  <Database size={14} /> 输出数据集 ({datasetEntries.length})
-                </h3>
-                <div className="space-y-2">
-                  {datasetEntries.map(([dsName, rows]) => {
-                    const open = Boolean(expandedDatasets[dsName]);
-                    const list = Array.isArray(rows) ? rows : [];
-                    return (
-                      <div key={dsName} className="cf-preview-card">
-                        <button
-                          type="button"
-                          className="cf-disclosure-btn w-full justify-between"
-                          aria-expanded={open}
-                          onClick={() => setExpandedDatasets((p) => ({ ...p, [dsName]: !p[dsName] }))}
-                        >
-                          <span className="inline-flex items-center gap-1.5 min-w-0">
-                            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                            <strong className="truncate">{dsName}</strong>
-                          </span>
-                          <span className="cf-meta-text tabular-nums">{list.length} 条</span>
-                        </button>
-                        {open && (
-                          <pre className="cf-stage-log-pre mt-1.5">
-                            {JSON.stringify(list.slice(0, 5), null, 2)}
-                          </pre>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </section>
   );

@@ -211,7 +211,7 @@ class PreviewActionRequest(BaseModel):
     pageVersion: str | None = None
     viewport: PreviewViewport | None = None
     captureScreenshot: bool = True
-    action: Literal["click", "scroll", "back", "forward", "home", "keyboard", "move", "leave", "down", "up", "cancel"]
+    action: Literal["click", "scroll", "back", "forward", "home", "reload", "keyboard", "move", "leave", "down", "up", "cancel"]
     gestureId: str | None = Field(default=None, min_length=1, max_length=64)
     x: float = 0
     y: float = 0
@@ -1050,55 +1050,74 @@ def create_actuator_app(
             result["screenshotBase64"] = await sess.capture_viewport_base64(quality=78)
         return result
 
+    def _is_managed_session_id(session_id: str) -> bool:
+        return session_id.startswith(("task_", "dry_"))
+
     @app.post("/sessions/{session_id}/preview-navigate")
     async def preview_navigate(session_id: str, req: PreviewNavigateRequest) -> dict[str, Any]:
         target = req.url.strip()
         if not target.startswith(("http://", "https://", "file://")):
             raise HTTPException(422, "请输入完整的网页地址。")
-        async with hub.use_for_preview(session_id) as sess:
-            if sess is None:
-                raise HTTPException(409, "浏览器现场已回收，请重新打开页面或试跑。")
-            await sess.cancel_preview_pointer()
-            page = await sess.ensure_started()
-            try:
-                await page.goto(target, wait_until="commit", timeout=15000)
-            except PlaywrightError as exc:
-                raise HTTPException(422, f"无法打开网页：{str(exc).splitlines()[0]}") from exc
-            return {"url": page.url, "pageVersion": sess.page_version}
+        managed = _is_managed_session_id(session_id)
+        try:
+            async with hub.use_for_preview(
+                session_id,
+                create=not managed,
+                require_awaiting_human=managed,
+            ) as sess:
+                if sess is None:
+                    raise HTTPException(409, "浏览器现场尚未启动或已回收，请重新打开页面或试跑。")
+                await sess.cancel_preview_pointer()
+                page = await sess.ensure_started()
+                try:
+                    await page.goto(target, wait_until="commit", timeout=15000)
+                except PlaywrightError as exc:
+                    raise HTTPException(422, f"无法打开网页：{str(exc).splitlines()[0]}") from exc
+                return {"url": page.url, "pageVersion": sess.page_version}
+        except PermissionError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/sessions/{session_id}/preview-action")
     async def preview_action(session_id: str, req: PreviewActionRequest) -> dict[str, Any]:
         if req.action in ("down", "up", "cancel") and not req.gestureId:
             raise HTTPException(422, "鼠标操作缺少手势标识。")
-        async with hub.use_for_preview(session_id, create=req.action == "home") as sess:
-            if sess is None:
-                raise HTTPException(409, "浏览器现场已回收，请重新打开页面或试跑。")
-            if req.action not in ("up", "cancel"):
-                page_version_check(sess, req.pageVersion)
-            if req.action in ("click", "down"):
-                await verify_viewport(sess, req.viewport)
-                page_version_check(sess, req.pageVersion)
-            if req.action not in ("move", "leave", "cancel"):
-                sess.browser_revision += 1
-            try:
-                await sess.perform_preview_action(
-                    req.action, req.x, req.y, req.deltaX, req.deltaY,
-                    inputs=[(entry.kind, entry.value) for entry in req.inputs],
-                    gesture_id=req.gestureId,
-                )
-            except PlaywrightError as exc:
-                raise HTTPException(422, f"网页操作失败：{str(exc).splitlines()[0]}") from exc
-            try:
-                result = {"url": sess.current_page.url, "pageVersion": sess.page_version}
-            except RuntimeError:
-                if req.action in ("up", "cancel"):
-                    return {"url": "", "pageVersion": None}
-                raise
-            if req.action in ("back", "forward", "home"):
-                result.update(await sess.preview_navigation())
-            if req.captureScreenshot:
-                result["screenshotBase64"] = await sess.capture_viewport_base64(quality=78)
-            return result
+        managed = _is_managed_session_id(session_id)
+        try:
+            async with hub.use_for_preview(
+                session_id,
+                create=(req.action == "home" and not managed),
+                require_awaiting_human=managed,
+            ) as sess:
+                if sess is None:
+                    raise HTTPException(409, "浏览器现场尚未启动或已回收，请重新打开页面或试跑。")
+                if req.action not in ("up", "cancel"):
+                    page_version_check(sess, req.pageVersion)
+                if req.action in ("click", "down"):
+                    await verify_viewport(sess, req.viewport)
+                    page_version_check(sess, req.pageVersion)
+                if req.action not in ("move", "leave", "cancel"):
+                    sess.browser_revision += 1
+                try:
+                    await sess.perform_preview_action(
+                        req.action, req.x, req.y, req.deltaX, req.deltaY,
+                        inputs=[(entry.kind, entry.value) for entry in req.inputs],
+                        gesture_id=req.gestureId,
+                    )
+                except PlaywrightError as exc:
+                    raise HTTPException(422, f"网页操作失败：{str(exc).splitlines()[0]}") from exc
+                try:
+                    result = {"url": sess.current_page.url, "pageVersion": sess.page_version}
+                except RuntimeError:
+                    if req.action in ("up", "cancel"):
+                        return {"url": "", "pageVersion": None}
+                    raise
+                if req.action in ("back", "forward", "home", "reload"):
+                    result.update(await sess.preview_navigation())
+                if req.captureScreenshot:
+                    result["screenshotBase64"] = await sess.capture_viewport_base64(quality=78)
+                return result
+        except PermissionError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/sessions/{session_id}/step")
     async def session_run_step(session_id: str, req: StepRunRequest, sess: BrowserSession = Depends(active_session)) -> dict[str, Any]:
@@ -1293,27 +1312,51 @@ def create_actuator_app(
         if stream is None:
             stream = preview_streams[session_id] = PreviewStream(lambda: hub.sessions.get(session_id))
         queue = stream.subscribe(interactive=not mini)
+        event_queue = hub.subscribe_preview_events(session_id)
         acknowledged = asyncio.Event()
+        send_lock = asyncio.Lock()
+
+        async def _send_json(payload: dict[str, Any]) -> None:
+            async with send_lock:
+                await websocket.send_json(payload)
+
+        async def _send_bytes(data: bytes) -> None:
+            async with send_lock:
+                await websocket.send_bytes(data)
 
         async def receive() -> None:
             while True:
-                if await websocket.receive_text() == "frame.ack":
+                msg = await websocket.receive_text()
+                if msg == "frame.ack":
                     acknowledged.set()
+                elif msg == "ping":
+                    await _send_json({"type": "pong"})
 
-        async def send() -> None:
-            await websocket.send_json({"type": "ready"})
+        async def send_frames() -> None:
+            await _send_json({"type": "ready"})
+            if active_cp := hub.active_preview_checkpoints.get(session_id):
+                await _send_json({"type": "checkpoint.waiting", "checkpoint": dict(active_cp)})
             while True:
                 packet = await queue.get()
                 if packet is None:
-                    await websocket.send_json({"type": "empty"})
+                    await _send_json({"type": "empty"})
                 else:
                     acknowledged.clear()
-                    await websocket.send_bytes(packet)
+                    await _send_bytes(packet)
                     await asyncio.wait_for(acknowledged.wait(), timeout=6)
                     if mini:
                         await asyncio.sleep(1 / 8)
 
-        tasks = [asyncio.create_task(receive()), asyncio.create_task(send())]
+        async def send_events() -> None:
+            while True:
+                evt = await event_queue.get()
+                await _send_json(evt)
+
+        tasks = [
+            asyncio.create_task(receive()),
+            asyncio.create_task(send_frames()),
+            asyncio.create_task(send_events()),
+        ]
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -1322,6 +1365,7 @@ def create_actuator_app(
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                hub.unsubscribe_preview_events(session_id, event_queue)
                 await stream.unsubscribe(queue)
                 if not stream.subscribers:
                     preview_streams.pop(session_id, None)

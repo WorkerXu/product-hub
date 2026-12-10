@@ -1,4 +1,4 @@
-"""End-to-end tests for the pruned 38-tool Code-First MCP server and stdio launcher."""
+"""End-to-end tests for the 40-tool Code-First MCP server and stdio launcher."""
 
 from __future__ import annotations
 
@@ -47,8 +47,10 @@ RETIRED_LEGACY_TOOLS = frozenset({
 })
 
 EXPECTED_CODE_FIRST_TOOLS = frozenset({
-    # 1. Discovery & Capabilities (5)
+    # 1. Discovery & Capabilities (7)
     "probe_http_api",
+    "recon_browser_page",
+    "inspect_browser_dom",
     "list_capabilities",
     "list_runtimes",
     "list_proxies",
@@ -179,7 +181,7 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
 
         tools = await mcp.list_tools()
         tool_names = {t.name for t in tools}
-        assert len(tool_names) == 38
+        assert len(tool_names) == 40
         assert tool_names == EXPECTED_CODE_FIRST_TOOLS
         assert tool_names.isdisjoint(RETIRED_LEGACY_TOOLS)
         assert not any(name.startswith("pi_") for name in tool_names)
@@ -420,17 +422,17 @@ async def test_mcp_stdio_launcher_handshake():
             assert init.server_info.name == "product-hub"
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            assert len(names) == 38
+            assert len(names) == 40
             assert names == EXPECTED_CODE_FIRST_TOOLS
             assert names.isdisjoint(RETIRED_LEGACY_TOOLS)
             assert not any(n.startswith("pi_") for n in names)
 
 
 @pytest.mark.asyncio
-async def test_mcp_tool_annotations_across_all_38_tools():
+async def test_mcp_tool_annotations_across_all_40_tools():
     mcp = create_mcp_server()
     tools = await mcp.list_tools()
-    assert len(tools) == 38
+    assert len(tools) == 40
     tool_names = {t.name for t in tools}
     assert tool_names == EXPECTED_CODE_FIRST_TOOLS
     assert tool_names.isdisjoint(RETIRED_LEGACY_TOOLS)
@@ -443,7 +445,7 @@ async def test_mcp_tool_annotations_across_all_38_tools():
         assert by_name[name]["idempotentHint"] is False, f"{name} must not be idempotentHint=True"
         assert by_name[name]["destructiveHint"] is False
 
-    read_only_net = {"probe_http_api"}
+    read_only_net = {"probe_http_api", "recon_browser_page", "inspect_browser_dom"}
     exec_sandboxed = {
         "dry_run_code_flow",
         "run_workflow_task", "run_schedule_now", "redeliver_data_records",
@@ -620,7 +622,7 @@ async def test_isolated_codex_cache_dir_launch_and_tool_call(tmp_path: Path):
                 assert init.server_info.name == "product-hub"
                 tools = await session.list_tools()
                 names = {t.name for t in tools.tools}
-                assert len(names) == 38
+                assert len(names) == 40
                 assert names == EXPECTED_CODE_FIRST_TOOLS
                 assert names.isdisjoint(RETIRED_LEGACY_TOOLS)
                 assert not any(n.startswith("pi_") for n in names)

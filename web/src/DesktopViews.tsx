@@ -159,6 +159,9 @@ export interface DesktopRuleRecord {
   description: string;
   targetDomain: string;
   flowKind?: "code" | "graph";
+  runtimeId?: string;
+  runtimeName?: string;
+  runtimeLogoKey?: string;
   nodeCount: number;
   version?: number;
   lastRunId: string | null;
@@ -178,6 +181,8 @@ export interface DesktopRuleRecord {
     dependsOn?: string[];
     autoTriggerOnUpstream?: boolean;
     timeoutSeconds?: number;
+    browserMode?: "none" | "managed";
+    browserCdpEnabled?: boolean;
   };
   createdAt: string;
   updatedAt: string;

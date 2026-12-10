@@ -44,6 +44,8 @@ class SessionHub:
         self.human_checkpoints: dict[str, tuple[asyncio.Event, dict[str, Any]]] = {}
         self.step_histories: dict[str, StepHistory] = {}
         self.ws_subscribers: dict[str, set[WebSocket]] = {}
+        self.preview_event_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
+        self.active_preview_checkpoints: dict[str, dict[str, Any]] = {}
         self.activity: dict[str, SessionActivity] = {}
         self.idle_seconds = float(os.getenv("GEEFOX_BROWSER_IDLE_SECONDS", "900"))
         self.disconnect_seconds = float(os.getenv("GEEFOX_BROWSER_DISCONNECT_SECONDS", "90"))
@@ -102,7 +104,14 @@ class SessionHub:
             activity.idle_until = time.monotonic() + self.idle_seconds
 
     @asynccontextmanager
-    async def use_for_preview(self, session_id: str | None, *, headless: bool = True, create: bool = True):
+    async def use_for_preview(
+        self,
+        session_id: str | None,
+        *,
+        headless: bool = True,
+        create: bool = True,
+        require_awaiting_human: bool = False,
+    ):
         """Allow live preview interactions while the active workflow pauses at a human checkpoint."""
         awaiting = False
         session: BrowserSession | None = None
@@ -113,6 +122,11 @@ class SessionHub:
                 awaiting = True
                 activity = self.activity.setdefault(session.session_id, SessionActivity())
                 activity.pending += 1
+            elif require_awaiting_human:
+                if session is None:
+                    session = None
+                else:
+                    raise PermissionError("当前仅在人工介入等待点暂停时允许接管操作。")
 
         if awaiting and session is not None and activity is not None:
             try:
@@ -121,6 +135,10 @@ class SessionHub:
             finally:
                 activity.pending -= 1
                 activity.idle_until = time.monotonic() + self.idle_seconds
+            return
+
+        if require_awaiting_human:
+            yield None
             return
 
         async with self.use(session_id, headless=headless, create=create) as regular_session:
@@ -152,6 +170,34 @@ class SessionHub:
                 if not switched_workflow and (activity := self.activity.get(session_id)):
                     activity.disconnected_until = time.monotonic() + self.disconnect_seconds
 
+    def subscribe_preview_events(self, session_id: str) -> asyncio.Queue[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+        self.preview_event_subscribers.setdefault(session_id, set()).add(queue)
+        return queue
+
+    def unsubscribe_preview_events(self, session_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        if subscribers := self.preview_event_subscribers.get(session_id):
+            subscribers.discard(queue)
+            if not subscribers:
+                self.preview_event_subscribers.pop(session_id, None)
+
+    async def broadcast_preview_event(self, session_id: str, payload: dict[str, Any]) -> None:
+        evt_type = str(payload.get("type") or payload.get("event") or "")
+        if evt_type == "checkpoint.waiting" and isinstance(payload.get("checkpoint"), dict):
+            self.active_preview_checkpoints[session_id] = dict(payload["checkpoint"])
+        elif evt_type in ("checkpoint.resolved", "session.ended"):
+            self.active_preview_checkpoints.pop(session_id, None)
+        for queue in list(self.preview_event_subscribers.get(session_id, ())):
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                queue.put_nowait(dict(payload))
+            except asyncio.QueueFull:
+                pass
+
     async def broadcast(self, session_id: str, payload: dict[str, Any]) -> None:
         for ws in list(self.ws_subscribers.get(session_id, ())):
             try:
@@ -168,6 +214,7 @@ class SessionHub:
         self.checkpoints.pop(session_id, None)
         self.step_histories.pop(session_id, None)
         self.activity.pop(session_id, None)
+        self.active_preview_checkpoints.pop(session_id, None)
         if session := self.sessions.pop(session_id, None):
             task = asyncio.create_task(self._close(session))
             self.closing.add(task)

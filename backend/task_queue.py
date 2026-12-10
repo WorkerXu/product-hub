@@ -212,7 +212,7 @@ class DesktopTaskQueue:
             live_logs = getattr(execution.runner, "live_logs", None)
             return {
                 "sessionId": execution.session_id or None,
-                "activeCheckpoint": None,
+                "activeCheckpoint": dict(execution.active_checkpoint) if execution.active_checkpoint else None,
                 "liveState": {
                     "stages": [dict(s) for s in live_stages],
                 },

@@ -1,8 +1,9 @@
 """Shared MCP server (Streamable HTTP + stdio) for the standalone Product Hub Code-First dataflow platform.
 
-Exposes 7 Code-First dataflow tool categories (38 tools):
-1. Discovery & Capabilities (5):
-   probe_http_api, list_capabilities, list_runtimes, list_proxies, list_output_targets
+Exposes 7 Code-First dataflow tool categories (40 tools):
+1. Discovery & Capabilities (7):
+   probe_http_api, recon_browser_page, inspect_browser_dom,
+   list_capabilities, list_runtimes, list_proxies, list_output_targets
 2. Shared Modules & Encrypted Secret Profiles (7):
    list_shared_modules, get_shared_module, save_shared_module, delete_shared_module,
    list_secret_profiles, save_secret_profile, delete_secret_profile
@@ -84,6 +85,10 @@ _SERVER_INSTRUCTIONS = (
     "Product Hub is a Code-First dataflow platform. "
     "Choose the lightest tool matching user intent: for ad-hoc one-off API checks or data lookups, "
     "call probe_http_api or query_data_records directly without creating a flow or schedule. "
+    "If a target site requires JS rendering, anti-bot stealth, or a logged-in session, call recon_browser_page "
+    "and inspect_browser_dom first (read-only ephemeral browser probe); if recon uncovers a clean XHR API, still prefer "
+    "a fast browserMode='none' HTTP flow, otherwise author a browserMode='managed' Code Flow using `ctx.browser.*` "
+    "(and optional `browserCdpEnabled=True` escape hatch on Chromium/CloakBrowser runtimes). "
     "Call list_capabilities to discover configured platform capabilities (ai.llm, doc.ocr, io.database, "
     "io.file, io.cache, net.notify), encrypted secret profiles, shared Python modules, proxies, runtimes, "
     "and output targets in a single call. "
@@ -91,7 +96,7 @@ _SERVER_INSTRUCTIONS = (
     "build first-class Code Flows (create_code_flow / update_code_flow) + Shared Modules "
     "(save_shared_module, imported via `from shared.<name> import ...`) + Encrypted Secret Profiles "
     "(save_secret_profile, accessed via `ctx.secrets.get(...)`) + Platform `ctx.*` SDK "
-    "(`ctx.stage`, `ctx.emit`, `ctx.kv`, `ctx.checkpoint`, `ctx.dedupe`, `ctx.http`, `ctx.db`, `ctx.llm`, `ctx.ocr`, `ctx.file`). "
+    "(`ctx.stage`, `ctx.emit`, `ctx.kv`, `ctx.checkpoint`, `ctx.dedupe`, `ctx.http`, `ctx.browser`, `ctx.db`, `ctx.llm`, `ctx.ocr`, `ctx.file`). "
     "Always verify with dry_run_code_flow -> inspect_step -> review_output before running production tasks."
 )
 
@@ -417,7 +422,7 @@ def create_mcp_server(
         return _decorator
 
     # =========================================================================
-    # 1. Discovery & Capabilities (5 tools)
+    # 1. Discovery & Capabilities (7 tools)
     # =========================================================================
 
     @_tool(annotations=_READ_ONLY_NET)
@@ -449,6 +454,56 @@ def create_mcp_server(
             "sampleSize": sampleSize,
         }
         return await hub.request_json("POST", "/desktop/probe/http", json_body=payload, timeout=max(30.0, timeoutSeconds + 10.0))
+
+    @_tool(annotations=_READ_ONLY_NET)
+    async def recon_browser_page(
+        url: str,
+        runtimeId: str | None = None,
+        proxyProfile: str | None = None,
+        waitUntil: Literal["load", "domcontentloaded", "networkidle", "commit"] = "domcontentloaded",
+        settleMs: int = 2000,
+        headless: bool = True,
+    ) -> dict[str, Any]:
+        """Read-only rendered browser reconnaissance for JS-rendered, anti-bot, or login-gated pages.
+
+        Opens a short-lived ephemeral managed browser session (read-only storage snapshot, zero profile mutation,
+        guaranteed teardown, 45s bounded timeout) and returns sanitized `{finalUrl, title, antiBotHints,
+        listCandidates, paginationControls, detailLandmarks, apiCandidates, cookiesCount}` without ever exposing
+        raw cookie values or auth headers.
+        """
+        return await hub.recon_browser_page(
+            url,
+            runtime_id=runtimeId,
+            proxy_profile=proxyProfile,
+            wait_until=waitUntil,
+            settle_ms=settleMs,
+            headless=headless,
+        )
+
+    @_tool(annotations=_READ_ONLY_NET)
+    async def inspect_browser_dom(
+        url: str,
+        selector: str | None = None,
+        actions: list[dict[str, Any]] | None = None,
+        runtimeId: str | None = None,
+        proxyProfile: str | None = None,
+        headless: bool = True,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Read-only DOM subtree and selector probe in an ephemeral managed browser (with optional click/scroll/wait actions).
+
+        Opens a short-lived ephemeral managed browser session (read-only storage snapshot, guaranteed teardown,
+        45s bounded timeout) to verify CSS selectors, list item counts, and pagination DOM before authoring a Code Flow.
+        """
+        return await hub.inspect_browser_dom(
+            url,
+            selector=selector,
+            actions=actions,
+            runtime_id=runtimeId,
+            proxy_profile=proxyProfile,
+            headless=headless,
+            limit=limit,
+        )
 
     @_tool(annotations=_READ_ONLY_LOCAL)
     async def list_capabilities() -> dict[str, Any]:
@@ -711,10 +766,17 @@ def create_mcp_server(
         autoTriggerOnUpstream: bool = False,
         timeoutSeconds: int = 1800,
         ruleId: str | None = None,
+        browserMode: Literal["none", "managed"] = "none",
+        runtimeId: str | None = None,
+        browserCdpEnabled: bool = False,
     ) -> dict[str, Any]:
         """Create and persist a first-class Code Flow (`flowKind='code'`, subprocess-isolated, `ctx.*` SDK).
 
         Entry code must define `def run(ctx):` (or `async def run(ctx):`).
+        Set `browserMode='managed'` (and optional `runtimeId` such as `rt_cloakbrowser`, `rt_local_chrome`,
+        `rt_local_edge`, or `rt_extension_bridge`) to enable `ctx.browser.*` managed browser automation.
+        Set `browserCdpEnabled=True` only when raw Playwright CDP (`ctx.browser.playwright()`) is needed on
+        host-launched Chromium/CloakBrowser runtimes.
         """
         wf_id = (ruleId or "").strip() or f"wf_{uuid.uuid4().hex[:12]}"
         wf_payload: dict[str, Any] = {
@@ -731,14 +793,23 @@ def create_mcp_server(
             "dependsOn": list(dependsOn or []),
             "autoTriggerOnUpstream": bool(autoTriggerOnUpstream),
             "timeoutSeconds": int(timeoutSeconds),
-            "browserMode": "none",
+            "browserMode": browserMode,
+            "browserCdpEnabled": bool(browserCdpEnabled),
         }
+        effective_rt = "rt_none" if browserMode == "none" else runtimeId
         saved = await hub.request_json(
             "POST",
             "/desktop/rules",
-            json_body={"workflow": wf_payload, "runtimeId": "rt_none", "expectedVersion": 0},
+            json_body={"workflow": wf_payload, "runtimeId": effective_rt, "expectedVersion": 0},
         )
-        return {"ok": True, "rule": saved, "flowKind": "code", "requiresBrowser": False}
+        return {
+            "ok": True,
+            "rule": saved,
+            "flowKind": "code",
+            "browserMode": browserMode,
+            "runtimeId": saved.get("runtimeId"),
+            "requiresBrowser": browserMode == "managed",
+        }
 
     @_tool(annotations=_WRITE_IDEMPOTENT)
     async def update_code_flow(
@@ -754,8 +825,11 @@ def create_mcp_server(
         autoTriggerOnUpstream: bool | None = None,
         timeoutSeconds: int | None = None,
         expectedVersion: int | None = None,
+        browserMode: Literal["none", "managed"] | None = None,
+        runtimeId: str | None = None,
+        browserCdpEnabled: bool | None = None,
     ) -> dict[str, Any]:
-        """Update an existing Code Flow (creating an immutable snapshot). Supports optimistic concurrency via `expectedVersion`."""
+        """Update an existing Code Flow (creating an immutable snapshot). Partial update preserves omitted fields including browserMode, runtimeId, and browserCdpEnabled."""
         existing_rule = await hub.request_json("GET", f"/desktop/rules/{ruleId}")
         cur_wf = dict(existing_rule.get("workflow") or {})
         if cur_wf.get("kind") != "code_flow":
@@ -776,6 +850,7 @@ def create_mcp_server(
                 "autoTriggerOnUpstream": False,
                 "timeoutSeconds": 1800,
                 "browserMode": "none",
+                "browserCdpEnabled": False,
             }
         if entryCode is not None:
             cur_wf["entryCode"] = entryCode
@@ -797,16 +872,41 @@ def create_mcp_server(
             cur_wf["autoTriggerOnUpstream"] = bool(autoTriggerOnUpstream)
         if timeoutSeconds is not None:
             cur_wf["timeoutSeconds"] = int(timeoutSeconds)
+
+        eff_browser_mode = browserMode if browserMode is not None else str(cur_wf.get("browserMode") or "none")
+        if browserCdpEnabled is not None:
+            eff_cdp = bool(browserCdpEnabled)
+        elif eff_browser_mode == "none":
+            eff_cdp = False
+        else:
+            eff_cdp = bool(cur_wf.get("browserCdpEnabled", False))
+
         cur_wf["id"] = ruleId
         cur_wf["kind"] = "code_flow"
-        cur_wf["browserMode"] = "none"
+        cur_wf["browserMode"] = eff_browser_mode
+        cur_wf["browserCdpEnabled"] = eff_cdp
 
-        body: dict[str, Any] = {"workflow": cur_wf, "runtimeId": "rt_none"}
+        if eff_browser_mode == "none":
+            eff_rt_id: str | None = "rt_none"
+        elif runtimeId is not None:
+            eff_rt_id = runtimeId
+        else:
+            existing_rt = existing_rule.get("runtimeId")
+            eff_rt_id = existing_rt if (existing_rt and existing_rt != "rt_none") else None
+
+        body: dict[str, Any] = {"workflow": cur_wf, "runtimeId": eff_rt_id}
         eff_ver = expectedVersion if expectedVersion is not None else existing_rule.get("version")
         if eff_ver is not None:
             body["expectedVersion"] = eff_ver
         saved = await hub.request_json("PUT", f"/desktop/rules/{ruleId}", json_body=body)
-        return {"ok": True, "rule": saved, "flowKind": "code", "requiresBrowser": False}
+        return {
+            "ok": True,
+            "rule": saved,
+            "flowKind": "code",
+            "browserMode": eff_browser_mode,
+            "runtimeId": saved.get("runtimeId"),
+            "requiresBrowser": eff_browser_mode == "managed",
+        }
 
     @_tool(annotations=_EXEC_SANDBOXED)
     async def dry_run_code_flow(
@@ -814,12 +914,18 @@ def create_mcp_server(
         workflow: dict[str, Any] | None = None,
         inputs: dict[str, Any] | None = None,
         timeoutSeconds: float | None = 300.0,
+        browserMode: Literal["none", "managed"] | None = None,
+        runtimeId: str | None = None,
+        browserCdpEnabled: bool | None = None,
+        headless: bool | None = None,
     ) -> dict[str, Any]:
         """Dry-run a Code Flow in an isolated subprocess with zero real DB/KV/checkpoint/dedupe side effects.
 
         Provide either `ruleId` (saved Code Flow) or inline `workflow` dict (`kind: 'code_flow'`).
-        Note: inline unsaved dry-runs cannot access stored encrypted secret profiles; save the rule first
-        with `requiredSecrets` declared to dry-run secret-backed flows.
+        For managed-browser Code Flows, runs in an ephemeral browser profile (read-only storage snapshot for
+        saved rules, clean profile for unsaved inline drafts) with `wait_for_human` auto-skipped.
+        Note: inline unsaved dry-runs cannot access stored encrypted secret profiles or `rt_extension_bridge`;
+        save the rule first to dry-run secret-backed or extension-bridge flows.
         Caches results for follow-up `inspect_step` and `review_output` calls.
         """
         eff_timeout = float(timeoutSeconds) if timeoutSeconds is not None else 300.0
@@ -830,10 +936,19 @@ def create_mcp_server(
                     "flowKind": str(workflow.get("kind") or "graph") if isinstance(workflow, dict) else "unknown",
                     "error": "Inline dry_run_code_flow requires a Code Flow workflow with kind='code_flow'.",
                 }
+            eff_wf = dict(workflow)
+            if browserMode is not None:
+                eff_wf["browserMode"] = browserMode
+                if browserMode == "none" and browserCdpEnabled is None:
+                    eff_wf["browserCdpEnabled"] = False
+            if browserCdpEnabled is not None:
+                eff_wf["browserCdpEnabled"] = bool(browserCdpEnabled)
             result = await hub.dry_run_inline_code_flow(
-                workflow,
+                eff_wf,
                 inputs=inputs or {},
                 timeout_seconds=eff_timeout,
+                runtime_id=runtimeId,
+                headless=headless,
             )
         elif ruleId:
             rule = await hub.request_json("GET", f"/desktop/rules/{ruleId}")
@@ -856,6 +971,10 @@ def create_mcp_server(
                 ruleId,
                 inputs=inputs or {},
                 timeout_seconds=eff_timeout,
+                runtime_id=runtimeId,
+                headless=headless,
+                browser_mode=browserMode,
+                browser_cdp_enabled=browserCdpEnabled,
             )
         else:
             return {"ok": False, "error": "Provide either ruleId or workflow."}

@@ -954,8 +954,15 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
 
   const chooseTaskRuntime = (rule: DesktopRuleRecord) => {
     const isCode = rule.flowKind === "code" || isCodeFlowWorkflow(rule.workflow);
+    const isManagedBrowserCode = isCode && isCodeFlowWorkflow(rule.workflow) && rule.workflow.browserMode === "managed";
     setTaskPickerOpen(false);
-    setTaskRuntimeId(isCode ? "rt_none" : "");
+    if (isCode && !isManagedBrowserCode) {
+      setTaskRuntimeId("rt_none");
+    } else if (isManagedBrowserCode) {
+      setTaskRuntimeId(rule.runtimeId && rule.runtimeId !== "rt_none" ? rule.runtimeId : (activeRuntime?.id || ""));
+    } else {
+      setTaskRuntimeId("");
+    }
     setTaskProxyMode("inherit");
     setTaskProxyId("");
     setTaskInputs(
@@ -979,6 +986,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     setSubmittingTask(true);
     try {
       const isCode = taskRule.flowKind === "code" || isCodeFlowWorkflow(taskRule.workflow);
+      const isManagedBrowserCode = isCode && isCodeFlowWorkflow(taskRule.workflow) && taskRule.workflow.browserMode === "managed";
       const inputs = parseTaskInputs(taskRule.workflow.inputs ?? [], taskInputs);
       if (taskProxyMode === "profile" && !taskProxyId) {
         throw new Error(t("请选择要使用的代理网络配置。"));
@@ -988,7 +996,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ruleId: taskRule.id,
-          runtimeId: isCode ? "rt_none" : (taskRuntimeId || undefined),
+          runtimeId: (isCode && !isManagedBrowserCode) ? "rt_none" : (taskRuntimeId || undefined),
           inputs,
           proxyMode: taskProxyMode,
           proxyId: taskProxyMode === "profile" ? taskProxyId : undefined,
@@ -1303,7 +1311,11 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     "task-detail": t("任务执行详情"),
   }[navTab];
 
-  const taskRuleIsCode = Boolean(taskRule && (taskRule.flowKind === "code" || isCodeFlowWorkflow(taskRule.workflow)));
+  const taskRuleIsCode = Boolean(
+    taskRule
+    && (taskRule.flowKind === "code" || isCodeFlowWorkflow(taskRule.workflow))
+    && !(isCodeFlowWorkflow(taskRule.workflow) && taskRule.workflow.browserMode === "managed"),
+  );
 
   return (
     <>
@@ -1455,6 +1467,8 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
               allRules={rules}
               sharedModules={sharedModules}
               secretProfiles={secretProfiles}
+              runtimes={runtimes}
+              activeRuntime={activeRuntime}
               onBack={() => {
                 setCodeFlowDirty(false);
                 setNavTab("rules");

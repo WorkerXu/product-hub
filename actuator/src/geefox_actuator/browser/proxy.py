@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import ipaddress
 import re
 import socket
+import ssl
 import time
 from typing import Any, Callable
 from urllib.parse import quote, unquote, urlsplit
@@ -257,6 +259,15 @@ def needs_local_socks_bridge(spec: ProxySpec) -> bool:
     return spec.protocol in ("socks5", "socks5h") and bool(spec.username or spec.password)
 
 
+def needs_local_proxy_bridge_for_cdp(spec: ProxySpec) -> bool:
+    """Direct Chromium `--proxy-server` flags cannot carry credentials safely; route through loopback bridge."""
+    if needs_local_socks_bridge(spec):
+        return True
+    if spec.protocol == "https":
+        return True
+    return bool(spec.username or spec.password)
+
+
 async def _relay_streams(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -404,7 +415,7 @@ def _parse_host_port(authority: str, default_port: int) -> tuple[str, int]:
 
 
 class LocalProxyBridge:
-    """Translates local unauthenticated HTTP CONNECT/HTTP proxy requests into upstream SOCKS4/SOCKS5 tunnels."""
+    """Translates local unauthenticated HTTP CONNECT/HTTP proxy requests into upstream SOCKS4/SOCKS5 or HTTP(S) proxies."""
 
     def __init__(self, spec: ProxySpec) -> None:
         self.spec = spec
@@ -426,7 +437,52 @@ class LocalProxyBridge:
         self.port = int(sock.getsockname()[1])
         return self.local_http_url
 
+    def _proxy_auth_header(self) -> str | None:
+        if not (self.spec.username or self.spec.password):
+            return None
+        token = base64.b64encode(f"{self.spec.username}:{self.spec.password}".encode("utf-8")).decode("ascii")
+        return f"Proxy-Authorization: Basic {token}"
+
+    async def _open_upstream_http_proxy(self, *, timeout_s: float = 10.0) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        ssl_ctx = ssl.create_default_context() if self.spec.protocol == "https" else None
+        return await asyncio.wait_for(
+            asyncio.open_connection(self.spec.host, int(self.spec.port), ssl=ssl_ctx),
+            timeout=timeout_s,
+        )
+
+    async def _connect_upstream_http_connect(
+        self,
+        target_host: str,
+        target_port: int,
+        *,
+        timeout_s: float = 10.0,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        u_reader, u_writer = await self._open_upstream_http_proxy(timeout_s=timeout_s)
+        try:
+            authority = f"{_format_host(target_host)}:{int(target_port)}"
+            req_lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+            auth_hdr = self._proxy_auth_header()
+            if auth_hdr:
+                req_lines.append(auth_hdr)
+            req_lines.extend(["", ""])
+            u_writer.write("\r\n".join(req_lines).encode("latin-1"))
+            await u_writer.drain()
+            reply_head = await asyncio.wait_for(u_reader.readuntil(b"\r\n\r\n"), timeout=timeout_s)
+            status_line = reply_head.decode("latin-1", errors="replace").split("\r\n", 1)[0]
+            parts = status_line.split(" ", 2)
+            code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            if not (200 <= code < 300):
+                raise RuntimeError(f"上游 HTTP 代理 CONNECT 失败：{status_line}")
+            return u_reader, u_writer
+        except BaseException:
+            u_writer.close()
+            with suppress(OSError):
+                await u_writer.wait_closed()
+            raise
+
     async def _connect_upstream(self, host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        if self.spec.protocol in ("http", "https"):
+            return await self._connect_upstream_http_connect(host, port)
         if self.spec.protocol == "socks4":
             return await _connect_upstream_socks4(self.spec, host, port)
         return await _connect_upstream_socks5(self.spec, host, port)
@@ -451,6 +507,32 @@ class LocalProxyBridge:
                 u_reader, u_writer = await self._connect_upstream(host, port)
                 c_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await c_writer.drain()
+            elif self.spec.protocol in ("http", "https"):
+                parsed = urlsplit(target)
+                host = parsed.hostname or ""
+                if not host:
+                    for h in headers_raw:
+                        if h.lower().startswith("host:"):
+                            host, port = _parse_host_port(h.split(":", 1)[1], 80)
+                            break
+                    else:
+                        c_writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                        await c_writer.drain()
+                        return
+                    abs_target = f"http://{_format_host(host)}:{port}{target if target.startswith('/') else '/' + target}"
+                else:
+                    abs_target = target
+                u_reader, u_writer = await self._open_upstream_http_proxy()
+                filtered_headers = [
+                    h for h in headers_raw
+                    if not h.lower().startswith(("proxy-connection:", "proxy-authorization:"))
+                ]
+                auth_hdr = self._proxy_auth_header()
+                if auth_hdr:
+                    filtered_headers.append(auth_hdr)
+                rebuilt = "\r\n".join([f"{method} {abs_target} {version}", *filtered_headers, "", ""]).encode("latin-1")
+                u_writer.write(rebuilt)
+                await u_writer.drain()
             else:
                 parsed = urlsplit(target)
                 host = parsed.hostname or ""

@@ -14,7 +14,11 @@ from typing import Any
 import uuid
 from zoneinfo import ZoneInfo
 
-from backend.code_flow_schema import is_code_flow_workflow, validate_code_flow_inputs
+from backend.code_flow_schema import (
+    is_code_flow_workflow,
+    is_managed_browser_code_flow,
+    validate_code_flow_inputs,
+)
 from backend.runtime_providers import DesktopBrowserPool, create_provider_from_profile
 from backend.store import DesktopStore
 from backend.task_queue import DesktopTaskQueue
@@ -1369,8 +1373,29 @@ class DesktopScheduler:
         try:
             if is_code_flow_workflow(workflow_snapshot):
                 validate_code_flow_inputs(workflow_snapshot, inputs)
-                needs_browser = False
-                runtime = self.store.get_runtime("rt_none")
+                needs_browser = is_managed_browser_code_flow(workflow_snapshot)
+                if needs_browser:
+                    cand_rt = sch.get("runtimeId")
+                    if not cand_rt or cand_rt == "rt_none":
+                        rule_rt = rule.get("runtimeId")
+                        cand_rt = rule_rt if (rule_rt and rule_rt != "rt_none") else None
+                    try:
+                        runtime = self.store.get_runtime(cand_rt)
+                    except KeyError:
+                        runtime = self.store.get_runtime(None)
+                    if not runtime or runtime.get("id") == "rt_none":
+                        raise ValueError("托管浏览器模式需要有效的浏览器运行环境。")
+                    if sch.get("headless") is not None:
+                        runtime = {**runtime, "headless": bool(sch["headless"])}
+                    provider = create_provider_from_profile(
+                        runtime,
+                        pool=self.browsers,
+                        data_dir=self.store.data_dir,
+                        expose_cdp=bool(workflow_snapshot.get("browserCdpEnabled")),
+                    )
+                    provider.validate()
+                else:
+                    runtime = self.store.get_runtime("rt_none")
             else:
                 workflow = GFlowWorkflow.model_validate(workflow_snapshot)
                 for field in workflow.inputs:

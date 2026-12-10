@@ -208,9 +208,21 @@ class ProductHubClient:
         *,
         inputs: dict[str, Any] | None = None,
         timeout_seconds: float | None = None,
+        runtime_id: str | None = None,
+        headless: bool | None = None,
+        browser_mode: str | None = None,
+        browser_cdp_enabled: bool | None = None,
     ) -> dict[str, Any]:
         eff_timeout = float(timeout_seconds) if timeout_seconds is not None else 300.0
         body: dict[str, Any] = {"inputs": inputs or {}, "timeoutSeconds": eff_timeout}
+        if runtime_id is not None:
+            body["runtimeId"] = runtime_id
+        if headless is not None:
+            body["headless"] = headless
+        if browser_mode is not None:
+            body["browserMode"] = browser_mode
+        if browser_cdp_enabled is not None:
+            body["browserCdpEnabled"] = browser_cdp_enabled
         return await self.request_json(
             "POST",
             f"/desktop/rules/{rule_id}/dry-run",
@@ -224,6 +236,8 @@ class ProductHubClient:
         *,
         inputs: dict[str, Any] | None = None,
         timeout_seconds: float | None = None,
+        runtime_id: str | None = None,
+        headless: bool | None = None,
     ) -> dict[str, Any]:
         eff_timeout = float(timeout_seconds) if timeout_seconds is not None else 300.0
         body: dict[str, Any] = {
@@ -231,12 +245,63 @@ class ProductHubClient:
             "inputs": inputs or {},
             "timeoutSeconds": eff_timeout,
         }
+        if runtime_id is not None:
+            body["runtimeId"] = runtime_id
+        if headless is not None:
+            body["headless"] = headless
         return await self.request_json(
             "POST",
             "/desktop/code-flows/dry-run",
             json_body=body,
             timeout=max(315.0, eff_timeout + 15.0),
         )
+
+    async def recon_browser_page(
+        self,
+        url: str,
+        *,
+        runtime_id: str | None = None,
+        proxy_profile: str | None = None,
+        wait_until: str = "domcontentloaded",
+        settle_ms: int = 2000,
+        headless: bool = True,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "url": url,
+            "waitUntil": wait_until,
+            "settleMs": int(settle_ms),
+            "headless": bool(headless),
+        }
+        if runtime_id is not None:
+            body["runtimeId"] = runtime_id
+        if proxy_profile is not None:
+            body["proxyProfile"] = proxy_profile
+        return await self.request_json("POST", "/desktop/browser/recon", json_body=body, timeout=60.0)
+
+    async def inspect_browser_dom(
+        self,
+        url: str,
+        *,
+        selector: str | None = None,
+        actions: list[dict[str, Any]] | None = None,
+        runtime_id: str | None = None,
+        proxy_profile: str | None = None,
+        headless: bool = True,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "url": url,
+            "actions": list(actions or []),
+            "headless": bool(headless),
+            "limit": int(limit),
+        }
+        if selector is not None:
+            body["selector"] = selector
+        if runtime_id is not None:
+            body["runtimeId"] = runtime_id
+        if proxy_profile is not None:
+            body["proxyProfile"] = proxy_profile
+        return await self.request_json("POST", "/desktop/browser/inspect", json_body=body, timeout=60.0)
 
     async def list_flow_snapshots(self, rule_id: str) -> dict[str, Any]:
         return await self.request_json("GET", f"/desktop/rules/{rule_id}/snapshots")

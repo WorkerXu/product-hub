@@ -27,7 +27,7 @@ import subprocess
 import sys
 import time
 from typing import Any, Callable, Literal
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 import uuid
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -53,6 +53,7 @@ from backend.cloakbrowser_installer import CloakBrowserInstaller
 from backend.code_flow_runner import CodeFlowRunner
 from backend.code_flow_schema import (
     is_code_flow_workflow,
+    is_managed_browser_code_flow,
     normalize_code_flow_workflow,
     validate_code_flow_inputs,
 )
@@ -60,6 +61,7 @@ from backend.code_flow_security import (
     SecretRedactor,
     collect_secret_values_from_inputs,
     find_redacted_secret_inputs,
+    is_sensitive_key,
 )
 from backend.db_adapter import DatabaseAdapter
 from backend.events import ChangeBroadcaster
@@ -109,8 +111,9 @@ from geefox_actuator.browser.proxy import (
     parse_proxy_url,
     test_proxy_egress,
 )
-from geefox_actuator.browser.session import BrowserSession
+from geefox_actuator.browser.session import BrowserSession, sanitize_http_headers
 from geefox_actuator.engine.compiler import workflow_requires_browser
+from geefox_actuator.engine.debug import sample_value
 from geefox_actuator.engine.kernel import ActuatorRunner
 from geefox_actuator.engine.nodes.cache_nodes import delete_cache_refs, derive_cache_refs_from_workflow
 from geefox_actuator.engine.nodes.cloak_nodes import ensure_cloak_engine
@@ -124,6 +127,87 @@ from geefox_actuator.server.sessions import SessionActivity, SessionHub
 
 log = logging.getLogger(__name__)
 _DEFAULT_DRY_RUN_TIMEOUT_SEC = 300.0
+_PREVIEW_SESSION_ID_RE = re.compile(r"^dry_[a-zA-Z0-9_-]{8,48}$")
+_BROWSER_RECON_TIMEOUT_SEC = 45.0
+
+
+def _sanitize_recon_url(raw_url: str | None) -> str:
+    """Strip userinfo and redact sensitive query parameter values (tokens/keys/secrets)."""
+    text = str(raw_url or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return text[:500]
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = netloc.split("@", 1)[1]
+    if parsed.query:
+        safe_pairs: list[tuple[str, str]] = []
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True):
+            if is_sensitive_key(k) or len(v) >= 48:
+                safe_pairs.append((k, "***"))
+            else:
+                safe_pairs.append((k, v[:120]))
+        query = urlencode(safe_pairs, doseq=True)
+    else:
+        query = ""
+    return urlunsplit((parsed.scheme, netloc, parsed.path, query, ""))
+
+
+def _redact_recon_obj(val: Any, *, depth: int = 4) -> Any:
+    if depth <= 0:
+        if isinstance(val, dict):
+            return {"_keys": [str(k) for k in list(val.keys())[:15]]}
+        if isinstance(val, list):
+            return f"[list:{len(val)}]"
+        return str(val)[:200] if val is not None else None
+    if val is None or isinstance(val, (int, float, bool)):
+        return val
+    if isinstance(val, str):
+        return val[:300]
+    if isinstance(val, list):
+        return [_redact_recon_obj(item, depth=depth - 1) for item in val[:10]]
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for raw_k, raw_v in list(val.items())[:25]:
+            k = str(raw_k)
+            if is_sensitive_key(k):
+                out[k] = "***"
+            else:
+                out[k] = _redact_recon_obj(raw_v, depth=depth - 1)
+        return out
+    return str(val)[:200]
+
+
+def resolve_code_flow_runtime(
+    store: DesktopStore,
+    workflow: dict[str, Any],
+    *,
+    explicit_runtime_id: str | None = None,
+    rule_runtime_id: str | None = None,
+) -> dict[str, Any]:
+    """Resolve effective runtime for a Code Flow (`none` -> `rt_none`, `managed` -> browser runtime)."""
+    if not is_managed_browser_code_flow(workflow):
+        return store.get_runtime("rt_none")
+    if explicit_runtime_id and explicit_runtime_id != "rt_none":
+        rt = store.get_runtime(explicit_runtime_id)
+    elif rule_runtime_id and rule_runtime_id != "rt_none":
+        try:
+            rt = store.get_runtime(rule_runtime_id)
+        except KeyError:
+            rt = store.get_runtime(None)
+    else:
+        rt = store.get_runtime(None)
+    if not rt or rt.get("id") == "rt_none":
+        raise ValueError("托管浏览器模式需要有效的浏览器运行环境，但未找到可用环境。")
+    if bool(workflow.get("browserCdpEnabled")):
+        if rt.get("kind") == "extension-bridge" or rt.get("connectionMode") == "connect":
+            raise ValueError(
+                "原生 Playwright CDP 逃生舱（browserCdpEnabled=true）不支持 GeeFox 插件连接或外部 CDP 连接模式。"
+            )
+    return rt
 
 
 class RuleSaveRequest(BaseModel):
@@ -165,12 +249,64 @@ class SharedModuleUpsertRequest(BaseModel):
 class RuleDryRunRequest(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
     timeoutSeconds: float | None = Field(default=None, ge=1, le=86400)
+    runtimeId: str | None = None
+    headless: bool | None = None
+    browserMode: Literal["none", "managed"] | None = None
+    browserCdpEnabled: bool | None = None
+    previewSessionId: str | None = None
+    autoSkipHuman: bool | None = None
 
 
 class InlineCodeFlowDryRunRequest(BaseModel):
     workflow: dict[str, Any]
     inputs: dict[str, Any] = Field(default_factory=dict)
     timeoutSeconds: float | None = Field(default=None, ge=1, le=86400)
+    runtimeId: str | None = None
+    headless: bool | None = None
+    previewSessionId: str | None = None
+    autoSkipHuman: bool | None = None
+
+
+class BrowserReconRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=4096)
+    runtimeId: str | None = None
+    proxyProfile: str | None = None
+    waitUntil: Literal["load", "domcontentloaded", "networkidle", "commit"] = "domcontentloaded"
+    settleMs: int = Field(default=2000, ge=0, le=15000)
+    headless: bool = True
+
+
+class BrowserInspectAction(BaseModel):
+    actionType: Literal[
+        "click",
+        "fill",
+        "press",
+        "hover",
+        "scrollBottom",
+        "goto",
+        "goBack",
+        "removeOverlay",
+        "waitFor",
+    ] = "click"
+    strategy: str = "css"
+    selector: str = ""
+    roleName: str = ""
+    hasText: str = ""
+    text: str = ""
+    pressEnter: bool = False
+    url: str = ""
+    waitMs: int = Field(default=1000, ge=0, le=15000)
+    frameChain: list[str] = Field(default_factory=list)
+
+
+class BrowserInspectRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=4096)
+    selector: str | None = None
+    actions: list[BrowserInspectAction] = Field(default_factory=list, max_length=10)
+    runtimeId: str | None = None
+    proxyProfile: str | None = None
+    headless: bool = True
+    limit: int = Field(default=10, ge=1, le=50)
 
 
 class RuntimeUpdateRequest(BaseModel):
@@ -638,7 +774,10 @@ def _enqueue_downstream_code_flows(
             "triggeredByRunId": upstream_run_id,
         }
         queue.register_runtime_request(down_run_id, down_req)
-        rt = store.get_runtime("rt_none")
+        try:
+            rt = resolve_code_flow_runtime(store, wf, rule_runtime_id=candidate.get("runtimeId"))
+        except Exception:
+            rt = store.get_runtime("rt_none")
         store.create_task_run(
             run_id=down_run_id,
             rule_id=down_id,
@@ -698,6 +837,7 @@ async def execute_desktop_task(
 
     if is_code_flow_workflow(workflow_snapshot):
         is_dry_run = bool(execution.request.get("dryRun", False))
+        is_managed_browser = is_managed_browser_code_flow(workflow_snapshot)
         code_runner: CodeFlowRunner | None = None
         fallback_redactor = SecretRedactor(
             collect_secret_values_from_inputs(
@@ -724,8 +864,21 @@ async def execute_desktop_task(
                 datasets=datasets,
             )
 
-        execution.session_id = f"code_{run_id}"
+        async def _on_human_checkpoint(cp: dict[str, Any] | None) -> None:
+            execution.active_checkpoint = dict(cp) if cp else None
+
+        managed_runtime: dict[str, Any] | None = None
+        if is_managed_browser:
+            execution.session_id = f"task_{run_id}"
+        else:
+            execution.session_id = f"code_{run_id}"
         try:
+            if is_managed_browser:
+                managed_runtime = resolve_code_flow_runtime(
+                    store,
+                    workflow_snapshot,
+                    explicit_runtime_id=record.get("runtimeId"),
+                )
             proxy_ctx = await asyncio.to_thread(_make_proxy_context, store, execution.request)
             code_runner = CodeFlowRunner(
                 store=store,
@@ -733,7 +886,11 @@ async def execute_desktop_task(
                 pi_service=pi_service,
                 broadcaster=broadcaster,
                 proxy_context=proxy_ctx,
+                hub=hub,
+                browsers=browsers,
+                extension_hub=extension_hub,
                 on_progress=_on_code_progress,
+                on_human_checkpoint=_on_human_checkpoint,
                 emit_hook_after_persist=emit_hook_getter() if callable(emit_hook_getter) else None,
             )
             execution.runner = code_runner
@@ -749,6 +906,10 @@ async def execute_desktop_task(
                 trigger_source=record.get("triggerSource") or "manual",
                 schedule_id=record.get("scheduleId"),
                 allow_secrets=True,
+                runtime=managed_runtime,
+                headless=execution.request.get("headless"),
+                browser_session_id=execution.session_id if is_managed_browser else None,
+                auto_skip_human=False,
             )
             interrupted = execution.interrupted and res.status == "stopped"
             final_status = "failed" if interrupted else res.status
@@ -823,6 +984,7 @@ async def execute_desktop_task(
                 error_message=active_redactor.redact_text(str(exc)),
             )
         finally:
+            execution.active_checkpoint = None
             execution.runner = None
         return
 
@@ -1060,6 +1222,7 @@ def create_desktop_router(
     geoip_manager: GeoIpDbManager | None = None,
     extension_hub: ExtensionBridgeHub | None = None,
     broadcaster: ChangeBroadcaster | None = None,
+    hub: SessionHub | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/desktop", tags=["desktop"])
     installer = cloak_installer if cloak_installer is not None else CloakBrowserInstaller()
@@ -1107,6 +1270,249 @@ def create_desktop_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"HTTP 探测请求失败：{exc}") from exc
+
+    def _resolve_recon_runtime(runtime_id: str | None, *, headless: bool) -> dict[str, Any]:
+        try:
+            cand = runtime_id if (runtime_id and runtime_id != "rt_none") else None
+            rt = store.get_runtime(cand)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="所选浏览器运行环境不存在。") from exc
+        if not rt or rt.get("id") == "rt_none":
+            raise HTTPException(status_code=422, detail="浏览器侦察需要有效的浏览器运行环境（不能为 rt_none）。")
+        return {**rt, "headless": bool(headless)}
+
+    def _resolve_recon_proxy(proxy_profile: str | None) -> ProxySpec | None:
+        raw = str(proxy_profile or "").strip()
+        if not raw or raw.lower() == "direct":
+            return None
+        if "://" in raw:
+            try:
+                return parse_proxy_url(raw, name="侦察代理")
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        prof = store.resolve_proxy(raw)
+        if not prof:
+            raise HTTPException(status_code=404, detail=f"找不到或已停用指定的代理配置：{raw}")
+        return ProxySpec.from_dict(prof)
+
+    @router.post("/browser/recon")
+    async def browser_recon_page(req: BrowserReconRequest) -> dict[str, Any]:
+        rt = _resolve_recon_runtime(req.runtimeId, headless=req.headless)
+        proxy_spec = _resolve_recon_proxy(req.proxyProfile)
+        try:
+            provider = create_provider_from_profile(
+                rt,
+                pool=browsers,
+                data_dir=store.data_dir,
+                extension_hub=ext_hub,
+                force_ephemeral=True,
+                load_storage_snapshot=True,
+                expose_cdp=False,
+            )
+            provider.validate()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        eph_art_dir = store.data_dir / "ephemeral-artifacts" / f"recon_{uuid.uuid4().hex[:10]}"
+        eph_art_dir.mkdir(parents=True, exist_ok=True)
+        session = BrowserSession(
+            session_id=f"recon_{uuid.uuid4().hex[:10]}",
+            provider=provider,
+            headless=bool(req.headless),
+            artifact_dir=eph_art_dir,
+        )
+        try:
+            async with asyncio.timeout(_BROWSER_RECON_TIMEOUT_SEC):
+                if proxy_spec is not None:
+                    await session.switch_proxy(proxy_spec, apply_scope="all", preserve_state=False, reopen_url=False)
+                report = await session.recon_page(
+                    url=req.url,
+                    wait_until=req.waitUntil,
+                    settle_ms=req.settleMs,
+                )
+                cookies_count = 0
+                if session.context is not None:
+                    try:
+                        cookies_count = len(await session.context.cookies())
+                    except Exception:
+                        cookies_count = 0
+                raw_apis = session.inspect_captured_apis(include_sample=True, limit=10).get("apis") or []
+                dom = report.get("dom") if isinstance(report.get("dom"), dict) else {}
+                diagnostics = report.get("diagnostics") if isinstance(report.get("diagnostics"), dict) else {}
+
+                api_candidates: list[dict[str, Any]] = []
+                for api in raw_apis:
+                    if not isinstance(api, dict):
+                        continue
+                    schema = api.get("schema")
+                    top_keys = list(schema.keys())[:20] if isinstance(schema, dict) else []
+                    api_candidates.append({
+                        "url": _sanitize_recon_url(api.get("url")),
+                        "method": api.get("method"),
+                        "status": api.get("status"),
+                        "contentType": api.get("contentType"),
+                        "topKeys": top_keys,
+                        "schema": _redact_recon_obj(schema, depth=3),
+                        "detectedListPaths": api.get("detectedListPaths") or [],
+                        "sample": _redact_recon_obj(sample_value(api.get("sampleBody"), depth=3), depth=3),
+                    })
+
+                final_url = _sanitize_recon_url(dom.get("url") or req.url)
+                anti_bot = _redact_recon_obj(diagnostics, depth=3)
+                if isinstance(anti_bot, dict) and anti_bot.get("finalUrl"):
+                    anti_bot["finalUrl"] = _sanitize_recon_url(anti_bot["finalUrl"])
+                if isinstance(anti_bot, dict) and anti_bot.get("redirectedFrom"):
+                    anti_bot["redirectedFrom"] = _sanitize_recon_url(anti_bot["redirectedFrom"])
+
+                return {
+                    "ok": True,
+                    "runtimeId": rt["id"],
+                    "finalUrl": final_url,
+                    "title": str(dom.get("title") or "")[:300],
+                    "antiBotHints": anti_bot,
+                    "listCandidates": _redact_recon_obj(dom.get("repeatingCollections") or [], depth=4),
+                    "paginationControls": _redact_recon_obj(dom.get("paginationControls") or [], depth=3),
+                    "detailLandmarks": _redact_recon_obj(dom.get("detailLandmarks") or {}, depth=3),
+                    "apiCandidates": api_candidates,
+                    "cookiesCount": cookies_count,
+                }
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=504,
+                detail=f"浏览器页面侦察超时（超过 {int(_BROWSER_RECON_TIMEOUT_SEC)} 秒）。",
+            ) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"浏览器页面侦察失败：{exc}") from exc
+        finally:
+            try:
+                await asyncio.wait_for(session.close(), timeout=10.0)
+            except Exception:
+                pass
+            import shutil
+            shutil.rmtree(eph_art_dir, ignore_errors=True)
+
+    @router.post("/browser/inspect")
+    async def browser_inspect_dom(req: BrowserInspectRequest) -> dict[str, Any]:
+        rt = _resolve_recon_runtime(req.runtimeId, headless=req.headless)
+        proxy_spec = _resolve_recon_proxy(req.proxyProfile)
+        try:
+            provider = create_provider_from_profile(
+                rt,
+                pool=browsers,
+                data_dir=store.data_dir,
+                extension_hub=ext_hub,
+                force_ephemeral=True,
+                load_storage_snapshot=True,
+                expose_cdp=False,
+            )
+            provider.validate()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        eph_art_dir = store.data_dir / "ephemeral-artifacts" / f"inspect_{uuid.uuid4().hex[:10]}"
+        eph_art_dir.mkdir(parents=True, exist_ok=True)
+        session = BrowserSession(
+            session_id=f"inspect_{uuid.uuid4().hex[:10]}",
+            provider=provider,
+            headless=bool(req.headless),
+            artifact_dir=eph_art_dir,
+        )
+        try:
+            async with asyncio.timeout(_BROWSER_RECON_TIMEOUT_SEC):
+                if proxy_spec is not None:
+                    await session.switch_proxy(proxy_spec, apply_scope="all", preserve_state=False, reopen_url=False)
+                page = await session.ensure_started()
+                target_url = (
+                    req.url
+                    if req.url.startswith(("http://", "https://", "file://", "about:", "data:"))
+                    else f"https://{req.url}"
+                )
+                await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+
+                action_results: list[dict[str, Any]] = []
+                for act in req.actions:
+                    act_res = await session.interact_probe(
+                        action_type=act.actionType,
+                        strategy=act.strategy,
+                        selector=act.selector,
+                        role_name=act.roleName,
+                        has_text=act.hasText,
+                        text=act.text,
+                        press_enter=act.pressEnter,
+                        url=act.url,
+                        wait_ms=act.waitMs,
+                        frame_chain=act.frameChain,
+                    )
+                    if isinstance(act_res, dict):
+                        if act_res.get("previousUrl"):
+                            act_res["previousUrl"] = _sanitize_recon_url(act_res["previousUrl"])
+                        if act_res.get("currentUrl"):
+                            act_res["currentUrl"] = _sanitize_recon_url(act_res["currentUrl"])
+                    action_results.append(_redact_recon_obj(act_res, depth=3))
+
+                sel = (req.selector or "").strip() or "body"
+                dom_tree = await session.inspect_dom(
+                    selector=sel,
+                    max_depth=4,
+                    max_children=12,
+                    max_nodes=120,
+                    include_attributes=True,
+                )
+
+                cur_page = session.current_page
+                matched_count = 0
+                matched_samples: list[dict[str, Any]] = []
+                if req.selector and req.selector.strip():
+                    probe_matches = await cur_page.evaluate(
+                        """([selector, limit]) => {
+                          const els = Array.from(document.querySelectorAll(selector));
+                          return {
+                            count: els.length,
+                            samples: els.slice(0, limit).map((el) => ({
+                              tag: el.tagName.toLowerCase(),
+                              id: el.id || '',
+                              className: typeof el.className === 'string' ? el.className.slice(0, 120) : '',
+                              text: (el.innerText || el.textContent || '').trim().slice(0, 200),
+                              href: el.getAttribute('href'),
+                              src: el.getAttribute('src'),
+                            })),
+                          };
+                        }""",
+                        [req.selector.strip(), int(req.limit)],
+                    )
+                    if isinstance(probe_matches, dict):
+                        matched_count = int(probe_matches.get("count") or 0)
+                        matched_samples = _redact_recon_obj(probe_matches.get("samples") or [], depth=3)
+
+                return {
+                    "ok": True,
+                    "runtimeId": rt["id"],
+                    "finalUrl": _sanitize_recon_url(cur_page.url),
+                    "title": str(await cur_page.title())[:300],
+                    "selector": sel,
+                    "matchedCount": matched_count,
+                    "matchedSamples": matched_samples,
+                    "domTree": _redact_recon_obj(dom_tree, depth=6),
+                    "actionResults": action_results,
+                }
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=504,
+                detail=f"浏览器 DOM 检查超时（超过 {int(_BROWSER_RECON_TIMEOUT_SEC)} 秒）。",
+            ) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"浏览器 DOM 检查失败：{exc}") from exc
+        finally:
+            try:
+                await asyncio.wait_for(session.close(), timeout=10.0)
+            except Exception:
+                pass
+            import shutil
+            shutil.rmtree(eph_art_dir, ignore_errors=True)
 
     def _enrich_task_page(page_data: dict[str, Any]) -> dict[str, Any]:
         pending = queue.pending_checkpoints()
@@ -1308,6 +1714,21 @@ def create_desktop_router(
         try:
             if is_code_flow_workflow(workflow):
                 normalized = normalize_code_flow_workflow(workflow, validate_syntax=True)
+                if is_managed_browser_code_flow(normalized):
+                    existing_rt_id: str | None = None
+                    wf_id = str(normalized.get("id") or "").strip()
+                    if wf_id:
+                        try:
+                            existing_rt_id = store.get_rule(wf_id).get("runtimeId")
+                        except KeyError:
+                            existing_rt_id = None
+                    resolved_rt = resolve_code_flow_runtime(
+                        store,
+                        normalized,
+                        explicit_runtime_id=runtime_id,
+                        rule_runtime_id=existing_rt_id,
+                    )
+                    return store.save_rule(normalized, runtime_id=resolved_rt["id"], expected_version=expected_version)
                 return store.save_rule(normalized, runtime_id="rt_none", expected_version=expected_version)
             normalized = GFlowWorkflow.model_validate(workflow).model_dump(mode="json")
             if normalized["version"] != "1.0":
@@ -1357,10 +1778,48 @@ def create_desktop_router(
             else min(wf_timeout, _DEFAULT_DRY_RUN_TIMEOUT_SEC)
         )
         if is_code_flow_workflow(wf):
+            eff_wf = dict(wf)
+            if body.browserMode is not None:
+                eff_wf["browserMode"] = body.browserMode
+                if body.browserMode == "none" and body.browserCdpEnabled is None:
+                    eff_wf["browserCdpEnabled"] = False
+            if body.browserCdpEnabled is not None:
+                eff_wf["browserCdpEnabled"] = body.browserCdpEnabled
+            if body.previewSessionId is not None and not _PREVIEW_SESSION_ID_RE.fullmatch(body.previewSessionId):
+                raise HTTPException(
+                    status_code=422,
+                    detail="previewSessionId 格式无效（须符合 ^dry_[a-zA-Z0-9_-]{8,48}$）。",
+                )
             try:
-                validate_code_flow_inputs(wf, body.inputs)
+                eff_wf = normalize_code_flow_workflow(eff_wf, validate_syntax=True)
+                validate_code_flow_inputs(eff_wf, body.inputs)
+                managed_rt: dict[str, Any] | None = None
+                if is_managed_browser_code_flow(eff_wf):
+                    managed_rt = resolve_code_flow_runtime(
+                        store,
+                        eff_wf,
+                        explicit_runtime_id=body.runtimeId,
+                        rule_runtime_id=rule.get("runtimeId"),
+                    )
+                    check_rt = {**managed_rt, "headless": bool(body.headless)} if body.headless is not None else managed_rt
+                    create_provider_from_profile(
+                        check_rt,
+                        pool=browsers,
+                        data_dir=store.data_dir,
+                        extension_hub=ext_hub,
+                        force_ephemeral=True,
+                        load_storage_snapshot=True,
+                        expose_cdp=bool(eff_wf.get("browserCdpEnabled")),
+                    ).validate()
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail="所选浏览器运行环境不存在。") from exc
             except (ValidationError, ValueError) as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+            eff_auto_skip = (
+                bool(body.autoSkipHuman)
+                if body.autoSkipHuman is not None
+                else (not bool(body.previewSessionId))
+            )
             async with dry_run_semaphore:
                 code_runner = CodeFlowRunner(
                     store=store,
@@ -1368,9 +1827,12 @@ def create_desktop_router(
                     pi_service=None,
                     broadcaster=events,
                     proxy_context=_make_proxy_context(store, None),
+                    hub=hub,
+                    browsers=browsers,
+                    extension_hub=ext_hub,
                 )
                 res = await code_runner.run(
-                    wf,
+                    eff_wf,
                     inputs=body.inputs,
                     rule_id=rule["id"],
                     rule_name=rule["name"],
@@ -1378,6 +1840,11 @@ def create_desktop_router(
                     mode="dry_run",
                     timeout_seconds=effective_timeout,
                     allow_secrets=True,
+                    runtime=managed_rt,
+                    headless=body.headless,
+                    browser_session_id=body.previewSessionId,
+                    load_storage_snapshot=True,
+                    auto_skip_human=eff_auto_skip,
                 )
             return res.to_dict()
 
@@ -1423,9 +1890,37 @@ def create_desktop_router(
 
     @router.post("/code-flows/dry-run")
     async def dry_run_inline_code_flow(req: InlineCodeFlowDryRunRequest) -> dict[str, Any]:
+        if req.previewSessionId is not None and not _PREVIEW_SESSION_ID_RE.fullmatch(req.previewSessionId):
+            raise HTTPException(
+                status_code=422,
+                detail="previewSessionId 格式无效（须符合 ^dry_[a-zA-Z0-9_-]{8,48}$）。",
+            )
         try:
             wf = normalize_code_flow_workflow(req.workflow, validate_syntax=True)
             validate_code_flow_inputs(wf, req.inputs)
+            managed_rt: dict[str, Any] | None = None
+            if is_managed_browser_code_flow(wf):
+                managed_rt = resolve_code_flow_runtime(
+                    store,
+                    wf,
+                    explicit_runtime_id=req.runtimeId,
+                )
+                if managed_rt.get("kind") == "extension-bridge":
+                    raise ValueError(
+                        "未保存的内联试跑禁止使用 GeeFox 插件连接，请先保存流程或改用托管 Chromium 运行环境。"
+                    )
+                check_rt = {**managed_rt, "headless": bool(req.headless)} if req.headless is not None else managed_rt
+                create_provider_from_profile(
+                    check_rt,
+                    pool=browsers,
+                    data_dir=store.data_dir,
+                    extension_hub=ext_hub,
+                    force_ephemeral=True,
+                    load_storage_snapshot=False,
+                    expose_cdp=bool(wf.get("browserCdpEnabled")),
+                ).validate()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="所选浏览器运行环境不存在。") from exc
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         wf_timeout = float(wf.get("timeoutSeconds") or _DEFAULT_DRY_RUN_TIMEOUT_SEC)
@@ -1434,6 +1929,11 @@ def create_desktop_router(
             if req.timeoutSeconds is not None
             else min(wf_timeout, _DEFAULT_DRY_RUN_TIMEOUT_SEC)
         )
+        eff_auto_skip = (
+            bool(req.autoSkipHuman)
+            if req.autoSkipHuman is not None
+            else (not bool(req.previewSessionId))
+        )
         async with dry_run_semaphore:
             code_runner = CodeFlowRunner(
                 store=store,
@@ -1441,6 +1941,9 @@ def create_desktop_router(
                 pi_service=None,
                 broadcaster=events,
                 proxy_context=_make_proxy_context(store, None),
+                hub=hub,
+                browsers=browsers,
+                extension_hub=ext_hub,
             )
             res = await code_runner.run(
                 wf,
@@ -1451,6 +1954,11 @@ def create_desktop_router(
                 mode="dry_run",
                 timeout_seconds=effective_timeout,
                 allow_secrets=False,
+                runtime=managed_rt,
+                headless=req.headless,
+                browser_session_id=req.previewSessionId,
+                load_storage_snapshot=False,
+                auto_skip_human=eff_auto_skip,
             )
         return res.to_dict()
 
@@ -1544,7 +2052,27 @@ def create_desktop_router(
         try:
             if is_code_flow_workflow(workflow_snapshot):
                 validate_code_flow_inputs(workflow_snapshot, req.inputs)
-                runtime = store.get_runtime("rt_none")
+                if is_managed_browser_code_flow(workflow_snapshot):
+                    try:
+                        runtime = resolve_code_flow_runtime(
+                            store,
+                            workflow_snapshot,
+                            explicit_runtime_id=req.runtimeId,
+                            rule_runtime_id=rule.get("runtimeId"),
+                        )
+                    except KeyError as exc:
+                        raise HTTPException(status_code=404, detail="所选浏览器运行环境不存在。") from exc
+                    check_rt = {**runtime, "headless": bool(req.headless)} if req.headless is not None else runtime
+                    provider = create_provider_from_profile(
+                        check_rt,
+                        pool=browsers,
+                        data_dir=store.data_dir,
+                        extension_hub=ext_hub,
+                        expose_cdp=bool(workflow_snapshot.get("browserCdpEnabled")),
+                    )
+                    provider.validate()
+                else:
+                    runtime = store.get_runtime("rt_none")
             else:
                 workflow = GFlowWorkflow.model_validate(workflow_snapshot)
                 for field in workflow.inputs:
@@ -2847,6 +3375,7 @@ def create_desktop_app(
         geoip_manager=geoip_manager,
         extension_hub=extension_hub,
         broadcaster=broadcaster,
+        hub=hub,
     )
     core_app.include_router(desktop_router)
     core_app.include_router(create_product_intel_router(pi_service, desktop_store=store))
