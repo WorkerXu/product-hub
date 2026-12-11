@@ -435,6 +435,10 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
         txt = str(user_msg)
 
         # Focused visual single-attribute supplement (should ONLY fill triggered finish_tone!)
+        if "证据一致性校验引擎" in sys_msg:
+            out = {"reason": "证据与值一致", "consistent": True}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
         if "视觉单属性补抽引擎" in sys_msg:
             assert "只报告图片中清晰可见的特征" in sys_msg
             assert "目标属性：外观色调" in sys_msg
@@ -772,6 +776,10 @@ async def test_ocr_on_ambiguous_thinking_mode_and_strict_no_fuzzy_merge(tmp_path
             else:
                 out = {"status": "OK", "code": "AB-9992", "evidence": "AB-9992", "confidence": 0.96}
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out)}}]}
+
+        if "证据一致性校验引擎" in sys_msg:
+            out = {"reason": "证据与值一致", "consistent": True}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
         if "视觉单属性补抽引擎" in sys_msg:
             # Must have used Thinking OCR sampling profile!
@@ -2394,6 +2402,10 @@ async def test_v2_stage1_rewrite_gate_field_bleed_dirty_code_and_structured_vlm(
         txt = str(user_msg)
         thinking_flag = bool((body.get("chat_template_kwargs") or {}).get("enable_thinking", False))
 
+        if "证据一致性校验引擎" in sys_msg:
+            out = {"reason": "证据与值一致", "consistent": True}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
         if "视觉单属性补抽引擎" in sys_msg:
             seen_vlm_prompts.append(txt)
             # Zero-text contamination: default includeTextContext=False for non-OCR visual attributes!
@@ -2902,5 +2914,190 @@ async def test_v2_cjk_entity_mask_placeholder_prefix_and_distinct_identifiers(tm
             bypass_cache=True,
         )
         assert r2["attributes"]["series"]["status"] == "missing"
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_vlm_open_exit_consistency_gate_pair_audit_and_multivalue_delimiters(tmp_path: Path):
+    """Verify:
+    1. `extract_json_from_text` tolerates trailing extra brace via raw_decode.
+    2. `parseConfig.splitDelimiters` splits comma-separated multiValue strings BEFORE maxItemLength filtering.
+    3. Open-exit `visualSchema` option ('其他或无法确认') maps to missing without force-fitting.
+    4. VLM Evidence-Value Consistency Gate rejects BOTH deterministic negation ('非皮革') AND semantic
+       contradiction ('全镶钻链节' vs '精钢'), recording full status in `step2Image.perAttr`.
+    5. `pairVerifyEvents` records exact A/B/thinking/same/fallbackUsed in `attr_traces`, and
+       `pairVerifyThinking='always'` gracefully falls back to Instruct on `ModelTruncationError`.
+    """
+    from product_intel.model_client import extract_json_from_text
+
+    assert extract_json_from_text('{"reason": "ok", "consistent": true}}') == {"reason": "ok", "consistent": True}
+    assert extract_json_from_text('{"reason": "二者均归入"精钢"类目", "same": true}') == {
+        "reason": '二者均归入"精钢"类目',
+        "same": True,
+    }
+
+    tiny_img = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        txt = str(body["messages"][1]["content"])
+        enable_thinking = ((body.get("chat_template_kwargs") or {}).get("enable_thinking"))
+
+        if "证据一致性校验引擎" in sys_msg:
+            if "全镶钻" in txt and "精钢" in txt:
+                out = {"reason": "满钻无法确认金属底材，不应判为精钢", "consistent": False}
+            else:
+                out = {"reason": "客观一致", "consistent": True}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "视觉单属性补抽引擎" in sys_msg:
+            if "目标属性：材质A" in sys_msg:
+                # Open-exit unknown option -> must yield missing!
+                out = {
+                    "evidence": "表面为特殊材质，无法归入常规选项",
+                    "status": "ok",
+                    "observations": {"surface": "其他或无法确认"},
+                    "imageIndex": 0,
+                    "confidence": 0.9,
+                }
+            elif "目标属性：材质B" in sys_msg:
+                # Self-contradiction: evidence says "非皮革" while observation maps to "皮革" -> deterministic guard rejects!
+                out = {
+                    "evidence": "表面光滑无纹，非皮革材质",
+                    "status": "ok",
+                    "observations": {"surface": "光面皮革"},
+                    "imageIndex": 0,
+                    "confidence": 0.9,
+                }
+            elif "目标属性：材质C" in sys_msg:
+                # Semantic contradiction: evidence says "全镶钻" while observation maps to "精钢" -> LLM consistency gate rejects!
+                out = {
+                    "evidence": "全镶钻珠宝链节，密镶宝石",
+                    "status": "ok",
+                    "observations": {"surface": "金属链节"},
+                    "imageIndex": 0,
+                    "confidence": 0.9,
+                }
+            else:
+                out = {"evidence": "", "status": "missing", "rawValue": None, "imageIndex": 0, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "二元复核引擎" in sys_msg:
+            if enable_thinking:
+                # Simulate Thinking hitting token limit -> must fall back cleanly to Instruct!
+                return {"model": body["model"], "choices": [{"finish_reason": "length", "message": {"content": "<think>long reasoning..."}}]}
+            out = {"reason": "泛称与指定色系不等价", "same": False}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "单属性抽取引擎" in sys_msg:
+            if "目标属性：合金" in sys_msg:
+                out = {"reason": "合金", "found": True, "evidence": "泛称合金", "rawTerm": "泛称合金", "normalizedTerm": "指定黄合金", "confidence": 0.92}
+            else:
+                out = {"reason": "未提及", "found": False, "evidence": None, "rawTerm": None, "normalizedTerm": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "标准词同义判定引擎" in sys_msg:
+            out = {"reason": "无匹配", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.9}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        raise AssertionError(f"Unexpected call: {sys_msg[:100]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="开放视觉与审计跟踪测试", discover_undiscovered=False)
+        pid = prof["id"]
+        root_id = prof["rootNodeId"]
+        assert root_id is not None
+
+        vis_schema = [{"key": "surface", "label": "表面", "options": ["光面皮革", "金属链节", "其他或无法确认"]}]
+        vis_rules = [
+            {"when": {"surface": ["光面皮革"]}, "value": "皮革"},
+            {"when": {"surface": ["金属链节"]}, "value": "精钢"},
+        ]
+        for code, label in [("mat_a", "材质A"), ("mat_b", "材质B"), ("mat_c", "材质C")]:
+            svc.store.upsert_attribute(
+                pid,
+                {
+                    "nodeId": root_id,
+                    "code": code,
+                    "label": label,
+                    "extractionStrategy": "standard_guided",
+                    "imagePolicy": "on_missing",
+                    "imageConfig": {
+                        "requiresOcr": False,
+                        "visualSchema": vis_schema,
+                        "visualRules": vis_rules,
+                        "verifyEvidenceConsistency": True,
+                    },
+                    "sortOrder": 10,
+                },
+            )
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": root_id,
+                "code": "alloy",
+                "label": "合金",
+                "extractionStrategy": "standard_guided",
+                "groupingConfig": {"pairVerifyThinking": "always"},
+                "sortOrder": 20,
+            },
+        )
+        svc.store.create_group(profile_id=pid, attr_code="alloy", canonical_name="指定黄合金")
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": root_id,
+                "code": "features",
+                "label": "特性",
+                "valueType": "text",
+                "multiValue": True,
+                "extractionStrategy": "raw_only",
+                "sourceFieldHints": ["features"],
+                "parseConfig": {
+                    "maxItemLength": 10,
+                    "excludeSentencePunctuation": True,
+                    "splitWhitespace": True,
+                    "splitDelimiters": ",，、;；/|",
+                },
+                "sortOrder": 30,
+            },
+        )
+
+        res = await svc.process_single(
+            profile_id=pid,
+            text="title: 泛称合金 测试商品",
+            images=[tiny_img],
+            item={
+                "title": "泛称合金 测试商品",
+                "features": ["日期显示", "夜光，大三针，快速日期调校，停秒"],
+            },
+            bypass_cache=True,
+        )
+        # 1. Open exit, deterministic negation, and LLM consistency rejection all cleanly yield missing!
+        assert res["attributes"]["mat_a"]["status"] == "missing"
+        assert res["attributes"]["mat_b"]["status"] == "missing"
+        assert res["trace"]["step2Image"]["perAttr"]["mat_b"]["evidenceConsistencyReason"] == "deterministic_negation_in_evidence"
+        assert res["attributes"]["mat_c"]["status"] == "missing"
+        assert res["trace"]["step2Image"]["perAttr"]["mat_c"]["evidenceConsistencyCalled"] is True
+        assert res["trace"]["step2Image"]["perAttr"]["mat_c"]["evidenceConsistencyPassed"] is False
+
+        # 2. Thinking truncation fell back gracefully to Instruct and recorded full pairVerifyEvents!
+        assert res["groups"]["alloy"]["canonicalName"] == "泛称合金"
+        pv_events = res["trace"]["attributes"]["alloy"]["pairVerifyEvents"]
+        assert len(pv_events) == 1
+        assert pv_events[0]["termA"] == "泛称合金"
+        assert pv_events[0]["termB"] == "指定黄合金"
+        assert pv_events[0]["fallbackUsed"] is True
+        assert pv_events[0]["same"] is False
+
+        # 3. splitDelimiters preserved all 5 clean items instead of dropping the comma-joined string!
+        assert res["attributes"]["features"]["normalizedValue"] == ["日期显示", "夜光", "大三针", "快速日期调校", "停秒"]
     finally:
         srv.close()

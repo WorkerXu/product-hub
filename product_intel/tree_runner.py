@@ -26,7 +26,7 @@ from typing import Any
 
 from product_intel.extractor import _recover_numeric_unit_from_evidence, _should_trigger_image
 from product_intel.image_prep import PreparedImage, prepare_images
-from product_intel.model_client import ModelClient
+from product_intel.model_client import ModelClient, ModelTruncationError
 from product_intel.parsers import normalize_alias_key, parse_attribute_value
 from product_intel.store import MAX_TREE_DEPTH, ProductIntelStore, legacy_grouping_mode_to_strategy
 
@@ -272,18 +272,29 @@ def _has_title_identifier_conflict(source_val: str, raw_item: dict[str, Any] | N
 
 def _filter_raw_only_multivalue(vals: list[Any], attr: dict[str, Any]) -> list[str]:
     """Filter multi-value source lists using optional `parseConfig` hygiene rules
-    (`maxItemLength`, `excludeSentencePunctuation`, `splitWhitespace`).
+    (`splitDelimiters`, `splitWhitespace`, `maxItemLength`, `excludeSentencePunctuation`).
     """
     cfg = attr.get("parseConfig") or {}
     max_len = int(cfg.get("maxItemLength") or 0)
     excl_sent = bool(cfg.get("excludeSentencePunctuation", False))
     split_ws = bool(cfg.get("splitWhitespace", False))
+    raw_delims = str(cfg.get("splitDelimiters") or "")
+    delim_re = re.compile(f"[{re.escape(raw_delims)}]+") if raw_delims else None
     cleaned: list[str] = []
     for item in vals:
         s = str(item or "").strip()
         if not s or is_placeholder_value(s):
             continue
-        parts = s.split() if (split_ws and " " in s) else [s]
+        chunks = delim_re.split(s) if delim_re is not None else [s]
+        parts: list[str] = []
+        for ch in chunks:
+            c_str = ch.strip()
+            if not c_str:
+                continue
+            if split_ws and " " in c_str:
+                parts.extend(c_str.split())
+            else:
+                parts.append(c_str)
         for p in parts:
             p_clean = p.strip()
             if not p_clean or is_placeholder_value(p_clean):
@@ -297,12 +308,44 @@ def _filter_raw_only_multivalue(vals: list[Any], attr: dict[str, Any]) -> list[s
     return cleaned
 
 
+_UNKNOWN_VISUAL_OBS_TOKENS: tuple[str, ...] = (
+    "无法判断",
+    "无法确认",
+    "无法辨认",
+    "不确定",
+    "其他或无法",
+    "其他/无法",
+)
+
+
+def _is_unknown_visual_observation(val: str) -> bool:
+    s = str(val or "").strip().lower()
+    if not s or s in ("other", "unknown", "uncertain", "其他", "其它", "未知"):
+        return True
+    return any(tok in s for tok in _UNKNOWN_VISUAL_OBS_TOKENS)
+
+
+def _has_deterministic_evidence_negation(evidence: str, value: str) -> bool:
+    """Zero-cost deterministic guard catching explicit self-contradictions where the VLM's own
+    evidence explicitly negates the mapped value (e.g. '非皮革' while mapped value is '皮革').
+    """
+    ev = str(evidence or "").strip().lower()
+    val = str(value or "").strip().lower()
+    if not ev or not val or len(val) < 2:
+        return False
+    neg_patterns = (f"非{val}", f"不是{val}", f"并非{val}", f"不属于{val}", f"无{val}")
+    return any(p in ev for p in neg_patterns)
+
+
 def _evaluate_visual_rules(
     observations: dict[str, Any],
     rules: list[dict[str, Any]],
     default_value: str | None = None,
 ) -> str | None:
-    """Deterministically map structured VLM observations to a canonical value via declarative rules."""
+    """Deterministically map structured VLM observations to a canonical value via declarative rules.
+
+    Any open-exit unknown/other observation immediately yields `default_value` (typically None -> missing).
+    """
     if not isinstance(observations, dict):
         return default_value
     norm_obs: dict[str, str] = {}
@@ -310,7 +353,10 @@ def _evaluate_visual_rules(
         if isinstance(v, list):
             v = next((x for x in v if x is not None and str(x).strip()), None)
         if v is not None and str(v).strip():
-            norm_obs[str(k).strip()] = str(v).strip()
+            s = str(v).strip()
+            if _is_unknown_visual_observation(s):
+                return default_value
+            norm_obs[str(k).strip()] = s
     for rule in rules:
         if not isinstance(rule, dict):
             continue
@@ -645,14 +691,14 @@ def build_standard_guided_pair_verify_prompt(attr: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "请先逐词拆解值 A 与值 B 的核心词与限定词（子系列/版本后缀、具体颜色/细分品种、工艺部位后缀），再判断二者在商品规格语义上是否严格等价：",
-            "严格等价（same=true）仅限：",
+            "请先按上方【业务规则】拆解值 A 与值 B 的核心词与修饰词（子系列/版本后缀、具体颜色/细分品种、工艺/涂层/纯度/品牌/部位修饰），再判断二者在当前属性的业务规范下是否应归入同一标准组：",
+            "应判为等价（same=true）的情况：",
             "1. 同一品牌或实体的完整中英文对照、官方全称/简称、大小写或拼写变体（例如同一品牌的英文名与中文名、或“英文/中文”双语写法与其中文名，且不含额外子版本/子系列限定词）。",
-            "2. 同一规格值的公认同义表达、简繁变体，或上方业务规则中明确规定等价的词（例如仅去除部位词/工艺/装饰修饰后缀后核心规格完全一致）。",
-            "以下情况必须判为不等价（same=false）：",
+            "2. 同一规格值的公认同义表达、简繁变体，或上方【业务规则】明确规定应归并的表达（按【业务规则】去除指定非核心修饰如工艺、涂层、造型、纯度前缀、品牌标识、部位后缀后核心规范值完全一致）。",
+            "必须判为不等价（same=false）的情况：",
             "1. 两个不同的品牌、型号、系列或独立实体（哪怕读音相近、字形相似或共享部分汉字，也绝对不能合并）。",
-            "2. 上下位包含关系：具体细分品种/明确指定颜色或细分规格的子类，与笼统大类/未标明细分的泛称之间绝不可合并，必须保留各自粒度。",
-            "3. 不同的材质成分、不同色系/明度颜色、不同结构形态，或一方比另一方多出额外的子系列/版本/世代限定后缀词（中英文对照时英文侧多出额外子系列或版本词必须判 false）。",
+            "2. 未被【业务规则】声明归并的上下位包含关系：具体细分品种/明确指定颜色或细分规格的子类，与笼统大类/未标明色系或细分的上位泛称之间绝不可合并，必须保留各自粒度。",
+            "3. 【业务规则】要求严格区分的不同材质成分、不同色系/明度颜色、不同结构形态，或一方比另一方多出独立的子系列/版本/世代限定后缀词（中英文对照时英文侧多出额外子系列或版本词必须判 false）。",
             '按字段顺序输出严格 JSON（reason 限 45 字内）：{"reason": "拆解对比依据", "same": true或false}',
         ]
     )
@@ -767,7 +813,7 @@ def build_single_attr_image_system_prompt(attr: dict[str, Any]) -> str:
     if img_cfg.get("requiresOcr"):
         lines.append("OCR 要求：准确读取图片中印刷或雕刻的品牌标识/编码文字，模糊不清则留空。")
     if isinstance(visual_schema, list) and visual_schema:
-        lines.append("请严格依据画面客观事实填写以下视觉特征（每项必须原样复制对应选项之一，且必须与 evidence 描述一致）：")
+        lines.append("请严格依据画面客观事实填写以下视觉特征（每项必须原样复制对应选项之一，且必须与 evidence 描述一致；若画面特征不属于任何明确类别或无法确认，请选择“其他/无法确认/无法判断”选项或直接返回 status=\"missing\"，严禁强行归类）：")
         for field in visual_schema:
             if not isinstance(field, dict):
                 continue
@@ -784,6 +830,30 @@ def build_single_attr_image_system_prompt(attr: dict[str, Any]) -> str:
         lines.append(
             '按字段顺序输出严格 JSON：{"evidence": "简洁描述画面依据", "rawValue": <简洁规范值或null>, "imageIndex": <从0开始的整数>, "confidence": 0.0-1.0, "status": "ok"|"missing"|"ambiguous"}'
         )
+    return "\n".join(lines)
+
+
+def build_vlm_evidence_consistency_prompt(attr: dict[str, Any]) -> str:
+    """Universal text-only VLM evidence-to-value consistency verification prompt (100% domain-agnostic)."""
+    img_cfg = attr.get("imageConfig") or {}
+    lines = [
+        "你是严格的电商视觉抽取证据一致性校验引擎。",
+        f"目标属性：{attr['label']}",
+    ]
+    if img_cfg.get("visualHint"):
+        lines.append(f"视觉判断规则：{img_cfg['visualHint']}")
+    lines.extend(
+        [
+            "",
+            "请核对【画面描述（evidence）】与最终【候选值（value）】是否严格一致、无矛盾、且符合视觉判断规则：",
+            "必须判 consistent=false 的情况：",
+            "1. evidence 描述的客观材质/形态/特征与 value 明显矛盾，或 evidence 含明确否定词（如“非X/不是X/无X”）。",
+            "2. evidence 描述了规则要求留空/拒判的情形（例如特殊材质无法辨别底材成分、模糊/遮挡/不确定等），却强行输出了具体分类值。",
+            "3. evidence 根本未提供支持 value 的视觉依据。",
+            "仅当 evidence 客观、直接、无矛盾地支持 value 时判 consistent=true。",
+            '按字段顺序输出严格 JSON（reason 限 35 字内）：{"reason": "...", "consistent": true或false}',
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -1192,6 +1262,45 @@ async def run_tree_extraction(
         if is_placeholder_value(raw_val):
             return None, 1
         ev = str(obj.get("evidence") or "").strip()
+        raw_val_str = str(raw_val).strip()
+        vlm_calls_used = 1
+
+        # 1. Zero-cost deterministic self-contradiction guard (e.g. evidence contains "非皮革" while value is "皮革")
+        if ev and _has_deterministic_evidence_negation(ev, raw_val_str):
+            step2_image_trace["perAttr"][code]["evidenceConsistencyCalled"] = False
+            step2_image_trace["perAttr"][code]["evidenceConsistencyPassed"] = False
+            step2_image_trace["perAttr"][code]["evidenceConsistencyReason"] = "deterministic_negation_in_evidence"
+            return None, vlm_calls_used
+
+        # 2. Universal text-only Evidence-Value Consistency Gate (enabled by default for visualSchema or opt-in)
+        verify_consistency = bool(img_cfg.get("verifyEvidenceConsistency", has_visual_schema))
+        if verify_consistency and ev:
+            cons_sys = build_vlm_evidence_consistency_prompt(attr)
+            total_llm_calls += 1
+            vlm_calls_used += 1
+            cons_res = await model_client.chat_completion(
+                static_system_prompt=cons_sys,
+                user_content=f"目标属性：{attr['label']}\n画面描述（evidence）：{ev}\n候选值（value）：{raw_val_str}\n判断 evidence 与 value 是否严格一致。",
+                tier=vlm_tier,  # type: ignore[arg-type]
+                thinking=False,
+                expect_json=True,
+            )
+            cons_obj = cons_res.parsedJson if isinstance(cons_res.parsedJson, dict) else {}
+            cons_flag = cons_obj.get("consistent")
+            if isinstance(cons_flag, bool):
+                cons_ok = cons_flag
+            elif isinstance(cons_flag, str):
+                cons_ok = cons_flag.strip().lower() in ("true", "yes", "1")
+            else:
+                cons_ok = True
+            cons_reason = str(cons_obj.get("reason") or "").strip()
+            step2_image_trace["perAttr"][code]["evidenceConsistencyCalled"] = True
+            step2_image_trace["perAttr"][code]["evidenceConsistencyPassed"] = cons_ok
+            step2_image_trace["perAttr"][code]["evidenceConsistencyReason"] = cons_reason
+            step2_image_trace["latencyMs"] = round(float(step2_image_trace["latencyMs"]) + cons_res.latencyMs, 2)
+            if not cons_ok:
+                return None, vlm_calls_used
+
         img_idx = obj.get("imageIndex")
         if img_idx is not None:
             try:
@@ -1213,7 +1322,7 @@ async def run_tree_extraction(
             "evidence": ev or "[图1] 视觉补抽",
             "confidence": round(max(0.0, min(1.0, conf)), 4),
             "llmStatus": llm_status,
-        }, 1
+        }, vlm_calls_used
 
     async def _run_standard_guided_llm(
         *,
@@ -1238,6 +1347,9 @@ async def run_tree_extraction(
         auto_alias_enabled = bool(attr.get("autoAliasEnabled", True))
         auto_alias_max_len = max(1, min(200, int(attr.get("autoAliasMaxLen") or 20)))
         allow_coarse_grouping = bool((attr.get("groupingConfig") or {}).get("allowCoarseGrouping", False))
+        pair_verify_thinking_mode = str(
+            (attr.get("groupingConfig") or {}).get("pairVerifyThinking") or "cross_script"
+        ).strip().lower()
         new_status = _get_new_group_status(attr)
         model_tier = _get_model_tier(attr)
         eff_grounding_text = grounding_text if grounding_text is not None else user_input_text
@@ -1253,6 +1365,7 @@ async def run_tree_extraction(
         llm_calls_here = 0
         pair_verify_called = False
         pair_verify_rejected = False
+        pair_verify_events: list[dict[str, Any]] = []
 
         async def _verify_pair(term_a: str, term_b: str) -> bool:
             nonlocal total_llm_calls, llm_calls_here, pair_verify_called, pair_verify_rejected
@@ -1268,25 +1381,69 @@ async def run_tree_extraction(
                 pair_verify_called = True
                 if not cached:
                     pair_verify_rejected = True
+                pair_verify_events.append(
+                    {
+                        "termA": term_a,
+                        "termB": term_b,
+                        "thinking": False,
+                        "same": cached,
+                        "reason": "cached",
+                        "cached": True,
+                        "fallbackUsed": False,
+                    }
+                )
                 return cached
             pair_verify_called = True
             pv_sys = build_standard_guided_pair_verify_prompt(attr)
-            use_thinking_pair = _is_cross_script_pair(term_a, term_b)
+            if pair_verify_thinking_mode == "always":
+                use_thinking_pair = True
+            elif pair_verify_thinking_mode == "never":
+                use_thinking_pair = False
+            else:
+                use_thinking_pair = _is_cross_script_pair(term_a, term_b)
+
+            fallback_used = False
             total_llm_calls += 1
             llm_calls_here += 1
-            pv_res = await model_client.chat_completion(
-                static_system_prompt=pv_sys,
-                user_content=f"值A：{term_a}\n值B：{term_b}\n判断值A与值B是否严格等价。",
-                tier=model_tier,  # type: ignore[arg-type]
-                thinking=use_thinking_pair,
-                expect_json=True,
-                max_completion_tokens_override=4096 if use_thinking_pair else None,
-            )
+            try:
+                pv_res = await model_client.chat_completion(
+                    static_system_prompt=pv_sys,
+                    user_content=f"值A：{term_a}\n值B：{term_b}\n判断值A与值B是否严格等价。",
+                    tier=model_tier,  # type: ignore[arg-type]
+                    thinking=use_thinking_pair,
+                    expect_json=True,
+                    max_completion_tokens_override=4096 if use_thinking_pair else None,
+                    retry_on_truncation=not use_thinking_pair,
+                )
+            except ModelTruncationError:
+                # Thinking mode hit token limit / reasoning loop -> gracefully fall back to fast Instruct
+                fallback_used = True
+                use_thinking_pair = False
+                total_llm_calls += 1
+                llm_calls_here += 1
+                pv_res = await model_client.chat_completion(
+                    static_system_prompt=pv_sys,
+                    user_content=f"值A：{term_a}\n值B：{term_b}\n判断值A与值B是否严格等价。",
+                    tier=model_tier,  # type: ignore[arg-type]
+                    thinking=False,
+                    expect_json=True,
+                )
             pv_parsed = _parse_pair_verify_response(pv_res.parsedJson)
             same = bool(pv_parsed["same"])
             pair_verify_cache[pair_key] = same
             if not same:
                 pair_verify_rejected = True
+            pair_verify_events.append(
+                {
+                    "termA": term_a,
+                    "termB": term_b,
+                    "thinking": use_thinking_pair,
+                    "same": same,
+                    "reason": pv_parsed.get("reason", ""),
+                    "cached": False,
+                    "fallbackUsed": fallback_used,
+                }
+            )
             return same
 
         def _missing_result(chunk_count: int = 0, tb_called: bool = False) -> dict[str, Any]:
@@ -1302,8 +1459,9 @@ async def run_tree_extraction(
                 "chunkCount": chunk_count,
                 "candidateGroupCount": len(active_groups),
                 "tieBreakerCalled": tb_called,
-                "pairVerifyCalled": False,
-                "pairVerifyRejected": False,
+                "pairVerifyCalled": pair_verify_called,
+                "pairVerifyRejected": pair_verify_rejected,
+                "pairVerifyEvents": list(pair_verify_events),
                 "autoAliasAdded": False,
                 "autoAliasTerm": None,
                 "llmCallCount": llm_calls_here,
@@ -1474,6 +1632,7 @@ async def run_tree_extraction(
                     "tieBreakerCalled": False,
                     "pairVerifyCalled": pair_verify_called,
                     "pairVerifyRejected": pair_verify_rejected,
+                    "pairVerifyEvents": list(pair_verify_events),
                     "autoAliasAdded": auto_added,
                     "autoAliasTerm": auto_term,
                     "llmCallCount": llm_calls_here,
@@ -1523,6 +1682,7 @@ async def run_tree_extraction(
                         "tieBreakerCalled": False,
                         "pairVerifyCalled": pair_verify_called,
                         "pairVerifyRejected": pair_verify_rejected,
+                        "pairVerifyEvents": list(pair_verify_events),
                         "autoAliasAdded": auto_added,
                         "autoAliasTerm": auto_term,
                         "llmCallCount": llm_calls_here,
@@ -1643,6 +1803,7 @@ async def run_tree_extraction(
                 "tieBreakerCalled": tie_breaker_called,
                 "pairVerifyCalled": pair_verify_called,
                 "pairVerifyRejected": pair_verify_rejected,
+                "pairVerifyEvents": list(pair_verify_events),
                 "autoAliasAdded": auto_alias_added,
                 "autoAliasTerm": auto_alias_term,
                 "llmCallCount": llm_calls_here,
@@ -1701,6 +1862,7 @@ async def run_tree_extraction(
             "tieBreakerCalled": tie_breaker_called,
             "pairVerifyCalled": pair_verify_called,
             "pairVerifyRejected": pair_verify_rejected,
+            "pairVerifyEvents": list(pair_verify_events),
             "autoAliasAdded": False,
             "autoAliasTerm": None,
             "llmCallCount": llm_calls_here,
@@ -1928,6 +2090,7 @@ async def run_tree_extraction(
                             "tieBreakerCalled": sg_res["tieBreakerCalled"],
                             "pairVerifyCalled": sg_res.get("pairVerifyCalled", False),
                             "pairVerifyRejected": sg_res.get("pairVerifyRejected", False),
+                            "pairVerifyEvents": list(sg_res.get("pairVerifyEvents") or []),
                             "autoAliasAdded": False,
                             "autoAliasTerm": None,
                             "llmCallCount": sg_res["llmCallCount"],
@@ -1982,6 +2145,7 @@ async def run_tree_extraction(
                 "tieBreakerCalled": sg_res["tieBreakerCalled"],
                 "pairVerifyCalled": bool(sg_res.get("pairVerifyCalled")),
                 "pairVerifyRejected": bool(sg_res.get("pairVerifyRejected")),
+                "pairVerifyEvents": list(sg_res.get("pairVerifyEvents") or []),
                 "autoAliasAdded": sg_res["autoAliasAdded"],
                 "autoAliasTerm": sg_res["autoAliasTerm"],
                 "sourceField": matched_field,
@@ -2062,9 +2226,10 @@ async def run_tree_extraction(
                         for ln in exact_input_text.splitlines()
                         if not any(ln.strip().startswith(p) for p in strip_prefixes)
                     ).strip() or clean_text
-                elif source_val is None and depth > 0:
-                    # Strip standalone lines belonging exclusively to other attributes' source fields
-                    # and mask already-resolved `distinctFromAttrs` codes so sibling codes cannot leak!
+                elif source_val is None and depth > 0 and distinct_from_attrs:
+                    # Only strip sibling fields & mask resolved sibling codes when `distinctFromAttrs` is set
+                    # (so secondary identifiers like caliber don't copy primary model_code, while primary
+                    # model_code still retains brand/series context to avoid misreading a series name as a code).
                     own_fields = all_tree_source_fields.get(code, set())
                     other_fields: set[str] = set()
                     for ac_other, fset in all_tree_source_fields.items():

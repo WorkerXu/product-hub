@@ -93,6 +93,42 @@ def split_reasoning_and_content(
     return "\n\n".join(reasoning_parts), final_text
 
 
+def _repair_unescaped_inner_quotes(candidate: str) -> str:
+    """Best-effort repair for LLM JSON strings containing unescaped ASCII double quotes
+    (e.g. `{"reason": "均归入"精钢"类目", "same": true}`). Only used after standard parsing fails.
+    """
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    n = len(candidate)
+    for i, ch in enumerate(candidate):
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_str:
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            if not in_str:
+                in_str = True
+                out.append(ch)
+            else:
+                # Look ahead to next non-whitespace char: a closing quote must precede JSON structural punctuation
+                j = i + 1
+                while j < n and candidate[j] in " \t\r\n":
+                    j += 1
+                if j >= n or candidate[j] in ",}]:":
+                    in_str = False
+                    out.append(ch)
+                else:
+                    out.append('\\"')
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def extract_json_from_text(text: str) -> Any:
     """Parse JSON object/array from model output, tolerating fenced markdown blocks."""
     cleaned = (text or "").strip()
@@ -123,7 +159,21 @@ def extract_json_from_text(text: str) -> Any:
             try:
                 return json.loads(candidate)
             except json.JSONDecodeError:
-                continue
+                pass
+            # Retry after escaping stray unescaped quotes inside string values
+            try:
+                return json.loads(_repair_unescaped_inner_quotes(candidate))
+            except json.JSONDecodeError:
+                pass
+        # Tolerate trailing extra brace/text (e.g. `{"consistent": true}}`) via streaming raw_decode
+        if start != -1:
+            for src in (cleaned[start:], _repair_unescaped_inner_quotes(cleaned[start:])):
+                try:
+                    obj, _ = json.JSONDecoder().raw_decode(src)
+                    if isinstance(obj, (dict, list)):
+                        return obj
+                except json.JSONDecodeError:
+                    continue
 
     raise ModelClientError(f"Failed to parse JSON from model output: {cleaned[:280]}")
 
@@ -285,6 +335,7 @@ class ModelClient:
         expect_json: bool = True,
         max_completion_tokens_override: int | None = None,
         endpoint_override: dict[str, Any] | None = None,
+        retry_on_truncation: bool = True,
     ) -> ChatCompletionResult:
         cfg, resolved_tier = self._resolve_chat_endpoint(tier, override=endpoint_override)
         base_url = _normalize_base_url(cfg.get("baseUrl", ""))
@@ -321,7 +372,8 @@ class ModelClient:
         attempt_tokens = base_max_tokens
         last_error: Exception | None = None
 
-        for attempt in range(2):
+        max_attempts = 2 if retry_on_truncation else 1
+        for attempt in range(max_attempts):
             payload = self.build_chat_request_body(
                 messages=messages,
                 model=model,
