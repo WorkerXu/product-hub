@@ -197,9 +197,13 @@ class ModelClient:
     ) -> dict[str, Any]:
         """Return OpenAI-compatible sampling kwargs matching WeMM-Ecom official Best Practices."""
         base = dict(WEMM_THINKING_OCR_SAMPLING if thinking else WEMM_INSTRUCT_STRUCTURED_SAMPLING)
-        for key, val in (sampling_override or {}).items():
-            if val is not None:
-                base[key] = val
+        override = sampling_override or {}
+        # Guard: do not apply instruct-only low-temperature overrides onto thinking=True calls
+        # unless the caller explicitly sets enable_thinking=True in sampling_override.
+        if (not thinking) or bool(override.get("enable_thinking")):
+            for key, val in override.items():
+                if val is not None:
+                    base[key] = val
 
         enable_thinking = bool(base.get("enable_thinking", thinking))
         return {

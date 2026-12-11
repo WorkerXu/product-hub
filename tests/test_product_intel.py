@@ -435,9 +435,9 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
         txt = str(user_msg)
 
         # Focused visual single-attribute supplement (should ONLY fill triggered finish_tone!)
-        if "visual single-attribute extraction engine" in sys_msg:
-            assert "Report only text that is clearly legible" in sys_msg
-            assert "code=finish_tone" in sys_msg
+        if "视觉单属性补抽引擎" in sys_msg:
+            assert "只报告图片中清晰可见的特征" in sys_msg
+            assert "目标属性：外观色调" in sys_msg
             assert isinstance(user_msg, list)
             out = {
                 "rawValue": "深海蓝",
@@ -448,34 +448,49 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
             }
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
-        # Focused standard_guided calls
-        if "standard-term alignment engine" in sys_msg:
-            if "code=maker" in sys_msg:
+        # Focused standard_guided Stage 1 (extract) & Stage 2 (match) calls
+        if "单属性抽取引擎" in sys_msg:
+            if "目标属性：制造商" in sys_msg:
                 if "ITEM_ALPHA_1" in txt:
-                    out = {"status": "NONE", "matchedCanonical": None, "term": "星辰精密", "suggestedCanonical": "星辰精密", "confidence": 0.96}
+                    out = {"found": True, "evidence": "星辰精密", "rawTerm": "星辰精密", "normalizedTerm": "星辰精密", "confidence": 0.96}
                 elif "ITEM_ALPHA_2" in txt:
-                    if '"星辰精密"' in sys_msg:
-                        out = {"status": "MATCH", "matchedCanonical": "星辰精密", "term": "星陈精密", "suggestedCanonical": None, "confidence": 0.94}
-                    else:
-                        out = {"status": "NONE", "matchedCanonical": None, "term": "星陈精密", "suggestedCanonical": "星陈精密", "confidence": 0.9}
+                    out = {"found": True, "evidence": "星陈精密", "rawTerm": "星陈精密", "normalizedTerm": "星陈精密", "confidence": 0.94}
                 else:
-                    out = {"status": "NONE", "matchedCanonical": None, "term": "天狼工控", "suggestedCanonical": "天狼工控", "confidence": 0.96}
+                    out = {"found": True, "evidence": "天狼工控", "rawTerm": "天狼工控", "normalizedTerm": "天狼工控", "confidence": 0.96}
                 return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
-            if "code=series_code" in sys_msg:
+            if "目标属性：系列编码" in sys_msg:
                 if "ITEM_ALPHA_1" in txt:
-                    out = {"status": "NONE", "matchedCanonical": None, "term": "zx-900", "suggestedCanonical": "ZX-900", "confidence": 0.95}
+                    out = {"found": True, "evidence": "zx-900", "rawTerm": "zx-900", "normalizedTerm": "ZX-900", "confidence": 0.95}
                 elif "ITEM_ALPHA_2" in txt:
-                    if '"ZX-900"' in sys_msg:
-                        out = {"status": "MATCH", "matchedCanonical": "ZX-900", "term": "ZX900", "suggestedCanonical": None, "confidence": 0.96}
-                    else:
-                        out = {"status": "NONE", "matchedCanonical": None, "term": "ZX900", "suggestedCanonical": "ZX900", "confidence": 0.9}
+                    out = {"found": True, "evidence": "ZX900", "rawTerm": "ZX900", "normalizedTerm": "ZX900", "confidence": 0.96}
                 else:
-                    out = {"status": "NONE", "matchedCanonical": None, "term": "ZX-900", "suggestedCanonical": "ZX-900", "confidence": 0.95}
+                    out = {"found": True, "evidence": "ZX-900", "rawTerm": "ZX-900", "normalizedTerm": "ZX-900", "confidence": 0.95}
+                return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "同义词二元复核引擎" in sys_msg:
+            if ("星陈精密" in txt and "星辰精密" in txt) or ("ZX900" in txt and "ZX-900" in txt):
+                out = {"reason": "等价实体", "same": True}
+            else:
+                out = {"reason": "不同实体", "same": False}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "标准词同义判定引擎" in sys_msg:
+            if "当前属性：【制造商】" in sys_msg:
+                if "星陈精密" in txt and '"星辰精密"' in sys_msg:
+                    out = {"reason": "拼写错字同指", "isExactSynonym": True, "matchedCanonical": "星辰精密", "confidence": 0.94}
+                else:
+                    out = {"reason": "不同厂商", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.9}
+                return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+            if "当前属性：【系列编码】" in sys_msg:
+                if "ZX900" in txt and '"ZX-900"' in sys_msg:
+                    out = {"reason": "同系列去连字符", "isExactSynonym": True, "matchedCanonical": "ZX-900", "confidence": 0.96}
+                else:
+                    out = {"reason": "新系列", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.9}
                 return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
         # Focused exact_code calls
-        if "exact identifier/code extraction engine" in sys_msg:
-            if "code=finish_tone" in sys_msg:
+        if "型号/编号/标识码抽取引擎" in sys_msg:
+            if "目标属性：外观色调" in sys_msg:
                 if "ITEM_ALPHA_1" in txt:
                     out = {"status": "MISSING", "code": None, "evidence": "", "confidence": 0.0}
                 elif "ITEM_ALPHA_2" in txt:
@@ -485,18 +500,18 @@ async def test_full_pipeline_grouping_image_supplement_and_discovery(tmp_path: P
                 return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
         # Focused raw_only calls
-        if "single-attribute value extraction engine" in sys_msg:
-            if "code=body_size" in sys_msg:
+        if "单属性数值/文本抽取引擎" in sys_msg:
+            if "目标属性：机身尺寸" in sys_msg:
                 if "ITEM_ALPHA_1" in txt:
-                    out = {"status": "OK", "rawValue": "12×8×5 cm", "evidence": "尺寸12×8×5 cm", "confidence": 0.92}
+                    out = {"status": "OK", "rawValue": "12×8×5 cm", "evidence": "12×8×5 cm", "confidence": 0.92}
                 elif "ITEM_ALPHA_2" in txt:
                     out = {"status": "OK", "rawValue": "120×80×50 mm", "evidence": "120×80×50 mm", "confidence": 0.95}
                 else:
                     out = {"status": "OK", "rawValue": "10×10×10 cm", "evidence": "10×10×10 cm", "confidence": 0.9}
                 return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
-            if "code=caliber" in sys_msg:
+            if "目标属性：口径" in sys_msg:
                 if "ITEM_ALPHA_1" in txt:
-                    out = {"status": "OK", "rawValue": "420cm", "evidence": "口径420cm", "confidence": 0.9}
+                    out = {"status": "OK", "rawValue": "420cm", "evidence": "420cm", "confidence": 0.9}
                 elif "ITEM_ALPHA_2" in txt:
                     out = {"status": "OK", "rawValue": "4.2cm", "evidence": "4.2cm", "confidence": 0.95}
                 else:
@@ -749,7 +764,7 @@ async def test_ocr_on_ambiguous_thinking_mode_and_strict_no_fuzzy_merge(tmp_path
 
     def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
         sys_msg = body["messages"][0]["content"]
-        if "exact identifier/code extraction engine" in sys_msg:
+        if "型号/编号/标识码抽取引擎" in sys_msg:
             txt = str(body["messages"][1]["content"])
             if "ITEM_OCR" in txt:
                 # Identifier fails regex -> status='ambiguous' -> triggers on_ambiguous + requiresOcr!
@@ -758,7 +773,7 @@ async def test_ocr_on_ambiguous_thinking_mode_and_strict_no_fuzzy_merge(tmp_path
                 out = {"status": "OK", "code": "AB-9992", "evidence": "AB-9992", "confidence": 0.96}
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out)}}]}
 
-        if "visual single-attribute extraction engine" in sys_msg:
+        if "视觉单属性补抽引擎" in sys_msg:
             # Must have used Thinking OCR sampling profile!
             assert body["presence_penalty"] == 2.0
             assert body["repetition_penalty"] == 1.05
@@ -1167,13 +1182,13 @@ async def test_live_hardening_cjk_slug_evidence_unit_and_strict_identifier_guard
     def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
         sys_msg = body["messages"][0]["content"]
         txt = str(body["messages"][1]["content"])
-        if "code=diameter" in sys_msg:
+        if "目标属性：表径" in sys_msg:
             if "64fdx" in txt:
                 out = {"status": "OK", "rawValue": 33, "evidence": "33cm", "confidence": 1.0}
             else:
                 out = {"status": "OK", "rawValue": "33mm", "evidence": "33mm", "confidence": 1.0}
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out)}}]}
-        if "code=model_no" in sys_msg:
+        if "目标属性：型号" in sys_msg:
             if "64fdx" in txt:
                 out = {"status": "OK", "code": "64fdx", "evidence": "64fdx", "confidence": 1.0}
             else:
@@ -1323,51 +1338,46 @@ async def test_v2_six_level_recursive_tree_disable_and_override(tmp_path: Path):
     def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
         sys_msg = body["messages"][0]["content"]
         seen_prompts.append(sys_msg)
-        for code, canonical in (
-            ("lvl0_cat", "箱包"),
-            ("lvl1_brand", "爱马仕"),
-            ("lvl2_series", "Birkin"),
-            ("lvl3_leather", "Togo牛皮"),
-            ("lvl4_hardware", "金扣"),
+        for label, canonical in (
+            ("一级品类", "箱包"),
+            ("品牌", "爱马仕"),
+            ("系列", "Birkin"),
+            ("皮质", "Togo牛皮"),
+            ("五金", "金扣"),
         ):
-            if f"code={code}" in sys_msg:
+            if f"目标属性：{label}\n" in sys_msg or f"当前属性：【{label}】" in sys_msg:
+                if "同义词二元复核引擎" in sys_msg:
+                    out = {"reason": "同义复核通过", "same": True}
+                elif "标准词同义判定引擎" in sys_msg:
+                    out = {"reason": "同义", "isExactSynonym": True, "matchedCanonical": canonical, "confidence": 0.95}
+                else:
+                    out = {"found": True, "evidence": canonical, "rawTerm": canonical, "normalizedTerm": canonical, "confidence": 0.95}
                 return {
                     "model": body["model"],
                     "choices": [{
                         "finish_reason": "stop",
-                        "message": {
-                            "content": json.dumps(
-                                {
-                                    "status": "MATCH",
-                                    "matchedCanonical": canonical,
-                                    "term": canonical,
-                                    "suggestedCanonical": None,
-                                    "confidence": 0.95,
-                                },
-                                ensure_ascii=False,
-                            )
-                        },
+                        "message": {"content": json.dumps(out, ensure_ascii=False)},
                     }],
                 }
-        if "code=lvl5_stamp" in sys_msg:
+        if "目标属性：刻印年份" in sys_msg:
             return {
                 "model": body["model"],
                 "choices": [{
                     "finish_reason": "stop",
-                    "message": {"content": json.dumps({"status": "OK", "rawValue": "W刻 2024", "evidence": "W刻", "confidence": 0.94})},
+                    "message": {"content": json.dumps({"status": "OK", "rawValue": "W刻 2024", "evidence": "W刻 2024", "confidence": 0.94})},
                 }],
             }
-        if "code=pre_disabled_attr" in sys_msg:
+        if "目标属性：前置屏蔽项" in sys_msg:
             return {
                 "model": body["model"],
                 "choices": [{
                     "finish_reason": "stop",
-                    "message": {"content": json.dumps({"status": "OK", "rawValue": "SHOULD_BE_STRIPPED", "evidence": "x", "confidence": 0.9})},
+                    "message": {"content": json.dumps({"status": "OK", "rawValue": "SHOULD_BE_STRIPPED", "evidence": "箱包", "confidence": 0.9})},
                 }],
             }
-        if "code=post_disabled_attr" in sys_msg:
+        if "目标属性：后置屏蔽项" in sys_msg:
             raise AssertionError("post_disabled_attr must be skipped because child node disabled it!")
-        if "code=override_attr" in sys_msg:
+        if "目标属性：爱马仕官方色" in sys_msg or "目标属性：颜色" in sys_msg:
             if "SPECIAL_HERMES_HINT" in sys_msg:
                 return {
                     "model": body["model"],
@@ -1460,7 +1470,7 @@ async def test_v2_promote_alias_frequency_ordering_and_tree_routing_redirect(tmp
     preserves tree routing via stable route_group_id, and transparently follows merge redirects."""
     def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
         sys_msg = body["messages"][0]["content"]
-        if "code=bag_size" in sys_msg:
+        if "目标属性：包尺寸" in sys_msg:
             return {
                 "model": body["model"],
                 "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "OK", "rawValue": "30cm", "evidence": "30cm", "confidence": 0.95})}}],
@@ -1579,7 +1589,23 @@ async def test_v2_standard_guided_chunked_zero_aliases_and_tiebreaker(tmp_path: 
         assert "SECRET_ALIAS_" not in sys_msg
         assert "SECRET_ALIAS_" not in user_msg
 
-        if "tie-breaker engine" in sys_msg:
+        if "单属性抽取引擎" in sys_msg:
+            if "CONFLICT_ITEM" in user_msg:
+                out = {"found": True, "evidence": "品牌75号", "rawTerm": "品牌75号", "normalizedTerm": "品牌75号", "confidence": 0.95}
+            else:
+                out = {"found": True, "evidence": "九十二牌", "rawTerm": "九十二牌", "normalizedTerm": "九十二牌", "confidence": 0.95}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "同义词二元复核引擎" in sys_msg:
+            return {
+                "model": body["model"],
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": json.dumps({"reason": "已复核等价", "same": True}, ensure_ascii=False)},
+                }],
+            }
+
+        if "标准词裁决引擎" in sys_msg:
             tiebreaker_prompts.append(sys_msg)
             # Only the 2 winning canonical names should be in the tie-breaker prompt!
             assert "Brand_0010" in sys_msg and "Brand_0075" in sys_msg
@@ -1591,10 +1617,9 @@ async def test_v2_standard_guided_chunked_zero_aliases_and_tiebreaker(tmp_path: 
                     "message": {
                         "content": json.dumps(
                             {
-                                "status": "MATCH",
+                                "reason": "最匹配75号",
+                                "isExactSynonym": True,
                                 "matchedCanonical": "Brand_0075",
-                                "term": "品牌75号",
-                                "suggestedCanonical": None,
                                 "confidence": 0.96,
                             },
                             ensure_ascii=False,
@@ -1604,31 +1629,31 @@ async def test_v2_standard_guided_chunked_zero_aliases_and_tiebreaker(tmp_path: 
             }
 
         chunk_prompts.append(sys_msg)
-        if "CONFLICT_ITEM" in user_msg:
+        if "品牌75号" in user_msg:
             if '"Brand_0010"' in sys_msg:
                 return {
                     "model": body["model"],
-                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "MATCH", "matchedCanonical": "Brand_0010", "term": "品牌10", "suggestedCanonical": None, "confidence": 0.82})}}],
+                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"reason": "候选1", "isExactSynonym": True, "matchedCanonical": "Brand_0010", "confidence": 0.82})}}],
                 }
             if '"Brand_0075"' in sys_msg:
                 return {
                     "model": body["model"],
-                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "MATCH", "matchedCanonical": "Brand_0075", "term": "品牌75号", "suggestedCanonical": None, "confidence": 0.93})}}],
+                    "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"reason": "候选2", "isExactSynonym": True, "matchedCanonical": "Brand_0075", "confidence": 0.93})}}],
                 }
             return {
                 "model": body["model"],
-                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "NONE", "matchedCanonical": None, "term": "品牌75号", "suggestedCanonical": "品牌75号", "confidence": 0.6})}}],
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"reason": "不匹配", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.6})}}],
             }
 
         # Single-chunk winner case
         if '"Brand_0092"' in sys_msg:
             return {
                 "model": body["model"],
-                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "MATCH", "matchedCanonical": "Brand_0092", "term": "九十二牌", "suggestedCanonical": None, "confidence": 0.95})}}],
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"reason": "命中92", "isExactSynonym": True, "matchedCanonical": "Brand_0092", "confidence": 0.95})}}],
             }
         return {
             "model": body["model"],
-            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "NONE", "matchedCanonical": None, "term": "九十二牌", "suggestedCanonical": "九十二牌", "confidence": 0.5})}}],
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"reason": "不匹配", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.5})}}],
         }
 
     srv = _MockWeMMServer(_mock_llm)
@@ -1677,7 +1702,8 @@ async def test_v2_standard_guided_chunked_zero_aliases_and_tiebreaker(tmp_path: 
         assert res2["groups"]["brand"]["canonicalName"] == "Brand_0075"
         assert res2["trace"]["attributes"]["brand"]["tieBreakerCalled"] is True
         assert res2["trace"]["attributes"]["brand"]["path"] == "standard_guided_tiebreak"
-        assert res2["trace"]["attributes"]["brand"]["llmCallCount"] == 5
+        assert res2["trace"]["attributes"]["brand"]["llmCallCount"] == 7  # 1 extract + 4 chunks + 1 tie-breaker + 1 pair verify
+        assert res2["trace"]["attributes"]["brand"]["pairVerifyCalled"] is True
     finally:
         srv.close()
 
@@ -1806,7 +1832,7 @@ async def test_v2_exact_code_raw_only_composite_scope_and_source_field_fastpath(
     def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
         sys_msg = body["messages"][0]["content"]
         txt = str(body["messages"][1]["content"])
-        if "code=model_code" in sys_msg:
+        if "目标属性：型号" in sys_msg:
             if "126610LV" in txt:
                 code = "126610LV"
             elif "126610-ln" in txt:
@@ -1814,11 +1840,13 @@ async def test_v2_exact_code_raw_only_composite_scope_and_source_field_fastpath(
             else:
                 code = "126610LN"
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "OK", "code": code, "evidence": code, "confidence": 0.97})}}]}
-        if "code=case_diameter" in sys_msg:
+        if "目标属性：表径" in sys_msg:
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "OK", "rawValue": "4.0cm", "evidence": "4.0cm", "confidence": 0.95})}}]}
-        if "code=series" in sys_msg:
+        if "目标属性：系列" in sys_msg:
             term = "Kelly" if "Kelly" in txt else "Birkin"
-            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"status": "NONE", "matchedCanonical": None, "term": term, "suggestedCanonical": term, "confidence": 0.94})}}]}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"found": True, "evidence": term, "rawTerm": term, "normalizedTerm": term, "confidence": 0.94})}}]}
+        if "当前属性：【系列】" in sys_msg:
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"reason": "不同系列", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.94})}}]}
         raise AssertionError(f"Unexpected LLM call: {sys_msg[:120]}")
 
     srv = _MockWeMMServer(_mock_llm)
@@ -2164,3 +2192,168 @@ def test_v2_idempotent_legacy_db_migration_and_tree_rest_api(tmp_path: Path):
         assert r_del_n2.status_code == 200
         assert r_del_n2.json()["deletedNodeCount"] == 1
         assert r_del_n2.json()["deletedAttributeCount"] == 1
+
+
+@pytest.mark.asyncio
+async def test_v2_decoupled_anti_hallucination_leaked_canonical_and_rect_numeric(tmp_path: Path):
+    """Verify:
+    1. Ungrounded LLM evidence (copied from world knowledge when absent in text) is downgraded to MISSING.
+    2. Rectangular numeric dimension '39x20.9毫米' parses cleanly to 39mm (status='ok').
+    3. Stage 2 non-match creates a distinct group and never false-merges into an existing canonical.
+    """
+    from product_intel.parsers import parse_attribute_value
+
+    rect = parse_attribute_value(
+        {
+            "valueType": "numeric",
+            "parseConfig": {
+                "targetUnit": "mm",
+                "unitConversions": {"mm": 1, "毫米": 1, "cm": 10},
+                "minValue": 14,
+                "maxValue": 65,
+            },
+        },
+        "39x20.9毫米",
+    )
+    assert rect["status"] == "ok"
+    assert rect["normalizedValue"] == "39mm"
+    assert rect["parsedValue"]["value"] == 39.0
+
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        txt = str(body["messages"][1]["content"])
+        if "单属性抽取引擎" in sys_msg:
+            if "目标属性：表镜材质" in sys_msg:
+                # Hallucinated evidence & term NOT in product text -> must be downgraded to MISSING!
+                out = {"found": True, "evidence": "蓝宝石水晶玻璃", "rawTerm": "蓝宝石水晶玻璃", "normalizedTerm": "蓝宝石水晶玻璃", "confidence": 0.9}
+            elif "目标属性：表壳材质" in sys_msg:
+                out = {"found": True, "evidence": "18k红金", "rawTerm": "18k红金", "normalizedTerm": "18k玫瑰金", "confidence": 0.95}
+            else:
+                out = {"found": False, "evidence": None, "rawTerm": None, "normalizedTerm": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+        if "标准词同义判定引擎" in sys_msg:
+            out = {"reason": "18k玫瑰金与精钢不同材质", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.95}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+        raise AssertionError(f"Unexpected prompt: {sys_msg[:120]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="反幻觉与矩形尺寸测试", discover_undiscovered=False)
+        pid = prof["id"]
+        svc.store.upsert_attribute(pid, {"code": "crystal_material", "label": "表镜材质", "extractionStrategy": "standard_guided"})
+        svc.store.upsert_attribute(pid, {"code": "case_material", "label": "表壳材质", "extractionStrategy": "standard_guided"})
+        svc.store.create_group(profile_id=pid, attr_code="crystal_material", canonical_name="蓝宝石水晶玻璃")
+        steel_grp = svc.store.create_group(profile_id=pid, attr_code="case_material", canonical_name="精钢")
+
+        res = await svc.process_single(
+            profile_id=pid,
+            text="某款腕表 18k红金 黑色表盘",
+            bypass_cache=True,
+        )
+        # Hallucinated crystal_material rejected by grounding guard!
+        assert res["attributes"]["crystal_material"]["status"] == "missing"
+        assert "crystal_material" not in res["groups"]
+        # 18k红金 -> 18k玫瑰金 creates a new group instead of falsely merging into 精钢!
+        assert res["groups"]["case_material"]["groupId"] != steel_grp["id"]
+        assert res["groups"]["case_material"]["canonicalName"] == "18k玫瑰金"
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_pairwise_merge_verification_gate_and_concurrent_trace_counts(tmp_path: Path):
+    """Verify Stage 2.5 Pairwise Merge Verification Gate:
+    1. Rejects a Stage 2 false merge (same=false) and atomically creates a distinct group.
+    2. Approves a genuine synonym (same=true) and attaches the alias cleanly.
+    3. Concurrent leaf attributes record accurate individual llmCallCount (no shared-counter inflation).
+    """
+    pair_verify_calls: list[str] = []
+
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        txt = str(body["messages"][1]["content"])
+
+        if "同义词二元复核引擎" in sys_msg:
+            pair_verify_calls.append(txt)
+            # Reject false merge ("豪利时" vs "劳力士"), approve genuine synonym ("不锈钢" vs "精钢")
+            if "豪利时" in txt and "劳力士" in txt:
+                out = {"reason": "不同品牌严禁合并", "same": False}
+            elif "不锈钢" in txt and "精钢" in txt:
+                out = {"reason": "公认同义材质", "same": True}
+            else:
+                out = {"reason": "不等价", "same": False}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "单属性抽取引擎" in sys_msg:
+            if "目标属性：品牌" in sys_msg:
+                out = {"reason": "原文含品牌豪利时", "found": True, "evidence": "豪利时", "rawTerm": "豪利时", "normalizedTerm": "豪利时", "confidence": 0.95}
+            elif "目标属性：材质" in sys_msg:
+                out = {"reason": "原文含材质不锈钢", "found": True, "evidence": "不锈钢", "rawTerm": "不锈钢", "normalizedTerm": "不锈钢", "confidence": 0.95}
+            else:
+                out = {"reason": "未提及", "found": False, "evidence": None, "rawTerm": None, "normalizedTerm": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "标准词同义判定引擎" in sys_msg:
+            if "当前属性：【品牌】" in sys_msg:
+                # Simulate a 2B list-selection false merge proposal ("豪利时" -> "劳力士")
+                out = {"reason": "疑似同义", "isExactSynonym": True, "matchedCanonical": "劳力士", "confidence": 0.85}
+            elif "当前属性：【材质】" in sys_msg:
+                # Genuine synonym proposal ("不锈钢" -> "精钢")
+                out = {"reason": "同义材质", "isExactSynonym": True, "matchedCanonical": "精钢", "confidence": 0.93}
+            else:
+                out = {"reason": "无匹配", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.9}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        raise AssertionError(f"Unexpected prompt: {sys_msg[:120]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="二元复核闸门测试", discover_undiscovered=False)
+        pid = prof["id"]
+        svc.store.upsert_attribute(pid, {"code": "brand", "label": "品牌", "extractionStrategy": "standard_guided"})
+        svc.store.upsert_attribute(pid, {"code": "material", "label": "材质", "extractionStrategy": "standard_guided"})
+        rolex_grp = svc.store.create_group(profile_id=pid, attr_code="brand", canonical_name="劳力士")
+        steel_grp = svc.store.create_group(profile_id=pid, attr_code="material", canonical_name="精钢")
+
+        res = await svc.process_single(
+            profile_id=pid,
+            text="豪利时 经典款 不锈钢",
+            bypass_cache=True,
+        )
+
+        # Pairwise gate ran for BOTH proposed merges
+        assert len(pair_verify_calls) == 2
+
+        # Brand false merge ("豪利时" -> "劳力士") was REJECTED -> created distinct group!
+        assert res["groups"]["brand"]["groupId"] != rolex_grp["id"]
+        assert res["groups"]["brand"]["canonicalName"] == "豪利时"
+        assert res["trace"]["attributes"]["brand"]["pairVerifyCalled"] is True
+        assert res["trace"]["attributes"]["brand"]["pairVerifyRejected"] is True
+        assert res["trace"]["attributes"]["brand"]["created"] is True
+        # Exact per-attribute LLM count: 1 extract + 1 match chunk + 1 pair verify = 3 (not 6!)
+        assert res["trace"]["attributes"]["brand"]["llmCallCount"] == 3
+
+        # Material genuine synonym ("不锈钢" -> "精钢") was APPROVED -> merged cleanly!
+        assert res["groups"]["material"]["groupId"] == steel_grp["id"]
+        assert res["groups"]["material"]["canonicalName"] == "精钢"
+        assert res["trace"]["attributes"]["material"]["pairVerifyCalled"] is True
+        assert res["trace"]["attributes"]["material"]["pairVerifyRejected"] is False
+        assert res["trace"]["attributes"]["material"]["llmCallCount"] == 3
+        assert res["trace"]["totalLlmCalls"] == 6
+
+        # Alphanumeric code -> unrelated digitless CJK rewrite guard (general anti-hallucination)
+        from product_intel.tree_runner import (
+            is_alphanumeric_code_to_cjk_hallucination,
+            is_cjk_rewrite_plausible,
+        )
+
+        assert is_alphanumeric_code_to_cjk_hallucination("Cal.4069", "自动机械", "机芯类型：Cal.4069") is True
+        assert is_cjk_rewrite_plausible("Cal.4069", "自动机械", "机芯类型：Cal.4069") is False
+        assert is_cjk_rewrite_plausible("BLACK", "黑色", "dial_color: BLACK") is True
+        assert is_cjk_rewrite_plausible("316L精钢", "精钢", "case_material: 316L精钢") is True
+    finally:
+        srv.close()

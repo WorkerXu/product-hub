@@ -22,6 +22,9 @@ _SPACE_RE = re.compile(r"\s+")
 _NUM_UNIT_RE = re.compile(
     r"(?P<num>[-+]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<unit>[a-zA-Z%°℃℉µμ\u4e00-\u9fff/·^0-9]*)"
 )
+_DIM_PAIR_UNIT_RE = re.compile(
+    r"(?P<num1>[-+]?\d+(?:,\d{3})*(?:\.\d+)?)\s*[xX×*]\s*[-+]?\d+(?:,\d{3})*(?:\.\d+)?\s*(?P<unit>[a-zA-Z%°℃℉µμ\u4e00-\u9fff/·^]*)"
+)
 _SLUG_INVALID_RE = re.compile(r"[^a-z0-9_]+")
 
 
@@ -92,13 +95,21 @@ def _parse_single_numeric(raw_val: Any, cfg: dict[str, Any]) -> dict[str, Any]:
         source_unit = str(raw_val.get("unit") or "").strip()
     else:
         s = unicodedata.normalize("NFKC", str(raw_val or "")).strip()
-        m = _NUM_UNIT_RE.search(s)
-        if m:
+        m_dim = _DIM_PAIR_UNIT_RE.search(s)
+        if m_dim:
             try:
-                num_val = float(m.group("num").replace(",", ""))
-                source_unit = (m.group("unit") or "").strip()
+                num_val = float(m_dim.group("num1").replace(",", ""))
+                source_unit = (m_dim.group("unit") or "").strip()
             except ValueError:
                 num_val = None
+        else:
+            m = _NUM_UNIT_RE.search(s)
+            if m:
+                try:
+                    num_val = float(m.group("num").replace(",", ""))
+                    source_unit = (m.group("unit") or "").strip()
+                except ValueError:
+                    num_val = None
 
     if num_val is None:
         return {
