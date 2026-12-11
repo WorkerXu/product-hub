@@ -1322,6 +1322,10 @@ async def test_v3_opus_p0_p1_production_scale_and_correctness_fixes(tmp_path: Pa
     state = {"sec_down": False, "probe_calls": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            if state["sec_down"]:
+                return httpx.Response(503, json={"error": "secondary_down"})
+            return httpx.Response(200, json={"data": [{"id": "primary-9b"}, {"id": "secondary-4b"}]})
         body = json.loads(request.content.decode("utf-8"))
         model = body.get("model", "primary-9b")
         is_sec = "secondary" in model

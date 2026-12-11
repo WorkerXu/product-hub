@@ -305,12 +305,26 @@ class DatasetBindingUpdateRequest(BaseModel):
     enabled: bool | None = None
 
 
+RecordFilterOp = Literal["eq", "in", "ne", "not_in"]
+
+
+class RecordFilterClause(BaseModel):
+    field: str = Field(min_length=1)
+    op: RecordFilterOp
+    values: list[str] = Field(default_factory=list)
+
+
+class ResumeJobRequest(BaseModel):
+    waitForCompletion: bool = False
+
+
 class BatchRunDatasetRequest(BaseModel):
     profileId: str = Field(min_length=1)
     datasetName: str = Field(min_length=1)
     ruleId: str | None = None
     textFields: list[str] = Field(default_factory=list)
     imageFields: list[str] = Field(default_factory=list)
+    recordFilter: list[RecordFilterClause] | None = None
     limit: int = Field(default=200, ge=0, le=1000000)
     offset: int = Field(default=0, ge=0)
     afterEmittedAt: str | None = None

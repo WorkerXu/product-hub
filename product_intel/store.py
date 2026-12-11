@@ -308,12 +308,17 @@ class ProductIntelStore:
                     processed INTEGER NOT NULL DEFAULT 0,
                     succeeded INTEGER NOT NULL DEFAULT 0,
                     failed INTEGER NOT NULL DEFAULT 0,
+                    skipped_count INTEGER NOT NULL DEFAULT 0,
                     cache_hit_count INTEGER NOT NULL DEFAULT 0,
                     image_triggered_count INTEGER NOT NULL DEFAULT 0,
                     dict_hit_count INTEGER NOT NULL DEFAULT 0,
                     llm_group_calls INTEGER NOT NULL DEFAULT 0,
                     new_groups_created INTEGER NOT NULL DEFAULT 0,
                     discoveries_found INTEGER NOT NULL DEFAULT 0,
+                    resume_cursor_json TEXT,
+                    job_params_json TEXT,
+                    resumed_from TEXT,
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
                     error_message TEXT,
                     started_at TEXT,
                     finished_at TEXT,
@@ -421,6 +426,19 @@ class ProductIntelStore:
         item_cols = self._table_columns(conn, "pi_items")
         if "matched_node_path_json" not in item_cols:
             conn.execute("ALTER TABLE pi_items ADD COLUMN matched_node_path_json TEXT NOT NULL DEFAULT '[]'")
+
+        # 2b. pi_jobs: skipped_count, resume_cursor_json, job_params_json, resumed_from, cancel_requested
+        job_cols = self._table_columns(conn, "pi_jobs")
+        if "skipped_count" not in job_cols:
+            conn.execute("ALTER TABLE pi_jobs ADD COLUMN skipped_count INTEGER NOT NULL DEFAULT 0")
+        if "resume_cursor_json" not in job_cols:
+            conn.execute("ALTER TABLE pi_jobs ADD COLUMN resume_cursor_json TEXT")
+        if "job_params_json" not in job_cols:
+            conn.execute("ALTER TABLE pi_jobs ADD COLUMN job_params_json TEXT")
+        if "resumed_from" not in job_cols:
+            conn.execute("ALTER TABLE pi_jobs ADD COLUMN resumed_from TEXT")
+        if "cancel_requested" not in job_cols:
+            conn.execute("ALTER TABLE pi_jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
 
         # 3. Ensure every existing profile has a root node in pi_tree_nodes
         root_by_profile: dict[str, str] = {}
@@ -3055,6 +3073,9 @@ class ProductIntelStore:
 
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        resume_cursor_raw = row["resume_cursor_json"] if "resume_cursor_json" in keys else None
+        job_params_raw = row["job_params_json"] if "job_params_json" in keys else None
         return {
             "id": row["id"],
             "profileId": row["profile_id"],
@@ -3062,17 +3083,22 @@ class ProductIntelStore:
             "ruleId": row["rule_id"],
             "bindingId": row["binding_id"],
             "triggerSource": row["trigger_source"],
+            "resumedFrom": row["resumed_from"] if "resumed_from" in keys else None,
             "status": row["status"],
             "total": int(row["total"]),
             "processed": int(row["processed"]),
             "succeeded": int(row["succeeded"]),
             "failed": int(row["failed"]),
+            "skippedCount": int(row["skipped_count"] or 0) if "skipped_count" in keys else 0,
             "cacheHitCount": int(row["cache_hit_count"]),
             "imageTriggeredCount": int(row["image_triggered_count"]),
             "dictHitCount": int(row["dict_hit_count"]),
             "llmGroupCalls": int(row["llm_group_calls"]),
             "newGroupsCreated": int(row["new_groups_created"]),
             "discoveriesFound": int(row["discoveries_found"]),
+            "resumeCursor": _json_loads(resume_cursor_raw, None) if resume_cursor_raw else None,
+            "jobParams": _json_loads(job_params_raw, None) if job_params_raw else None,
+            "cancelRequested": bool(row["cancel_requested"]) if "cancel_requested" in keys else False,
             "errorMessage": row["error_message"],
             "startedAt": row["started_at"],
             "finishedAt": row["finished_at"],
@@ -3088,18 +3114,35 @@ class ProductIntelStore:
         rule_id: str | None = None,
         binding_id: str | None = None,
         trigger_source: str = "manual",
+        resumed_from: str | None = None,
+        resume_cursor: dict[str, Any] | None = None,
+        job_params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         jid = f"pijob_{uuid.uuid4().hex[:10]}"
+        cursor_json = _json_dumps(resume_cursor) if resume_cursor is not None else None
+        params_json = _json_dumps(job_params) if job_params is not None else None
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO pi_jobs (
                     id, profile_id, dataset_name, rule_id, binding_id, trigger_source,
-                    status, total, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                    resumed_from, status, total, resume_cursor_json, job_params_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
                 """,
-                (jid, profile_id, dataset_name, rule_id, binding_id, trigger_source, int(total), now),
+                (
+                    jid,
+                    profile_id,
+                    dataset_name,
+                    rule_id,
+                    binding_id,
+                    trigger_source,
+                    resumed_from,
+                    int(total),
+                    cursor_json,
+                    params_json,
+                    now,
+                ),
             )
             row = conn.execute("SELECT * FROM pi_jobs WHERE id = ?", (jid,)).fetchone()
             result = self._row_to_job(row)
@@ -3113,31 +3156,50 @@ class ProductIntelStore:
             "processed": "processed",
             "succeeded": "succeeded",
             "failed": "failed",
+            "skippedCount": "skipped_count",
             "cacheHitCount": "cache_hit_count",
             "imageTriggeredCount": "image_triggered_count",
             "dictHitCount": "dict_hit_count",
             "llmGroupCalls": "llm_group_calls",
             "newGroupsCreated": "new_groups_created",
             "discoveriesFound": "discoveries_found",
+            "resumeCursor": "resume_cursor_json",
+            "jobParams": "job_params_json",
+            "resumedFrom": "resumed_from",
+            "cancelRequested": "cancel_requested",
             "errorMessage": "error_message",
             "startedAt": "started_at",
             "finishedAt": "finished_at",
         }
+        json_cols = {"resumeCursor", "jobParams"}
+        bool_cols = {"cancelRequested"}
         sets: list[str] = []
         params: list[Any] = []
         for k, v in fields.items():
             if k in col_map:
                 sets.append(f"{col_map[k]} = ?")
-                params.append(v)
+                if k in json_cols:
+                    params.append(_json_dumps(v) if v is not None else None)
+                elif k in bool_cols:
+                    params.append(1 if v else 0)
+                else:
+                    params.append(v)
         if not sets:
             return self.get_job(job_id)
         params.append(job_id)
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(f"UPDATE pi_jobs SET {', '.join(sets)} WHERE id = ?", params)
             row = conn.execute("SELECT * FROM pi_jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Job not found: {job_id}")
             result = self._row_to_job(row)
         self._notify("job_updated", job_id, {"status": result["status"]})
         return result
+
+    def is_job_cancel_requested(self, job_id: str) -> bool:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute("SELECT cancel_requested FROM pi_jobs WHERE id = ?", (job_id,)).fetchone()
+            return bool(row and row["cancel_requested"])
 
     def list_jobs(self, *, profile_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         clauses: list[str] = []

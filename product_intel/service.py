@@ -21,6 +21,65 @@ from product_intel.v3_engine import run_batch_v3
 
 logger = logging.getLogger("product_intel")
 
+_VALID_RECORD_FILTER_OPS = frozenset({"eq", "in", "ne", "not_in"})
+
+
+def _normalize_record_filter(record_filter: list[Any] | None) -> list[dict[str, Any]] | None:
+    if not record_filter:
+        return None
+    normalized: list[dict[str, Any]] = []
+    for raw in record_filter:
+        clause = raw.model_dump() if hasattr(raw, "model_dump") else dict(raw)
+        field = str(clause.get("field") or "")
+        if not field.strip():
+            raise ValueError("recordFilter clause 'field' cannot be empty.")
+        op = str(clause.get("op") or "").strip()
+        if op not in _VALID_RECORD_FILTER_OPS:
+            raise ValueError(f"Unsupported recordFilter op '{op}'. Must be one of: eq, in, ne, not_in.")
+        raw_values = clause.get("values")
+        if raw_values is None:
+            values: list[str] = []
+        elif isinstance(raw_values, list):
+            values = [str(v) for v in raw_values]
+        else:
+            raise ValueError("recordFilter clause 'values' must be a list of strings.")
+        normalized.append({"field": field, "op": op, "values": values})
+    return normalized or None
+
+
+def _record_matches_filter(payload: Any, record_filter: list[dict[str, Any]] | None) -> bool:
+    """Evaluate AND-combined top-level record filter clauses (string comparison after str().strip())."""
+    if not record_filter:
+        return True
+    data = payload if isinstance(payload, dict) else {}
+    for clause in record_filter:
+        field = clause["field"]
+        op = clause["op"]
+        targets = {str(v).strip() for v in (clause.get("values") or [])}
+        raw_val = data.get(field)
+        val = "" if raw_val is None else str(raw_val).strip()
+        if op in ("eq", "in"):
+            if val not in targets:
+                return False
+        elif op in ("ne", "not_in"):
+            if val in targets:
+                return False
+    return True
+
+
+def _cursor_from_record(rec: dict[str, Any]) -> dict[str, Any] | None:
+    ts = rec.get("emittedAt")
+    if not ts:
+        return None
+    ridx = rec.get("recordIndex")
+    rid = rec.get("id")
+    return {
+        "afterEmittedAt": str(ts),
+        "afterRecordIndex": int(ridx) if ridx is not None else None,
+        "afterRecordId": str(rid) if rid is not None and str(rid) != "" else None,
+        "offset": 0,
+    }
+
 
 def _extract_images_from_value(val: Any) -> list[str]:
     out: list[str] = []
@@ -111,6 +170,8 @@ class ProductIntelService:
         self.desktop_store = desktop_store
         self._transport = transport
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._active_jobs: set[str] = set()
+        self._cancelled_jobs: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._profile_locks: dict[str, asyncio.Lock] = {}
 
@@ -602,11 +663,88 @@ class ProductIntelService:
                 finishedAt=utc_now_iso(),
             )
 
-    def _track_bg_task(self, coro: Any) -> asyncio.Task[Any]:
+    def _track_bg_task(self, coro: Any, *, job_id: str | None = None) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        if job_id is not None:
+            task.add_done_callback(lambda _t, _jid=job_id: self._active_jobs.discard(_jid))
         return task
+
+    async def _probe_model_endpoints(self, *, timeout: float = 5.0) -> tuple[bool, str | None]:
+        client = self._build_model_client()
+        try:
+            return await client.check_endpoints_health(timeout=timeout)
+        finally:
+            await client.aclose()
+
+    def _is_job_cancelled(self, job_id: str) -> bool:
+        if job_id in self._cancelled_jobs:
+            return True
+        return self.store.is_job_cancel_requested(job_id)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        job = self.store.get_job(job_id)
+        status = str(job.get("status") or "")
+        if status == "cancelled":
+            return job
+        if status in ("completed", "failed"):
+            raise ValueError(f"Job '{job_id}' cannot be cancelled in status '{status}'.")
+        self._cancelled_jobs.add(job_id)
+        if status == "paused" or job_id not in self._active_jobs:
+            return self.store.update_job(
+                job_id,
+                cancelRequested=True,
+                status="cancelled",
+                finishedAt=job.get("finishedAt") or utc_now_iso(),
+            )
+        return self.store.update_job(job_id, cancelRequested=True)
+
+    async def resume_job(
+        self,
+        job_id: str,
+        *,
+        wait_for_completion: bool = False,
+    ) -> dict[str, Any]:
+        old_job = self.store.get_job(job_id)
+        status = str(old_job.get("status") or "")
+        if status not in ("paused", "cancelled", "failed"):
+            raise ValueError(
+                f"Job '{job_id}' cannot be resumed from status '{status}' (must be paused, cancelled, or failed)."
+            )
+        cursor = old_job.get("resumeCursor")
+        if not isinstance(cursor, dict):
+            raise ValueError(f"Job '{job_id}' has no stored resume cursor.")
+        params = old_job.get("jobParams") if isinstance(old_job.get("jobParams"), dict) else {}
+        dataset_name = str(params.get("datasetName") or params.get("dataset") or old_job.get("datasetName") or "")
+        rule_id = params["ruleId"] if "ruleId" in params else old_job.get("ruleId")
+        text_fields = list(params.get("textFields") or [])
+        image_fields = list(params.get("imageFields") or [])
+        record_filter = params.get("recordFilter")
+        limit = int(params.get("limit") or 0)
+        bypass_cache = bool(params.get("bypassCache", False))
+
+        raw_ridx = cursor.get("afterRecordIndex")
+        after_record_index = int(raw_ridx) if raw_ridx is not None else None
+        return await self.start_dataset_batch(
+            profile_id=str(old_job["profileId"]),
+            dataset_name=dataset_name,
+            rule_id=rule_id,
+            text_fields=text_fields,
+            image_fields=image_fields,
+            record_filter=record_filter,
+            limit=limit,
+            offset=int(cursor.get("offset") or 0),
+            after_emitted_at=cursor.get("afterEmittedAt"),
+            after_record_index=after_record_index,
+            after_record_id=cursor.get("afterRecordId"),
+            bypass_cache=bypass_cache,
+            wait_for_completion=wait_for_completion,
+            trigger_source="resume",
+            binding_id=old_job.get("bindingId"),
+            resumed_from=old_job["id"],
+            force_stream=True,
+        )
 
     async def _execute_dataset_stream_job(
         self,
@@ -617,37 +755,181 @@ class ProductIntelService:
         rule_id: str | None,
         text_fields: list[str],
         image_fields: list[str],
+        record_filter: list[dict[str, Any]] | None,
         limit: int,
         offset: int,
         after_emitted_at: str | None,
+        after_record_index: int | None,
         after_record_id: str | None,
         bypass_cache: bool,
     ) -> dict[str, Any]:
         """Cursor-paginated resumable streaming backfill for large datasets (no 200-row ceiling, O(page) RAM)."""
-        self.store.update_job(job_id, status="running", startedAt=utc_now_iso())
+        job_params: dict[str, Any] = {
+            "datasetName": dataset_name,
+            "ruleId": rule_id,
+            "textFields": list(text_fields),
+            "imageFields": list(image_fields),
+            "recordFilter": record_filter,
+            "limit": int(limit),
+            "bypassCache": bool(bypass_cache),
+        }
+        cur_ts = after_emitted_at
+        cur_ridx: int | None = after_record_index
+        cur_id = after_record_id
+        cur_offset = max(0, int(offset))
+        resume_cursor: dict[str, Any] = {
+            "afterEmittedAt": cur_ts,
+            "afterRecordIndex": cur_ridx,
+            "afterRecordId": cur_id,
+            "offset": cur_offset,
+        }
+
         processed = 0
         succeeded = 0
         failed = 0
+        skipped_count = 0
         cache_hits = 0
         image_triggered = 0
         dict_hits = 0
         llm_group_calls = 0
         new_groups = 0
         last_err: str | None = None
-        cur_ts = after_emitted_at
-        cur_ridx: int | None = None
-        cur_id = after_record_id
-        cur_offset = max(0, int(offset))
         remaining = int(limit) if int(limit) > 0 else None  # None = full dataset backfill
         page_size = 256
         chunk_size = 32
 
+        def _persist_job(
+            *,
+            status: str | None = None,
+            error_message: str | None = None,
+            set_error: bool = False,
+            finished: bool = False,
+            final_total: bool = False,
+        ) -> dict[str, Any]:
+            fields: dict[str, Any] = {
+                "total": processed if final_total else max(processed, int(limit) if int(limit) > 0 else processed),
+                "processed": processed,
+                "succeeded": succeeded,
+                "failed": failed,
+                "skippedCount": skipped_count,
+                "cacheHitCount": cache_hits,
+                "imageTriggeredCount": image_triggered,
+                "dictHitCount": dict_hits,
+                "llmGroupCalls": llm_group_calls,
+                "newGroupsCreated": new_groups,
+                "discoveriesFound": 0,
+                "resumeCursor": resume_cursor,
+                "jobParams": job_params,
+            }
+            if status is not None:
+                fields["status"] = status
+            if set_error:
+                fields["errorMessage"] = error_message
+            if finished:
+                fields["finishedAt"] = utc_now_iso()
+            return self.store.update_job(job_id, **fields)
+
+        async def _flush_chunk(
+            chunk_inputs: list[dict[str, Any]],
+            chunk_last_rec: dict[str, Any] | None,
+        ) -> dict[str, Any] | None:
+            nonlocal processed, succeeded, failed, image_triggered, dict_hits, llm_group_calls, new_groups, last_err, resume_cursor
+            if not chunk_inputs:
+                return None
+
+            if self._is_job_cancelled(job_id):
+                return _persist_job(status="cancelled", finished=True)
+
+            healthy, probe_err = await self._probe_model_endpoints()
+            if not healthy:
+                logger.warning("ProductIntel stream job paused before chunk (job=%s): %s", job_id, probe_err)
+                return _persist_job(status="paused", error_message=probe_err, set_error=True, finished=True)
+
+            chunk_exc: Exception | None = None
+            v3_out: dict[str, Any] | None = None
+            try:
+                v3_out = await self.process_batch_v3(
+                    profile_id=profile_id,
+                    items=chunk_inputs,
+                    concurrency=16,
+                    persist_result=True,
+                )
+            except Exception as exc:
+                chunk_exc = exc
+
+            if chunk_exc is not None:
+                v3_results: list[dict[str, Any]] = []
+                chunk_ok = 0
+                chunk_fail = len(chunk_inputs)
+                chunk_err: str | None = str(chunk_exc)
+            else:
+                v3_results = (v3_out or {}).get("results") or []
+                chunk_ok = sum(1 for r in v3_results if r.get("status") != "failed")
+                chunk_fail = max(0, len(chunk_inputs) - chunk_ok)
+                errs = [
+                    str(r.get("error") or r.get("errorMessage") or "item failed")
+                    for r in v3_results
+                    if r.get("status") == "failed"
+                ]
+                chunk_err = errs[-1] if errs else None
+
+            if chunk_ok == 0 and len(chunk_inputs) > 0:
+                healthy_after, probe_err_after = await self._probe_model_endpoints()
+                if not healthy_after:
+                    logger.warning(
+                        "ProductIntel stream job paused after all-failed chunk (job=%s): %s",
+                        job_id,
+                        probe_err_after,
+                    )
+                    return _persist_job(
+                        status="paused",
+                        error_message=probe_err_after,
+                        set_error=True,
+                        finished=True,
+                    )
+
+            succeeded += chunk_ok
+            failed += chunk_fail
+            processed += len(chunk_inputs)
+            if chunk_fail > 0 and chunk_err:
+                last_err = chunk_err
+                if chunk_exc is not None:
+                    logger.warning("ProductIntel stream backfill chunk failed (job=%s): %s", job_id, chunk_exc)
+            if v3_out is not None:
+                image_triggered += sum(
+                    1 for r in v3_results if bool(((r.get("trace") or {}).get("step2Image") or {}).get("triggered"))
+                )
+                dict_hits += int(v3_out.get("dictHitCount") or 0)
+                llm_group_calls += int(v3_out.get("canonicalizeLlmCalls") or 0)
+                new_groups += int(v3_out.get("newGroupsCreated") or 0)
+
+            if chunk_last_rec is not None:
+                rec_cur = _cursor_from_record(chunk_last_rec)
+                if rec_cur is not None:
+                    resume_cursor = rec_cur
+
+            _persist_job()
+            return None
+
+        self._active_jobs.add(job_id)
         try:
+            if self._is_job_cancelled(job_id):
+                return _persist_job(status="cancelled", finished=True)
+
+            self.store.update_job(
+                job_id,
+                status="running",
+                startedAt=utc_now_iso(),
+                resumeCursor=resume_cursor,
+                jobParams=job_params,
+            )
             profile = self.store.get_profile(profile_id)
             while True:
-                fetch_n = page_size if remaining is None else min(page_size, remaining)
-                if fetch_n <= 0:
+                if self._is_job_cancelled(job_id):
+                    return _persist_job(status="cancelled", finished=True)
+                if remaining is not None and remaining <= 0:
                     break
+                fetch_n = page_size if (remaining is None or record_filter) else min(page_size, remaining)
                 page = await asyncio.to_thread(
                     self.desktop_store.query_emitted_records_cursor,
                     dataset_name=dataset_name,
@@ -661,25 +943,47 @@ class ProductIntelService:
                 recs = page.get("records") or []
                 if not recs:
                     break
+
                 nxt = page.get("nextCursor") or {}
                 if nxt.get("afterEmittedAt"):
-                    cur_ts = str(nxt["afterEmittedAt"])
-                    cur_ridx = int(nxt["afterRecordIndex"]) if nxt.get("afterRecordIndex") is not None else None
-                    cur_id = str(nxt.get("afterRecordId") or "")
+                    next_page_ts: str | None = str(nxt["afterEmittedAt"])
+                    next_page_ridx: int | None = (
+                        int(nxt["afterRecordIndex"]) if nxt.get("afterRecordIndex") is not None else None
+                    )
+                    next_page_id: str | None = str(nxt.get("afterRecordId") or "") or None
+                    next_page_offset = 0
                 else:
-                    cur_offset += len(recs)
-                if remaining is not None:
-                    remaining -= len(recs)
+                    next_page_ts = cur_ts
+                    next_page_ridx = cur_ridx
+                    next_page_id = cur_id
+                    next_page_offset = cur_offset + len(recs)
 
-                pending_inputs: list[dict[str, Any]] = []
+                chunk_inputs: list[dict[str, Any]] = []
+                chunk_last_rec: dict[str, Any] | None = None
+                hit_limit = False
+
                 for rec in recs:
-                    rec_id = str(rec.get("id") or "") or None
                     payload = rec.get("payload") if "payload" in rec else rec
+                    if record_filter and not _record_matches_filter(payload, record_filter):
+                        skipped_count += 1
+                        if chunk_inputs:
+                            chunk_last_rec = rec
+                        else:
+                            rec_cur = _cursor_from_record(rec)
+                            if rec_cur is not None:
+                                resume_cursor = rec_cur
+                        continue
+
+                    if remaining is not None:
+                        remaining -= 1
+
+                    rec_id = str(rec.get("id") or "") or None
                     txt, imgs = extract_text_and_images_from_record(
                         payload,
                         text_fields=text_fields,
                         image_fields=image_fields,
                     )
+                    is_cached = False
                     if not bypass_cache:
                         c_hash = compute_content_hash(
                             profile_id=profile["id"],
@@ -692,92 +996,82 @@ class ProductIntelService:
                             self.store.find_cached_item, profile["id"], profile["version"], c_hash
                         )
                         if cached is not None and cached.get("status") != "failed":
+                            is_cached = True
                             cache_hits += 1
                             succeeded += 1
                             processed += 1
-                            continue
-                    pending_inputs.append({
-                        "recordId": rec_id,
-                        "sourceDataset": dataset_name,
-                        "text": txt,
-                        "item": payload if isinstance(payload, dict) else None,
-                        "images": imgs,
-                    })
+                            if chunk_inputs:
+                                chunk_last_rec = rec
+                            else:
+                                rec_cur = _cursor_from_record(rec)
+                                if rec_cur is not None:
+                                    resume_cursor = rec_cur
 
-                if cache_hits > 0 and not pending_inputs:
-                    self.store.update_job(
-                        job_id,
-                        total=max(processed, int(limit) if int(limit) > 0 else processed),
-                        processed=processed,
-                        succeeded=succeeded,
-                        failed=failed,
-                        cacheHitCount=cache_hits,
-                    )
+                    if not is_cached:
+                        chunk_inputs.append({
+                            "recordId": rec_id,
+                            "sourceDataset": dataset_name,
+                            "text": txt,
+                            "item": payload if isinstance(payload, dict) else None,
+                            "images": imgs,
+                        })
+                        chunk_last_rec = rec
 
-                for c_off in range(0, len(pending_inputs), chunk_size):
-                    chunk_inputs = pending_inputs[c_off : c_off + chunk_size]
-                    try:
-                        v3_out = await self.process_batch_v3(
-                            profile_id=profile_id,
-                            items=chunk_inputs,
-                            concurrency=16,
-                            persist_result=True,
-                        )
-                        v3_results = v3_out.get("results") or []
-                        chunk_ok = sum(1 for r in v3_results if r.get("status") != "failed")
-                        chunk_fail = max(0, len(chunk_inputs) - chunk_ok)
-                        succeeded += chunk_ok
-                        failed += chunk_fail
-                        if chunk_fail > 0:
-                            errs = [str(r.get("error") or "item failed") for r in v3_results if r.get("status") == "failed"]
-                            if errs:
-                                last_err = errs[-1]
-                        image_triggered += sum(
-                            1 for r in v3_results if bool(((r.get("trace") or {}).get("step2Image") or {}).get("triggered"))
-                        )
-                        dict_hits += int(v3_out.get("dictHitCount") or 0)
-                        llm_group_calls += int(v3_out.get("canonicalizeLlmCalls") or 0)
-                        new_groups += int(v3_out.get("newGroupsCreated") or 0)
-                    except Exception as chunk_exc:
-                        failed += len(chunk_inputs)
-                        last_err = str(chunk_exc)
-                        logger.warning("ProductIntel stream backfill chunk failed (job=%s): %s", job_id, chunk_exc)
-                    finally:
-                        processed += len(chunk_inputs)
-                        self.store.update_job(
-                            job_id,
-                            total=max(processed, int(limit) if int(limit) > 0 else processed),
-                            processed=processed,
-                            succeeded=succeeded,
-                            failed=failed,
-                            cacheHitCount=cache_hits,
-                            imageTriggeredCount=image_triggered,
-                            dictHitCount=dict_hits,
-                            llmGroupCalls=llm_group_calls,
-                            newGroupsCreated=new_groups,
-                            discoveriesFound=0,
-                        )
+                    if len(chunk_inputs) >= chunk_size:
+                        exit_job = await _flush_chunk(chunk_inputs, chunk_last_rec)
+                        if exit_job is not None:
+                            return exit_job
+                        chunk_inputs = []
+                        chunk_last_rec = None
+                        if self._is_job_cancelled(job_id):
+                            return _persist_job(status="cancelled", finished=True)
 
-                if not page.get("hasMore"):
+                    if remaining is not None and remaining <= 0:
+                        hit_limit = True
+                        break
+
+                if chunk_inputs:
+                    exit_job = await _flush_chunk(chunk_inputs, chunk_last_rec)
+                    if exit_job is not None:
+                        return exit_job
+                    chunk_inputs = []
+                    chunk_last_rec = None
+                    if self._is_job_cancelled(job_id):
+                        return _persist_job(status="cancelled", finished=True)
+
+                cur_ts = next_page_ts
+                cur_ridx = next_page_ridx
+                cur_id = next_page_id
+                cur_offset = next_page_offset
+                if not hit_limit:
+                    resume_cursor = {
+                        "afterEmittedAt": cur_ts,
+                        "afterRecordIndex": cur_ridx,
+                        "afterRecordId": cur_id,
+                        "offset": cur_offset,
+                    }
+                _persist_job()
+
+                if hit_limit or not page.get("hasMore"):
                     break
 
-            return self.store.update_job(
-                job_id,
-                total=processed,
-                processed=processed,
-                succeeded=succeeded,
-                failed=failed,
+            return _persist_job(
                 status="completed" if (failed == 0 or succeeded > 0 or processed == 0) else "failed",
-                errorMessage=last_err if failed > 0 else None,
-                finishedAt=utc_now_iso(),
+                error_message=last_err if failed > 0 else None,
+                set_error=True,
+                finished=True,
+                final_total=True,
             )
         except Exception as exc:
-            return self.store.update_job(
-                job_id,
+            return _persist_job(
                 status="failed",
-                errorMessage=str(exc),
-                finishedAt=utc_now_iso(),
+                error_message=str(exc),
+                set_error=True,
+                finished=True,
             )
+        finally:
+            self._active_jobs.discard(job_id)
+            self._cancelled_jobs.discard(job_id)
 
     async def start_dataset_batch(
         self,
@@ -787,26 +1081,53 @@ class ProductIntelService:
         rule_id: str | None = None,
         text_fields: list[str] | None = None,
         image_fields: list[str] | None = None,
+        record_filter: list[Any] | None = None,
         limit: int = 200,
         offset: int = 0,
         after_emitted_at: str | None = None,
+        after_record_index: int | None = None,
         after_record_id: str | None = None,
         bypass_cache: bool = False,
         wait_for_completion: bool = False,
         trigger_source: str = "manual",
         binding_id: str | None = None,
+        resumed_from: str | None = None,
+        force_stream: bool = False,
     ) -> dict[str, Any]:
         self.store.get_profile(profile_id)
         if self.desktop_store is None:
             raise RuntimeError("Data Center store is not attached to ProductIntelService.")
 
+        normalized_filter = _normalize_record_filter(record_filter)
         settings = self.store.get_settings(include_secrets=True)
-        use_stream = (
-            str(settings.get("engineMode") or "v2") == "v3"
-            and hasattr(self.desktop_store, "query_emitted_records_cursor")
-            and (int(limit) <= 0 or int(limit) > 200 or int(offset) > 0 or bool(after_emitted_at))
+        has_cursor_query = hasattr(self.desktop_store, "query_emitted_records_cursor")
+        if (force_stream or normalized_filter) and not has_cursor_query:
+            raise RuntimeError("Data Center store does not support cursor pagination.")
+
+        use_stream = has_cursor_query and (
+            force_stream
+            or bool(normalized_filter)
+            or (
+                str(settings.get("engineMode") or "v2") == "v3"
+                and (int(limit) <= 0 or int(limit) > 200 or int(offset) > 0 or bool(after_emitted_at))
+            )
         )
         if use_stream:
+            job_params = {
+                "datasetName": dataset_name,
+                "ruleId": rule_id,
+                "textFields": list(text_fields or []),
+                "imageFields": list(image_fields or []),
+                "recordFilter": normalized_filter,
+                "limit": int(limit),
+                "bypassCache": bool(bypass_cache),
+            }
+            initial_cursor = {
+                "afterEmittedAt": after_emitted_at,
+                "afterRecordIndex": after_record_index,
+                "afterRecordId": after_record_id,
+                "offset": max(0, int(offset)),
+            }
             job = self.store.create_job(
                 profile_id=profile_id,
                 dataset_name=dataset_name,
@@ -814,7 +1135,11 @@ class ProductIntelService:
                 rule_id=rule_id,
                 binding_id=binding_id,
                 trigger_source=trigger_source,
+                resumed_from=resumed_from,
+                resume_cursor=initial_cursor,
+                job_params=job_params,
             )
+            self._active_jobs.add(job["id"])
             coro = self._execute_dataset_stream_job(
                 job_id=job["id"],
                 profile_id=profile_id,
@@ -822,15 +1147,17 @@ class ProductIntelService:
                 rule_id=rule_id,
                 text_fields=list(text_fields or []),
                 image_fields=list(image_fields or []),
+                record_filter=normalized_filter,
                 limit=int(limit),
                 offset=int(offset),
                 after_emitted_at=after_emitted_at,
+                after_record_index=after_record_index,
                 after_record_id=after_record_id,
                 bypass_cache=bypass_cache,
             )
             if wait_for_completion:
                 return await coro
-            self._track_bg_task(coro)
+            self._track_bg_task(coro, job_id=job["id"])
             return job
 
         queried = self.desktop_store.query_emitted_records(

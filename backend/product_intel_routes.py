@@ -24,6 +24,7 @@ from product_intel.schemas import (
     ModelSettingsUpdateRequest,
     ProfileCreateRequest,
     ProfileUpdateRequest,
+    ResumeJobRequest,
     RunBatchRequest,
     RunSingleRequest,
     TreeNodeCreateRequest,
@@ -554,6 +555,7 @@ def create_product_intel_router(
                 rule_id=req.ruleId,
                 text_fields=req.textFields,
                 image_fields=req.imageFields,
+                record_filter=[c.model_dump() for c in req.recordFilter] if req.recordFilter else None,
                 limit=req.limit,
                 offset=req.offset,
                 after_emitted_at=req.afterEmittedAt,
@@ -565,7 +567,36 @@ def create_product_intel_router(
             return {"job": job}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"启动数据集批跑失败：{exc}") from exc
+
+    @router.post("/jobs/{job_id}/cancel")
+    async def cancel_job(job_id: str) -> dict[str, Any]:
+        try:
+            job = pi_service.cancel_job(job_id)
+            return {"job": job}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到指定的批跑任务。") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/jobs/{job_id}/resume")
+    async def resume_job(
+        job_id: str,
+        req: ResumeJobRequest | None = None,
+        waitForCompletion: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            wait_flag = bool(waitForCompletion or (req.waitForCompletion if req is not None else False))
+            job = await pi_service.resume_job(job_id, wait_for_completion=wait_flag)
+            return {"job": job}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"恢复数据集批跑失败：{exc}") from exc
 
     return router

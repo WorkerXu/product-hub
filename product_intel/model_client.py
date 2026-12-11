@@ -572,6 +572,48 @@ class ModelClient:
             vectors.append(_l2_normalize(vec))
         return vectors
 
+    def _required_health_endpoints(self) -> list[tuple[str, str, str]]:
+        """Return (tier, base_url, api_key) for defaultModel and enabled advancedModel."""
+        endpoints: list[tuple[str, str, str]] = []
+        default_cfg = dict(DEFAULT_MODEL_SETTINGS["defaultModel"])
+        default_cfg.update(self._settings.get("defaultModel") or {})
+        default_url = str(default_cfg.get("baseUrl") or "").strip().rstrip("/")
+        default_key = str(default_cfg.get("apiKey") or "").strip() or "EMPTY"
+        endpoints.append(("default", default_url, default_key))
+
+        adv_cfg = dict(DEFAULT_MODEL_SETTINGS["advancedModel"])
+        adv_cfg.update(self._settings.get("advancedModel") or {})
+        if adv_cfg.get("enabled"):
+            adv_url = str(adv_cfg.get("baseUrl") or "").strip().rstrip("/")
+            adv_key = str(adv_cfg.get("apiKey") or "").strip() or "EMPTY"
+            endpoints.append(("advanced", adv_url, adv_key))
+        return endpoints
+
+    async def check_endpoints_health(self, *, timeout: float = 5.0) -> tuple[bool, str | None]:
+        """Probe configured model endpoints with GET {baseUrl}/models.
+
+        Returns (True, None) if all required endpoints respond 2xx, else (False, reason).
+        """
+        endpoints = self._required_health_endpoints()
+        seen: set[tuple[str, str]] = set()
+        async with self._make_async_client(timeout) as client:
+            for tier, base_url, api_key in endpoints:
+                if not base_url:
+                    return False, f"Model endpoint ({tier}) baseUrl is not configured."
+                dedup_key = (base_url, api_key)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                url = f"{base_url}/models"
+                headers = {"Authorization": f"Bearer {api_key}"}
+                try:
+                    resp = await client.get(url, headers=headers, timeout=timeout)
+                except Exception as exc:
+                    return False, f"Model endpoint ({tier}) unreachable at {url}: {exc}"
+                if resp.status_code < 200 or resp.status_code >= 300:
+                    return False, f"Model endpoint ({tier}) unhealthy at {url}: HTTP {resp.status_code}"
+        return True, None
+
     async def test_connection(
         self,
         target: Literal["default", "advanced", "embedding"] = "default",
