@@ -1568,12 +1568,12 @@ async def _supplement_visual_v3(
                     "reason": f"lighting_flip_disagreement:{val1}_vs_{val2}",
                 }, local_calls
 
-        # Heterogeneous secondary VLM veto check:
+        # Heterogeneous secondary VLM consensus check:
         # 1. If secondary returned status=ok with a contradicting class -> ABSTAIN.
-        # 2. If secondary returned status=uncertain/occluded YET populated a conflicting non-sentinel observation
-        #    (e.g. primary says non-metal while secondary leans two-tone/metallic!) -> ABSTAIN.
+        # 2. If secondary explicitly returned status=uncertain/occluded or failed observation rules -> ABSTAIN
+        #    (only transport/generation errors degrade gracefully to primary).
         if has_sec and isinstance(v3_raw, dict) and "error" not in v3_raw:
-            ok3, val3, obs3, _reason3 = _enforce_visual_observation_consistency(v3_raw, attr)
+            ok3, val3, obs3, reason3 = _enforce_visual_observation_consistency(v3_raw, attr)
             if ok3 and val3:
                 k3 = normalize_alias_key(val3, strip_punctuation=True)
                 if k3 != k1 and not (k3 in k1 or k1 in k3):
@@ -1589,7 +1589,6 @@ async def _supplement_visual_v3(
                         "reason": f"heterogeneous_vlm_conflict:{val1}_vs_{val3}",
                     }, local_calls
             else:
-                # Check whether secondary's structured observations contradict primary's observations
                 obs_conflict: str | None = None
                 for ok_key, ov1 in obs1.items():
                     if ok_key == "confoundingBoundary":
@@ -1600,24 +1599,33 @@ async def _supplement_visual_v3(
                         if normalize_alias_key(s1, strip_punctuation=True) != normalize_alias_key(s3, strip_punctuation=True):
                             obs_conflict = f"{ok_key}:{s1}_vs_{s3}"
                             break
-                if obs_conflict:
-                    return code, None, {
-                        "region": rkey,
-                        "cropMeta": crop_entry.get("cropMeta"),
-                        "wbMeta": crop_entry.get("wbMeta") if has_wb else None,
-                        "view1": v1_raw,
-                        "view2": v2_raw,
-                        "view3": v3_raw,
-                        "observations": obs1,
-                        "decision": "abstain",
-                        "reason": f"heterogeneous_uncertain_obs_conflict:{obs_conflict}",
-                    }, local_calls
+                return code, None, {
+                    "region": rkey,
+                    "cropMeta": crop_entry.get("cropMeta"),
+                    "wbMeta": crop_entry.get("wbMeta") if has_wb else None,
+                    "view1": v1_raw,
+                    "view2": v2_raw,
+                    "view3": v3_raw,
+                    "observations": obs1,
+                    "decision": "abstain",
+                    "reason": (
+                        f"heterogeneous_uncertain_obs_conflict:{obs_conflict}"
+                        if obs_conflict
+                        else f"heterogeneous_secondary_abstain:{reason3 or 'uncertain'}"
+                    ),
+                }, local_calls
 
-        # Optional declarative text-consistency guard (zero pixel-threshold heuristics!):
-        # prevents asserting precious composites when the product text explicitly declares surface coating/plating.
-        bimodal_req = [normalize_alias_key(str(v), strip_punctuation=True) for v in (icfg.get("bimodalRequiredValues") or []) if str(v).strip()]
-        conflict_tokens = [str(t).strip().casefold() for t in (icfg.get("bimodalConflictTextTokens") or []) if str(t).strip()]
-        if bimodal_req and k1 in bimodal_req and conflict_tokens:
+        # Declarative cross-modal / cross-attribute conflict guard (zero pixel-threshold heuristics!):
+        # Supports general `valueConflictRules` (`textTokens` and/or `attrTokens`) plus legacy `bimodalRequiredValues`.
+        conflict_rules: list[dict[str, Any]] = []
+        for raw_rule in (icfg.get("valueConflictRules") or []):
+            if isinstance(raw_rule, dict):
+                conflict_rules.append(raw_rule)
+        bimodal_req = [str(v).strip() for v in (icfg.get("bimodalRequiredValues") or []) if str(v).strip()]
+        bimodal_toks = [str(t).strip() for t in (icfg.get("bimodalConflictTextTokens") or []) if str(t).strip()]
+        if bimodal_req and bimodal_toks:
+            conflict_rules.append({"values": bimodal_req, "textTokens": bimodal_toks})
+        if conflict_rules:
             all_text_vals = (
                 product_text
                 + " "
@@ -1627,15 +1635,49 @@ async def _supplement_visual_v3(
                     if isinstance(s, dict) and s.get("status") == "ok"
                 )
             ).casefold()
-            hit_tok = next((t for t in conflict_tokens if t in all_text_vals), None)
-            if hit_tok:
-                return code, None, {
-                    "region": rkey,
-                    "cropMeta": crop_entry.get("cropMeta"),
-                    "view1": v1_raw,
-                    "decision": "abstain",
-                    "reason": f"text_coating_conflict:{hit_tok}",
-                }, local_calls
+            for crule in conflict_rules:
+                target_vals = [
+                    normalize_alias_key(str(v), strip_punctuation=True)
+                    for v in (crule.get("values") or [])
+                    if str(v).strip()
+                ]
+                if target_vals and k1 not in target_vals:
+                    continue
+                t_toks = [str(t).strip().casefold() for t in (crule.get("textTokens") or []) if str(t).strip()]
+                hit_tok = next((t for t in t_toks if t in all_text_vals), None)
+                if hit_tok:
+                    return code, None, {
+                        "region": rkey,
+                        "cropMeta": crop_entry.get("cropMeta"),
+                        "view1": v1_raw,
+                        "view2": v2_raw,
+                        "view3": v3_raw,
+                        "decision": "abstain",
+                        "reason": f"visual_text_conflict:{hit_tok}",
+                    }, local_calls
+                attr_tok_map = crule.get("attrTokens") or {}
+                if isinstance(attr_tok_map, dict):
+                    for ref_ac, ref_toks in attr_tok_map.items():
+                        ref_slot = extracted.get(str(ref_ac))
+                        if not isinstance(ref_slot, dict) or ref_slot.get("status") != "ok":
+                            continue
+                        ref_blob = " ".join(
+                            str(ref_slot.get(fld) or "") for fld in ("value", "rawValue", "span")
+                        ).casefold()
+                        hit_at = next(
+                            (str(t).strip().casefold() for t in (ref_toks or []) if str(t).strip() and str(t).strip().casefold() in ref_blob),
+                            None,
+                        )
+                        if hit_at:
+                            return code, None, {
+                                "region": rkey,
+                                "cropMeta": crop_entry.get("cropMeta"),
+                                "view1": v1_raw,
+                                "view2": v2_raw,
+                                "view3": v3_raw,
+                                "decision": "abstain",
+                                "reason": f"visual_attr_conflict:{ref_ac}:{hit_at}",
+                            }, local_calls
 
         slot_val = {
             "status": "ok",
@@ -1928,14 +1970,15 @@ async def _canonicalize_concept_or_composite_attr(
     excl_str = ", ".join(exclude_facets) if exclude_facets else "none"
     llm_calls = 0
 
-    # ALWAYS include `exclude_facets` and `coordinateCompositeConcept` in `policy_hash` even for shared `vocabDomain`
-    # so attributes with different folding policies NEVER leak cached verdicts into each other!
+    # ALWAYS include explicit `targetFacet`, `excludeFacets`, and `coordinateCompositeConcept` in `policy_hash`
+    # even for shared `vocabDomain` so attributes with different folding policies NEVER leak cached verdicts!
     has_shared_domain = bool(str(gcfg.get("vocabDomain") or "").strip())
+    explicit_target_facet = _nfkc_clean(gcfg.get("targetFacet") or "")
     policy_payload = json.dumps(
         {
-            "v": 3,
+            "v": 4,
             "domain": domain_key,
-            "target": "" if has_shared_domain else target_facet,
+            "target": explicit_target_facet if has_shared_domain else target_facet,
             "exclude": sorted(exclude_facets),
             "composite": two_tone_composite,
         },
@@ -2295,16 +2338,15 @@ async def _canonicalize_concept_or_composite_attr(
         probe_domain_hdr = (
             f"共享词汇域「{domain_key}」" if has_shared_domain else f"属性「{label}」（{attr['code']}）"
         )
-        probe_facet_line = "" if has_shared_domain else f"核心判别维度：{target_facet}\n"
         probe_sys = (
-            f"你是{probe_domain_hdr}的严谨等价性与反例见证专家。\n"
-            f"{probe_facet_line}"
-            f"【第一步必须先忽略的非核心修饰维度】：{excl_str}\n"
-            "任务：判断是否存在真实商品，在忽略上述非核心修饰维度后，可以准确描述为「X」，但描述为「Y」是错误的。\n"
-            "严格执行顺序（必须先判断第 1 条，再判断第 2–3 条）：\n"
-            "1. 【忽略修饰与行业同义优先折叠】：先把「X」和「Y」中仅属于上述忽略维度（如纯度/标号/等级/合金写法/品牌专利商业称呼/色调深浅修饰/表面纹理工艺/镀层修饰/展示后缀等）的修饰差异剥离掉。如果剥离后二者指向同一基础核心概念，或二者属于行业公认同义词、简称与全称、俗称与学名，则不构成反例，必须返回 `witness=\"\"` 且 `hasCounterexample=false`！\n"
-            "2. 【真上位泛称 vs 核心细分子类】：只有在剥离忽略维度后，「X」仍然是未指明核心子类的上位泛称，而「Y」是其中一个具体核心子类（即存在属于「X」但核心本质完全不属于「Y」的并列子类）时，才存在反例：请在 `witness` 中写出具体反例并设 `hasCounterexample=true`。\n"
-            "3. 【核心异类或单双元冲突】：若二者剥离忽略修饰后仍是不同核心基础物质/类别，或一个是单一物质而另一个是双物质复合，则必存在反例：写出反例并设 `hasCounterexample=true`。\n"
+            f"你是{probe_domain_hdr}的严谨反例见证专家。\n"
+            f"核心判别维度：{target_facet}\n"
+            f"允许折叠忽略的非核心修饰差异（仅在此列出的差异不构成反例）：{excl_str}\n"
+            "任务：判断是否存在真实商品，其该属性可以准确描述为「X」，但描述为「Y」是错误或不准确的。\n"
+            "严格规则：\n"
+            "1. 如果「X」是未指明细分种类的上位泛称，而「Y」是具体细分子类（例如泛称包含不属于「Y」的其他并列子类），则一定存在反例：请先在 `witness` 中写出具体反例子类名称，并设 `hasCounterexample=true`。\n"
+            "2. 如果二者属于不同基础物质、不同核心类别，或一个是单材质而另一个是双材质复合，则一定存在反例：写出反例并设 `hasCounterexample=true`。\n"
+            "3. 如果所有属于「X」的商品（忽略上面列出的允许折叠修饰后）都完全可以准确描述为「Y」（例如行业同义词、简称与全称、或「X」本身是「Y」的真子集），则设 `witness=\"\"` 且 `hasCounterexample=false`。\n"
             "仅返回严格 JSON。"
         )
         has_sec = bool(use_secondary_critic and model_client.has_secondary_model())
@@ -2319,7 +2361,7 @@ async def _canonicalize_concept_or_composite_attr(
                     llm_calls += 1
                     res = await model_client.chat_completion(
                         static_system_prompt=probe_sys,
-                        user_content=f"X: {x}\nY: {y}\n问：在忽略允许折叠的非核心修饰后，是否存在真实商品可准确描述为「{x}」，但描述为「{y}」是错误的？",
+                        user_content=f"X: {x}\nY: {y}\n问：是否存在真实商品，其该属性可准确描述为「{x}」，但描述为「{y}」是错误的？",
                         tier="advanced" if tier == "secondary" else "default",
                         thinking=False,
                         expect_json=True,
