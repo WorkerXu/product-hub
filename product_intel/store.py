@@ -1651,7 +1651,9 @@ class ProductIntelStore:
                 "SELECT * FROM pi_attr_aliases WHERE group_id = ? ORDER BY hit_count DESC, created_at ASC",
                 (gid,),
             ).fetchall()
-            item["aliases"] = [self._row_to_alias(a) for a in alias_rows]
+            aliases = [self._row_to_alias(a) for a in alias_rows]
+            item["aliases"] = aliases
+            item["hitCount"] = sum(int(a.get("hitCount") or 0) for a in aliases)
         return item
 
     def _generate_group_code(self, conn: sqlite3.Connection, profile_id: str, attr_code: str, scope_key: str) -> str:

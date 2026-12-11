@@ -198,11 +198,11 @@ def _build_deterministic_mock_transport(*, flip_wb_color: bool = False, secondar
                 slots["dial_color"] = {"span": "蓝色太阳纹", "dropped": "太阳纹", "value": "蓝色"}
             return _make_chat_response(slots, model)
 
-        # 3. ROI Grounding
+        # 3. ROI Grounding (new bounded x1/y1/x2/y2 schema!)
         if schema_name == "roi_grounding":
             return _make_chat_response({
                 "multiProductCollage": False,
-                "regions": {"dial": {"bbox": [180, 180, 820, 820], "visible": True, "occluded": False}},
+                "regions": {"dial": {"x1": 180, "y1": 180, "x2": 820, "y2": 820, "visible": True, "occluded": False}},
             }, model)
 
         # 4. Visual attr classification
@@ -273,6 +273,16 @@ def _build_deterministic_mock_transport(*, flip_wb_color: bool = False, secondar
 
         # 9. Adversarial Falsification Critic
         if schema_name == "adversarial_falsification_critic":
+            lines = [ln.strip() for ln in user_txt.splitlines() if ln.strip()]
+            a_val = lines[0].replace("Term A:", "").strip() if len(lines) >= 1 else ""
+            b_val = lines[1].replace("Term B:", "").strip() if len(lines) >= 2 else ""
+            syn_sets = [
+                {"不锈钢", "精钢"},
+                {"自动上链", "自动机械"},
+                {"18k玫瑰金/精钢", "玫瑰金间钢", "间金"},
+            ]
+            if any(a_val in s and b_val in s for s in syn_sets):
+                return _make_chat_response({"coreDistinction": "无", "noValidDistinction": True}, model)
             return _make_chat_response({"coreDistinction": "distinct", "noValidDistinction": False}, model)
 
         return _make_chat_response({}, model)
@@ -340,10 +350,12 @@ async def test_v3_five_permutation_invariance_arity_and_anti_confabulation(tmp_p
         assert by_rec["r2"]["attributes"]["dial_color"]["source"] == "image"
         assert by_rec["r2"]["attributes"]["dial_color"]["value"] == "蓝色"
 
-        # Check exact canonical groups (order-invariant!)
+        # Check exact canonical groups (order-invariant!) + real top-level hitCount >= 1
         groups_snap: dict[str, list[tuple[str, list[str]]]] = {}
         for attr_code in ("brand", "series", "case_diameter_mm", "movement_type", "case_material"):
             gs = store.list_groups(profile_id=prof["id"], attr_code=attr_code, include_aliases=True)
+            for g in gs:
+                assert g["hitCount"] >= 1
             groups_snap[attr_code] = sorted(
                 (g["canonicalName"], sorted(a["rawAlias"] for a in g["aliases"]))
                 for g in gs
@@ -459,3 +471,319 @@ def test_pillow_roi_crop_sharpness_and_white_balance():
     wb_img, wb_meta = apply_gray_world_white_balance(crop)
     assert wb_meta["wbShift"] > 0.05
     assert wb_img.size == crop.size
+
+
+@pytest.mark.asyncio
+async def test_v3_all_opus_p0_p1_invariants_end_to_end(tmp_path: Path):
+    """Comprehensive verification of:
+    - P0-1: Route part_or_accessory visual escalation on parenthetical-strap whole watch + real accessory reject
+    - P0-2: Cross-batch incremental synonym merge (Batch 1 精钢 -> Batch 2 不锈钢) + hitCount > 0 + process_single(v3)
+    - P0-3: Visual secondary uncertain-observation conflict abstention + no uncropped fallback on grounding failure
+    - P0-4: Real pivot_consolidation + Heterogeneous Primary+Secondary Adversarial Critic (accepts 钛合金/钛金属, vetoes 18k金/白金)
+    - P1-5: parseConfig stripQuotes, stripParentAttrPrefix, stripSuffixes, and code parenthesis/CJK/digit hygiene
+    """
+    img_url = _make_test_image_data_url()
+    store = ProductIntelStore(tmp_path / "p0_p1")
+    prof = store.create_profile(name="Watch Full Invariants", description="P0/P1 verification")
+    root_id = store.get_profile_tree(prof["id"])["root"]["id"]
+
+    store.upsert_attribute(prof["id"], {
+        "nodeId": root_id,
+        "code": "category",
+        "label": "品类",
+        "valueType": "enum",
+        "imagePolicy": "on_ambiguous",
+        "sourceFieldHints": ["category_name"],
+        "groupingConfig": {"archetype": "route"},
+    })
+    wnode = store.create_tree_node(
+        prof["id"],
+        parent_node_id=root_id,
+        name="腕表",
+        route_attr_code="category",
+        new_group_canonical_name="腕表",
+    )
+    wid = wnode["id"]
+    for idx, spec in enumerate([
+        {"code": "brand", "label": "品牌", "valueType": "text", "sourceFieldHints": ["brand_name"], "groupingConfig": {"archetype": "entity"}},
+        {
+            "code": "series", "label": "系列", "valueType": "text", "scopeAttrCodes": ["brand"],
+            "parseConfig": {"stripQuotes": True, "stripParentAttrPrefix": True, "stripSuffixes": ["时计", "腕表", "系列"]},
+            "groupingConfig": {"archetype": "entity", "pivotIdentifierAttrs": ["model_code"]},
+        },
+        {
+            "code": "model_code", "label": "型号", "valueType": "identifier",
+            "parseConfig": {"stripPrefixes": ["Ref."], "minLen": 3, "uppercase": True, "rejectCjk": True, "requireDigit": True},
+            "groupingConfig": {"archetype": "code"},
+        },
+        {"code": "case_diameter_mm", "label": "表径", "valueType": "numeric", "sourceFieldHints": ["case_diameter_raw"], "parseConfig": {"targetUnit": "mm", "unitConversions": {"mm": 1, "毫米": 1}}, "groupingConfig": {"archetype": "measure"}},
+        {"code": "movement_type", "label": "机芯类型", "valueType": "enum", "sourceFieldHints": ["movement_type"], "parseConfig": {"rejectDigits": True}, "groupingConfig": {"archetype": "taxonomic"}},
+        {"code": "case_material", "label": "表壳材质", "valueType": "composite", "groupingConfig": {"archetype": "composite", "coordinateCompositeConcept": True, "excludeFacets": ["purity_karat", "steel_grade", "alloy_wording"]}},
+        {
+            "code": "strap_material", "label": "表带材质", "valueType": "composite",
+            "parseConfig": {"stripSuffixes": ["表带", "带"]},
+            "imagePolicy": "on_missing",
+            "imageConfig": {
+                "targetRegion": "strap",
+                "regionDescription": "watch strap",
+                "lightingSensitive": False,
+                "minCropPx": 40,
+                "valueField": "materialFamily",
+                "visualSchema": {
+                    "metalTone": ["非金属", "纯银色", "银金双色"],
+                    "materialFamily": ["精钢", "间金", "皮革", "织物", "不确定"],
+                },
+            },
+            "groupingConfig": {"archetype": "composite", "coordinateCompositeConcept": True},
+        },
+    ]):
+        store.upsert_attribute(prof["id"], {"nodeId": wid, "sortOrder": idx, **spec})
+
+    store.update_settings({
+        "defaultModel": {"baseUrl": "http://mock/v1", "model": "primary-9b"},
+        "advancedModel": {"enabled": True, "baseUrl": "http://mock/v1", "model": "secondary-4b", "enableThinking": False},
+        "engineMode": "v3",
+    })
+
+    state = {"grounding_fail": False, "critic_calls": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body.get("model", "primary-9b")
+        is_sec = "secondary" in model
+        rf = (body.get("response_format") or {}).get("json_schema") or {}
+        sname = rf.get("name", "")
+        msgs = body.get("messages") or []
+        user_content = msgs[-1]["content"] if msgs else ""
+        has_img = isinstance(user_content, list) and any(p.get("type") == "image_url" for p in user_content if isinstance(p, dict))
+        user_txt = user_content if isinstance(user_content, str) else " ".join(
+            p.get("text", "") for p in user_content if isinstance(p, dict) and p.get("type") == "text"
+        )
+
+        if sname == "route_classification":
+            # Simulate BOTH text models misclassifying parenthetical "(Pilot精钢表链)" as part_or_accessory,
+            # while visual escalation sees the full watch and recovers whole_product!
+            if "Pilot精钢表链" in user_txt:
+                if has_img:
+                    return _make_chat_response({"saleObject": "腕表", "relation": "whole_product", "matchedAnchor": "腕表", "confidence": "high"}, model)
+                return _make_chat_response({"saleObject": "替换配件", "relation": "part_or_accessory", "matchedAnchor": None, "confidence": "high"}, model)
+            if "单卖替换表带" in user_txt:
+                return _make_chat_response({"saleObject": "替换配件", "relation": "part_or_accessory", "matchedAnchor": None, "confidence": "high"}, model)
+            return _make_chat_response({"saleObject": "腕表", "relation": "whole_product", "matchedAnchor": "腕表", "confidence": "high"}, model)
+
+        if sname == "joint_attribute_extraction":
+            slots: dict[str, Any] = {
+                "brand": {"span": "", "dropped": "", "value": None},
+                "series": {"span": "", "dropped": "", "value": None},
+                "model_code": {"span": "", "dropped": "", "value": None},
+                "case_diameter_mm": {"span": "", "dropped": "", "value": None},
+                "movement_type": {"span": "", "dropped": "", "value": None},
+                "case_material": {"span": "", "dropped": "", "value": None, "components": []},
+                "strap_material": {"span": "", "dropped": "", "value": None, "components": []},
+            }
+            if "百年灵" in user_txt:
+                slots["brand"] = {"span": "百年灵", "dropped": "", "value": "百年灵"}
+                slots["series"] = {"span": "「爱情四部曲」时计", "dropped": "", "value": "「爱情四部曲」时计"}
+                slots["model_code"] = {"span": "C71340LA.BA16(PILOT", "dropped": "", "value": "C71340LA.BA16(PILOT"}
+                slots["case_material"] = {"span": "精钢", "dropped": "", "value": "精钢", "components": ["精钢"]}
+                slots["strap_material"] = {"span": "NATO带", "dropped": "", "value": "NATO带", "components": ["NATO"]}
+            elif "康斯登" in user_txt:
+                slots["brand"] = {"span": "康斯登", "dropped": "", "value": "康斯登"}
+                slots["series"] = {"span": "康斯登赛艇腕表", "dropped": "", "value": "康斯登赛艇腕表"}
+                slots["model_code"] = {"span": "JEANNE", "dropped": "", "value": "JEANNE"}  # pure English -> must be rejected!
+                slots["case_material"] = {"span": "钛合金", "dropped": "", "value": "钛合金", "components": ["钛合金"]}
+            elif "劳力士" in user_txt:
+                slots["brand"] = {"span": "劳力士", "dropped": "", "value": "劳力士"}
+                slots["model_code"] = {"span": "超级定制款B19", "dropped": "", "value": "超级定制款B19"}  # CJK -> must be rejected!
+                slots["case_material"] = {"span": "钛金属", "dropped": "", "value": "钛金属", "components": ["钛金属"]}
+            elif "百达翡丽" in user_txt:
+                slots["brand"] = {"span": "百达翡丽", "dropped": "", "value": "百达翡丽"}
+                slots["case_material"] = {"span": "18k金", "dropped": "", "value": "18k金", "components": ["金"]}
+            elif "宝玑" in user_txt:
+                slots["brand"] = {"span": "宝玑", "dropped": "", "value": "宝玑"}
+                slots["case_material"] = {"span": "白金", "dropped": "", "value": "白金", "components": ["白金"]}
+            elif "欧米茄" in user_txt:
+                slots["brand"] = {"span": "欧米茄", "dropped": "", "value": "欧米茄"}
+                slots["case_material"] = {"span": "不锈钢", "dropped": "", "value": "不锈钢", "components": ["不锈钢"]}
+            return _make_chat_response(slots, model)
+
+        if sname == "roi_grounding":
+            if state["grounding_fail"]:
+                return httpx.Response(500, text="simulated grounding failure")
+            return _make_chat_response({
+                "multiProductCollage": False,
+                "regions": {"strap": {"x1": 100, "y1": 100, "x2": 900, "y2": 900, "visible": True, "occluded": False}},
+            }, model)
+
+        if sname.startswith("vis_attr_"):
+            # Simulate primary saying 织物/非金属 while secondary is uncertain YET observes metalTone=银金双色!
+            if is_sec:
+                return _make_chat_response({"observations": {"metalTone": "银金双色", "materialFamily": "不确定"}, "status": "uncertain"}, model)
+            return _make_chat_response({"observations": {"metalTone": "非金属", "materialFamily": "织物"}, "status": "ok"}, model)
+
+        if sname in ("facet_frame_cn", "facet_frame_en"):
+            val = user_txt.replace("Value:", "").strip()
+            pivots = {
+                "精钢": ["stainless_steel"],
+                "不锈钢": ["steel"],          # force pivot_consolidation + critic path!
+                "钛合金": ["titanium_alloy"], # force pivot_consolidation + critic path!
+                "钛金属": ["titanium"],
+                "18k金": ["gold_unspecified"],
+                "白金": ["white_gold"],
+            }.get(val, [val.lower()])
+            return _make_chat_response({"arity": "single", "corePivots": pivots, "canonicalCn": val, "droppedModifiers": []}, model)
+
+        if sname == "pivot_consolidation":
+            merges = []
+            if "钛合金" in user_txt and "钛金属" in user_txt:
+                merges.append(["钛合金", "钛金属"])
+            if "不锈钢" in user_txt and "精钢" in user_txt:
+                merges.append(["不锈钢", "精钢"])
+            if "18k金" in user_txt and "白金" in user_txt:
+                merges.append(["18k金", "白金"])  # Deliberate bad proposal that heterogeneous critic MUST veto!
+            return _make_chat_response({"mergeGroups": merges}, model)
+
+        if sname == "adversarial_falsification_critic":
+            state["critic_calls"].append((model, user_txt))
+            if "18k金" in user_txt and "白金" in user_txt:
+                # Primary wrongly says ok, Secondary 4B vetoes! Proves heterogeneous critic catches correlated error!
+                if is_sec:
+                    return _make_chat_response({"coreDistinction": "18k金未指明颜色，不可并入白金", "noValidDistinction": False}, model)
+                return _make_chat_response({"coreDistinction": "", "noValidDistinction": True}, model)
+            return _make_chat_response({"coreDistinction": "", "noValidDistinction": True}, model)
+
+        return _make_chat_response({}, model)
+
+    client = ModelClient(store.get_settings(include_secrets=True), transport=httpx.MockTransport(handler))
+    # Batch 1: tests routing visual recovery, parseConfig, code hygiene, heterogeneous critic, visual uncertain-obs veto!
+    b1 = await run_batch_v3(
+        store=store,
+        model_client=client,
+        profile=store.get_profile(prof["id"]),
+        records=[
+            {
+                "recordId": "h1",
+                "text": "百年灵「爱情四部曲」时计 C71340LA.BA16(PILOT (Pilot精钢表链) 精钢 NATO带",
+                "item": {"case_diameter_raw": "30mm", "movement_type": "石英"},
+                "images": [img_url],
+            },
+            {"recordId": "h2", "text": "单卖替换表带 20mm", "images": [img_url]},
+            {"recordId": "h3", "text": "康斯登 康斯登赛艇腕表 JEANNE 钛合金", "images": [img_url]},
+            {"recordId": "h4", "text": "劳力士 超级定制款B19 钛金属", "images": []},
+            {"recordId": "h5", "text": "百达翡丽 18k金", "images": []},
+            {"recordId": "h6", "text": "宝玑 白金", "images": []},
+        ],
+        persist_result=True,
+    )
+    by_id = {r["recordId"]: r for r in b1["results"]}
+
+    # P0-1: h1 recovered via visual escalation despite text models guessing part_or_accessory; h2 rejected!
+    assert len(by_id["h1"]["matchedNodePath"]) == 2
+    assert by_id["h1"]["trace"]["routeTraces"][0]["visualEscalated"] is True
+    assert len(by_id["h2"]["matchedNodePath"]) == 1
+
+    # P1-5: parseConfig stripQuotes, stripSuffixes, stripParentAttrPrefix & code hygiene all honored!
+    assert by_id["h1"]["attributes"]["series"]["value"] == "爱情四部曲"
+    assert by_id["h1"]["attributes"]["model_code"]["value"] == "C71340LA.BA16"
+    assert by_id["h1"]["attributes"]["strap_material"]["value"] == "NATO"
+    assert by_id["h3"]["attributes"]["series"]["value"] == "赛艇"
+    assert by_id["h3"]["attributes"]["model_code"]["status"] == "missing"  # pure English JEANNE rejected!
+    assert by_id["h4"]["attributes"]["model_code"]["status"] == "missing"  # CJK model_code rejected!
+
+    # P0-3: h3 strap visual abstained because secondary (4B) was uncertain YET had conflicting metalTone=银金双色!
+    assert by_id["h3"]["attributes"]["strap_material"]["status"] == "missing"
+    assert "heterogeneous_uncertain_obs_conflict" in by_id["h3"]["trace"]["step2Image"]["perAttr"]["strap_material"]["reason"]
+
+    # P0-4: Heterogeneous critic actually ran, unified 钛合金+钛金属, AND vetoed 18k金+白金!
+    assert any("secondary" in m for m, _ in state["critic_calls"])
+    assert by_id["h3"]["attributes"]["case_material"]["value"] == by_id["h4"]["attributes"]["case_material"]["value"]
+    assert by_id["h5"]["attributes"]["case_material"]["value"] != by_id["h6"]["attributes"]["case_material"]["value"]
+
+    # P1-6: Grounding failure MUST abstain cleanly (no uncropped full-image fallback!)
+    state["grounding_fail"] = True
+    b_gfail = await run_batch_v3(
+        store=store,
+        model_client=client,
+        profile=store.get_profile(prof["id"]),
+        records=[{"recordId": "gf1", "text": "欧米茄 不锈钢", "images": [img_url]}],
+        persist_result=True,
+    )
+    gf_res = b_gfail["results"][0]
+    assert gf_res["attributes"]["strap_material"]["status"] == "missing"
+    assert gf_res["trace"]["step2Image"]["perAttr"]["strap_material"]["reason"] == "grounding_failed"
+
+    # P0-2: Cross-batch incremental synonym unification (Batch 2 不锈钢 merged into Batch 1 精钢!) + hitCount > 0!
+    assert gf_res["attributes"]["case_material"]["value"] == "精钢"
+    steel_groups = [g for g in store.list_groups(profile_id=prof["id"], attr_code="case_material", include_aliases=True) if g["canonicalName"] == "精钢"]
+    assert len(steel_groups) == 1
+    assert any(a["rawAlias"] == "不锈钢" for a in steel_groups[0]["aliases"])
+    assert sum(int(a.get("hitCount") or 0) for a in steel_groups[0]["aliases"]) >= 2
+
+
+@pytest.mark.asyncio
+async def test_v3_service_process_single_dataset_job_and_rest_run_batch(tmp_path: Path):
+    """Verify production entrypoints: process_single(engine='v3'), _execute_records_job under engineMode='v3', and POST /run-batch."""
+    from fastapi import FastAPI
+    from backend.product_intel_routes import create_product_intel_router
+
+    transport = _build_deterministic_mock_transport()
+    svc = ProductIntelService(tmp_path / "svc_v3", transport=transport)
+    store = svc.store
+    prof, _ = _setup_watch_profile(store)
+    store.update_settings({
+        "defaultModel": {"baseUrl": "http://mock/v1", "model": "primary-9b"},
+        "advancedModel": {"enabled": True, "baseUrl": "http://mock/v1", "model": "secondary-4b", "enableThinking": False},
+        "engineMode": "v3",
+    })
+
+    # 1. process_single under engineMode='v3'
+    single_res = await svc.process_single(
+        profile_id=prof["id"],
+        text="欧米茄 碟飞 424.13.40 自动机械 41毫米 精钢",
+        persist_result=True,
+    )
+    assert single_res["trace"]["engine"] == "v3_two_phase"
+    assert len(single_res["matchedNodePath"]) == 2
+    assert single_res["attributes"]["brand"]["value"] == "欧米茄"
+
+    # 2. _execute_records_job under engineMode='v3' runs batch two-phase and records non-zero job metrics
+    job = store.create_job(profile_id=prof["id"], dataset_name="mock_ds", trigger_source="manual")
+    done_job = await svc._execute_records_job(
+        job_id=job["id"],
+        profile_id=prof["id"],
+        dataset_name="mock_ds",
+        records=[
+            {"id": "j1", "payload": {"title": "OMEGA De Ville Ref.424.13.40 自动上链 4.1cm 不锈钢"}},
+            {"id": "j2", "payload": {"title": "卡地亚18k黄金钻石项链"}},
+        ],
+        text_fields=[],
+        image_fields=[],
+    )
+    assert done_job["status"] == "completed"
+    assert done_job["succeeded"] == 2
+    assert done_job["dictHitCount"] >= 1 or done_job["newGroupsCreated"] >= 1
+
+    # 3. REST API POST /desktop/product-intel/run-batch
+    app = FastAPI()
+    app.include_router(create_product_intel_router(svc))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/desktop/product-intel/run-batch",
+            json={
+                "profileId": prof["id"],
+                "items": [
+                    {"recordId": "api1", "text": "欧米茄 碟飞 424.13.40 41毫米 精钢"},
+                    {"recordId": "api2", "text": "适配欧米茄20mm鳄鱼皮替换表带"},
+                ],
+                "concurrency": 4,
+                "persistResult": True,
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["engine"] == "v3_two_phase"
+    assert body["totalItems"] == 2
+    assert len(body["results"][0]["matchedNodePath"]) == 2
+    assert len(body["results"][1]["matchedNodePath"]) == 1
+
+

@@ -412,6 +412,60 @@ class ProductIntelService:
         last_err: str | None = None
 
         try:
+            settings = self.store.get_settings(include_secrets=True)
+            if str(settings.get("engineMode") or "v2") == "v3" and records:
+                # Production-eval parity: run full concurrent two-phase v3 batch engine!
+                batch_inputs: list[dict[str, Any]] = []
+                for rec in records:
+                    rec_id = str(rec.get("id") or "") or None
+                    payload = rec.get("payload") if "payload" in rec else rec
+                    txt, imgs = extract_text_and_images_from_record(
+                        payload,
+                        text_fields=text_fields,
+                        image_fields=image_fields,
+                    )
+                    batch_inputs.append({
+                        "recordId": rec_id,
+                        "sourceDataset": dataset_name,
+                        "text": txt,
+                        "item": payload if isinstance(payload, dict) else None,
+                        "images": imgs,
+                    })
+                v3_out = await self.process_batch_v3(
+                    profile_id=profile_id,
+                    items=batch_inputs,
+                    concurrency=16,
+                    persist_result=True,
+                )
+                v3_results = v3_out.get("results") or []
+                processed = len(records)
+                succeeded = len(v3_results)
+                failed = max(0, processed - succeeded)
+                image_triggered = sum(
+                    1 for r in v3_results if bool(((r.get("trace") or {}).get("step2Image") or {}).get("triggered"))
+                )
+                dict_hits = int(v3_out.get("dictHitCount") or 0)
+                llm_group_calls = int(v3_out.get("canonicalizeLlmCalls") or 0)
+                new_groups = int(v3_out.get("newGroupsCreated") or 0)
+                self.store.update_job(
+                    job_id,
+                    processed=processed,
+                    succeeded=succeeded,
+                    failed=failed,
+                    cacheHitCount=0,
+                    imageTriggeredCount=image_triggered,
+                    dictHitCount=dict_hits,
+                    llmGroupCalls=llm_group_calls,
+                    newGroupsCreated=new_groups,
+                    discoveriesFound=0,
+                )
+                return self.store.update_job(
+                    job_id,
+                    status="completed" if (failed == 0 or succeeded > 0) else "failed",
+                    errorMessage=None,
+                    finishedAt=utc_now_iso(),
+                )
+
             for rec in records:
                 rec_id = str(rec.get("id") or "") or None
                 payload = rec.get("payload") if "payload" in rec else rec

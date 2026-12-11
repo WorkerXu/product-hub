@@ -7,7 +7,7 @@ Key Architectural Invariants (100% category-agnostic, driven purely by declarati
    - Single-pass joint attribute extraction extracts all active attributes of a tree node in ONE
      Guided-JSON call with verbatim `span`, explicit modifier sink `dropped`, and clean `value`/`components`.
    - CPU deterministic auditor verifies verbatim span grounding, numeric/unit conversion, identifier
-     formatting, and archetype leakage guards (e.g., blocking caliber codes in taxonomic slots).
+     formatting, and archetype leakage guards (e.g., blocking identifier codes in taxonomic slots).
 2. ROI-Grounded 3-Way Visual Supplementation (Stage 2):
    - Triggered ONLY when text lacks a visual-enabled attribute.
    - CPU Pillow sharpness/resolution pre-gate -> Native VLM bounding-box grounding -> Native-resolution
@@ -176,11 +176,19 @@ def _verify_span_in_source(span: str, source_text: str, raw_item: dict[str, Any]
     return False
 
 
+_QUOTE_CHARS = "「」『』《》【】\"'“”‘’"
+_TRAILING_OPEN_PAREN_RE = re.compile(r"\s*[\(（\[【][^\)）\]】]*$")
+_TRAILING_BALANCED_PAREN_RE = re.compile(r"\s*[\(（][^\)）]{1,40}[\)）]\s*$")
+
+
 def _clean_code_value(val: str, parse_cfg: dict[str, Any]) -> str | None:
-    """Deterministic prefix-stripping & alphanumeric validation for `code` archetype."""
+    """Deterministic prefix-stripping, parenthesis hygiene & identifier validation for `code` archetype."""
     s = _nfkc_clean(val)
     if not s or _is_unknown_sentinel(s):
         return None
+    # Strip trailing parenthetical variant descriptors or truncated unmatched open-paren fragments
+    s = _TRAILING_BALANCED_PAREN_RE.sub("", s).strip()
+    s = _TRAILING_OPEN_PAREN_RE.sub("", s).strip()
     prefixes = parse_cfg.get("stripPrefixes") or []
     if isinstance(prefixes, list):
         changed = True
@@ -193,12 +201,16 @@ def _clean_code_value(val: str, parse_cfg: dict[str, Any]) -> str | None:
                         s = rem
                         changed = True
                         break
-    s = s.strip(" ,，;；。()（）[]【】")
+    s = s.strip(" ,，;；。()（）[]【】" + _QUOTE_CHARS)
     if not s:
         return None
     min_len = int(parse_cfg.get("minLen") or 2)
-    # Require alphanumeric identifier shape if rejectPureCjk or default code guard
     if len(s) < min_len:
+        return None
+    # Block CJK descriptive phrases and pure English words from leaking into alphanumeric identifier slots
+    if parse_cfg.get("rejectCjk", True) and _has_cjk(s):
+        return None
+    if parse_cfg.get("requireDigit", True) and not _DIGIT_RE.search(s):
         return None
     if not _DIGIT_RE.search(s) and not _LATIN_RE.search(s):
         return None
@@ -211,11 +223,48 @@ def _strip_entity_suffixes(val: str, suffixes: list[str]) -> str:
     s = _nfkc_clean(val)
     if not s:
         return ""
-    for sfx in sorted([str(x).strip() for x in suffixes if str(x).strip()], key=len, reverse=True):
-        if len(s) > len(sfx) and s.casefold().endswith(sfx.casefold()):
-            cand = s[: -len(sfx)].strip(" -_·/()（）")
-            if cand:
-                s = cand
+    changed = True
+    while changed:
+        changed = False
+        for sfx in sorted([str(x).strip() for x in suffixes if str(x).strip()], key=len, reverse=True):
+            if len(s) > len(sfx) and s.casefold().endswith(sfx.casefold()):
+                cand = s[: -len(sfx)].strip(" -_·/()（）" + _QUOTE_CHARS)
+                if cand:
+                    s = cand
+                    changed = True
+                    break
+    return s
+
+
+def _apply_declarative_parse_cleaners(
+    val: str,
+    parse_cfg: dict[str, Any],
+    gcfg: dict[str, Any],
+    *,
+    parent_prefixes: list[str] | None = None,
+) -> str:
+    """Honor ALL declarative parseConfig / groupingConfig cleaning directives cleanly."""
+    s = _nfkc_clean(val)
+    if not s:
+        return ""
+    if parse_cfg.get("stripQuotes"):
+        s = s.strip(_QUOTE_CHARS + " ").strip()
+    # Combine suffixes declared in either parseConfig or groupingConfig
+    all_suffixes: list[str] = []
+    for src in (parse_cfg.get("stripSuffixes"), gcfg.get("stripSuffixes")):
+        if isinstance(src, list):
+            all_suffixes.extend(str(x).strip() for x in src if str(x).strip())
+    if all_suffixes:
+        s = _strip_entity_suffixes(s, all_suffixes)
+    if parse_cfg.get("stripQuotes"):
+        s = s.strip(_QUOTE_CHARS + " ").strip()
+    if parse_cfg.get("stripParentAttrPrefix") and parent_prefixes:
+        for pfx in sorted({p.strip() for p in parent_prefixes if p and p.strip()}, key=len, reverse=True):
+            if len(s) > len(pfx) and s.casefold().startswith(pfx.casefold()):
+                rem = s[len(pfx):].lstrip(" -_·/()（）" + _QUOTE_CHARS).strip()
+                if len(rem) >= 2:
+                    s = rem
+                    break
     return s
 
 
@@ -282,11 +331,13 @@ def _build_route_system_prompt(node: dict[str, Any], route_attr: dict[str, Any],
         + "\n".join(anchor_lines)
         + ("\nAdditional rule: " + hint if hint else "")
         + "\n\nCRITICAL RULES:\n"
-        "1. Distinguish the PRIMARY item offered for sale (`whole_product`) from standalone replacement parts, "
-        "accessories, boxes, straps, winders, or tools (`part_or_accessory`), and from unrelated categories (`other`).\n"
+        "1. Distinguish the PRIMARY complete item offered for sale (`whole_product`) from standalone replacement parts, "
+        "accessories, empty packaging, or tools (`part_or_accessory`), and from unrelated categories (`other`).\n"
+        "   IMPORTANT: Parenthetical variant/component notes describing an included component on a complete product listing "
+        "(especially when complete product specification fields are present) do NOT make the item `part_or_accessory`; classify it as `whole_product`.\n"
         "2. Set `saleObject` to a concise 2-6 character generic category noun for the primary product (e.g. 电子产品, 服饰, 箱包, 配饰, 替换配件) — NEVER copy the brand name, model code, or full listing title.\n"
         "3. Set `matchedAnchor` to the exact anchor name ONLY if `relation == \"whole_product\"` AND the primary item belongs to that anchor; otherwise set `matchedAnchor` to null.\n"
-        "4. Do NOT guess anchor solely from a luxury brand name (brands sell multiple categories).\n"
+        "4. Do NOT guess anchor solely from a brand name (brands sell multiple categories).\n"
         "Return strict JSON only: "
         '{"saleObject": "...", "relation": "whole_product|part_or_accessory|other", "matchedAnchor": "<exact anchor or null>", "confidence": "high|medium|low"}'
     )
@@ -344,6 +395,7 @@ async def _classify_route_node_v3(
     node: dict[str, Any],
     route_attr: dict[str, Any],
     anchors: list[dict[str, Any]],
+    anchor_child_spec_hints: dict[str, set[str]],
     product_text: str,
     raw_item: dict[str, Any] | None,
     images: list[str],
@@ -351,7 +403,7 @@ async def _classify_route_node_v3(
     image_budget: dict[str, Any],
     use_secondary: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], int]:
-    """3-Way L0/Branch route classifier (Primary + concurrent Secondary + CPU structured field + visual escalation)."""
+    """3-Way L0/Branch route classifier (Primary + concurrent Secondary + CPU structured spec evidence + visual escalation)."""
     anchor_names = [a["canonicalName"] for a in anchors]
     anchor_key_map = {normalize_alias_key(a["canonicalName"], strip_punctuation=True): a for a in anchors}
     sys_prompt = _build_route_system_prompt(node, route_attr, anchors)
@@ -359,15 +411,32 @@ async def _classify_route_node_v3(
     user_msg = f"Product listing:\n{product_text}"
     llm_calls = 0
 
-    # Path 3 (CPU structured category check)
+    # Path 3 (CPU structured evidence): explicit category field + populated child-branch spec field count
     cpu_hint_val = ""
+    cpu_anchor_match: str | None = None
     hints = route_attr.get("sourceFieldHints") or []
     if isinstance(raw_item, dict) and hints:
         for h in hints:
             v = _nfkc_clean(raw_item.get(h))
             if v:
                 cpu_hint_val = v
+                vnk = normalize_alias_key(v, strip_punctuation=True)
+                if vnk in anchor_key_map:
+                    cpu_anchor_match = anchor_key_map[vnk]["canonicalName"]
                 break
+
+    child_spec_hits: dict[str, int] = {}
+    if isinstance(raw_item, dict):
+        for aname, field_set in anchor_child_spec_hints.items():
+            hits = sum(
+                1 for fk in field_set
+                if raw_item.get(fk) is not None
+                and _nfkc_clean(raw_item.get(fk))
+                and not _is_unknown_sentinel(raw_item.get(fk))
+            )
+            if hits > 0:
+                child_spec_hits[aname] = hits
+    max_child_spec_hits = max(child_spec_hits.values(), default=0)
 
     async def _call_tier(tier: str) -> dict[str, Any]:
         nonlocal llm_calls
@@ -398,11 +467,29 @@ async def _classify_route_node_v3(
         d1 = await _call_tier("primary")
         d2 = None
 
-    disagree = d2 is not None and (d1["matchedAnchor"] != d2["matchedAnchor"])
+    # Compare BOTH matchedAnchor AND relation across heterogeneous models
+    disagree = d2 is not None and (
+        d1["matchedAnchor"] != d2["matchedAnchor"]
+        or d1["relation"] != d2["relation"]
+    )
+    # Escalate to visual check whenever:
+    # - models disagree on anchor or relation, OR confidence != high
+    # - classified as part_or_accessory (always confirm visually whether photo shows whole product vs loose part!)
+    # - text rejected anchor despite strong CPU structured evidence (category field match or >=2 child spec fields populated!)
+    cpu_contradicts_reject = (
+        d1["matchedAnchor"] is None
+        and (cpu_anchor_match is not None or max_child_spec_hits >= 2)
+    )
     need_visual = bool(
         images
         and str(route_attr.get("imagePolicy") or "never") in ("on_missing", "on_ambiguous", "always")
-        and (disagree or d1["confidence"] != "high" or (d1["matchedAnchor"] is None and not d1["saleObject"]))
+        and (
+            disagree
+            or d1["confidence"] != "high"
+            or d1["relation"] == "part_or_accessory"
+            or cpu_contradicts_reject
+            or (d1["matchedAnchor"] is None and not d1["saleObject"])
+        )
     )
 
     final_dec = d1
@@ -417,14 +504,19 @@ async def _classify_route_node_v3(
                 output_format="JPEG",
                 jpeg_quality=88,
             )
+            spec_note = (
+                f"\nStructured record note: {max_child_spec_hits} child-branch specification fields are populated in this record."
+                if max_child_spec_hits >= 2
+                else ""
+            )
             async with sem_primary:
                 llm_calls += 1
                 vres = await model_client.chat_completion(
                     static_system_prompt=sys_prompt
-                    + "\nInspect BOTH the listing text and the product image. Verify whether the PRIMARY product sold is a complete item matching a route anchor (not a loose part/accessory or unrelated item).",
+                    + "\nInspect BOTH the listing text and the product image. Verify whether the PRIMARY product sold is a complete item matching a route anchor (not a loose part/accessory or unrelated item). If the image clearly shows a complete product AND full product specs are present, classify as `whole_product`.",
                     user_content=[
                         {"type": "image_url", "image_url": {"url": prep.dataUrl}},
-                        {"type": "text", "text": user_msg},
+                        {"type": "text", "text": user_msg + spec_note},
                     ],
                     tier="default",
                     thinking=False,
@@ -442,7 +534,10 @@ async def _classify_route_node_v3(
         "primary": {k: v for k, v in d1.items() if k != "anchorObj"},
         "secondary": ({k: v for k, v in d2.items() if k != "anchorObj"} if isinstance(d2, dict) else None),
         "cpuFieldHint": cpu_hint_val or None,
+        "cpuAnchorMatch": cpu_anchor_match,
+        "childSpecHits": child_spec_hits,
         "disagreed": disagree,
+        "cpuContradictsReject": cpu_contradicts_reject,
         "visualEscalated": bool(visual_dec is not None),
         "visualDecision": ({k: v for k, v in visual_dec.items() if k != "anchorObj"} if isinstance(visual_dec, dict) else None),
         "final": {k: v for k, v in final_dec.items() if k != "anchorObj"},
@@ -486,7 +581,7 @@ def _build_joint_extract_system_prompt(attrs: list[dict[str, Any]]) -> str:
         "`dropped` (non-target modifiers/noise/prefixes removed from `span`, or \"\"), and the clean core `value` (or `values` for multi-value slots).\n"
         "2. Sibling Disentanglement: If a string mixes two attributes (e.g. type + code, color + material), split cleanly into their respective slots with ZERO cross-slot leakage.\n"
         "3. Modifier Sink: Put colors, marketing adjectives, shape/coating modifiers, and part nouns into `dropped` whenever `drop_modifiers` says so — NEVER let them pollute `value`.\n"
-        "4. Composite Preservation: For `composite` slots, if TWO or more peer base substances are combined (e.g. gold + steel), list ALL base substances in `components` and preserve the composite meaning in `value` (never collapse a two-material composite into only one substance).\n"
+        "4. Composite Preservation: For `composite` slots, if TWO or more peer base substances are combined (e.g. dual-material / two-tone composite), list ALL base substances in `components` and preserve the composite meaning in `value` (never collapse a two-material composite into only one substance).\n"
         "5. Semantic Hygiene: If an attribute is NOT mentioned, or a raw source field contains a placeholder (`其他`/`暂无`) or an obviously wrong-domain value (e.g. a color word inside a geometric shape field), set `span`=\"\", `dropped`=\"\", `value`=null (or `values`=[]).\n"
         "6. Prefer concise standard Chinese wording when the text provides Chinese (or bilingual Chinese+English); keep exact original alphanumeric codes for identifiers.\n\n"
         "Target attribute slots:\n"
@@ -663,15 +758,14 @@ def _audit_extracted_slots(
             }
             continue
 
-        # Taxonomic / Composite / Entity leakage guard: rejectDigits blocks caliber/model leaks
+        # Taxonomic / Composite / Entity leakage guard: rejectDigits blocks identifier/code leaks
         if bool(parse_cfg.get("rejectDigits")) and _DIGIT_RE.search(raw_val):
             audit_warnings.append({"attr": code, "reason": "rejected_digits_leakage", "value": raw_val})
             audited[code] = {"status": "missing", "value": None, "values": [], "span": span, "dropped": dropped, "components": [], "source": "rejected_digits"}
             continue
 
-        # Strip declared generic entity suffixes (e.g., "系列", "Collection")
-        strip_suffixes = gcfg.get("stripSuffixes") or []
-        final_val = _strip_entity_suffixes(raw_val, strip_suffixes) if strip_suffixes else raw_val
+        # Apply ALL declarative parseConfig & groupingConfig cleaners (stripQuotes, stripSuffixes, etc.)
+        final_val = _apply_declarative_parse_cleaners(raw_val, parse_cfg, gcfg)
         if not final_val or _is_unknown_sentinel(final_val):
             audited[code] = {"status": "missing", "value": None, "values": [], "span": span, "dropped": dropped, "components": [], "source": "none"}
             continue
@@ -685,6 +779,33 @@ def _audit_extracted_slots(
             "components": raw_comps,
             "source": "text",
         }
+
+    # Second CPU pass: honor `parseConfig.stripParentAttrPrefix` using sibling parent values in the same node
+    for attr in attrs:
+        code = attr["code"]
+        parse_cfg = attr.get("parseConfig") or {}
+        if not parse_cfg.get("stripParentAttrPrefix"):
+            continue
+        scope_codes = [str(s) for s in (attr.get("scopeAttrCodes") or []) if str(s)]
+        slot = audited.get(code)
+        if not slot or slot.get("status") != "ok" or not isinstance(slot.get("value"), str):
+            continue
+        parent_vals: list[str] = []
+        for sc in scope_codes:
+            ps = audited.get(sc)
+            if ps and ps.get("status") == "ok" and isinstance(ps.get("value"), str):
+                parent_vals.append(ps["value"])
+                if ps.get("span"):
+                    parent_vals.append(ps["span"])
+        cleaned = _apply_declarative_parse_cleaners(
+            slot["value"],
+            parse_cfg,
+            attr.get("groupingConfig") or {},
+            parent_prefixes=parent_vals,
+        )
+        if cleaned and cleaned != slot["value"]:
+            slot["value"] = cleaned
+            slot["values"] = [cleaned]
 
     return audited, audit_warnings
 
@@ -840,13 +961,13 @@ def _build_grounding_prompt(regions: list[dict[str, Any]]) -> str:
     reg_lines = [f'- "{r["key"]}": {r["desc"]}' for r in regions]
     return (
         "You are a precise product visual localizer.\n"
-        "Locate bounding boxes [x1, y1, x2, y2] in 0..1000 normalized coordinates for each requested region on the PRIMARY product.\n"
+        "Locate bounding box integers x1, y1, x2, y2 in [0, 1000] normalized coordinates for each requested region on the PRIMARY product.\n"
         "Requested regions:\n"
         + "\n".join(reg_lines)
         + "\n\nRules:\n"
         "1. Set `multiProductCollage=true` if the image shows multiple distinct products side-by-side without one dominant primary product.\n"
-        "2. For each region, set `visible=false` or `occluded=true` if the part is cut off, hidden behind a hand/box/sleeve, too blurry, or absent.\n"
-        "3. Coordinates must be integers in [0, 1000] with x2 > x1 and y2 > y1.\n"
+        "2. For each region, set `visible=false` or `occluded=true` if the part is cut off, hidden behind an obstacle, too blurry, or absent.\n"
+        "3. Coordinates must be integers between 0 and 1000 with x2 > x1 and y2 > y1 (use 0,0,0,0 when not visible).\n"
         "Return strict JSON only."
     )
 
@@ -857,11 +978,14 @@ def _build_grounding_schema(region_keys: list[str]) -> dict[str, Any]:
         reg_props[rk] = {
             "type": "object",
             "properties": {
-                "bbox": {"type": "array", "items": {"type": "integer"}, "minItems": 0, "maxItems": 4},
+                "x1": {"type": "integer", "minimum": 0, "maximum": 1000},
+                "y1": {"type": "integer", "minimum": 0, "maximum": 1000},
+                "x2": {"type": "integer", "minimum": 0, "maximum": 1000},
+                "y2": {"type": "integer", "minimum": 0, "maximum": 1000},
                 "visible": {"type": "boolean"},
                 "occluded": {"type": "boolean"},
             },
-            "required": ["bbox", "visible", "occluded"],
+            "required": ["x1", "y1", "x2", "y2", "visible", "occluded"],
             "additionalProperties": False,
         }
     return {
@@ -900,8 +1024,8 @@ def _build_visual_attr_prompt_and_schema(attr: dict[str, Any]) -> tuple[str, dic
     if vmode == "ocr":
         sys_prompt = (
             f"You are a strict product OCR reader for attribute `{code}` ({label}).\n"
-            "Read ONLY clearly legible printed brand/logo text directly on the product itself.\n"
-            "Ignore packaging boxes, price tags, watermarks, and background text. NEVER guess a brand from product shape if the text is unreadable.\n"
+            "Read ONLY clearly legible printed text or mark directly on the primary product itself.\n"
+            "Ignore packaging boxes, price tags, watermarks, and background text. NEVER guess if the text is unreadable.\n"
             + (f"Additional guidance: {hint}\n" if hint else "")
             + 'Return strict JSON: {"status": "ok|uncertain|occluded", "printedText": "<exact legible text or null>", "value": "<clean standard name or null>"}'
         )
@@ -1103,7 +1227,8 @@ async def _supplement_visual_v3(
                 tier="default",
                 thinking=False,
                 expect_json=True,
-                max_completion_tokens_override=260,
+                max_completion_tokens_override=180,
+                retry_on_truncation=False,
                 response_format=_build_grounding_schema(region_keys),
                 temperature_override=0.0,
             )
@@ -1120,7 +1245,7 @@ async def _supplement_visual_v3(
             "perAttr": {},
         }, llm_calls
 
-    # Gate V2: Native-res Pillow ROI cropping + Gray-World white balance
+    # Gate V2: Native-res Pillow ROI cropping + Gray-World white balance (NEVER silently fall back to uncropped full image!)
     region_crops: dict[str, dict[str, Any]] = {}
     raw_regions = grounding_data.get("regions") if isinstance(grounding_data.get("regions"), dict) else {}
     for rk in region_keys:
@@ -1129,9 +1254,14 @@ async def _supplement_visual_v3(
             if not rinfo.get("visible", True) or rinfo.get("occluded", False):
                 region_crops[rk] = {"valid": False, "reason": "region_occluded_or_invisible", "grounding": rinfo}
                 continue
+            # Support both explicit bounded {x1,y1,x2,y2} and legacy [x1,y1,x2,y2] bbox
+            if all(k in rinfo for k in ("x1", "y1", "x2", "y2")):
+                bbox_coords = [rinfo["x1"], rinfo["y1"], rinfo["x2"], rinfo["y2"]]
+            else:
+                bbox_coords = rinfo.get("bbox")
             cropped, cmeta = crop_normalized_bbox(
                 full_rgb,
-                rinfo.get("bbox"),
+                bbox_coords,
                 pad_ratio=0.08,
                 min_px=region_specs[rk]["minPx"],
             )
@@ -1148,15 +1278,10 @@ async def _supplement_visual_v3(
             else:
                 region_crops[rk] = {"valid": False, "reason": cmeta.get("reason", "bad_bbox"), "cropMeta": cmeta}
         else:
-            # Grounding failed -> fallback to full image ONLY if not occluded
-            wb_img, wb_meta = apply_gray_world_white_balance(full_rgb)
             region_crops[rk] = {
-                "valid": True,
-                "rawImg": full_rgb,
-                "wbImg": wb_img,
-                "cropMeta": {"valid": True, "fallbackFull": True, "imageSize": [w, h]},
-                "wbMeta": wb_meta,
-                "fallbackFull": True,
+                "valid": False,
+                "reason": "grounding_failed",
+                "groundingError": grounding_data.get("error"),
             }
 
     # Gate V3: Concurrent 3-Way Visual Voting per missing visual attribute
@@ -1276,12 +1401,14 @@ async def _supplement_visual_v3(
                     "reason": f"lighting_flip_disagreement:{val1}_vs_{val2}",
                 }, local_calls
 
-        # Heterogeneous 2B veto check (Opus C8 rule: accept if 2B agrees OR abstains; abstain on confident conflict)
+        # Heterogeneous secondary VLM veto check:
+        # 1. If secondary returned status=ok with a contradicting class -> ABSTAIN.
+        # 2. If secondary returned status=uncertain/occluded YET populated a conflicting non-sentinel observation
+        #    (e.g. primary says non-metal while secondary leans two-tone/metallic!) -> ABSTAIN.
         if has_sec and isinstance(v3_raw, dict) and "error" not in v3_raw:
-            ok3, val3, _obs3, _reason3 = _enforce_visual_observation_consistency(v3_raw, attr)
+            ok3, val3, obs3, _reason3 = _enforce_visual_observation_consistency(v3_raw, attr)
             if ok3 and val3:
                 k3 = normalize_alias_key(val3, strip_punctuation=True)
-                # Tolerate minor suffix variation (e.g., "蓝" vs "蓝色") but reject genuine contradiction
                 if k3 != k1 and not (k3 in k1 or k1 in k3):
                     return code, None, {
                         "region": rkey,
@@ -1293,6 +1420,30 @@ async def _supplement_visual_v3(
                         "observations": obs1,
                         "decision": "abstain",
                         "reason": f"heterogeneous_vlm_conflict:{val1}_vs_{val3}",
+                    }, local_calls
+            else:
+                # Check whether secondary's structured observations contradict primary's observations
+                obs_conflict: str | None = None
+                for ok_key, ov1 in obs1.items():
+                    if ok_key == "confoundingBoundary":
+                        continue
+                    ov3 = obs3.get(ok_key)
+                    s1, s3 = _nfkc_clean(ov1), _nfkc_clean(ov3)
+                    if s1 and s3 and not _is_unknown_sentinel(s1) and not _is_unknown_sentinel(s3):
+                        if normalize_alias_key(s1, strip_punctuation=True) != normalize_alias_key(s3, strip_punctuation=True):
+                            obs_conflict = f"{ok_key}:{s1}_vs_{s3}"
+                            break
+                if obs_conflict:
+                    return code, None, {
+                        "region": rkey,
+                        "cropMeta": crop_entry.get("cropMeta"),
+                        "wbMeta": crop_entry.get("wbMeta") if has_wb else None,
+                        "view1": v1_raw,
+                        "view2": v2_raw,
+                        "view3": v3_raw,
+                        "observations": obs1,
+                        "decision": "abstain",
+                        "reason": f"heterogeneous_uncertain_obs_conflict:{obs_conflict}",
                     }, local_calls
 
         slot_val = {
@@ -1428,11 +1579,13 @@ def _elect_canonical_name(
 async def _canonicalize_concept_or_composite_attr(
     *,
     model_client: ModelClient,
-    sem: asyncio.Semaphore,
+    sem_primary: asyncio.Semaphore,
+    sem_secondary: asyncio.Semaphore,
     attr: dict[str, Any],
     unique_values: list[str],
     freqs: Counter[str],
     extracted_components: dict[str, set[tuple[str, ...]]],
+    use_secondary_critic: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
     """Order-invariant canonicalization for `taxonomic` and `composite` attributes."""
     if not unique_values:
@@ -1511,23 +1664,25 @@ async def _canonicalize_concept_or_composite_attr(
     prompt_cn = (
         f"你是电商属性语义拆解器，负责把属性「{label}」的一个取值拆解为标准语义框架。\n"
         f"核心目标维度：{target_facet}\n"
-        f"需要剔除进 droppedModifiers 的非核心修饰维度：{excl_str}\n"
+        f"需要严格剔除进 droppedModifiers 的非核心修饰维度：{excl_str}\n"
         f"{comp_rule_cn}\n"
         "规则：\n"
-        "1. `corePivots` 使用最简洁通用的小写英文下划线标准词（如 leather, cotton, aluminum, blue, round）。同一核心概念的不同中英文或行业同义叫法应映射到相同的标准英文词。\n"
-        "2. 保留核心语义区分（不同材质、不同色系、不同性别、不同几何形状绝不能混为一谈）。\n"
-        "3. `canonicalCn` 输出去掉非核心修饰后的最简洁规范中文名。\n"
+        "1. 必须先剔除上述全部非核心修饰词（如深浅修饰、纯度/牌号、镀层、镶嵌等），再用最简洁通用的小写英文下划线标准词输出 `corePivots`（如 cotton, aluminum, blue, round）。同一核心概念的行业同义叫法必须映射到相同标准英文词。\n"
+        "2. 严禁混淆上位泛称与具体子类：如果原文未指明具体细分色系/合金种类（例如只写了泛称金属/材质而未说明具体颜色种类），必须用带 `_unspecified` 后缀的词表示，绝不可擅自归入某个具体颜色/子类。\n"
+        "3. `composite` 双材质复合值（包括简写词与带分隔符的复合写法）的 `corePivots` 必须统一列出实际组合的基础物质对，不要混入多余词。\n"
+        "4. `canonicalCn` 输出去掉非核心修饰后的最简洁规范中文名。\n"
         "仅返回严格 JSON。"
     )
     prompt_en = (
         f"You are an e-commerce semantic facet decomposer for attribute `{attr['code']}` ({label}).\n"
         f"Target core dimension: {target_facet}\n"
-        f"Excluded non-identity modifiers to move into `droppedModifiers`: {excl_str}\n"
+        f"Excluded non-identity modifiers to STRIP into `droppedModifiers`: {excl_str}\n"
         f"{comp_rule_en}\n"
         "Rules:\n"
-        "1. Put concise canonical lowercase snake_case English concept pivot(s) in `corePivots` (synonyms must map to identical pivots).\n"
-        "2. NEVER erase core identity distinctions (distinct metals, hues, genders, shapes, leather vs rubber vs steel).\n"
-        "3. Put the cleanest concise Chinese canonical name (without excluded modifiers) in `canonicalCn`.\n"
+        "1. First strip ALL modifiers covered by `excludeFacets`, then output concise canonical lowercase snake_case English concept pivot(s) in `corePivots` (exact industry synonyms must map to identical pivots).\n"
+        "2. NEVER erase core identity distinctions AND NEVER collapse an underspecified parent term (missing a core distinguishing attribute like color/species) into a specific subtype — tag underspecified parents with `_unspecified`.\n"
+        "3. For `composite` multi-substance values (both shorthand terms and delimited combinations), list the canonical pair of base substances consistently.\n"
+        "4. Put the cleanest concise Chinese canonical name (without excluded modifiers) in `canonicalCn`.\n"
         "Return strict JSON only."
     )
 
@@ -1546,7 +1701,7 @@ async def _canonicalize_concept_or_composite_attr(
 
         async def _view(prompt: str, schema: dict[str, Any]) -> Any:
             nonlocal local_calls
-            async with sem:
+            async with sem_primary:
                 local_calls += 1
                 res = await model_client.chat_completion(
                     static_system_prompt=prompt,
@@ -1604,7 +1759,9 @@ async def _canonicalize_concept_or_composite_attr(
                 if a2 in ("single", "multi") and a1 != a2:
                     uf.add_cannot_link(r1, r2)
 
-    # Merge exact stable identity keys first (code-owned equivalence!)
+    # Collect exact stable identity-key collision pairs (to be verified by the adversarial critic,
+    # preventing silent hyponym collapses like generic parent <-> specific subtype while staying order-invariant!)
+    identity_pairs: set[tuple[str, str]] = set()
     key_to_reps: dict[tuple[str, tuple[str, ...]], list[str]] = defaultdict(list)
     for r in reps:
         ik = frames[r]["identityKey"]
@@ -1612,15 +1769,15 @@ async def _canonicalize_concept_or_composite_attr(
             key_to_reps[ik].append(r)
     for ik in sorted(key_to_reps.keys()):
         group_reps = sorted(key_to_reps[ik])
-        for other in group_reps[1:]:
-            uf.try_merge(group_reps[0], other)
+        for i, a in enumerate(group_reps):
+            for b in group_reps[i + 1:]:
+                identity_pairs.add((a, b))
 
-    # Step 3.2.3: Whole-Table Pivot Consolidation (Forward + Reverse UTF-8 order intersection)
-    # Collect distinct cluster representatives + their pivot labels
-    cur_clusters = uf.clusters()
-    if 2 <= len(cur_clusters) <= 80:
-        # Map each cluster head to a concise descriptor
-        cluster_heads = [c[0] for c in cur_clusters]
+    # Step 3.2.3: Whole-Table Pivot Consolidation (Forward + Reverse UTF-8 order, unioned & gated by 3-vote critic)
+    cluster_heads = list(reps)
+    fwd_pairs: set[tuple[str, str]] = set()
+    rev_pairs: set[tuple[str, str]] = set()
+    if 2 <= len(cluster_heads) <= 80:
         head_labels = {
             h: f"{h} [arity={frames[h]['arity']}, pivots={','.join(frames[h]['corePivots'])}]"
             for h in cluster_heads
@@ -1654,9 +1811,9 @@ async def _canonicalize_concept_or_composite_attr(
             f"Excluded modifiers (ignore these differences): {excl_str}\n"
             "Given a complete list of candidate terms, output `mergeGroups`: lists of terms that denote the EXACT SAME core value.\n"
             "STRICT RULES:\n"
-            "1. Actively merge true Chinese/English synonyms, surface variants, and industry-equivalent names denoting the exact same physical material, color hue, mechanism, or geometric concept.\n"
+            "1. Actively merge true Chinese/English synonyms, shorthand-vs-full substance names, industry-equivalent names, and modifier-stripped equivalents denoting the exact same physical substance, base color hue, mechanism, or concept (ignoring `excludeFacets`).\n"
             "2. NEVER merge a single-substance material (`arity=single`) with a multi-substance composite (`arity=multi`).\n"
-            "3. NEVER merge genuinely distinct core materials, distinct colors, distinct genders, distinct shapes, or distinct functions.\n"
+            "3. NEVER merge an underspecified generic parent term (missing a core subtype/color/species) with a specific subtype, and NEVER merge distinct core materials, colors, genders, shapes, or functions.\n"
             "4. Use the EXACT term string before `[arity=...]` in `mergeGroups`. If no terms should merge, return `{\"mergeGroups\": []}`."
         )
 
@@ -1664,7 +1821,7 @@ async def _canonicalize_concept_or_composite_attr(
             nonlocal llm_calls
             listing = "\n".join(f"- {head_labels[h]}" for h in ordered_heads)
             try:
-                async with sem:
+                async with sem_primary:
                     llm_calls += 1
                     res = await model_client.chat_completion(
                         static_system_prompt=pivot_sys,
@@ -1694,9 +1851,14 @@ async def _canonicalize_concept_or_composite_attr(
             _consolidate_order(cluster_heads),
             _consolidate_order(list(reversed(cluster_heads))),
         )
-        candidate_pairs = sorted(fwd_pairs & rev_pairs)
 
-        # Step 3.2.4: Rationale-Free Bidirectional Adversarial Falsification Critic on every candidate edge!
+    # Union of order-invariant identity collisions + symmetric fwd/rev proposals;
+    # EVERY candidate edge must unanimously pass the 3-vote heterogeneous adversarial critic below.
+    candidate_pairs = sorted(identity_pairs | fwd_pairs | rev_pairs)
+
+    # Step 3.2.4: Rationale-Free Bidirectional Adversarial Falsification Critic on every candidate edge!
+    critic_events: list[dict[str, Any]] = []
+    if candidate_pairs:
         critic_schema = {
             "type": "json_schema",
             "json_schema": {
@@ -1719,9 +1881,9 @@ async def _canonicalize_concept_or_composite_attr(
             f"必须忽略的非核心修饰差异（绝对不可作为不同类的理由）：{excl_str}\n"
             "任务：假设 Term A 与 Term B 属于不同核心类别，尝试找出它们在核心基础物质/本质语义上的真实区别。\n"
             "严格规则：\n"
-            "1. 如果二者的唯一差异仅在于行业同义叫法、中英文写法，或仅在于上述「必须忽略的非核心修饰」（如纯度/牌号/镀层/镶嵌/形态修饰），"
+            "1. 如果二者的唯一差异仅在于行业同义叫法、同一种核心物质的简称与全称、中英文写法、复合材质简写与全写（相同基础物质对），或仅在于上述「必须忽略的非核心修饰」（如纯度/牌号/深浅词/镀层/镶嵌/形态修饰），"
             "则不存在有效核心区别，必须设置 `noValidDistinction=true`。\n"
-            "2. 仅当二者在基础物质、复合构成（单材质 vs 双材质复合）、主色系、几何形状或核心概念上确实不同，才设置 `noValidDistinction=false` 并说明核心差异。"
+            "2. 严禁把未指明具体细分属性（如未写明具体颜色/合金种类/细分材质种类的泛称上位词）与具体细分子类合并，也绝不可合并不同基础物质或单材质与双材质复合；此类情况必须设置 `noValidDistinction=false`。"
         )
 
         async def _verify_pair_adversarial(a: str, b: str) -> tuple[str, str, bool, dict[str, Any]]:
@@ -1729,14 +1891,15 @@ async def _canonicalize_concept_or_composite_attr(
             if not uf.can_merge(a, b):
                 return a, b, False, {"blocked": "cannot_link"}
 
-            async def _ask(x: str, y: str) -> Any:
+            async def _ask(x: str, y: str, tier: str) -> Any:
                 nonlocal llm_calls
-                async with sem:
+                t_sem = sem_secondary if tier == "secondary" else sem_primary
+                async with t_sem:
                     llm_calls += 1
                     res = await model_client.chat_completion(
                         static_system_prompt=critic_sys,
                         user_content=f"Term A: {x}\nTerm B: {y}",
-                        tier="default",
+                        tier="advanced" if tier == "secondary" else "default",
                         thinking=False,
                         expect_json=True,
                         max_completion_tokens_override=140,
@@ -1745,21 +1908,24 @@ async def _canonicalize_concept_or_composite_attr(
                     )
                     return res.parsedJson
 
-            r_ab, r_ba = await asyncio.gather(_ask(a, b), _ask(b, a), return_exceptions=True)
-            d_ab = r_ab if isinstance(r_ab, dict) else {}
-            d_ba = r_ba if isinstance(r_ba, dict) else {}
-            ok = bool(d_ab.get("noValidDistinction") is True and d_ba.get("noValidDistinction") is True)
-            return a, b, ok, {"ab": d_ab, "ba": d_ba}
+            tasks = [_ask(a, b, "primary"), _ask(b, a, "primary")]
+            has_sec = bool(use_secondary_critic and model_client.has_secondary_model())
+            if has_sec:
+                tasks.append(_ask(a, b, "secondary"))
+            outs = await asyncio.gather(*tasks, return_exceptions=True)
+            d_ab = outs[0] if isinstance(outs[0], dict) else {}
+            d_ba = outs[1] if isinstance(outs[1], dict) else {}
+            d_sec = outs[2] if (has_sec and isinstance(outs[2], dict)) else None
+            ok_primary = bool(d_ab.get("noValidDistinction") is True and d_ba.get("noValidDistinction") is True)
+            ok_sec = True if (d_sec is None or "noValidDistinction" not in d_sec) else bool(d_sec.get("noValidDistinction") is True)
+            ok = ok_primary and ok_sec
+            return a, b, ok, {"ab": d_ab, "ba": d_ba, "secondary": d_sec}
 
-        critic_events: list[dict[str, Any]] = []
-        if candidate_pairs:
-            verdicts = await asyncio.gather(*[_verify_pair_adversarial(a, b) for a, b in candidate_pairs])
-            for a, b, ok, detail in verdicts:
-                critic_events.append({"a": a, "b": b, "accepted": ok, "detail": detail})
-                if ok:
-                    uf.try_merge(a, b)
-    else:
-        critic_events = []
+        verdicts = await asyncio.gather(*[_verify_pair_adversarial(a, b) for a, b in candidate_pairs])
+        for a, b, ok, detail in verdicts:
+            critic_events.append({"a": a, "b": b, "accepted": ok, "detail": detail})
+            if ok:
+                uf.try_merge(a, b)
 
     # Expand exact-norm groups back into full clusters and elect deterministic canonical names
     final_clusters: list[dict[str, Any]] = []
@@ -2065,16 +2231,21 @@ async def run_batch_v3(
         limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
     )
 
-    # Pre-index root & child nodes + preset route anchors
-    def _node_route_info(node: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    # Pre-index root & child nodes + preset route anchors + child spec sourceFieldHints (Path 3 CPU evidence)
+    def _node_route_info(
+        node: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, set[str]]]:
         children = [c for c in (node.get("children") or []) if c.get("enabled", True)]
         if not children:
-            return None, [], {}
+            return None, [], {}, {}
         route_code = str(children[0].get("routeAttrCode") or "").strip()
         own_attrs = [a for a in (node.get("attributes") or []) if a.get("enabled", True)]
         route_attr = next((a for a in own_attrs if a["code"] == route_code), None)
         anchors: list[dict[str, Any]] = []
         anchor_to_child: dict[str, dict[str, Any]] = {}
+        anchor_child_spec_hints: dict[str, set[str]] = {}
+        # Generic cross-category field names that should not count as branch-specific spec evidence
+        generic_fields = {"title", "name", "category_name", "category", "brand_name", "brand", "series_name", "series_other_name", "model", "sku_name", "properties_text", "arguments_text"}
         for ch in children:
             gid = str(ch.get("routeGroupId") or "").strip()
             gobj = store.resolve_group_redirect(gid) if gid else None
@@ -2090,7 +2261,16 @@ async def run_batch_v3(
                 "description": ch.get("description") or "",
             })
             anchor_to_child[cname] = ch
-        return route_attr, anchors, anchor_to_child
+            spec_fields: set[str] = set()
+            for ca in (ch.get("attributes") or []):
+                if not ca.get("enabled", True):
+                    continue
+                for fk in (ca.get("sourceFieldHints") or []):
+                    sf = str(fk).strip()
+                    if sf and sf not in generic_fields:
+                        spec_fields.add(sf)
+            anchor_child_spec_hints[cname] = spec_fields
+        return route_attr, anchors, anchor_to_child, anchor_child_spec_hints
 
     # ------------------------------------------------------------------
     # PHASE 1 & 2: Concurrent Stateless Per-Item Extraction + Visual ROI
@@ -2114,7 +2294,7 @@ async def run_batch_v3(
         depth = 0
         while cur_node is not None and depth < 8:
             own_attrs = [a for a in (cur_node.get("attributes") or []) if a.get("enabled", True)]
-            route_attr, anchors, anchor_to_child = _node_route_info(cur_node)
+            route_attr, anchors, anchor_to_child, anchor_child_spec_hints = _node_route_info(cur_node)
             non_route_attrs = [a for a in own_attrs if not route_attr or a["code"] != route_attr["code"]]
 
             # Extract non-route attributes of current node (1 pass)
@@ -2161,6 +2341,7 @@ async def run_batch_v3(
                     node=cur_node,
                     route_attr=route_attr,
                     anchors=anchors,
+                    anchor_child_spec_hints=anchor_child_spec_hints,
                     product_text=product_text,
                     raw_item=raw_item,
                     images=images,
@@ -2250,14 +2431,20 @@ async def run_batch_v3(
     canon_traces: dict[str, Any] = {}
     canon_llm_calls = 0
 
+    # Track operational metrics for batch jobs & audits
+    dict_hit_count = 0
+    new_groups_created = 0
+
     def _materialize_cluster(
         attr_code: str,
         scope_key: str,
         canonical_name: str,
         members: list[str],
         preset_groups_by_norm: dict[str, dict[str, Any]],
+        member_freqs: Counter[str] | None = None,
     ) -> dict[str, Any]:
-        # Check if any member matches an existing preset group in store
+        nonlocal dict_hit_count, new_groups_created
+        # Check if any member matches an existing active/preset group in store (preserves stable group IDs across batches!)
         matched_group: dict[str, Any] | None = None
         for cand in [canonical_name, *members]:
             nk = normalize_alias_key(cand, strip_punctuation=True)
@@ -2265,9 +2452,10 @@ async def run_batch_v3(
                 matched_group = preset_groups_by_norm[nk]
                 break
 
+        created_now = False
         if matched_group is None:
             nk_canon = normalize_alias_key(canonical_name, strip_punctuation=True) or normalize_alias_key(canonical_name)
-            matched_group, _ = store.create_group_for_value_atomic(
+            matched_group, created_now = store.create_group_for_value_atomic(
                 profile_id=profile_id,
                 attr_code=attr_code,
                 scope_key=scope_key,
@@ -2278,25 +2466,47 @@ async def run_batch_v3(
                 alias_source="v3_canonicalizer",
             )
             preset_groups_by_norm[nk_canon] = matched_group
+            if created_now:
+                new_groups_created += 1
 
         gid = matched_group["id"]
         canon_nk = normalize_alias_key(matched_group["canonicalName"], strip_punctuation=True)
         for m in sorted(set(members)):
-            if not m or m == matched_group["canonicalName"]:
+            if not m:
                 continue
-            if normalize_alias_key(m, strip_punctuation=True) == canon_nk:
+            hits = int((member_freqs or {}).get(m, 0))
+            if hits <= 0:
                 continue
-            try:
-                store.upsert_alias_and_hit(
-                    profile_id=profile_id,
-                    attr_code=attr_code,
-                    group_id=gid,
-                    raw_alias=m,
-                    scope_key=scope_key,
-                    source="v3_canonicalizer",
-                )
-            except Exception:
-                pass
+            is_canon_alias = (m == matched_group["canonicalName"]) or (normalize_alias_key(m, strip_punctuation=True) == canon_nk)
+            target_alias = matched_group["canonicalName"] if is_canon_alias else m
+            # First hit already counted if we just created this group with canonical_name
+            extra_hits = max(0, hits - 1) if (created_now and is_canon_alias) else hits
+            if not is_canon_alias:
+                # Ensure alias row exists (counts 1 hit on creation, or increments by 1 if existing)
+                try:
+                    store.upsert_alias_and_hit(
+                        profile_id=profile_id,
+                        attr_code=attr_code,
+                        group_id=gid,
+                        raw_alias=target_alias,
+                        scope_key=scope_key,
+                        source="v3_canonicalizer",
+                    )
+                    extra_hits = max(0, hits - 1)
+                except Exception:
+                    extra_hits = 0
+            for _ in range(extra_hits):
+                try:
+                    store.upsert_alias_and_hit(
+                        profile_id=profile_id,
+                        attr_code=attr_code,
+                        group_id=gid,
+                        raw_alias=target_alias,
+                        scope_key=scope_key,
+                        source="v3_canonicalizer",
+                    )
+                except Exception:
+                    break
         return {
             "groupId": gid,
             "groupCode": matched_group.get("groupCode") or "",
@@ -2350,10 +2560,11 @@ async def run_batch_v3(
                         "canonicalName": g["canonicalName"],
                     }
                 else:
-                    g_info = _materialize_cluster(rcode, "", val, [val], preset_by_norm)
+                    g_info = _materialize_cluster(rcode, "", val, [val], preset_by_norm, Counter({val: 1}))
                     canonical_lookup[(rcode, "", val)] = g_info
 
     async def _solve_attribute(code: str) -> tuple[str, dict[str, Any], int]:
+        nonlocal dict_hit_count
         adef = all_attr_defs[code]
         arch = resolve_archetype(adef)
         scope_attrs = [str(s) for s in (adef.get("scopeAttrCodes") or []) if str(s)]
@@ -2390,7 +2601,7 @@ async def run_batch_v3(
                 if comps:
                     scoped_components[scope_key][v].add(comps)
                 # Attach EXACT full normalized identifier pivots ONLY for attributes explicitly declared in
-                # `groupingConfig.pivotIdentifierAttrs` (never shared movement calibers or 5-char prefixes!)
+                # `groupingConfig.pivotIdentifierAttrs` (never shared sub-component codes or short prefixes!)
                 pivot_id_attrs = (adef.get("groupingConfig") or {}).get("pivotIdentifierAttrs") or []
                 if arch == "entity" and pivot_id_attrs:
                     for cc in pivot_id_attrs:
@@ -2414,29 +2625,64 @@ async def run_batch_v3(
             uniq = sorted(freqs.keys())
             existing = store.list_groups(profile_id=profile_id, attr_code=code, scope_key=sk, include_aliases=True)
             preset_by_norm: dict[str, dict[str, Any]] = {}
+            existing_canon_names: list[str] = []
             for g in existing:
+                existing_canon_names.append(g["canonicalName"])
                 preset_by_norm[normalize_alias_key(g["canonicalName"], strip_punctuation=True)] = g
                 for al in (g.get("aliases") or []):
                     preset_by_norm[normalize_alias_key(al.get("rawAlias"), strip_punctuation=True)] = g
 
+            # Incremental fast path: values already present in store aliases resolve in 0 LLM calls!
+            novel_vals = [u for u in uniq if normalize_alias_key(u, strip_punctuation=True) not in preset_by_norm]
+            hit_vals = [u for u in uniq if normalize_alias_key(u, strip_punctuation=True) in preset_by_norm]
+            for hv in hit_vals:
+                g = preset_by_norm[normalize_alias_key(hv, strip_punctuation=True)]
+                canonical_lookup[(code, sk, hv)] = {
+                    "groupId": g["id"],
+                    "groupCode": g.get("groupCode") or "",
+                    "canonicalName": g["canonicalName"],
+                }
+                dict_hit_count += freqs[hv]
+                for _ in range(freqs[hv]):
+                    try:
+                        store.upsert_alias_and_hit(
+                            profile_id=profile_id,
+                            attr_code=code,
+                            group_id=g["id"],
+                            raw_alias=hv,
+                            scope_key=sk,
+                            source="v3_dict_hit",
+                            create_if_missing=False,
+                        )
+                    except Exception:
+                        break
+
+            if not novel_vals:
+                attr_trace["scopes"][sk] = {"dictHitAll": True, "uniqueCount": len(uniq), "novelCount": 0}
+                continue
+
+            # For cross-batch & incremental parity: include existing active canonical names in Stage 3 solver
+            # whenever novel unseen values arrive against a populated catalog!
+            solve_pool = sorted(set(novel_vals) | set(existing_canon_names)) if existing_canon_names else novel_vals
+
             if arch in ("measure", "code"):
                 # 100% deterministic CPU grouping (0 LLM calls!)
                 norm_buckets: dict[str, list[str]] = defaultdict(list)
-                for u in uniq:
+                for u in solve_pool:
                     nk = normalize_alias_key(u, strip_punctuation=(arch == "code"))
                     norm_buckets[nk].append(u)
                 clusters = [
                     {"canonicalName": _elect_canonical_name(sorted(ms), freqs, prefer_cjk=False), "members": sorted(ms)}
                     for _, ms in sorted(norm_buckets.items())
                 ]
-                strace = {"deterministic": True, "uniqueCount": len(uniq), "clusters": [[c["canonicalName"], c["members"]] for c in clusters]}
+                strace = {"deterministic": True, "uniqueCount": len(uniq), "novelCount": len(novel_vals), "clusters": [[c["canonicalName"], c["members"]] for c in clusters]}
             elif arch == "entity":
                 clusters, strace, calls = await _canonicalize_entity_scope(
                     model_client=model_client,
                     sem=sem_primary,
                     attr=adef,
                     scope_label=sk,
-                    unique_values=uniq,
+                    unique_values=solve_pool,
                     freqs=freqs,
                     bilingual_pairs=scoped_bilingual[sk],
                     model_code_pivots=scoped_model_pivots[sk],
@@ -2445,19 +2691,26 @@ async def run_batch_v3(
             else:
                 clusters, strace, calls = await _canonicalize_concept_or_composite_attr(
                     model_client=model_client,
-                    sem=sem_primary,
+                    sem_primary=sem_primary,
+                    sem_secondary=sem_secondary,
                     attr=adef,
-                    unique_values=uniq,
+                    unique_values=solve_pool,
                     freqs=freqs,
                     extracted_components=scoped_components[sk],
+                    use_secondary_critic=use_secondary,
                 )
                 local_calls += calls
 
             attr_trace["scopes"][sk] = strace
+            novel_set = set(novel_vals)
             for cl in clusters:
-                g_info = _materialize_cluster(code, sk, cl["canonicalName"], cl["members"], preset_by_norm)
+                # Only materialize clusters that contain at least one novel value from this batch
+                if not (set(cl["members"]) & novel_set):
+                    continue
+                g_info = _materialize_cluster(code, sk, cl["canonicalName"], cl["members"], preset_by_norm, freqs)
                 for m in cl["members"]:
-                    canonical_lookup[(code, sk, m)] = g_info
+                    if m in novel_set:
+                        canonical_lookup[(code, sk, m)] = g_info
 
         return code, attr_trace, local_calls
 
@@ -2610,6 +2863,8 @@ async def run_batch_v3(
         "extractLlmCalls": total_extract_calls,
         "canonicalizeLlmCalls": canon_llm_calls,
         "totalLlmCalls": total_extract_calls + canon_llm_calls,
+        "dictHitCount": dict_hit_count,
+        "newGroupsCreated": new_groups_created,
         "canonicalizationTrace": canon_traces,
         "results": results,
     }
