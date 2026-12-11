@@ -73,12 +73,225 @@ _META_LEAK_RE = re.compile(r"^(?:code|label|status|valueType|attr_code)\s*=", re
 _EVIDENCE_SPLIT_RE = re.compile(r"[\s,，、;；:：/|]+")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _DIGIT_RE = re.compile(r"\d")
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+_CODE_DIRTY_BRACKET_RE = re.compile(r"[()（）\[\]【】\"'“”‘’]")
+_TRAILING_PAREN_RE = re.compile(r"\s*[\(（][^()（）]{1,40}[\)）]\s*$")
+_TITLE_CODE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9][A-Za-z0-9._/-]{3,32}[A-Za-z0-9](?![A-Za-z0-9])")
+_MEASUREMENT_TOKEN_RE = re.compile(r"^\d+(?:\.\d+)?(?:mm|cm|m|ml|g|kg|h|hr|atm|bar|v|w|hz|gb|tb|mah)$", re.IGNORECASE)
+
+
+def _is_cross_script_pair(a: str, b: str) -> bool:
+    """Return True when one term contains CJK characters and the other contains none."""
+    a_cjk = bool(_CJK_CHAR_RE.search(a or ""))
+    b_cjk = bool(_CJK_CHAR_RE.search(b or ""))
+    return a_cjk != b_cjk
+
+
+def _is_bilingual_slash_component(raw_term: str, target_term: str) -> bool:
+    """Return True when `raw_term` is a slash-delimited bilingual/alias wrapper containing `target_term`
+    (e.g. 'ACME/星辰' -> '星辰'), which is a purely structural extraction rather than a semantic rewrite.
+    """
+    if "/" not in raw_term and "／" not in raw_term:
+        return False
+    target_k = normalize_alias_key(target_term)
+    if not target_k:
+        return False
+    parts = [normalize_alias_key(p) for p in re.split(r"[/／]", raw_term) if p.strip()]
+    return target_k in parts
+
+
+def _terms_share_root(a: str, b: str) -> bool:
+    """Check whether two terms share at least one CJK character or digit (distinguishes
+    granularity mismatches from unrelated cross-concept hallucinations).
+    """
+    a_cjk = set(_CJK_CHAR_RE.findall(a or ""))
+    b_cjk = set(_CJK_CHAR_RE.findall(b or ""))
+    if a_cjk and b_cjk and (a_cjk & b_cjk):
+        return True
+    a_digits = set(_DIGIT_RE.findall(a or ""))
+    b_digits = set(_DIGIT_RE.findall(b or ""))
+    if a_digits and b_digits and (a_digits & b_digits):
+        return True
+    return False
+
+
+def _apply_parse_config_term_cleanup(
+    term: str,
+    attr: dict[str, Any],
+    groups_out: dict[str, Any],
+    attributes_out: dict[str, dict[str, Any]],
+) -> str:
+    """Deterministically clean extracted enum/text terms using optional `parseConfig` rules
+    (`stripQuotes`, `stripParentAttrPrefix`, `stripSuffixes`). Zero domain hardcoding.
+    """
+    cfg = attr.get("parseConfig") or {}
+    if not isinstance(cfg, dict) or not term:
+        return term
+    s = str(term).strip()
+    if cfg.get("stripQuotes"):
+        s = s.strip("\"'“”‘’`").strip()
+
+    if cfg.get("stripParentAttrPrefix"):
+        parent_codes = list(attr.get("scopeAttrCodes") or [])
+        legacy_sc = str((attr.get("groupingConfig") or {}).get("scopeAttrCode") or "").strip()
+        if legacy_sc and legacy_sc not in parent_codes:
+            parent_codes.append(legacy_sc)
+        prefix_cands: list[str] = []
+        for pc in parent_codes:
+            pgrp = groups_out.get(pc)
+            if isinstance(pgrp, dict) and pgrp.get("canonicalName"):
+                prefix_cands.append(str(pgrp["canonicalName"]).strip())
+            pattr = attributes_out.get(pc) or {}
+            for k in ("normalizedValue", "rawValue"):
+                pv = pattr.get(k)
+                if isinstance(pv, str) and pv.strip():
+                    prefix_cands.append(pv.strip())
+                    for part in re.split(r"[/／]", pv):
+                        if part.strip():
+                            prefix_cands.append(part.strip())
+        # Longest prefix first so bilingual prefix strips before short prefix
+        for pref in sorted({p for p in prefix_cands if len(p) >= 2}, key=len, reverse=True):
+            if s.casefold().startswith(pref.casefold()) and len(s) > len(pref):
+                rem = s[len(pref) :].lstrip(" -_/·:：")
+                if rem and not is_placeholder_value(rem):
+                    s = rem
+                    break
+
+    raw_suffixes = cfg.get("stripSuffixes")
+    if isinstance(raw_suffixes, list):
+        for suf in sorted((str(x).strip() for x in raw_suffixes if str(x).strip()), key=len, reverse=True):
+            if s.endswith(suf) and len(s) > len(suf):
+                rem = s[: -len(suf)].strip()
+                if rem and not is_placeholder_value(rem):
+                    s = rem
+                    break
+
+    return s or term
+
+
+def _sanitize_exact_code_candidate(val: str, attr: dict[str, Any]) -> str:
+    """Clean trailing parenthetical annotations or stray quotes on identifier codes."""
+    s = str(val or "").strip().strip("\"'“”‘’")
+    if not s:
+        return ""
+    if str(attr.get("valueType") or "").strip().lower() == "identifier":
+        stripped = _TRAILING_PAREN_RE.sub("", s).strip()
+        if stripped and _DIGIT_RE.search(stripped):
+            s = stripped
+    return s
+
+
+def _is_clean_exact_code(val: str, attr: dict[str, Any]) -> bool:
+    """Validate whether a candidate `exact_code` value is clean (respecting `regexPattern` and
+    enforcing alphanumeric-no-CJK hygiene when `valueType == 'identifier'`).
+    """
+    s = str(val or "").strip()
+    if not s or is_placeholder_value(s):
+        return False
+    parse_cfg = attr.get("parseConfig") or {}
+    regex_pat = str(parse_cfg.get("regexPattern") or "").strip()
+    if regex_pat:
+        try:
+            if not re.fullmatch(regex_pat, s):
+                return False
+        except re.error:
+            pass
+    val_type = str(attr.get("valueType") or "").strip().lower()
+    if val_type == "identifier" or bool(parse_cfg.get("alphanumericOnly")):
+        if len(s) < 2 or len(s) > 48:
+            return False
+        if not _DIGIT_RE.search(s):
+            return False
+        if _CJK_CHAR_RE.search(s):
+            return False
+        if _CODE_DIRTY_BRACKET_RE.search(s):
+            return False
+    return True
+
+
+def _has_title_identifier_conflict(source_val: str, raw_item: dict[str, Any] | None) -> bool:
+    """Detect when a catalog identifier field disagrees with an explicit alphanumeric identifier
+    present in the product title (common in unmapped/stale upstream SKU mappings).
+    """
+    if not isinstance(raw_item, dict):
+        return False
+    title = str(raw_item.get("title") or raw_item.get("sku_name") or "").strip()
+    if not title:
+        return False
+    src_k = normalize_alias_key(source_val, strip_punctuation=True)
+    title_k = normalize_alias_key(title, strip_punctuation=True)
+    if not src_k or src_k in title_k:
+        return False
+    # Look for a genuine alphanumeric identifier token in title (both letter & digit, len >= 5, not a unit measurement)
+    for tok in _TITLE_CODE_TOKEN_RE.findall(title):
+        if _MEASUREMENT_TOKEN_RE.match(tok):
+            continue
+        if _ASCII_LETTER_RE.search(tok) and _DIGIT_RE.search(tok) and len(tok) >= 5:
+            return True
+    return False
+
+
+def _filter_raw_only_multivalue(vals: list[Any], attr: dict[str, Any]) -> list[str]:
+    """Filter multi-value source lists using optional `parseConfig` hygiene rules
+    (`maxItemLength`, `excludeSentencePunctuation`, `splitWhitespace`).
+    """
+    cfg = attr.get("parseConfig") or {}
+    max_len = int(cfg.get("maxItemLength") or 0)
+    excl_sent = bool(cfg.get("excludeSentencePunctuation", False))
+    split_ws = bool(cfg.get("splitWhitespace", False))
+    cleaned: list[str] = []
+    for item in vals:
+        s = str(item or "").strip()
+        if not s or is_placeholder_value(s):
+            continue
+        parts = s.split() if (split_ws and " " in s) else [s]
+        for p in parts:
+            p_clean = p.strip()
+            if not p_clean or is_placeholder_value(p_clean):
+                continue
+            if excl_sent and _SENTENCE_PUNCT_RE.search(p_clean):
+                continue
+            if max_len > 0 and len(p_clean) > max_len:
+                continue
+            if p_clean not in cleaned:
+                cleaned.append(p_clean)
+    return cleaned
+
+
+def _evaluate_visual_rules(
+    observations: dict[str, Any],
+    rules: list[dict[str, Any]],
+    default_value: str | None = None,
+) -> str | None:
+    """Deterministically map structured VLM observations to a canonical value via declarative rules."""
+    if not isinstance(observations, dict):
+        return default_value
+    norm_obs = {str(k).strip(): str(v).strip() for k, v in observations.items() if v is not None and str(v).strip()}
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        when = rule.get("when")
+        val = rule.get("value")
+        if not isinstance(when, dict) or not val:
+            continue
+        matched = True
+        for k, allowed in when.items():
+            obs_val = norm_obs.get(str(k).strip())
+            if isinstance(allowed, list):
+                if obs_val not in [str(x).strip() for x in allowed]:
+                    matched = False
+                    break
+            elif obs_val != str(allowed).strip():
+                matched = False
+                break
+        if matched:
+            return str(val).strip()
+    return default_value
 
 
 def is_alphanumeric_code_to_cjk_hallucination(raw_term: str, norm_term: str, user_input_text: str) -> bool:
-    """Detect when a pure alphanumeric model/caliber code (0 CJK chars, contains digits) is
-    hallucinated into an unrelated digitless CJK taxonomy word not present in the input text
-    (e.g. an upstream mislabeled field holding a caliber code 'El Primero 4069' rewritten to '自动机械').
+    """Detect when a pure alphanumeric model/SKU code (0 CJK chars, contains digits) is
+    hallucinated into an unrelated digitless CJK taxonomy word not present in the input text.
     """
     raw_k = normalize_alias_key(raw_term, strip_punctuation=True)
     norm_k = normalize_alias_key(norm_term, strip_punctuation=True)
@@ -92,15 +305,15 @@ def is_alphanumeric_code_to_cjk_hallucination(raw_term: str, norm_term: str, use
 
 
 def is_cjk_rewrite_plausible(raw_term: str, norm_term: str, user_input_text: str) -> bool:
-    """Guard against a 2B model hallucinating an unrelated CJK rewrite in Stage 1
-    (e.g. rewriting one brand name to a different brand, a color/material to a shape/category,
-    or an alphanumeric model/caliber code to an unrelated Chinese taxonomy word via world knowledge).
+    """Guard against a 2B model hallucinating an unrelated rewrite in Stage 1
+    (e.g. rewriting an alphanumeric identifier into an unrelated digitless CJK taxonomy word,
+    or rewriting one CJK entity into an unrelated one with zero character overlap).
 
     Allows:
     - Identical strings
     - Any normalized term explicitly present in user_input_text
-    - Pure-alpha cross-script translations (e.g. ASCII 'BLACK' -> CJK '黑色', 'Automatic' -> '自动机械')
-    - CJK synonym normalizations sharing >= 40% CJK character overlap (e.g. 自动上链->自动机械, 不锈钢->精钢, 手表->腕表)
+    - Pure-alpha cross-script translations (which are further verified by Pairwise Gate)
+    - CJK synonym normalizations sharing >= 40% CJK character overlap
     """
     raw_k = normalize_alias_key(raw_term, strip_punctuation=True)
     norm_k = normalize_alias_key(norm_term, strip_punctuation=True)
@@ -113,7 +326,7 @@ def is_cjk_rewrite_plausible(raw_term: str, norm_term: str, user_input_text: str
     raw_cjk = set(_CJK_CHAR_RE.findall(raw_term))
     norm_cjk = set(_CJK_CHAR_RE.findall(norm_term))
     if not raw_cjk or not norm_cjk:
-        # Cross-script translation (ASCII <-> CJK)
+        # Cross-script translation (ASCII <-> CJK); semantic equivalence checked by Pairwise Gate
         return True
     overlap = len(raw_cjk & norm_cjk) / max(1, min(len(raw_cjk), len(norm_cjk)))
     return overlap >= 0.4
@@ -148,7 +361,7 @@ def is_evidence_grounded_in_text(evidence: str | None, text: str) -> bool:
         return False
     if ev_clean in txt_clean:
         return True
-    # Check meaningful sub-segments (e.g. "表壳材质: 18k红金" -> "18k红金" in text)
+    # Check meaningful sub-segments (e.g. "key: value" -> "value" present in text)
     for seg in _EVIDENCE_SPLIT_RE.split(ev_str):
         seg_clean = normalize_alias_key(seg, strip_punctuation=True)
         if not seg_clean or seg_clean in _PLACEHOLDER_TERMS:
@@ -370,8 +583,8 @@ def build_standard_guided_match_prompt(
 def build_standard_guided_pair_verify_prompt(attr: dict[str, Any]) -> str:
     """Focused pairwise equivalence verification prompt (100% domain-agnostic, ZERO aliases).
 
-    Eliminates 2B list-selection attention-dilution false merges by verifying a single proposed
-    (extracted_term, matched_canonical) pair before accepting a Stage 2 merge.
+    Verifies any proposed non-identical merge (both Stage 1 rewrites and Stage 2 matches) before
+    accepting the merge or writing a permanent alias.
     """
     lines = [
         "你是严格的电商商品属性同义词二元复核引擎。",
@@ -384,15 +597,15 @@ def build_standard_guided_pair_verify_prompt(attr: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "给定两个属性值 A 和 B，判断 A 和 B 在商品规格语义上是否严格等价（指代完全同一实体或完全同一规格概念）。",
+            "请先逐词拆解值 A 与值 B 的核心词与限定词（子系列/版本后缀、具体颜色/细分品种、工艺部位后缀），再判断二者在商品规格语义上是否严格等价：",
             "严格等价（same=true）仅限：",
-            "1. 同一品牌或实体的完整中英文对照、官方全称/简称、大小写或拼写变体（例如同一品牌的英文名与中文名、或“英文/中文”双语写法与其中文名）。",
-            "2. 同一规格值的公认同义表达、简繁变体，或上方业务规则中明确规定等价的词（例如去除部位词/修饰后缀后指代完全相同概念）。",
+            "1. 同一品牌或实体的完整中英文对照、官方全称/简称、大小写或拼写变体（例如同一品牌的英文名与中文名、或“英文/中文”双语写法与其中文名，且不含额外子版本/子系列限定词）。",
+            "2. 同一规格值的公认同义表达、简繁变体，或上方业务规则中明确规定等价的词（例如仅去除部位词/工艺/装饰修饰后缀后核心规格完全一致）。",
             "以下情况必须判为不等价（same=false）：",
             "1. 两个不同的品牌、型号、系列或独立实体（哪怕读音相近、字形相似或共享部分汉字，也绝对不能合并）。",
-            "2. 上下位包含关系：具体细分品种/子类别与笼统大类/泛称之间不可合并，必须保留各自粒度。",
-            "3. 不同的材质成分、不同色系/明度颜色、不同结构形态或带不同限定词的独立规格（例如中英文对比时一方多出额外的子系列/版本限定后缀词，属于不同子系列或版本，必须判 false）。",
-            '按字段顺序输出严格 JSON（reason 限 35 字内）：{"reason": "简短对比依据", "same": true或false}',
+            "2. 上下位包含关系：具体细分品种/明确指定颜色或细分规格的子类，与笼统大类/未标明细分的泛称之间绝不可合并，必须保留各自粒度。",
+            "3. 不同的材质成分、不同色系/明度颜色、不同结构形态，或一方比另一方多出额外的子系列/版本/世代限定后缀词（中英文对照时英文侧多出额外子系列或版本词必须判 false）。",
+            '按字段顺序输出严格 JSON（reason 限 45 字内）：{"reason": "拆解对比依据", "same": true或false}',
         ]
     )
     return "\n".join(lines)
@@ -422,6 +635,7 @@ def build_standard_guided_system_prompt(
 
 
 def build_exact_code_system_prompt(attr: dict[str, Any]) -> str:
+    val_type = str(attr.get("valueType") or "identifier").strip().lower()
     lines = [
         "你是精准的电商商品型号/编号/标识码抽取引擎。",
         f"目标属性：{attr['label']}",
@@ -430,15 +644,22 @@ def build_exact_code_system_prompt(attr: dict[str, Any]) -> str:
         lines.append(f"属性说明：{attr['description']}")
     if attr.get("extractionHint"):
         lines.append(f"抽取指引：{attr['extractionHint']}")
-    lines.extend(
+    rules = [
+        "",
+        "严格要求：",
+        f"1. 仅抽取【商品信息】原文中明确出现的【{attr['label']}】原样核心编码，严禁臆造、猜测或把颜色、尺寸、材质、中文修饰语或括号备注混入编码。",
+    ]
+    if val_type == "identifier":
+        rules.append("2. 标识码类属性只保留纯字母/数字/连字符/点号/斜杠组成的编号主体（去除任何中文后缀、引号与括号说明）；若标题中的明确编号与脏目录字段冲突，优先提取标题中的纯净编号；若原文无含数字的有效编号则返回 MISSING。")
+    else:
+        rules.append("2. 保持原样简洁输出，去除无关前后缀修饰。")
+    rules.extend(
         [
-            "",
-            "严格要求：",
-            f"1. 仅抽取【商品信息】原文中明确出现的【{attr['label']}】原样编码，严禁臆造、猜测或把其他属性（颜色/表径/材质/品牌名）混入编码。",
-            '2. 若原文未提及，返回 {"evidence": null, "status": "MISSING", "code": null, "confidence": 0.0}。',
+            '3. 若原文未提及有效编码，返回 {"evidence": null, "status": "MISSING", "code": null, "confidence": 0.0}。',
             '按字段顺序输出严格 JSON：{"evidence": "原文精确片段或null", "status": "OK"|"MISSING", "code": string|null, "confidence": 0.0-1.0}',
         ]
     )
+    lines.extend(rules)
     return "\n".join(lines)
 
 
@@ -481,9 +702,10 @@ def build_raw_only_system_prompt(attr: dict[str, Any]) -> str:
 
 def build_single_attr_image_system_prompt(attr: dict[str, Any]) -> str:
     img_cfg = attr.get("imageConfig") or {}
+    visual_schema = img_cfg.get("visualSchema")
     lines = [
         "你是精准的多模态电商商品视觉单属性补抽引擎。",
-        "核心反幻觉原则：只报告图片中清晰可见的特征或清晰可读的文字；若图片空白、看不清、商品不存在该部位或无法确认，必须返回 status=\"missing\" 且 rawValue=null，严禁臆测。",
+        "核心反幻觉原则：只报告图片中清晰可见的特征或清晰可读的文字；若图片空白、看不清、商品不存在该部位或无法确认，必须返回 status=\"missing\"，严禁臆测。",
         f"目标属性：{attr['label']}（值类型：{attr.get('valueType', 'text')}）",
     ]
     if img_cfg.get("visualHint"):
@@ -492,9 +714,24 @@ def build_single_attr_image_system_prompt(attr: dict[str, Any]) -> str:
         lines.append(f"属性规范：{attr['extractionHint']}")
     if img_cfg.get("requiresOcr"):
         lines.append("OCR 要求：准确读取图片中印刷或雕刻的品牌标识/编码文字，模糊不清则留空。")
-    lines.append(
-        '按字段顺序输出严格 JSON：{"evidence": "简洁描述画面依据", "rawValue": <简洁规范值或null>, "imageIndex": <从0开始的整数>, "confidence": 0.0-1.0, "status": "ok"|"missing"|"ambiguous"}'
-    )
+    if isinstance(visual_schema, list) and visual_schema:
+        lines.append("请严格依据画面客观事实填写以下视觉特征（每项必须原样复制对应选项之一，且必须与 evidence 描述一致）：")
+        for field in visual_schema:
+            if not isinstance(field, dict):
+                continue
+            fkey = str(field.get("key") or "").strip()
+            flabel = str(field.get("label") or fkey).strip()
+            opts = field.get("options") or []
+            if fkey and isinstance(opts, list) and opts:
+                lines.append(f"- {fkey}（{flabel}）：{json.dumps(opts, ensure_ascii=False)}")
+        lines.append(
+            '按字段顺序输出严格 JSON：{"evidence": "简洁客观描述画面所见", "status": "ok"|"missing"|"ambiguous", "observations": {<按上述key填写，仅status=ok时非null>}, "imageIndex": <从0开始的整数>, "confidence": 0.0-1.0}'
+        )
+    else:
+        lines.append("严格一致性：rawValue 必须与 evidence 中观察到的视觉事实完全一致，绝不允许自相矛盾。")
+        lines.append(
+            '按字段顺序输出严格 JSON：{"evidence": "简洁描述画面依据", "rawValue": <简洁规范值或null>, "imageIndex": <从0开始的整数>, "confidence": 0.0-1.0, "status": "ok"|"missing"|"ambiguous"}'
+        )
     return "\n".join(lines)
 
 
@@ -726,6 +963,34 @@ async def run_tree_extraction(
     overridden_by_depth: dict[str, int] = {}
     total_llm_calls = 0
 
+    # Collect top-level sourceFieldHints across the tree so non-routing attributes can prevent
+    # cross-attribute field bleed (e.g. a brand/series name containing a color word leaking into color).
+    all_tree_source_fields: dict[str, set[str]] = {}
+    all_tree_entity_fields: dict[str, set[str]] = {}
+
+    def _collect_tree_fields(n: dict[str, Any]) -> None:
+        for a in (n.get("attributes") or []):
+            if not a.get("enabled", True):
+                continue
+            ac = str(a["code"])
+            strat = _get_attr_strategy(a)
+            s = all_tree_source_fields.setdefault(ac, set())
+            es = all_tree_entity_fields.setdefault(ac, set())
+            for h in (a.get("sourceFieldHints") or []):
+                hk = str(h or "").strip()
+                if hk and "." not in hk:
+                    s.add(hk)
+                    if strat == "standard_guided":
+                        es.add(hk)
+        for ch in (n.get("children") or []):
+            _collect_tree_fields(ch)
+
+    _collect_tree_fields(root_node)
+
+    # In-run symmetric cache for Pairwise Verification Gate decisions:
+    # (attr_code, scope_key, min_key, max_key) -> bool
+    pair_verify_cache: dict[tuple[str, str, str, str], bool] = {}
+
     # Image preparation cache per budget_mode ("standard" | "ocr") + per-budget lock + summary trace
     prepared_img_cache: dict[str, tuple[list[PreparedImage], list[dict[str, Any]]]] = {}
     prepared_img_locks: dict[str, asyncio.Lock] = {}
@@ -742,6 +1007,7 @@ async def run_tree_extraction(
         "tier": None,
         "thinkingMode": False,
         "latencyMs": 0.0,
+        "perAttr": {},
     }
 
     async def _get_prepared_images(budget_mode: str) -> tuple[list[PreparedImage], list[dict[str, Any]]]:
@@ -808,18 +1074,27 @@ async def run_tree_extraction(
         )
 
         sys_prompt = build_single_attr_image_system_prompt(attr)
+        include_text_ctx = bool(img_cfg.get("includeTextContext", needs_ocr))
+        has_visual_schema = isinstance(img_cfg.get("visualSchema"), list) and bool(img_cfg.get("visualSchema"))
         user_parts: list[dict[str, Any]] = [
             {"type": "image_url", "image_url": {"url": img.dataUrl}} for img in prepared_imgs
         ]
-        user_parts.append(
-            {
-                "type": "text",
-                "text": (
-                    f"【已有商品文本参考】\n{clean_text[:1200] or '（空文本）'}\n\n"
-                    f"请根据图片准确识别并抽取属性：【{attr['label']}】。"
-                ),
-            }
-        )
+        if include_text_ctx:
+            user_text_prompt = (
+                f"【已有商品文本参考】\n{clean_text[:1200] or '（空文本）'}\n\n"
+                + (
+                    f"请根据图片准确观察并填写属性【{attr['label']}】的视觉特征 observations。"
+                    if has_visual_schema
+                    else f"请根据图片准确识别并抽取属性：【{attr['label']}】。"
+                )
+            )
+        else:
+            user_text_prompt = (
+                f"请仅依据图片中清晰可见的商品外观特征，准确填写属性【{attr['label']}】的 observations。"
+                if has_visual_schema
+                else f"请仅依据图片中清晰可见的商品外观特征，准确识别并抽取属性：【{attr['label']}】。"
+            )
+        user_parts.append({"type": "text", "text": user_text_prompt})
 
         total_llm_calls += 1
         res = await model_client.chat_completion(
@@ -833,13 +1108,35 @@ async def run_tree_extraction(
         step2_image_trace["tier"] = res.tier
         step2_image_trace["thinkingMode"] = res.thinkingMode
         step2_image_trace["latencyMs"] = round(float(step2_image_trace["latencyMs"]) + res.latencyMs, 2)
+        step2_image_trace["perAttr"][code] = {
+            "budgetMode": budget_mode,
+            "model": res.model,
+            "tier": res.tier,
+            "thinkingMode": res.thinkingMode,
+            "includeTextContext": include_text_ctx,
+            "latencyMs": round(res.latencyMs, 2),
+        }
 
         obj = res.parsedJson if isinstance(res.parsedJson, dict) else {}
         # Support either flat {"rawValue": ...} or nested {"attributes": {code: {...}}}
         if isinstance(obj.get("attributes"), dict) and code in obj["attributes"]:
             obj = obj["attributes"][code] if isinstance(obj["attributes"][code], dict) else {"rawValue": obj["attributes"][code]}
 
-        raw_val = obj.get("rawValue") if "rawValue" in obj else obj.get("value")
+        llm_status = str(obj.get("status") or "").strip().lower() or None
+        if llm_status in ("missing", "ambiguous"):
+            return None, 1
+
+        if has_visual_schema:
+            obs = obj.get("observations")
+            rules = img_cfg.get("visualRules") or []
+            default_val = img_cfg.get("visualDefaultValue")
+            if isinstance(obs, dict) and isinstance(rules, list) and rules:
+                raw_val = _evaluate_visual_rules(obs, rules, default_value=default_val)
+            else:
+                raw_val = obj.get("rawValue") if "rawValue" in obj else obj.get("value")
+        else:
+            raw_val = obj.get("rawValue") if "rawValue" in obj else obj.get("value")
+
         if is_placeholder_value(raw_val):
             return None, 1
         ev = str(obj.get("evidence") or "").strip()
@@ -857,9 +1154,6 @@ async def run_tree_extraction(
             conf = float(obj.get("confidence", 0.88))
         except (TypeError, ValueError):
             conf = 0.88
-        llm_status = str(obj.get("status") or "").strip().lower() or None
-        if llm_status == "missing":
-            return None, 1
         if code not in step2_image_trace["filledAttrCodes"]:
             step2_image_trace["filledAttrCodes"].append(code)
         return {
@@ -874,15 +1168,17 @@ async def run_tree_extraction(
         attr: dict[str, Any],
         scope_key: str,
         user_input_text: str,
+        grounding_text: str | None = None,
         source_val_str: str | None = None,
         pre_extracted_value: str | None = None,
         pre_extracted_evidence: str | None = None,
         pre_extracted_confidence: float = 0.9,
     ) -> dict[str, Any]:
-        """Run decoupled 2-stage standard_guided 2B flow:
-        Stage 1: Candidate-free focused extraction (eliminates candidate anchoring & hallucination).
-        Stage 1.5: Instant alias dictionary lookup on extracted terms (0 match calls on known terms).
-        Stage 2: Chunked canonical-only synonym alignment (ZERO aliases in prompt) + tie-breaker + auto-alias.
+        """Run decoupled 2-stage standard_guided 2B flow + universal Pairwise Verification Gate:
+        Stage 1: Candidate-free focused extraction + field-attribution grounding guard.
+        Stage 1.5: Instant alias dict lookup (exact raw hit = 0 calls; non-trivial rewrite hit = Pairwise Gate).
+        Stage 2: Chunked canonical-only synonym alignment (ZERO aliases in prompt) + tie-breaker.
+        Stage 2.5: Focused Pairwise Verification Gate (Thinking escalation on cross-script pairs) + auto-alias.
         """
         nonlocal total_llm_calls
         code = attr["code"]
@@ -891,6 +1187,7 @@ async def run_tree_extraction(
         auto_alias_max_len = max(1, min(200, int(attr.get("autoAliasMaxLen") or 20)))
         new_status = _get_new_group_status(attr)
         model_tier = _get_model_tier(attr)
+        eff_grounding_text = grounding_text if grounding_text is not None else user_input_text
 
         # Active groups sorted deterministically by groupCode (ZERO aliases loaded or placed in prompt!)
         active_groups = store.list_groups(
@@ -901,6 +1198,43 @@ async def run_tree_extraction(
             include_aliases=False,
         )
         llm_calls_here = 0
+        pair_verify_called = False
+        pair_verify_rejected = False
+
+        async def _verify_pair(term_a: str, term_b: str) -> bool:
+            nonlocal total_llm_calls, llm_calls_here, pair_verify_called, pair_verify_rejected
+            ka = normalize_alias_key(term_a)
+            kb = normalize_alias_key(term_b)
+            if not ka or not kb or ka == kb:
+                return True
+            if _is_bilingual_slash_component(term_a, term_b) or _is_bilingual_slash_component(term_b, term_a):
+                return True
+            pair_key = (code, scope_key, min(ka, kb), max(ka, kb))
+            if pair_key in pair_verify_cache:
+                cached = pair_verify_cache[pair_key]
+                pair_verify_called = True
+                if not cached:
+                    pair_verify_rejected = True
+                return cached
+            pair_verify_called = True
+            pv_sys = build_standard_guided_pair_verify_prompt(attr)
+            use_thinking_pair = _is_cross_script_pair(term_a, term_b)
+            total_llm_calls += 1
+            llm_calls_here += 1
+            pv_res = await model_client.chat_completion(
+                static_system_prompt=pv_sys,
+                user_content=f"值A：{term_a}\n值B：{term_b}\n判断值A与值B是否严格等价。",
+                tier=model_tier,  # type: ignore[arg-type]
+                thinking=use_thinking_pair,
+                expect_json=True,
+                max_completion_tokens_override=4096 if use_thinking_pair else None,
+            )
+            pv_parsed = _parse_pair_verify_response(pv_res.parsedJson)
+            same = bool(pv_parsed["same"])
+            pair_verify_cache[pair_key] = same
+            if not same:
+                pair_verify_rejected = True
+            return same
 
         def _missing_result(chunk_count: int = 0, tb_called: bool = False) -> dict[str, Any]:
             return {
@@ -997,28 +1331,32 @@ async def run_tree_extraction(
             extract_conf = float(ext["confidence"])
             legacy_direct_match = ext.get("legacyMatchedCanonical")
 
-            # Grounding guard: when the model emits an `evidence` field, verify either evidence
-            # or rawTerm is genuinely grounded in the input text (blocks hallucination on missing attrs).
+            # Grounding guard: verify evidence/rawTerm is genuinely grounded in the allowed text
+            # (excluding spans belonging exclusively to other sibling attributes' source fields).
             if ext.get("hasEvidenceKey"):
-                grounded = is_evidence_grounded_in_text(ext.get("evidence"), user_input_text) or (
-                    is_evidence_grounded_in_text(raw_term, user_input_text)
-                )
+                if eff_grounding_text != user_input_text:
+                    # Sibling-attribute spans were masked out: require `rawTerm` itself to appear outside excluded spans!
+                    grounded = is_evidence_grounded_in_text(raw_term, eff_grounding_text)
+                else:
+                    grounded = is_evidence_grounded_in_text(ext.get("evidence"), eff_grounding_text) or (
+                        is_evidence_grounded_in_text(raw_term, eff_grounding_text)
+                    )
                 if not grounded:
                     return _missing_result()
 
-                # Rewrite-plausibility guard: prevent Stage 1 from rewriting one CJK entity into an unrelated one
-                # (e.g. rewriting 'Breitling/百年灵' -> '百达翡丽' or '白盘' -> '圆形'), or turning a misplaced
-                # alphanumeric model/caliber code into a digitless CJK taxonomy word via world knowledge.
+                # Block alphanumeric identifier codes rewritten into unrelated digitless CJK taxonomy words
+                if raw_term and norm_term_val and is_alphanumeric_code_to_cjk_hallucination(raw_term, norm_term_val, user_input_text):
+                    return _missing_result()
+
+                # Deterministic `parseConfig` cleanup (stripQuotes / stripParentAttrPrefix / stripSuffixes)
+                if norm_term_val:
+                    norm_term_val = _apply_parse_config_term_cleanup(norm_term_val, attr, groups_out, attributes_out)
+
+                # Guard against implausible CJK rewrites (e.g. rewriting one entity to an unrelated entity)
                 if raw_term and norm_term_val and not is_cjk_rewrite_plausible(raw_term, norm_term_val, user_input_text):
-                    if is_alphanumeric_code_to_cjk_hallucination(raw_term, norm_term_val, user_input_text):
-                        # Even if read from a structured source field, a misplaced alphanumeric code
-                        # rewritten to an ungrounded CJK taxonomy label is dirty wrong-type data -> treat as missing!
-                        return _missing_result()
                     if source_val_str is not None:
-                        # Structured source field exists (e.g. bilingual brand): preserve clean raw_term instead of hallucinated rewrite
-                        norm_term_val = raw_term
+                        norm_term_val = _apply_parse_config_term_cleanup(raw_term, attr, groups_out, attributes_out)
                     else:
-                        # Free-text implausible cross-concept rewrite (e.g. color -> shape): treat as missing so VLM can inspect
                         return _missing_result()
 
         if is_placeholder_value(raw_term) and is_placeholder_value(norm_term_val):
@@ -1029,50 +1367,108 @@ async def run_tree_extraction(
             norm_term_val = raw_term
         assert raw_term is not None and norm_term_val is not None
 
+        # Track whether `norm_term_val` differs solely due to deterministic `parseConfig` cleanup
+        cleaned_raw = _apply_parse_config_term_cleanup(raw_term, attr, groups_out, attributes_out)
+
         # ------------------------------------------------------------------
-        # Stage 1.5: Instant alias dict lookup BEFORE Stage 2 (0 match calls on known terms!)
+        # Stage 1.5: Instant alias dict lookup BEFORE Stage 2
+        #   - Direct `raw_term` / `cleaned_raw` hit: already verified -> 0 LLM calls!
+        #   - Semantic rewrite (`norm_term_val != cleaned_raw`) hit: MUST pass Pairwise Gate!
         # ------------------------------------------------------------------
-        for probe_val in dict.fromkeys([norm_term_val, raw_term]):
-            if not probe_val or is_placeholder_value(probe_val):
+        for direct_probe in dict.fromkeys([raw_term, cleaned_raw]):
+            if not direct_probe or is_placeholder_value(direct_probe):
                 continue
-            recheck_hit = store.lookup_alias(
+            direct_hit = store.lookup_alias(
                 profile_id,
                 code,
                 scope_key,
-                normalize_alias_key(probe_val),
+                normalize_alias_key(direct_probe),
                 record_hit=True,
             )
-            if recheck_hit is not None:
-                # Write back complementary clean aliases (e.g. rawTerm / source_val) without double-counting probe_val
+            if direct_hit is not None:
                 extra_aliases = [
                     v
-                    for v in (raw_term, norm_term_val, source_val_str)
-                    if v and normalize_alias_key(v) != normalize_alias_key(probe_val)
+                    for v in (raw_term, cleaned_raw, source_val_str)
+                    if v and normalize_alias_key(v) != normalize_alias_key(direct_probe)
                 ]
                 auto_added, auto_term = (
-                    _write_clean_aliases(recheck_hit["id"], extra_aliases, conf=extract_conf)
+                    _write_clean_aliases(direct_hit["id"], extra_aliases, conf=extract_conf)
                     if extra_aliases
                     else (False, None)
                 )
                 return {
                     "status": "ok",
                     "rawValue": raw_term,
-                    "normalizedValue": recheck_hit["canonicalName"],
-                    "parsedValue": recheck_hit["canonicalName"],
+                    "normalizedValue": direct_hit["canonicalName"],
+                    "parsedValue": direct_hit["canonicalName"],
                     "evidence": extract_evidence or raw_term,
                     "confidence": extract_conf,
-                    "group": recheck_hit,
+                    "group": direct_hit,
                     "path": "dict_recheck_hit",
                     "chunkCount": 0,
                     "candidateGroupCount": len(active_groups),
                     "tieBreakerCalled": False,
-                    "pairVerifyCalled": False,
-                    "pairVerifyRejected": False,
+                    "pairVerifyCalled": pair_verify_called,
+                    "pairVerifyRejected": pair_verify_rejected,
                     "autoAliasAdded": auto_added,
                     "autoAliasTerm": auto_term,
                     "llmCallCount": llm_calls_here,
                     "created": False,
                 }
+
+        if not legacy_direct_match and normalize_alias_key(norm_term_val) != normalize_alias_key(cleaned_raw):
+            norm_hit = store.lookup_alias(
+                profile_id,
+                code,
+                scope_key,
+                normalize_alias_key(norm_term_val),
+                record_hit=False,
+            )
+            if norm_hit is not None:
+                # Never allow an unverified Stage 1 rewrite to merge or write a permanent alias!
+                if await _verify_pair(cleaned_raw, norm_hit["canonicalName"]):
+                    store.lookup_alias(
+                        profile_id,
+                        code,
+                        scope_key,
+                        normalize_alias_key(norm_term_val),
+                        record_hit=True,
+                    )
+                    extra_aliases = [
+                        v
+                        for v in (raw_term, cleaned_raw, source_val_str)
+                        if v and normalize_alias_key(v) != normalize_alias_key(norm_hit["canonicalName"])
+                    ]
+                    auto_added, auto_term = (
+                        _write_clean_aliases(norm_hit["id"], extra_aliases, conf=extract_conf)
+                        if extra_aliases
+                        else (False, None)
+                    )
+                    return {
+                        "status": "ok",
+                        "rawValue": raw_term,
+                        "normalizedValue": norm_hit["canonicalName"],
+                        "parsedValue": norm_hit["canonicalName"],
+                        "evidence": extract_evidence or raw_term,
+                        "confidence": extract_conf,
+                        "group": norm_hit,
+                        "path": "dict_recheck_hit",
+                        "chunkCount": 0,
+                        "candidateGroupCount": len(active_groups),
+                        "tieBreakerCalled": False,
+                        "pairVerifyCalled": pair_verify_called,
+                        "pairVerifyRejected": pair_verify_rejected,
+                        "autoAliasAdded": auto_added,
+                        "autoAliasTerm": auto_term,
+                        "llmCallCount": llm_calls_here,
+                        "created": False,
+                    }
+                else:
+                    # Pairwise gate rejected the Stage 1 rewrite (e.g. generic vs specific subtype).
+                    if _terms_share_root(cleaned_raw, norm_term_val) or source_val_str is not None:
+                        norm_term_val = cleaned_raw
+                    else:
+                        return _missing_result()
 
         # ------------------------------------------------------------------
         # Stage 2: Chunked canonical-only synonym alignment (ONLY when active_groups is non-empty!)
@@ -1083,8 +1479,6 @@ async def run_tree_extraction(
             else []
         )
         tie_breaker_called = False
-        pair_verify_called = False
-        pair_verify_rejected = False
         used_legacy_direct_match = False
         chosen_group: dict[str, Any] | None = None
         chosen_conf = extract_conf
@@ -1152,27 +1546,13 @@ async def run_tree_extraction(
                     used_legacy_direct_match = True
 
         # Stage 2.5: Focused Pairwise Merge Verification Gate (100% domain-agnostic)
-        # Fires ONLY when Stage 2 proposes merging two distinct strings (norm_term_val != canonicalName),
-        # preventing 2B list-selection attention-dilution false merges at minimal latency (~1 call only on proposed merges).
+        # Fires whenever Stage 2 proposes merging two distinct strings (with Thinking escalation on cross-script pairs).
         if (
             chosen_group is not None
             and not used_legacy_direct_match
             and normalize_alias_key(norm_term_val) != normalize_alias_key(chosen_group["canonicalName"])
         ):
-            pair_verify_called = True
-            pv_sys = build_standard_guided_pair_verify_prompt(attr)
-            total_llm_calls += 1
-            llm_calls_here += 1
-            pv_res = await model_client.chat_completion(
-                static_system_prompt=pv_sys,
-                user_content=f"值A：{norm_term_val}\n值B：{chosen_group['canonicalName']}\n判断值A与值B是否严格等价。",
-                tier=model_tier,  # type: ignore[arg-type]
-                thinking=False,
-                expect_json=True,
-            )
-            pv_parsed = _parse_pair_verify_response(pv_res.parsedJson)
-            if not pv_parsed["same"]:
-                pair_verify_rejected = True
+            if not await _verify_pair(norm_term_val, chosen_group["canonicalName"]):
                 chosen_group = None
 
         if chosen_group is not None:
@@ -1204,11 +1584,19 @@ async def run_tree_extraction(
             }
 
         # 0 chunks matched (or proposed merge rejected by pairwise verifier) -> atomically create a new group.
+        # Verify any non-trivial Stage 1 rewrite before naming a new group differently from `cleaned_raw`.
+        if not legacy_direct_match and normalize_alias_key(norm_term_val) != normalize_alias_key(cleaned_raw):
+            if not await _verify_pair(cleaned_raw, norm_term_val):
+                if _terms_share_root(cleaned_raw, norm_term_val) or source_val_str is not None:
+                    norm_term_val = cleaned_raw
+                else:
+                    return _missing_result(chunk_count=len(chunks), tb_called=tie_breaker_called)
+
         # Guard: never allow canonical_name to collide with an existing rejected canonical name.
         existing_canon_keys = {normalize_alias_key(g["canonicalName"]) for g in active_groups}
         canonical_for_new = norm_term_val
         if normalize_alias_key(canonical_for_new) in existing_canon_keys:
-            canonical_for_new = raw_term
+            canonical_for_new = cleaned_raw
 
         norm_alias_key = normalize_alias_key(raw_term)
         grp, created = store.create_group_for_value_atomic(
@@ -1221,7 +1609,7 @@ async def run_tree_extraction(
             status=new_status,
             alias_source="auto_new",
         )
-        # Also attach clean source_val (e.g. bilingual "ROLEX/劳力士") so future rows hit Stage 0 dict_hit!
+        # Also attach clean source_val (e.g. bilingual 'ACME/星辰') so future rows hit Stage 0 dict_hit!
         if created and source_val_str and normalize_alias_key(source_val_str) not in (
             norm_alias_key,
             normalize_alias_key(canonical_for_new),
@@ -1354,8 +1742,9 @@ async def run_tree_extraction(
                     }
                     return resolved_group_ids
 
-            # 1b. Decoupled 2-stage standard_guided matching (with source_val context if present)
+            # 1b. Decoupled 2-stage standard_guided matching (with cross-attribute field isolation!)
             eff_input = clean_text
+            grounding_text = clean_text
             sv_clean_str: str | None = None
             if source_val is not None and matched_field:
                 sv_fmt = ", ".join(str(x) for x in source_val) if isinstance(source_val, list) else str(source_val)
@@ -1363,11 +1752,49 @@ async def run_tree_extraction(
                     sv_clean_str = sv_fmt.strip() or None
                 if sv_fmt not in eff_input:
                     eff_input = f"{matched_field}: {sv_fmt}\n{eff_input}".strip()
+                    grounding_text = eff_input
+            elif depth > 0:
+                # Non-root leaf attribute without its own source field: strip standalone lines belonging
+                # exclusively to other attributes' source fields and mask their long values (>= 4 chars)
+                # from grounding text so brand/series/model words cannot bleed into unrelated attributes.
+                own_fields = all_tree_source_fields.get(code, set())
+                other_fields: set[str] = set()
+                other_entity_fields: set[str] = set()
+                for ac_other, fset in all_tree_source_fields.items():
+                    if ac_other != code:
+                        other_fields.update(fset - own_fields)
+                for ac_other, fset in all_tree_entity_fields.items():
+                    if ac_other != code:
+                        other_entity_fields.update(fset - own_fields)
+                if other_fields:
+                    kept_lines: list[str] = []
+                    excluded_spans: list[str] = []
+                    for ln in clean_text.splitlines():
+                        colon_pos = ln.find(":")
+                        if colon_pos > 0:
+                            fk = ln[:colon_pos].strip()
+                            fv = ln[colon_pos + 1 :].strip()
+                            if fk in other_fields:
+                                if fk in other_entity_fields and len(fv) >= 4:
+                                    excluded_spans.append(fv)
+                                continue
+                        kept_lines.append(ln)
+                    if isinstance(raw_item, dict):
+                        for fk in other_entity_fields:
+                            rv = raw_item.get(fk)
+                            if isinstance(rv, str) and len(rv.strip()) >= 4:
+                                excluded_spans.append(rv.strip())
+                    eff_input = "\n".join(kept_lines).strip() or clean_text
+                    masked = eff_input
+                    for sp in sorted(set(excluded_spans), key=len, reverse=True):
+                        masked = re.sub(re.escape(sp), " ", masked, flags=re.IGNORECASE)
+                    grounding_text = masked
 
             sg_res = await _run_standard_guided_llm(
                 attr=attr,
                 scope_key=scope_key,
                 user_input_text=eff_input,
+                grounding_text=grounding_text,
                 source_val_str=sv_clean_str,
             )
             attr_llm_calls += int(sg_res.get("llmCallCount") or 0)
@@ -1493,7 +1920,28 @@ async def run_tree_extraction(
             confidence = 0.0
             source = "text"
 
+            use_source_directly = False
+            source_conflict_note = ""
             if source_val is not None:
+                cand_src = str(source_val[0] if isinstance(source_val, list) else source_val).strip()
+                is_identifier = str(attr.get("valueType") or "").strip().lower() == "identifier"
+                if not is_identifier:
+                    use_source_directly = True
+                elif _is_clean_exact_code(cand_src, attr) and not _has_title_identifier_conflict(cand_src, raw_item):
+                    use_source_directly = True
+                else:
+                    if _has_title_identifier_conflict(cand_src, raw_item):
+                        source_conflict_note = (
+                            f"\n注意：目录字段 {matched_field}={cand_src} 与标题中的编号不一致，"
+                            "请核对标题并优先提取标题中真正属于本商品的纯净编码。"
+                        )
+                    else:
+                        source_conflict_note = (
+                            f"\n注意：源字段 {matched_field}={cand_src} 含非编码修饰文字或格式不规范，"
+                            "请仅提取其中纯净的字母/数字核心编码主体（不含中文、引号或括号备注）；若无有效编号则返回 MISSING。"
+                        )
+
+            if use_source_directly:
                 raw_code_val = source_val[0] if isinstance(source_val, list) else source_val
                 evidence = f"源字段 {matched_field}: {raw_code_val}"
                 confidence = 1.0
@@ -1504,7 +1952,7 @@ async def run_tree_extraction(
                 attr_llm_calls += 1
                 res = await model_client.chat_completion(
                     static_system_prompt=sys_prompt,
-                    user_content=f"【商品信息】\n{clean_text or '（空文本）'}",
+                    user_content=f"【商品信息】\n{clean_text or '（空文本）'}{source_conflict_note}",
                     tier=model_tier,  # type: ignore[arg-type]
                     thinking=False,
                     expect_json=True,
@@ -1513,12 +1961,14 @@ async def run_tree_extraction(
                 st = str(obj.get("status") or "MISSING").strip().upper()
                 cand_code = obj.get("code") if "code" in obj else obj.get("rawValue")
                 if st != "MISSING" and not is_placeholder_value(cand_code):
-                    raw_code_val = str(cand_code).strip()
-                    evidence = str(obj.get("evidence") or raw_code_val).strip()
-                    try:
-                        confidence = round(max(0.0, min(1.0, float(obj.get("confidence", 0.92)))), 4)
-                    except (TypeError, ValueError):
-                        confidence = 0.92
+                    cleaned_code = _sanitize_exact_code_candidate(str(cand_code), attr)
+                    if cleaned_code and _is_clean_exact_code(cleaned_code, attr):
+                        raw_code_val = cleaned_code
+                        evidence = str(obj.get("evidence") or cleaned_code).strip()
+                        try:
+                            confidence = round(max(0.0, min(1.0, float(obj.get("confidence", 0.92)))), 4)
+                        except (TypeError, ValueError):
+                            confidence = 0.92
 
             if raw_code_val is not None and not is_placeholder_value(raw_code_val):
                 parsed_id, alias_key = _normalize_exact_code(attr, raw_code_val)
@@ -1551,7 +2001,7 @@ async def run_tree_extraction(
                     "warning": None,
                 }
 
-            # On-demand VLM image supplement (e.g. OCR watch dial / engraved serial code)
+            # On-demand VLM image supplement (e.g. OCR product label / engraved serial code)
             if clean_images and _should_trigger_image(attr, attributes_out[code]):
                 vlm_out, vlm_calls = await _run_single_attr_vlm(attr)
                 attr_llm_calls += vlm_calls
@@ -1659,10 +2109,18 @@ async def run_tree_extraction(
         source = "text"
 
         if source_val is not None:
-            raw_val = source_val
-            evidence = f"源字段 {matched_field}: {source_val}"
-            confidence = 1.0
-            source = "source_field"
+            if attr.get("multiValue") and isinstance(source_val, list):
+                filtered_mv = _filter_raw_only_multivalue(source_val, attr)
+                if filtered_mv:
+                    raw_val = filtered_mv
+                    evidence = f"源字段 {matched_field}: {filtered_mv}"
+                    confidence = 1.0
+                    source = "source_field"
+            else:
+                raw_val = source_val
+                evidence = f"源字段 {matched_field}: {source_val}"
+                confidence = 1.0
+                source = "source_field"
         else:
             sys_prompt = build_raw_only_system_prompt(attr)
             total_llm_calls += 1

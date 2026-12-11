@@ -1782,6 +1782,7 @@ class ProductIntelStore:
         """
         canon = (canonical_name or raw_value).strip()
         norm = normalized_alias or normalize_alias_key(raw_value)
+        canon_norm = normalize_alias_key(canon)
         now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn:
             conn.isolation_level = None
@@ -1804,6 +1805,35 @@ class ProductIntelStore:
                     if resolved is not None:
                         return self._row_to_group(conn, resolved, include_aliases=False), False
 
+                # Also check canonical_name alias key so concurrent inserts with distinct raw aliases
+                # for the same canonical_name converge onto one group instead of creating duplicates.
+                if canon_norm and canon_norm != norm:
+                    existing_canon = conn.execute(
+                        """
+                        SELECT id, group_id FROM pi_attr_aliases
+                        WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
+                        """,
+                        (profile_id, attr_code, scope_key, canon_norm),
+                    ).fetchone()
+                    if existing_canon is not None:
+                        resolved = self._resolve_group_row_conn(conn, existing_canon["group_id"])
+                        if resolved is not None:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO pi_attr_aliases (
+                                    id, profile_id, attr_code, scope_key, group_id,
+                                    raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                                """,
+                                (f"als_{uuid.uuid4().hex[:10]}", profile_id, attr_code, scope_key, resolved["id"], raw_value.strip(), norm, alias_source, now, now),
+                            )
+                            conn.execute(
+                                "UPDATE pi_attr_aliases SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
+                                (now, existing_canon["id"]),
+                            )
+                            conn.execute("COMMIT")
+                            return self._row_to_group(conn, resolved, include_aliases=False), False
+
                 gid = f"grp_{uuid.uuid4().hex[:10]}"
                 code = self._generate_group_code(conn, profile_id, attr_code, scope_key)
                 conn.execute(
@@ -1824,7 +1854,6 @@ class ProductIntelStore:
                     """,
                     (f"als_{uuid.uuid4().hex[:10]}", profile_id, attr_code, scope_key, gid, raw_value.strip(), norm, alias_source, now, now),
                 )
-                canon_norm = normalize_alias_key(canon)
                 if canon_norm and canon_norm != norm:
                     conn.execute(
                         """

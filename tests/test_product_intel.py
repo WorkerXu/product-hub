@@ -1387,6 +1387,10 @@ async def test_v2_six_level_recursive_tree_disable_and_override(tmp_path: Path):
                     }],
                 }
             raise AssertionError("Parent override_attr must be skipped after child override ran!")
+        if "单属性数值/文本抽取引擎" in sys_msg:
+            out = {"reason": "未提及", "status": "MISSING", "evidence": None, "rawValue": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
         raise AssertionError(f"Unexpected prompt: {sys_msg[:120]}")
 
     srv = _MockWeMMServer(_mock_llm)
@@ -2231,9 +2235,16 @@ async def test_v2_decoupled_anti_hallucination_leaked_canonical_and_rect_numeric
             else:
                 out = {"found": False, "evidence": None, "rawTerm": None, "normalizedTerm": None, "confidence": 0.0}
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+        if "同义词二元复核引擎" in sys_msg:
+            out = {"reason": "18k红金与18k玫瑰金等价", "same": True}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
         if "标准词同义判定引擎" in sys_msg:
             out = {"reason": "18k玫瑰金与精钢不同材质", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.95}
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+        if "单属性数值/文本抽取引擎" in sys_msg:
+            out = {"reason": "未提及", "status": "MISSING", "evidence": None, "rawValue": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
         raise AssertionError(f"Unexpected prompt: {sys_msg[:120]}")
 
     srv = _MockWeMMServer(_mock_llm)
@@ -2306,6 +2317,10 @@ async def test_v2_pairwise_merge_verification_gate_and_concurrent_trace_counts(t
                 out = {"reason": "无匹配", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.9}
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
+        if "单属性数值/文本抽取引擎" in sys_msg:
+            out = {"reason": "未提及", "status": "MISSING", "evidence": None, "rawValue": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
         raise AssertionError(f"Unexpected prompt: {sys_msg[:120]}")
 
     srv = _MockWeMMServer(_mock_llm)
@@ -2355,5 +2370,297 @@ async def test_v2_pairwise_merge_verification_gate_and_concurrent_trace_counts(t
         assert is_cjk_rewrite_plausible("Cal.4069", "自动机械", "机芯类型：Cal.4069") is False
         assert is_cjk_rewrite_plausible("BLACK", "黑色", "dial_color: BLACK") is True
         assert is_cjk_rewrite_plausible("316L精钢", "精钢", "case_material: 316L精钢") is True
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_stage1_rewrite_gate_field_bleed_dirty_code_and_structured_vlm(tmp_path: Path):
+    """Verify general engine hardening against all Stage-A audit blockers:
+    1. Stage 1 rewrite hitting an existing group MUST pass Pairwise Verification Gate (blocks '18K金' -> '18k黄金').
+    2. Cross-attribute field bleed ('series_name: BLACK -TIE') is blocked on 'color', triggering zero-text VLM.
+    3. Dirty exact_code source fields (CJK/brackets/no-digits) & title conflicts fall back cleanly to LLM.
+    4. Declarative visualSchema + visualRules deterministically map VLM observations and reject 'ambiguous'.
+    5. parseConfig deterministic cleanup (stripParentAttrPrefix, stripSuffixes, stripQuotes) + multiValue filtering.
+    6. Concurrent create_group_for_value_atomic converges distinct raw aliases sharing a canonical_name.
+    """
+    seen_vlm_prompts: list[str] = []
+    pair_calls: list[tuple[str, bool]] = []
+    tiny_img = _data_url(_make_png_bytes((64, 64), (180, 180, 180, 255)))
+
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        user_msg = body["messages"][1]["content"]
+        txt = str(user_msg)
+        thinking_flag = bool((body.get("chat_template_kwargs") or {}).get("enable_thinking", False))
+
+        if "视觉单属性补抽引擎" in sys_msg:
+            seen_vlm_prompts.append(txt)
+            # Zero-text contamination: default includeTextContext=False for non-OCR visual attributes!
+            assert "已有商品文本参考" not in txt
+            if "目标属性：表带材质" in sys_msg:
+                out = {
+                    "evidence": "黑色鳄鱼纹软表带",
+                    "status": "ok",
+                    "observations": {"structure": "整条软表带", "surface": "鳄鱼皮方格压纹", "colorTone": "黑色"},
+                    "imageIndex": 0,
+                    "confidence": 0.93,
+                }
+            elif "目标属性：外观颜色" in sys_msg:
+                out = {"evidence": "银色主体表面", "rawValue": "银色", "imageIndex": 0, "confidence": 0.92, "status": "ok"}
+            else:
+                out = {"evidence": "模糊无法确认", "rawValue": "未知", "imageIndex": 0, "confidence": 0.4, "status": "ambiguous"}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "同义词二元复核引擎" in sys_msg:
+            pair_calls.append((txt, thinking_flag))
+            if "18K金" in txt and "18k黄金" in txt:
+                out = {"reason": "泛称18K金与指定颜色18k黄金属上下位不等价", "same": False}
+            elif "庐米诺" in txt and "luminor due" in txt:
+                # Cross-script pair must automatically escalate to thinking=True!
+                assert thinking_flag is True
+                out = {"reason": "luminor due含额外子系列限定词due", "same": False}
+            else:
+                out = {"reason": "等价", "same": True}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "单属性抽取引擎" in sys_msg:
+            if "目标属性：一级品类" in sys_msg:
+                out = {"reason": "腕表", "found": True, "evidence": "腕表", "rawTerm": "腕表", "normalizedTerm": "腕表", "confidence": 0.99}
+            elif "目标属性：品牌" in sys_msg:
+                out = {"reason": "品牌", "found": True, "evidence": "品牌X", "rawTerm": "品牌X", "normalizedTerm": "品牌X", "confidence": 0.99}
+            elif "目标属性：系列" in sys_msg:
+                if "庐米诺" in txt:
+                    out = {"reason": "系列", "found": True, "evidence": "庐米诺", "rawTerm": "庐米诺", "normalizedTerm": "庐米诺", "confidence": 0.96}
+                else:
+                    out = {"reason": "系列", "found": True, "evidence": '品牌X BLACK -TIE系列"', "rawTerm": '品牌X BLACK -TIE系列"', "normalizedTerm": '品牌X BLACK -TIE系列"', "confidence": 0.96}
+            elif "目标属性：材质" in sys_msg:
+                # Simulate Stage 1 prematurely rewriting generic '18K金' -> specific '18k黄金'
+                out = {"reason": "原文写18K金", "found": True, "evidence": "18K金", "rawTerm": "18K金", "normalizedTerm": "18k黄金", "confidence": 0.92}
+            elif "目标属性：外观颜色" in sys_msg:
+                # Simulate Stage 1 grabbing 'BLACK' from title's 'BLACK -TIE' series phrase -> must be blocked by field-exclusion guard!
+                out = {"reason": "标题含BLACK", "found": True, "evidence": "BLACK -TIE", "rawTerm": "BLACK", "normalizedTerm": "黑色", "confidence": 0.9}
+            elif "目标属性：表带材质" in sys_msg or "目标属性：形状" in sys_msg:
+                out = {"reason": "未提及", "found": False, "evidence": None, "rawTerm": None, "normalizedTerm": None, "confidence": 0.0}
+            else:
+                out = {"reason": "未提及", "found": False, "evidence": None, "rawTerm": None, "normalizedTerm": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "标准词同义判定引擎" in sys_msg:
+            if "当前属性：【系列】" in sys_msg and '"luminor due"' in sys_msg and "庐米诺" in txt:
+                # Simulate Stage 2 falsely proposing luminor due for 庐米诺 -> caught by cross-script Thinking pairwise gate!
+                out = {"reason": "中英对应", "isExactSynonym": True, "matchedCanonical": "luminor due", "confidence": 0.88}
+            else:
+                out = {"reason": "无匹配", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.9}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "型号/编号/标识码抽取引擎" in sys_msg:
+            if "Q1758121" in txt:
+                out = {"evidence": "Q1758121", "status": "OK", "code": "Q1758121", "confidence": 0.97}
+            elif "5960R-011" in txt:
+                out = {"evidence": "5960R-011", "status": "OK", "code": "5960R-011(Pilot)", "confidence": 0.95}
+            else:
+                out = {"evidence": None, "status": "MISSING", "code": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "单属性数值/文本抽取引擎" in sys_msg:
+            out = {"reason": "未提及", "status": "MISSING", "evidence": None, "rawValue": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        raise AssertionError(f"Unexpected prompt: {sys_msg[:120]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        # Verify model_client sampling guard never allows override to flip thinking=False -> True
+        sp_inst = ModelClient().build_sampling_profile(thinking=False, sampling_override={"enable_thinking": True, "temperature": 0.0})
+        assert sp_inst["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
+        assert sp_inst["temperature"] == 0.0
+
+        prof = svc.store.create_profile(name="全面通用加固测试", discover_undiscovered=False)
+        pid = prof["id"]
+        root_id = prof["rootNodeId"]
+        assert root_id is not None
+
+        svc.store.upsert_attribute(pid, {"nodeId": root_id, "code": "category", "label": "一级品类", "extractionStrategy": "standard_guided", "sourceFieldHints": ["category_name"], "sortOrder": 10})
+        cat_grp = svc.store.create_group(profile_id=pid, attr_code="category", canonical_name="腕表")
+        child = svc.store.create_tree_node(profile_id=pid, parent_node_id=root_id, route_attr_code="category", route_group_id=cat_grp["id"], name="腕表")
+        cid = child["id"]
+
+        svc.store.upsert_attribute(pid, {"nodeId": cid, "code": "brand", "label": "品牌", "extractionStrategy": "standard_guided", "sourceFieldHints": ["brand_name"], "sortOrder": 10})
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": cid,
+                "code": "series",
+                "label": "系列",
+                "extractionStrategy": "standard_guided",
+                "scopeAttrCodes": ["brand"],
+                "sourceFieldHints": ["series_name"],
+                "parseConfig": {"stripQuotes": True, "stripParentAttrPrefix": True, "stripSuffixes": ["系列", "腕表"]},
+                "sortOrder": 20,
+            },
+        )
+        svc.store.upsert_attribute(pid, {"nodeId": cid, "code": "material", "label": "材质", "extractionStrategy": "standard_guided", "sortOrder": 30})
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": cid,
+                "code": "color",
+                "label": "外观颜色",
+                "extractionStrategy": "standard_guided",
+                "imagePolicy": "on_missing",
+                "imageConfig": {"visualHint": "观察表盘颜色", "requiresOcr": False},
+                "sortOrder": 40,
+            },
+        )
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": cid,
+                "code": "strap_material",
+                "label": "表带材质",
+                "extractionStrategy": "standard_guided",
+                "imagePolicy": "on_missing",
+                "imageConfig": {
+                    "requiresOcr": False,
+                    "visualSchema": [
+                        {"key": "structure", "label": "结构", "options": ["多节拼接硬链带", "整条软表带"]},
+                        {"key": "surface", "label": "纹理", "options": ["鳄鱼皮方格压纹", "光面或细纹皮革"]},
+                        {"key": "colorTone", "label": "颜色", "options": ["黑色", "银色"]},
+                    ],
+                    "visualRules": [
+                        {"when": {"surface": ["鳄鱼皮方格压纹"]}, "value": "鳄鱼皮"},
+                        {"when": {"surface": ["光面或细纹皮革"]}, "value": "皮革"},
+                    ],
+                },
+                "sortOrder": 50,
+            },
+        )
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": cid,
+                "code": "shape",
+                "label": "形状",
+                "extractionStrategy": "standard_guided",
+                "imagePolicy": "on_missing",
+                "imageConfig": {"visualHint": "观察形状", "requiresOcr": False},
+                "sortOrder": 55,
+            },
+        )
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": cid,
+                "code": "model_code",
+                "label": "型号",
+                "valueType": "identifier",
+                "extractionStrategy": "exact_code",
+                "scopeAttrCodes": ["brand"],
+                "sourceFieldHints": ["model"],
+                "sortOrder": 60,
+            },
+        )
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": cid,
+                "code": "functions",
+                "label": "功能",
+                "valueType": "text",
+                "multiValue": True,
+                "extractionStrategy": "raw_only",
+                "sourceFieldHints": ["functions"],
+                "parseConfig": {"maxItemLength": 10, "excludeSentencePunctuation": True},
+                "sortOrder": 70,
+            },
+        )
+
+        # Pre-seed '18k黄金' group to test Stage 1 rewrite ('18K金' -> '18k黄金') Pairwise Gate!
+        gold_grp = svc.store.create_group(profile_id=pid, attr_code="material", canonical_name="18k黄金")
+
+        # Run 1: dirty model_code with CJK, series with prefix+suffix+quote, BLACK -TIE bleed, 18K金 rewrite, prose functions
+        res1 = await svc.process_single(
+            profile_id=pid,
+            text="title: 品牌X BLACK -TIE 18K金 5960R-011 玫瑰金\ncategory_name: 腕表\nbrand_name: 品牌X\nseries_name: BLACK -TIE",
+            images=[tiny_img],
+            item={
+                "title": "品牌X BLACK -TIE 18K金 5960R-011 玫瑰金",
+                "category_name": "腕表",
+                "brand_name": "品牌X",
+                "series_name": "BLACK -TIE",
+                "model": "5960R-011 玫瑰金",
+                "functions": ["日期显示", "显示十二生肖、五行、天干和闰月。", "手工抛光的表盘侧电机发条匣"],
+            },
+            bypass_cache=True,
+        )
+
+        # 1. Stage 1 rewrite '18K金' -> '18k黄金' was REJECTED by Pairwise Gate -> distinct '18K金' group, ZERO alias pollution on 18k黄金!
+        assert res1["groups"]["material"]["groupId"] != gold_grp["id"]
+        assert res1["groups"]["material"]["canonicalName"] == "18K金"
+        assert res1["trace"]["attributes"]["material"]["pairVerifyCalled"] is True
+        assert res1["trace"]["attributes"]["material"]["pairVerifyRejected"] is True
+        gold_aliases = [a["rawAlias"] for a in svc.store.list_aliases(gold_grp["id"])]
+        assert "18K金" not in gold_aliases
+
+        # 2. Cross-attribute bleed ('BLACK' from 'BLACK -TIE') blocked -> VLM filled '银色' with ZERO text context!
+        assert res1["attributes"]["color"]["source"] == "image"
+        assert res1["attributes"]["color"]["normalizedValue"] == "银色"
+
+        # 3. Declarative visualSchema + visualRules mapped observations -> '鳄鱼皮', and 'ambiguous' shape was rejected to 'missing'!
+        assert res1["attributes"]["strap_material"]["source"] == "image"
+        assert res1["attributes"]["strap_material"]["normalizedValue"] == "鳄鱼皮"
+        assert res1["attributes"]["shape"]["status"] == "missing"
+
+        # 4. Dirty source model_code ('5960R-011 玫瑰金') fell back to LLM and stripped '(Pilot)' -> '5960R011'!
+        assert res1["attributes"]["model_code"]["normalizedValue"] == "5960R011"
+        assert res1["attributes"]["model_code"]["source"] == "text"
+
+        # 5. parseConfig deterministic cleanup stripped brand prefix, trailing '系列', and stray quote!
+        assert res1["groups"]["series"]["canonicalName"] == "BLACK -TIE"
+
+        # 6. multiValue prose filter kept '日期显示' and dropped long/sentence noise!
+        assert res1["attributes"]["functions"]["normalizedValue"] == ["日期显示"]
+
+        # Run 2: title-vs-source model conflict ('137410-001' vs title 'Q1758121') + cross-script Thinking pairwise gate ('庐米诺' vs 'luminor due')
+        brand_grp_code = res1["groups"]["brand"]["groupCode"]
+        svc.store.create_group(profile_id=pid, attr_code="series", scope_key=f"brand:{brand_grp_code}", canonical_name="luminor due")
+        res2 = await svc.process_single(
+            profile_id=pid,
+            text="title: 品牌X 庐米诺 Q1758121\ncategory_name: 腕表\nbrand_name: 品牌X\nseries_name: 庐米诺",
+            item={
+                "title": "品牌X 庐米诺 Q1758121",
+                "category_name": "腕表",
+                "brand_name": "品牌X",
+                "series_name": "庐米诺",
+                "model": "137410-001",
+            },
+            bypass_cache=True,
+        )
+        assert res2["attributes"]["model_code"]["normalizedValue"] == "Q1758121"
+        assert res2["groups"]["series"]["canonicalName"] == "庐米诺"
+        assert res2["trace"]["attributes"]["series"]["pairVerifyRejected"] is True
+
+        # 7. Concurrent create_group_for_value_atomic with distinct raw aliases sharing canonical_name converges to 1 group!
+        g_a, created_a = svc.store.create_group_for_value_atomic(
+            profile_id=pid,
+            attr_code="brand",
+            scope_key="",
+            raw_value="ACME/星辰",
+            normalized_alias="acme/星辰",
+            canonical_name="星辰",
+        )
+        g_b, created_b = svc.store.create_group_for_value_atomic(
+            profile_id=pid,
+            attr_code="brand",
+            scope_key="",
+            raw_value="ACME",
+            normalized_alias="acme",
+            canonical_name="星辰",
+        )
+        assert created_a is True and created_b is False
+        assert g_a["id"] == g_b["id"]
     finally:
         srv.close()

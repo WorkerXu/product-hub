@@ -195,17 +195,18 @@ class ModelClient:
         thinking: bool = False,
         sampling_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Return OpenAI-compatible sampling kwargs matching WeMM-Ecom official Best Practices."""
+        """Return OpenAI-compatible sampling kwargs (defaulting to WeMM-Ecom profiles with optional per-mode overrides)."""
         base = dict(WEMM_THINKING_OCR_SAMPLING if thinking else WEMM_INSTRUCT_STRUCTURED_SAMPLING)
         override = sampling_override or {}
-        # Guard: do not apply instruct-only low-temperature overrides onto thinking=True calls
-        # unless the caller explicitly sets enable_thinking=True in sampling_override.
+        # Guard: apply instruct overrides only when thinking=False, and thinking overrides only when
+        # thinking=True & override explicitly targets thinking mode; never let override flip the requested mode.
         if (not thinking) or bool(override.get("enable_thinking")):
             for key, val in override.items():
-                if val is not None:
-                    base[key] = val
+                if key == "enable_thinking" or val is None:
+                    continue
+                base[key] = val
 
-        enable_thinking = bool(base.get("enable_thinking", thinking))
+        enable_thinking = bool(thinking)
         return {
             "temperature": float(base["temperature"]),
             "top_p": float(base["top_p"]),
