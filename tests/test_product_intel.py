@@ -2455,6 +2455,9 @@ async def test_v2_stage1_rewrite_gate_field_bleed_dirty_code_and_structured_vlm(
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
 
         if "型号/编号/标识码抽取引擎" in sys_msg:
+            if "137410-001" in txt:
+                # Conflicting `model:` line must have been stripped before invoking LLM!
+                raise AssertionError("Conflicting model: line was not stripped from exact_code LLM input!")
             if "Q1758121" in txt:
                 out = {"evidence": "Q1758121", "status": "OK", "code": "Q1758121", "confidence": 0.97}
             elif "5960R-011" in txt:
@@ -2560,7 +2563,20 @@ async def test_v2_stage1_rewrite_gate_field_bleed_dirty_code_and_structured_vlm(
                 "extractionStrategy": "exact_code",
                 "scopeAttrCodes": ["brand"],
                 "sourceFieldHints": ["model"],
+                "parseConfig": {"crossCheckTitle": True},
                 "sortOrder": 60,
+            },
+        )
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": cid,
+                "code": "caliber_code",
+                "label": "机芯编号",
+                "valueType": "identifier",
+                "extractionStrategy": "exact_code",
+                "sourceFieldHints": ["caliber"],
+                "sortOrder": 62,
             },
         )
         svc.store.upsert_attribute(
@@ -2629,17 +2645,22 @@ async def test_v2_stage1_rewrite_gate_field_bleed_dirty_code_and_structured_vlm(
         svc.store.create_group(profile_id=pid, attr_code="series", scope_key=f"brand:{brand_grp_code}", canonical_name="luminor due")
         res2 = await svc.process_single(
             profile_id=pid,
-            text="title: 品牌X 庐米诺 Q1758121\ncategory_name: 腕表\nbrand_name: 品牌X\nseries_name: 庐米诺",
+            text="title: 品牌X 庐米诺 Q1758121\ncategory_name: 腕表\nbrand_name: 品牌X\nseries_name: 庐米诺\nmodel: 137410-001\ncaliber: CAL.3091",
             item={
                 "title": "品牌X 庐米诺 Q1758121",
                 "category_name": "腕表",
                 "brand_name": "品牌X",
                 "series_name": "庐米诺",
                 "model": "137410-001",
+                "caliber": "CAL.3091",
             },
             bypass_cache=True,
         )
         assert res2["attributes"]["model_code"]["normalizedValue"] == "Q1758121"
+        # caliber_code has crossCheckTitle=False -> passes straight through from source_field in 0 LLM calls!
+        assert res2["attributes"]["caliber_code"]["normalizedValue"] == "CAL.3091"
+        assert res2["attributes"]["caliber_code"]["source"] == "source_field"
+        assert res2["trace"]["attributes"]["caliber_code"]["llmCallCount"] == 0
         assert res2["groups"]["series"]["canonicalName"] == "庐米诺"
         assert res2["trace"]["attributes"]["series"]["pairVerifyRejected"] is True
 
@@ -2662,5 +2683,224 @@ async def test_v2_stage1_rewrite_gate_field_bleed_dirty_code_and_structured_vlm(
         )
         assert created_a is True and created_b is False
         assert g_a["id"] == g_b["id"]
+
+        # 8. _evaluate_visual_rules unwraps 1-element list observations & parseConfig.stripPatterns cleans suffixes!
+        from product_intel.tree_runner import _apply_parse_config_term_cleanup, _evaluate_visual_rules
+
+        mapped = _evaluate_visual_rules(
+            {"structure": ["整条软表带"], "surface": ["橡胶硅胶或凹槽运动带"], "colorTone": ["纯黑色"]},
+            [{"when": {"surface": ["橡胶硅胶或凹槽运动带"]}, "value": "橡胶"}],
+        )
+        assert mapped == "橡胶"
+        cleaned_mat = _apply_parse_config_term_cleanup(
+            "18Kt玫瑰金|镶钻",
+            {"parseConfig": {"stripPatterns": [r"[|｜,，、\s]*镶嵌?.*$", r"(?:表壳|表圈)$"]}},
+            {},
+            {},
+        )
+        assert cleaned_mat == "18Kt玫瑰金"
+        cleaned_bezel = _apply_parse_config_term_cleanup(
+            "硬质合金表圈",
+            {"parseConfig": {"stripPatterns": [r"[|｜,，、\s]*镶嵌?.*$", r"(?:表壳|表圈)$"]}},
+            {},
+            {},
+        )
+        assert cleaned_bezel == "硬质合金"
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_coarse_grouping_and_source_label_annotation(tmp_path: Path):
+    """Verify `groupingConfig.allowCoarseGrouping=True` permits coarse taxonomy bucketing (e.g. 帽子->配饰,
+    慢跑裤->服装) without hypernym rejection, and matched source fields receive human-readable label headers.
+    """
+    seen_user_texts: list[str] = []
+
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        txt = str(body["messages"][1]["content"])
+        seen_user_texts.append(txt)
+        if "二元复核引擎" in sys_msg:
+            raise AssertionError("Coarse grouping attribute should not trigger fine-grained hypernym Pairwise Gate!")
+        if "单属性抽取引擎" in sys_msg and "目标属性：一级品类" in sys_msg:
+            if "慢跑裤" in txt:
+                out = {"reason": "慢跑裤属服装", "found": True, "evidence": "慢跑裤", "rawTerm": "慢跑裤", "normalizedTerm": "服装", "confidence": 0.96}
+            elif "帽子" in txt:
+                out = {"reason": "帽子属配饰", "found": True, "evidence": "一级品类: 配饰", "rawTerm": "帽子", "normalizedTerm": "配饰", "confidence": 0.96}
+            else:
+                out = {"reason": "无", "found": False, "evidence": None, "rawTerm": None, "normalizedTerm": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+        if "标准词同义判定引擎" in sys_msg:
+            out = {"reason": "无匹配", "isExactSynonym": False, "matchedCanonical": None, "confidence": 0.9}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+        raise AssertionError(f"Unexpected call: {sys_msg[:100]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="粗粒度分类测试", discover_undiscovered=False)
+        pid = prof["id"]
+        root_id = prof["rootNodeId"]
+        assert root_id is not None
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": root_id,
+                "code": "category",
+                "label": "一级品类",
+                "extractionStrategy": "standard_guided",
+                "sourceFieldHints": ["raw_cat_col"],
+                "groupingConfig": {"allowCoarseGrouping": True},
+                "sortOrder": 10,
+            },
+        )
+        svc.store.create_group(profile_id=pid, attr_code="category", canonical_name="配饰")
+
+        r1 = await svc.process_single(
+            profile_id=pid,
+            text="title: 男款有机棉慢跑裤 黑色",
+            item={"title": "男款有机棉慢跑裤 黑色"},
+            bypass_cache=True,
+        )
+        assert r1["groups"]["category"]["canonicalName"] == "服装"
+
+        r2 = await svc.process_single(
+            profile_id=pid,
+            text="title: 经典老花帽子\nraw_cat_col: 配饰",
+            item={"title": "经典老花帽子", "raw_cat_col": "配饰"},
+            bypass_cache=True,
+        )
+        assert r2["groups"]["category"]["canonicalName"] == "配饰"
+        # First call had no source field; second call hit dict_hit directly on raw_cat_col='配饰' -> test label header with unindexed value
+        r3 = await svc.process_single(
+            profile_id=pid,
+            text="title: 棒球帽子\nraw_cat_col: 帽饰",
+            item={"title": "棒球帽子", "raw_cat_col": "帽饰"},
+            bypass_cache=True,
+        )
+        assert r3["groups"]["category"]["canonicalName"] == "配饰"
+        assert any("一级品类: 帽饰" in t for t in seen_user_texts)
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_cjk_entity_mask_placeholder_prefix_and_distinct_identifiers(tmp_path: Path):
+    """Verify:
+    1. 3-char CJK entity values (e.g. series_name='卡普蓝') are masked from sibling color grounding text.
+    2. stripParentAttrPrefix leaving only a placeholder (e.g. '星辰暂无' -> '暂无') returns missing.
+    3. parseConfig.distinctFromAttrs runs model_code before caliber_code, masks model_code from caliber_code input,
+       and rejects any LLM caliber_code colliding with model_code.
+    """
+    caliber_seen_inputs: list[str] = []
+
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        txt = str(body["messages"][1]["content"])
+        if "单属性抽取引擎" in sys_msg:
+            if "目标属性：品牌" in sys_msg:
+                out = {"reason": "品牌", "found": True, "evidence": "品牌: 星辰", "rawTerm": "星辰", "normalizedTerm": "星辰", "confidence": 0.99}
+            elif "目标属性：系列" in sys_msg:
+                if "星辰暂无" in txt:
+                    out = {"reason": "系列", "found": True, "evidence": "系列: 星辰暂无", "rawTerm": "星辰暂无", "normalizedTerm": "星辰暂无", "confidence": 0.95}
+                else:
+                    out = {"reason": "系列", "found": True, "evidence": "系列: 卡普蓝", "rawTerm": "卡普蓝", "normalizedTerm": "卡普蓝", "confidence": 0.98}
+            elif "目标属性：颜色" in sys_msg:
+                # Simulate 2B hallucinating color='卡普蓝' from title -> must be blocked by 3-char CJK entity mask!
+                out = {"reason": "含蓝字", "found": True, "evidence": "卡普蓝", "rawTerm": "卡普蓝", "normalizedTerm": "卡普蓝", "confidence": 0.9}
+            else:
+                out = {"reason": "无", "found": False, "evidence": None, "rawTerm": None, "normalizedTerm": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        if "型号/编号/标识码抽取引擎" in sys_msg:
+            if "目标属性：整表款号" in sys_msg:
+                out = {"evidence": "47450/B01A", "status": "OK", "code": "47450/B01A", "confidence": 0.98}
+            elif "目标属性：机芯编号" in sys_msg:
+                caliber_seen_inputs.append(txt)
+                # Even if model stubbornly outputs the sibling code, distinctFromAttrs rejects collision!
+                out = {"evidence": "47450/B01A", "status": "OK", "code": "47450/B01A", "confidence": 0.9}
+            else:
+                out = {"evidence": None, "status": "MISSING", "code": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+
+        raise AssertionError(f"Unexpected call: {sys_msg[:100]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="跨字段隔离与互斥编号测试", discover_undiscovered=False)
+        pid = prof["id"]
+        root_id = prof["rootNodeId"]
+        assert root_id is not None
+
+        svc.store.upsert_attribute(pid, {"nodeId": root_id, "code": "category", "label": "一级品类", "extractionStrategy": "standard_guided", "sourceFieldHints": ["category_name"], "sortOrder": 10})
+        cat_grp = svc.store.create_group(profile_id=pid, attr_code="category", canonical_name="腕表")
+        child = svc.store.create_tree_node(profile_id=pid, parent_node_id=root_id, route_attr_code="category", route_group_id=cat_grp["id"], name="腕表")
+        cid = child["id"]
+
+        svc.store.upsert_attribute(pid, {"nodeId": cid, "code": "brand", "label": "品牌", "extractionStrategy": "standard_guided", "sourceFieldHints": ["brand_name"], "sortOrder": 10})
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": cid,
+                "code": "series",
+                "label": "系列",
+                "extractionStrategy": "standard_guided",
+                "scopeAttrCodes": ["brand"],
+                "sourceFieldHints": ["series_name"],
+                "parseConfig": {"stripParentAttrPrefix": True},
+                "sortOrder": 20,
+            },
+        )
+        svc.store.upsert_attribute(pid, {"nodeId": cid, "code": "color", "label": "颜色", "extractionStrategy": "standard_guided", "sortOrder": 30})
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": cid,
+                "code": "model_code",
+                "label": "整表款号",
+                "valueType": "identifier",
+                "extractionStrategy": "exact_code",
+                "scopeAttrCodes": ["brand"],
+                "parseConfig": {"crossCheckTitle": True},
+                "sortOrder": 40,
+            },
+        )
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": cid,
+                "code": "caliber_code",
+                "label": "机芯编号",
+                "valueType": "identifier",
+                "extractionStrategy": "exact_code",
+                "parseConfig": {"crossCheckTitle": False, "distinctFromAttrs": ["model_code"]},
+                "sortOrder": 50,
+            },
+        )
+
+        # Case 1: 3-char CJK series '卡普蓝' blocked from color, and model_code '47450/B01A' masked & rejected on caliber_code!
+        r1 = await svc.process_single(
+            profile_id=pid,
+            text="title: 星辰 卡普蓝 47450/B01A\ncategory_name: 腕表\nbrand_name: 星辰\nseries_name: 卡普蓝",
+            item={"title": "星辰 卡普蓝 47450/B01A", "category_name": "腕表", "brand_name": "星辰", "series_name": "卡普蓝"},
+            bypass_cache=True,
+        )
+        assert r1["attributes"]["color"]["status"] == "missing"
+        assert r1["attributes"]["model_code"]["normalizedValue"] == "47450/B01A"
+        assert r1["attributes"]["caliber_code"]["status"] == "missing"
+        assert caliber_seen_inputs and "47450/B01A" not in caliber_seen_inputs[0]
+
+        # Case 2: '星辰暂无' strips parent prefix '星辰' -> '暂无' (placeholder) -> missing!
+        r2 = await svc.process_single(
+            profile_id=pid,
+            text="title: 星辰 星辰暂无 47450/B01A\ncategory_name: 腕表\nbrand_name: 星辰\nseries_name: 星辰暂无",
+            item={"title": "星辰 星辰暂无 47450/B01A", "category_name": "腕表", "brand_name": "星辰", "series_name": "星辰暂无"},
+            bypass_cache=True,
+        )
+        assert r2["attributes"]["series"]["status"] == "missing"
     finally:
         srv.close()

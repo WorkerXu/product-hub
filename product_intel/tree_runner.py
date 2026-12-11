@@ -115,6 +115,30 @@ def _terms_share_root(a: str, b: str) -> bool:
     return False
 
 
+def _is_maskable_entity_span(span: str) -> bool:
+    """Return True when a sibling entity value is long enough to mask safely without over-masking
+    short generic tokens (>= 2 chars when CJK, >= 4 chars when pure ASCII).
+    """
+    s = str(span or "").strip()
+    if not s or is_placeholder_value(s):
+        return False
+    return len(s) >= 2 if _CJK_CHAR_RE.search(s) else len(s) >= 4
+
+
+def _expand_maskable_spans(val: str) -> list[str]:
+    """Collect a full entity string plus any slash-delimited components that qualify for masking."""
+    s = str(val or "").strip()
+    out: list[str] = []
+    if _is_maskable_entity_span(s):
+        out.append(s)
+    if "/" in s or "／" in s:
+        for part in re.split(r"[/／]", s):
+            p = part.strip()
+            if _is_maskable_entity_span(p) and p not in out:
+                out.append(p)
+    return out
+
+
 def _apply_parse_config_term_cleanup(
     term: str,
     attr: dict[str, Any],
@@ -122,7 +146,7 @@ def _apply_parse_config_term_cleanup(
     attributes_out: dict[str, dict[str, Any]],
 ) -> str:
     """Deterministically clean extracted enum/text terms using optional `parseConfig` rules
-    (`stripQuotes`, `stripParentAttrPrefix`, `stripSuffixes`). Zero domain hardcoding.
+    (`stripQuotes`, `stripParentAttrPrefix`, `stripPatterns`, `stripSuffixes`). Zero domain hardcoding.
     """
     cfg = attr.get("parseConfig") or {}
     if not isinstance(cfg, dict) or not term:
@@ -153,9 +177,24 @@ def _apply_parse_config_term_cleanup(
         for pref in sorted({p for p in prefix_cands if len(p) >= 2}, key=len, reverse=True):
             if s.casefold().startswith(pref.casefold()) and len(s) > len(pref):
                 rem = s[len(pref) :].lstrip(" -_/·:：")
-                if rem and not is_placeholder_value(rem):
-                    s = rem
-                    break
+                if not rem or is_placeholder_value(rem):
+                    # Stripping the parent prefix left only a placeholder (e.g. "<brand>暂无") -> empty/missing!
+                    return ""
+                s = rem
+                break
+
+    raw_patterns = cfg.get("stripPatterns")
+    if isinstance(raw_patterns, list):
+        for pat in raw_patterns:
+            pat_str = str(pat or "").strip()
+            if not pat_str:
+                continue
+            try:
+                rem = re.sub(pat_str, "", s).strip(" ,，、|｜/／-·")
+            except re.error:
+                continue
+            if rem and not is_placeholder_value(rem):
+                s = rem
 
     raw_suffixes = cfg.get("stripSuffixes")
     if isinstance(raw_suffixes, list):
@@ -266,7 +305,12 @@ def _evaluate_visual_rules(
     """Deterministically map structured VLM observations to a canonical value via declarative rules."""
     if not isinstance(observations, dict):
         return default_value
-    norm_obs = {str(k).strip(): str(v).strip() for k, v in observations.items() if v is not None and str(v).strip()}
+    norm_obs: dict[str, str] = {}
+    for k, v in observations.items():
+        if isinstance(v, list):
+            v = next((x for x in v if x is not None and str(x).strip()), None)
+        if v is not None and str(v).strip():
+            norm_obs[str(k).strip()] = str(v).strip()
     for rule in rules:
         if not isinstance(rule, dict):
             continue
@@ -453,6 +497,10 @@ def _topo_sort_node_attributes(attrs: list[dict[str, Any]]) -> list[dict[str, An
         legacy = str((attr.get("groupingConfig") or {}).get("scopeAttrCode") or "").strip()
         if legacy and legacy not in deps:
             deps.append(legacy)
+        for da in ((attr.get("parseConfig") or {}).get("distinctFromAttrs") or []):
+            ds = str(da or "").strip()
+            if ds and ds not in deps:
+                deps.append(ds)
         for dep in deps:
             if dep and dep in by_code and dep != code:
                 _visit(dep)
@@ -636,6 +684,7 @@ def build_standard_guided_system_prompt(
 
 def build_exact_code_system_prompt(attr: dict[str, Any]) -> str:
     val_type = str(attr.get("valueType") or "identifier").strip().lower()
+    cross_check_title = bool((attr.get("parseConfig") or {}).get("crossCheckTitle", False))
     lines = [
         "你是精准的电商商品型号/编号/标识码抽取引擎。",
         f"目标属性：{attr['label']}",
@@ -647,10 +696,13 @@ def build_exact_code_system_prompt(attr: dict[str, Any]) -> str:
     rules = [
         "",
         "严格要求：",
-        f"1. 仅抽取【商品信息】原文中明确出现的【{attr['label']}】原样核心编码，严禁臆造、猜测或把颜色、尺寸、材质、中文修饰语或括号备注混入编码。",
+        f"1. 仅抽取【商品信息】原文中明确属于【{attr['label']}】的原样核心编码，严禁臆造、猜测，严禁把其他属性（如其他编号、颜色、尺寸、材质、中文修饰语或括号备注）张冠李戴。",
     ]
     if val_type == "identifier":
-        rules.append("2. 标识码类属性只保留纯字母/数字/连字符/点号/斜杠组成的编号主体（去除任何中文后缀、引号与括号说明）；若标题中的明确编号与脏目录字段冲突，优先提取标题中的纯净编号；若原文无含数字的有效编号则返回 MISSING。")
+        if cross_check_title:
+            rules.append("2. 标识码类属性只保留纯字母/数字/连字符/点号/斜杠组成的编号主体（去除任何中文后缀、引号与括号说明）；若标题中的明确编号与脏目录字段冲突，优先提取标题中的纯净编号；若原文无含数字的有效编号则返回 MISSING。")
+        else:
+            rules.append(f"2. 标识码类属性只保留纯字母/数字/连字符/点号/斜杠组成的编号主体（去除任何中文后缀、引号与括号说明）；若原文未明确标注属于【{attr['label']}】的独立编号，必须直接返回 MISSING。")
     else:
         rules.append("2. 保持原样简洁输出，去除无关前后缀修饰。")
     rules.extend(
@@ -1185,6 +1237,7 @@ async def run_tree_extraction(
         max_groups = max(5, min(200, int(attr.get("maxGroupsPerCall") or 40)))
         auto_alias_enabled = bool(attr.get("autoAliasEnabled", True))
         auto_alias_max_len = max(1, min(200, int(attr.get("autoAliasMaxLen") or 20)))
+        allow_coarse_grouping = bool((attr.get("groupingConfig") or {}).get("allowCoarseGrouping", False))
         new_status = _get_new_group_status(attr)
         model_tier = _get_model_tier(attr)
         eff_grounding_text = grounding_text if grounding_text is not None else user_input_text
@@ -1348,12 +1401,20 @@ async def run_tree_extraction(
                 if raw_term and norm_term_val and is_alphanumeric_code_to_cjk_hallucination(raw_term, norm_term_val, user_input_text):
                     return _missing_result()
 
-                # Deterministic `parseConfig` cleanup (stripQuotes / stripParentAttrPrefix / stripSuffixes)
+                # Deterministic `parseConfig` cleanup (stripQuotes / stripParentAttrPrefix / stripPatterns / stripSuffixes)
                 if norm_term_val:
                     norm_term_val = _apply_parse_config_term_cleanup(norm_term_val, attr, groups_out, attributes_out)
+                    if not norm_term_val:
+                        return _missing_result()
 
-                # Guard against implausible CJK rewrites (e.g. rewriting one entity to an unrelated entity)
-                if raw_term and norm_term_val and not is_cjk_rewrite_plausible(raw_term, norm_term_val, user_input_text):
+                # Guard against implausible CJK rewrites (e.g. rewriting one entity to an unrelated entity),
+                # bypassed only for attributes explicitly configured for coarse taxonomy bucketing.
+                if (
+                    not allow_coarse_grouping
+                    and raw_term
+                    and norm_term_val
+                    and not is_cjk_rewrite_plausible(raw_term, norm_term_val, user_input_text)
+                ):
                     if source_val_str is not None:
                         norm_term_val = _apply_parse_config_term_cleanup(raw_term, attr, groups_out, attributes_out)
                     else:
@@ -1369,6 +1430,9 @@ async def run_tree_extraction(
 
         # Track whether `norm_term_val` differs solely due to deterministic `parseConfig` cleanup
         cleaned_raw = _apply_parse_config_term_cleanup(raw_term, attr, groups_out, attributes_out)
+        if not cleaned_raw and normalize_alias_key(norm_term_val) == normalize_alias_key(raw_term):
+            return _missing_result()
+        cleaned_raw = cleaned_raw or norm_term_val
 
         # ------------------------------------------------------------------
         # Stage 1.5: Instant alias dict lookup BEFORE Stage 2
@@ -1425,8 +1489,9 @@ async def run_tree_extraction(
                 record_hit=False,
             )
             if norm_hit is not None:
-                # Never allow an unverified Stage 1 rewrite to merge or write a permanent alias!
-                if await _verify_pair(cleaned_raw, norm_hit["canonicalName"]):
+                # Never allow an unverified Stage 1 rewrite to merge or write a permanent alias
+                # (unless the attribute explicitly enables coarse taxonomy bucketing).
+                if allow_coarse_grouping or await _verify_pair(cleaned_raw, norm_hit["canonicalName"]):
                     store.lookup_alias(
                         profile_id,
                         code,
@@ -1550,6 +1615,7 @@ async def run_tree_extraction(
         if (
             chosen_group is not None
             and not used_legacy_direct_match
+            and not allow_coarse_grouping
             and normalize_alias_key(norm_term_val) != normalize_alias_key(chosen_group["canonicalName"])
         ):
             if not await _verify_pair(norm_term_val, chosen_group["canonicalName"]):
@@ -1585,7 +1651,11 @@ async def run_tree_extraction(
 
         # 0 chunks matched (or proposed merge rejected by pairwise verifier) -> atomically create a new group.
         # Verify any non-trivial Stage 1 rewrite before naming a new group differently from `cleaned_raw`.
-        if not legacy_direct_match and normalize_alias_key(norm_term_val) != normalize_alias_key(cleaned_raw):
+        if (
+            not legacy_direct_match
+            and not allow_coarse_grouping
+            and normalize_alias_key(norm_term_val) != normalize_alias_key(cleaned_raw)
+        ):
             if not await _verify_pair(cleaned_raw, norm_term_val):
                 if _terms_share_root(cleaned_raw, norm_term_val) or source_val_str is not None:
                     norm_term_val = cleaned_raw
@@ -1677,6 +1747,16 @@ async def run_tree_extraction(
                         normalize_alias_key(sv_str),
                         record_hit=True,
                     )
+                    if hit is None:
+                        cleaned_sv = _apply_parse_config_term_cleanup(sv_str, attr, groups_out, attributes_out)
+                        if cleaned_sv and normalize_alias_key(cleaned_sv) != normalize_alias_key(sv_str):
+                            hit = store.lookup_alias(
+                                profile_id,
+                                code,
+                                scope_key,
+                                normalize_alias_key(cleaned_sv),
+                                record_hit=True,
+                            )
                     if hit is not None:
                         dict_hits.append((sv_str, hit))
                     else:
@@ -1750,9 +1830,12 @@ async def run_tree_extraction(
                 sv_fmt = ", ".join(str(x) for x in source_val) if isinstance(source_val, list) else str(source_val)
                 if not isinstance(source_val, list):
                     sv_clean_str = sv_fmt.strip() or None
-                if sv_fmt not in eff_input:
-                    eff_input = f"{matched_field}: {sv_fmt}\n{eff_input}".strip()
-                    grounding_text = eff_input
+                # Always annotate the matched source field with the attribute's own human-readable label
+                # so the model recognizes dataset-specific field names without putting column names in hints.
+                label_header = f"{attr['label']}: {sv_fmt}"
+                if label_header not in eff_input:
+                    eff_input = f"{label_header}\n{eff_input}".strip()
+                grounding_text = eff_input
             elif depth > 0:
                 # Non-root leaf attribute without its own source field: strip standalone lines belonging
                 # exclusively to other attributes' source fields and mask their long values (>= 4 chars)
@@ -1775,15 +1858,15 @@ async def run_tree_extraction(
                             fk = ln[:colon_pos].strip()
                             fv = ln[colon_pos + 1 :].strip()
                             if fk in other_fields:
-                                if fk in other_entity_fields and len(fv) >= 4:
-                                    excluded_spans.append(fv)
+                                if fk in other_entity_fields:
+                                    excluded_spans.extend(_expand_maskable_spans(fv))
                                 continue
                         kept_lines.append(ln)
                     if isinstance(raw_item, dict):
                         for fk in other_entity_fields:
                             rv = raw_item.get(fk)
-                            if isinstance(rv, str) and len(rv.strip()) >= 4:
-                                excluded_spans.append(rv.strip())
+                            if isinstance(rv, str):
+                                excluded_spans.extend(_expand_maskable_spans(rv))
                     eff_input = "\n".join(kept_lines).strip() or clean_text
                     masked = eff_input
                     for sp in sorted(set(excluded_spans), key=len, reverse=True):
@@ -1922,18 +2005,22 @@ async def run_tree_extraction(
 
             use_source_directly = False
             source_conflict_note = ""
+            has_title_conflict = False
+            cross_check_title = bool((attr.get("parseConfig") or {}).get("crossCheckTitle", False))
             if source_val is not None:
                 cand_src = str(source_val[0] if isinstance(source_val, list) else source_val).strip()
                 is_identifier = str(attr.get("valueType") or "").strip().lower() == "identifier"
+                has_title_conflict = bool(
+                    is_identifier and cross_check_title and _has_title_identifier_conflict(cand_src, raw_item)
+                )
                 if not is_identifier:
                     use_source_directly = True
-                elif _is_clean_exact_code(cand_src, attr) and not _has_title_identifier_conflict(cand_src, raw_item):
+                elif _is_clean_exact_code(cand_src, attr) and not has_title_conflict:
                     use_source_directly = True
                 else:
-                    if _has_title_identifier_conflict(cand_src, raw_item):
+                    if has_title_conflict:
                         source_conflict_note = (
-                            f"\n注意：目录字段 {matched_field}={cand_src} 与标题中的编号不一致，"
-                            "请核对标题并优先提取标题中真正属于本商品的纯净编码。"
+                            "\n注意：商品目录中的冲突编码字段已剔除，请直接从商品标题中提取真正属于本商品的纯净编码。"
                         )
                     else:
                         source_conflict_note = (
@@ -1947,12 +2034,59 @@ async def run_tree_extraction(
                 confidence = 1.0
                 source = "source_field"
             else:
+                exact_input_text = clean_text
+                distinct_from_attrs = [
+                    str(x).strip()
+                    for x in ((attr.get("parseConfig") or {}).get("distinctFromAttrs") or [])
+                    if str(x).strip()
+                ]
+                forbidden_code_keys: set[str] = set()
+                forbidden_raw_spans: list[str] = []
+                for other_ac in distinct_from_attrs:
+                    other_out = attributes_out.get(other_ac) or {}
+                    for k_fld in ("normalizedValue", "rawValue"):
+                        ov = other_out.get(k_fld)
+                        if isinstance(ov, str) and ov.strip():
+                            ok = normalize_alias_key(ov, strip_punctuation=True)
+                            if ok:
+                                forbidden_code_keys.add(ok)
+                            if len(ov.strip()) >= 4:
+                                forbidden_raw_spans.append(ov.strip())
+
+                if has_title_conflict and matched_field:
+                    mf_l = str(matched_field).strip()
+                    mf_leaf = mf_l.split(".")[-1]
+                    strip_prefixes = {f"{mf_l}:", f"{mf_l}：", f"{mf_leaf}:", f"{mf_leaf}："}
+                    exact_input_text = "\n".join(
+                        ln
+                        for ln in exact_input_text.splitlines()
+                        if not any(ln.strip().startswith(p) for p in strip_prefixes)
+                    ).strip() or clean_text
+                elif source_val is None and depth > 0:
+                    # Strip standalone lines belonging exclusively to other attributes' source fields
+                    # and mask already-resolved `distinctFromAttrs` codes so sibling codes cannot leak!
+                    own_fields = all_tree_source_fields.get(code, set())
+                    other_fields: set[str] = set()
+                    for ac_other, fset in all_tree_source_fields.items():
+                        if ac_other != code:
+                            other_fields.update(fset - own_fields)
+                    if other_fields:
+                        kept_exact: list[str] = []
+                        for ln in exact_input_text.splitlines():
+                            cpos = ln.find(":")
+                            if cpos > 0 and ln[:cpos].strip() in other_fields:
+                                continue
+                            kept_exact.append(ln)
+                        exact_input_text = "\n".join(kept_exact).strip() or clean_text
+                    for sp in sorted(set(forbidden_raw_spans), key=len, reverse=True):
+                        exact_input_text = re.sub(re.escape(sp), " ", exact_input_text, flags=re.IGNORECASE)
+
                 sys_prompt = build_exact_code_system_prompt(attr)
                 total_llm_calls += 1
                 attr_llm_calls += 1
                 res = await model_client.chat_completion(
                     static_system_prompt=sys_prompt,
-                    user_content=f"【商品信息】\n{clean_text or '（空文本）'}{source_conflict_note}",
+                    user_content=f"【商品信息】\n{exact_input_text or '（空文本）'}{source_conflict_note}",
                     tier=model_tier,  # type: ignore[arg-type]
                     thinking=False,
                     expect_json=True,
@@ -1962,7 +2096,12 @@ async def run_tree_extraction(
                 cand_code = obj.get("code") if "code" in obj else obj.get("rawValue")
                 if st != "MISSING" and not is_placeholder_value(cand_code):
                     cleaned_code = _sanitize_exact_code_candidate(str(cand_code), attr)
-                    if cleaned_code and _is_clean_exact_code(cleaned_code, attr):
+                    cand_key = normalize_alias_key(cleaned_code, strip_punctuation=True) if cleaned_code else ""
+                    if (
+                        cleaned_code
+                        and _is_clean_exact_code(cleaned_code, attr)
+                        and (not forbidden_code_keys or cand_key not in forbidden_code_keys)
+                    ):
                         raw_code_val = cleaned_code
                         evidence = str(obj.get("evidence") or cleaned_code).strip()
                         try:
@@ -2411,6 +2550,10 @@ async def run_tree_extraction(
                     leg_sc = str((a.get("groupingConfig") or {}).get("scopeAttrCode") or "").strip()
                     if leg_sc:
                         deps.add(leg_sc)
+                    for da in ((a.get("parseConfig") or {}).get("distinctFromAttrs") or []):
+                        ds = str(da or "").strip()
+                        if ds:
+                            deps.add(ds)
                     deps.discard(str(a["code"]))
                     if not (deps & rem_codes):
                         ready.append(a)
