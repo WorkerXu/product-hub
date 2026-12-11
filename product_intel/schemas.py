@@ -15,7 +15,7 @@ NewGroupStatus = Literal["active", "pending"]
 ModelTier = Literal["default", "advanced"]
 GroupStatus = Literal["active", "pending", "merged"]
 DiscoveryStatus = Literal["open", "adopted", "ignored"]
-AttrStatus = Literal["ok", "missing", "ambiguous", "unit_suspect"]
+AttrStatus = Literal["ok", "missing", "ambiguous", "unit_suspect", "explicit_other"]
 
 # Official WeMM-Ecom sampling profiles (from tencent/WeMM-Ecom-2B Best Practices)
 WEMM_INSTRUCT_STRUCTURED_SAMPLING: dict[str, Any] = {

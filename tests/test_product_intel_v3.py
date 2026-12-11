@@ -234,6 +234,7 @@ def _build_deterministic_mock_transport(*, flip_wb_color: bool = False, secondar
                 "corePivots": pivots,
                 "canonicalCn": cn,
                 "droppedModifiers": dropped,
+                "synonymsZh": [],
             }, model)
 
         # 6. Pivot Consolidation
@@ -269,9 +270,23 @@ def _build_deterministic_mock_transport(*, flip_wb_color: bool = False, secondar
                 "路易威登": ("路易威登", "Louis Vuitton"),
             }
             cn, en = ref.get(ent, (None, None))
-            return _make_chat_response({"officialChinese": cn, "officialEnglish": en}, model)
+            return _make_chat_response({"officialChinese": cn, "officialEnglish": en, "isNicknameOrAlias": False}, model)
 
-        # 9. Adversarial Falsification Critic
+        # 9. Counterexample Witness Probe (Architecture Solution #2)
+        if schema_name == "counterexample_probe":
+            lines = [ln.strip() for ln in user_txt.splitlines() if ln.strip()]
+            x_val = lines[0].replace("X:", "").strip() if len(lines) >= 1 else ""
+            y_val = lines[1].replace("Y:", "").strip() if len(lines) >= 2 else ""
+            syn_sets = [
+                {"不锈钢", "精钢"},
+                {"自动上链", "自动机械"},
+                {"18k玫瑰金/精钢", "玫瑰金间钢", "间金"},
+            ]
+            if any(x_val in s and y_val in s for s in syn_sets):
+                return _make_chat_response({"witness": "", "hasCounterexample": False}, model)
+            return _make_chat_response({"witness": "不同类别", "hasCounterexample": True}, model)
+
+        # Legacy fallback (kept for compatibility)
         if schema_name == "adversarial_falsification_critic":
             lines = [ln.strip() for ln in user_txt.splitlines() if ln.strip()]
             a_val = lines[0].replace("Term A:", "").strip() if len(lines) >= 1 else ""
@@ -631,7 +646,7 @@ async def test_v3_all_opus_p0_p1_invariants_end_to_end(tmp_path: Path):
                 "18k金": ["gold_unspecified"],
                 "白金": ["white_gold"],
             }.get(val, [val.lower()])
-            return _make_chat_response({"arity": "single", "corePivots": pivots, "canonicalCn": val, "droppedModifiers": []}, model)
+            return _make_chat_response({"arity": "single", "corePivots": pivots, "canonicalCn": val, "droppedModifiers": [], "synonymsZh": []}, model)
 
         if sname == "pivot_consolidation":
             merges = []
@@ -642,6 +657,21 @@ async def test_v3_all_opus_p0_p1_invariants_end_to_end(tmp_path: Path):
             if "18k金" in user_txt and "白金" in user_txt:
                 merges.append(["18k金", "白金"])  # Deliberate bad proposal that heterogeneous critic MUST veto!
             return _make_chat_response({"mergeGroups": merges}, model)
+
+        if sname == "counterexample_probe":
+            state["critic_calls"].append((model, user_txt))
+            lines = [ln.strip() for ln in user_txt.splitlines() if ln.strip()]
+            x_val = lines[0].replace("X:", "").strip() if len(lines) >= 1 else ""
+            y_val = lines[1].replace("Y:", "").strip() if len(lines) >= 2 else ""
+            if {x_val, y_val} == {"18k金", "白金"}:
+                # Primary wrongly says no counterexample; Secondary 4B provides witness 18k黄金 for X=18k金 -> Y=白金!
+                if is_sec and x_val == "18k金" and y_val == "白金":
+                    return _make_chat_response({"witness": "18k黄金", "hasCounterexample": True}, model)
+                return _make_chat_response({"witness": "", "hasCounterexample": False}, model)
+            syn_sets = [{"钛合金", "钛金属"}, {"不锈钢", "精钢"}]
+            if any(x_val in s and y_val in s for s in syn_sets):
+                return _make_chat_response({"witness": "", "hasCounterexample": False}, model)
+            return _make_chat_response({"witness": "其他子类", "hasCounterexample": True}, model)
 
         if sname == "adversarial_falsification_critic":
             state["critic_calls"].append((model, user_txt))
@@ -785,5 +815,473 @@ async def test_v3_service_process_single_dataset_job_and_rest_run_batch(tmp_path
     assert body["totalItems"] == 2
     assert len(body["results"][0]["matchedNodePath"]) == 2
     assert len(body["results"][1]["matchedNodePath"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_v3_counterexample_probe_brother_witness_and_shared_vocab_domain(tmp_path: Path):
+    """Verify Architecture #2:
+    1. Zero hypernym collapse (机械 vs 手动机械 + 自动机械 via brother-witness veto; 18K金 vs 黄金 vs 白金; 皮革 vs 牛皮 vs 鳄鱼皮)
+    2. True synonym consolidation (蓝宝石水晶/蓝宝石水晶玻璃 -> 蓝宝石水晶; 深灰色/灰色 -> 灰色; 棕色/咖啡色)
+    3. Shared vocabDomain='material' caches 不锈钢==精钢 on case_material and reuses with 0 duplicate probe calls on bezel_material!
+    4. Fail-closed probe HTTP 500 -> UNSURE -> CANNOT_LINK (never silently merges!)
+    """
+    store = ProductIntelStore(tmp_path / "arch2_probe")
+    prof = store.create_profile(name="Arch2 Counterexample Profile", description="Zero hypernym collapse test")
+    root_id = store.get_profile_tree(prof["id"])["root"]["id"]
+    store.upsert_attribute(prof["id"], {"nodeId": root_id, "code": "category", "label": "品类", "valueType": "enum", "groupingConfig": {"archetype": "route"}})
+    wnode = store.create_tree_node(prof["id"], parent_node_id=root_id, name="腕表", route_attr_code="category", new_group_canonical_name="腕表")
+    wid = wnode["id"]
+    for idx, spec in enumerate([
+        {"code": "movement_type", "label": "机芯类型", "valueType": "enum", "groupingConfig": {"archetype": "taxonomic", "targetFacet": "power principle"}},
+        {"code": "case_material", "label": "表壳材质", "valueType": "composite", "groupingConfig": {"archetype": "composite", "vocabDomain": "material", "coordinateCompositeConcept": True}},
+        {"code": "bezel_material", "label": "表圈材质", "valueType": "composite", "groupingConfig": {"archetype": "composite", "vocabDomain": "material", "coordinateCompositeConcept": True}},
+        {"code": "crystal_material", "label": "表镜材质", "valueType": "enum", "groupingConfig": {"archetype": "taxonomic", "targetFacet": "crystal glass substrate"}},
+        {"code": "dial_color", "label": "表盘颜色", "valueType": "enum", "groupingConfig": {"archetype": "taxonomic", "targetFacet": "base dial hue", "excludeFacets": ["depth_tone_modifier"]}},
+    ]):
+        store.upsert_attribute(prof["id"], {"nodeId": wid, "sortOrder": idx, **spec})
+    store.update_settings({
+        "defaultModel": {"baseUrl": "http://mock/v1", "model": "primary-9b"},
+        "advancedModel": {"enabled": True, "baseUrl": "http://mock/v1", "model": "secondary-4b", "enableThinking": False},
+        "engineMode": "v3",
+    })
+
+    probe_log: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body.get("model", "primary-9b")
+        rf = (body.get("response_format") or {}).get("json_schema") or {}
+        sname = rf.get("name", "")
+        msgs = body.get("messages") or []
+        user_txt = msgs[-1]["content"] if msgs and isinstance(msgs[-1]["content"], str) else ""
+
+        if sname == "route_classification":
+            return _make_chat_response({"saleObject": "腕表", "relation": "whole_product", "matchedAnchor": "腕表", "confidence": "high"}, model)
+
+        if sname == "joint_attribute_extraction":
+            # Parse simple k=v pairs in text
+            slots: dict[str, Any] = {
+                "movement_type": {"span": "", "dropped": "", "value": None},
+                "case_material": {"span": "", "dropped": "", "value": None, "components": []},
+                "bezel_material": {"span": "", "dropped": "", "value": None, "components": []},
+                "crystal_material": {"span": "", "dropped": "", "value": None},
+                "dial_color": {"span": "", "dropped": "", "value": None},
+            }
+            for token in user_txt.split():
+                if "=" in token:
+                    k, v = token.split("=", 1)
+                    if k in slots:
+                        if k in ("case_material", "bezel_material"):
+                            slots[k] = {"span": v, "dropped": "", "value": v, "components": [v]}
+                        else:
+                            slots[k] = {"span": v, "dropped": "", "value": v}
+            return _make_chat_response(slots, model)
+
+        if sname in ("facet_frame_cn", "facet_frame_en"):
+            val = user_txt.replace("Value:", "").strip()
+            syn_map = {
+                "不锈钢": ["精钢"],
+                "精钢": ["不锈钢"],
+                "棕色": ["咖啡色"],
+                "咖啡色": ["棕色"],
+                "蓝宝石水晶": ["蓝宝石水晶玻璃"],
+                "蓝宝石水晶玻璃": ["蓝宝石水晶"],
+                "深灰色": ["灰色"],
+                "灰色": ["深灰色"],
+                "镀金": ["电镀金"],
+            }
+            return _make_chat_response({
+                "arity": "single",
+                "corePivots": [val.lower()],
+                "canonicalCn": val,
+                "droppedModifiers": ["深"] if val == "深灰色" else [],
+                "synonymsZh": syn_map.get(val, []),
+            }, model)
+
+        if sname == "pivot_consolidation":
+            return _make_chat_response({"mergeGroups": []}, model)
+
+        if sname == "counterexample_probe":
+            lines = [ln.strip() for ln in user_txt.splitlines() if ln.strip()]
+            x_val = lines[0].replace("X:", "").strip() if len(lines) >= 1 else ""
+            y_val = lines[1].replace("Y:", "").strip() if len(lines) >= 2 else ""
+            probe_log.append((model, x_val, y_val))
+
+            # Simulate HTTP 500 fail-closed probe error on 镀金 vs 电镀金
+            if {x_val, y_val} == {"镀金", "电镀金"} and "secondary" in model:
+                return httpx.Response(500, text="simulated probe timeout")
+
+            # Simulate Brother-Witness Veto:
+            # Suppose BOTH models mistakenly say EQUIV for (机械, 手动机械),
+            # YET correctly identify (自动机械 ⊂ 机械) AND (自动机械 ⊥ 手动机械)!
+            # Brother-Witness fixed-point MUST veto (机械, 手动机械) -> SUBTYPE!
+            if {x_val, y_val} == {"机械", "手动机械"}:
+                return _make_chat_response({"witness": "", "hasCounterexample": False}, model)
+            if x_val == "自动机械" and y_val == "机械":
+                return _make_chat_response({"witness": "", "hasCounterexample": False}, model)
+            if x_val == "机械" and y_val == "自动机械":
+                return _make_chat_response({"witness": "手动机械", "hasCounterexample": True}, model)
+
+            # Direct counterexample hypernym traps: 18K金 vs 黄金, 皮革 vs 牛皮
+            subtypes = {("黄金", "18K金"): "18K白金", ("牛皮", "皮革"): "鳄鱼皮"}
+            if (x_val, y_val) in subtypes:
+                return _make_chat_response({"witness": "", "hasCounterexample": False}, model)
+            if (y_val, x_val) in subtypes:
+                return _make_chat_response({"witness": subtypes[(y_val, x_val)], "hasCounterexample": True}, model)
+
+            # True synonyms
+            syn_sets = [
+                {"不锈钢", "精钢"},
+                {"蓝宝石水晶", "蓝宝石水晶玻璃"},
+                {"棕色", "咖啡色"},
+                {"深灰色", "灰色"},
+            ]
+            if any(x_val in s and y_val in s for s in syn_sets):
+                return _make_chat_response({"witness": "", "hasCounterexample": False}, model)
+            return _make_chat_response({"witness": "不同细分", "hasCounterexample": True}, model)
+
+        return _make_chat_response({}, model)
+
+    client = ModelClient(store.get_settings(include_secrets=True), transport=httpx.MockTransport(handler))
+    # Batch 1: populates case_material (不锈钢 + 精钢 + 18K金 + 黄金 + 镀金 + 电镀金), movement, crystal, dial_color
+    await run_batch_v3(
+        store=store,
+        model_client=client,
+        profile=store.get_profile(prof["id"]),
+        records=[
+            {"recordId": "a1", "text": "movement_type=机械 case_material=不锈钢 crystal_material=蓝宝石水晶 dial_color=深灰色"},
+            {"recordId": "a2", "text": "movement_type=手动机械 case_material=精钢 crystal_material=蓝宝石水晶玻璃 dial_color=灰色"},
+            {"recordId": "a3", "text": "movement_type=自动机械 case_material=18K金 dial_color=棕色"},
+            {"recordId": "a4", "text": "movement_type=手动机械 case_material=黄金 dial_color=咖啡色"},
+            {"recordId": "a5", "text": "case_material=镀金 dial_color=深灰色"},
+            {"recordId": "a6", "text": "case_material=电镀金"},
+        ],
+        persist_result=True,
+    )
+
+    # 1. Zero hypernym collapse on movement_type via Brother-Witness Veto!
+    mov_group_objs = [g for g in store.list_groups(profile_id=prof["id"], attr_code="movement_type") if g["status"] != "merged"]
+    mov_id_to_name = {g["id"]: g["canonicalName"] for g in mov_group_objs}
+    assert set(mov_id_to_name.values()) == {"机械", "手动机械", "自动机械"}
+    tax_edges = store.list_taxonomy_edges(profile_id=prof["id"], attr_code="movement_type")
+    edge_names = {(mov_id_to_name.get(e["childGroupId"]), mov_id_to_name.get(e["parentGroupId"])) for e in tax_edges}
+    assert ("手动机械", "机械") in edge_names
+    assert ("自动机械", "机械") in edge_names
+
+    # 2. Zero hypernym collapse on 18K金 vs 黄金 + fail-closed 镀金 != 电镀金 + 不锈钢==精钢 unified!
+    case_groups = {g["canonicalName"]: sorted(a["rawAlias"] for a in g["aliases"]) for g in store.list_groups(profile_id=prof["id"], attr_code="case_material", include_aliases=True)}
+    assert "18K金" in case_groups and "黄金" in case_groups
+    assert "镀金" in case_groups and "电镀金" in case_groups  # HTTP 500 failed closed!
+    steel_g = [al for al in case_groups.values() if "精钢" in al and "不锈钢" in al]
+    assert len(steel_g) == 1
+
+    # 3. True synonyms unified with clean base canonical names!
+    crys_groups = store.list_groups(profile_id=prof["id"], attr_code="crystal_material", include_aliases=True)
+    assert len(crys_groups) == 1 and crys_groups[0]["canonicalName"] == "蓝宝石水晶"
+    color_groups = {g["canonicalName"] for g in store.list_groups(profile_id=prof["id"], attr_code="dial_color")}
+    assert "灰色" in color_groups and "深灰色" not in color_groups  # narrower modifier folded under base 灰色!
+    assert len(color_groups) == 2  # 灰色 + (棕色/咖啡色)
+
+    # 4. Shared vocabDomain='material': Batch 2 sees 不锈钢 + 精钢 on bezel_material with ZERO new probe calls!
+    probe_count_before = len(probe_log)
+    await run_batch_v3(
+        store=store,
+        model_client=client,
+        profile=store.get_profile(prof["id"]),
+        records=[
+            {"recordId": "b1", "text": "bezel_material=不锈钢"},
+            {"recordId": "b2", "text": "bezel_material=精钢"},
+        ],
+        persist_result=True,
+    )
+    bezel_groups = store.list_groups(profile_id=prof["id"], attr_code="bezel_material", include_aliases=True)
+    assert len(bezel_groups) == 1
+    assert sorted(a["rawAlias"] for a in bezel_groups[0]["aliases"]) == ["不锈钢", "精钢"]
+    steel_probes_after = [p for p in probe_log[probe_count_before:] if {p[1], p[2]} == {"不锈钢", "精钢"}]
+    assert len(steel_probes_after) == 0
+
+
+@pytest.mark.asyncio
+async def test_v3_zero_embedding_nicknames_and_safe_suffix_integrity(tmp_path: Path):
+    """Verify zero-embedding Formal Concept Cards unify slang/nicknames (绿水鬼->潜航者型, 电阻->欧米茄)
+    and minimum lexical mass guards protect 北京表 & 深潜胶带 from 1-char truncation.
+    """
+    store = ProductIntelStore(tmp_path / "nicknames")
+    prof = store.create_profile(name="Nickname & Suffix Profile", description="Zero-embedding nickname test")
+    root_id = store.get_profile_tree(prof["id"])["root"]["id"]
+    store.upsert_attribute(prof["id"], {"nodeId": root_id, "code": "category", "label": "品类", "valueType": "enum", "groupingConfig": {"archetype": "route"}})
+    wnode = store.create_tree_node(prof["id"], parent_node_id=root_id, name="腕表", route_attr_code="category", new_group_canonical_name="腕表")
+    wid = wnode["id"]
+    for idx, spec in enumerate([
+        {"code": "brand", "label": "品牌", "valueType": "text", "parseConfig": {"stripSuffixes": ["腕表", "手表"]}, "groupingConfig": {"archetype": "entity", "stripSuffixes": ["腕表", "手表"]}},
+        {"code": "series", "label": "系列", "valueType": "text", "scopeAttrCodes": ["brand"], "groupingConfig": {"archetype": "entity", "stripSuffixes": ["系列"]}},
+        {"code": "strap_material", "label": "表带材质", "valueType": "composite", "parseConfig": {"stripSuffixes": ["表带", "带"]}, "groupingConfig": {"archetype": "composite"}},
+    ]):
+        store.upsert_attribute(prof["id"], {"nodeId": wid, "sortOrder": idx, **spec})
+    store.update_settings({"defaultModel": {"baseUrl": "http://mock/v1", "model": "primary-9b"}, "engineMode": "v3"})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body.get("model", "primary-9b")
+        rf = (body.get("response_format") or {}).get("json_schema") or {}
+        sname = rf.get("name", "")
+        user_txt = body["messages"][-1]["content"]
+        if sname == "route_classification":
+            return _make_chat_response({"saleObject": "腕表", "relation": "whole_product", "matchedAnchor": "腕表", "confidence": "high"}, model)
+        if sname == "joint_attribute_extraction":
+            slots: dict[str, Any] = {
+                "brand": {"span": "", "dropped": "", "value": None},
+                "series": {"span": "", "dropped": "", "value": None},
+                "strap_material": {"span": "", "dropped": "", "value": None, "components": []},
+            }
+            for token in user_txt.split():
+                if "=" in token:
+                    k, v = token.split("=", 1)
+                    if k == "strap_material":
+                        slots[k] = {"span": v, "dropped": "", "value": v, "components": [v]}
+                    elif k in slots:
+                        slots[k] = {"span": v, "dropped": "", "value": v}
+            return _make_chat_response(slots, model)
+        if sname == "independent_bilingual_recall":
+            ent = user_txt.replace("Entity name:", "").strip()
+            cards = {
+                "绿水鬼": ("潜航者型", "Submariner", True),
+                "潜航者型": ("潜航者型", "Submariner", False),
+                "Submariner": ("潜航者型", "Submariner", False),
+                "电阻": ("欧米茄", "OMEGA", True),
+                "欧米茄": ("欧米茄", "OMEGA", False),
+                "劳力士": ("劳力士", "Rolex", False),
+                "北京表": ("北京表", "Beijing Watch", False),
+            }
+            cn, en, is_nick = cards.get(ent, (None, None, False))
+            return _make_chat_response({"officialChinese": cn, "officialEnglish": en, "isNicknameOrAlias": is_nick}, model)
+        if sname in ("facet_frame_cn", "facet_frame_en"):
+            val = user_txt.replace("Value:", "").strip()
+            return _make_chat_response({"arity": "single", "corePivots": [val], "canonicalCn": val, "droppedModifiers": [], "synonymsZh": []}, model)
+        if sname == "pivot_consolidation":
+            return _make_chat_response({"mergeGroups": []}, model)
+        if sname == "counterexample_probe":
+            return _make_chat_response({"witness": "不同", "hasCounterexample": True}, model)
+        return _make_chat_response({}, model)
+
+    client = ModelClient(store.get_settings(include_secrets=True), transport=httpx.MockTransport(handler))
+    out = await run_batch_v3(
+        store=store,
+        model_client=client,
+        profile=store.get_profile(prof["id"]),
+        records=[
+            {"recordId": "n1", "text": "brand=劳力士 series=绿水鬼 strap_material=胶带"},
+            {"recordId": "n2", "text": "brand=劳力士 series=绿水鬼 strap_material=橡胶带"},
+            {"recordId": "n3", "text": "brand=劳力士 series=潜航者型"},
+            {"recordId": "n4", "text": "brand=劳力士 series=Submariner"},
+            {"recordId": "n5", "text": "brand=电阻"},
+            {"recordId": "n6", "text": "brand=欧米茄"},
+            {"recordId": "n7", "text": "brand=北京表"},
+        ],
+        persist_result=True,
+    )
+    by_id = {r["recordId"]: r for r in out["results"]}
+    # Nickname 绿水鬼 unified with 潜航者型 & Submariner; canonical is official 潜航者型 despite 绿水鬼 having higher freq!
+    series_gs = store.list_groups(profile_id=prof["id"], attr_code="series", include_aliases=True)
+    assert len(series_gs) == 1 and series_gs[0]["canonicalName"] == "潜航者型"
+    assert sorted(a["rawAlias"] for a in series_gs[0]["aliases"]) == ["Submariner", "潜航者型", "绿水鬼"]
+    # Nickname 电阻 unified into 欧米茄; 北京表 preserved intact!
+    brand_names = {g["canonicalName"] for g in store.list_groups(profile_id=prof["id"], attr_code="brand")}
+    assert brand_names == {"劳力士", "欧米茄", "北京表"}
+    # Safe suffix guard: 胶带 MUST NOT be stripped down to single char 胶! 橡胶带 -> 橡胶!
+    assert by_id["n1"]["attributes"]["strap_material"]["value"] == "胶带"
+    assert by_id["n2"]["attributes"]["strap_material"]["value"] == "橡胶"
+
+
+@pytest.mark.asyncio
+async def test_v3_incremental_merge_groups_and_exact_observation_ledger_hitcount(tmp_path: Path):
+    """Verify full-scope incremental reconciliation calls real store.merge_groups when batch 2 brings a bridging
+    synonym, converges identically to single-shot batch, and records exact COUNT(DISTINCT item_key) hitCount!
+    """
+    def _build_env(sub: str) -> tuple[ProductIntelStore, dict[str, Any], ModelClient]:
+        st = ProductIntelStore(tmp_path / sub)
+        p = st.create_profile(name="Incremental Merge", description="50+50 convergence")
+        rid = st.get_profile_tree(p["id"])["root"]["id"]
+        st.upsert_attribute(p["id"], {"nodeId": rid, "code": "category", "label": "品类", "valueType": "enum", "groupingConfig": {"archetype": "route"}})
+        wn = st.create_tree_node(p["id"], parent_node_id=rid, name="腕表", route_attr_code="category", new_group_canonical_name="腕表")
+        st.upsert_attribute(p["id"], {"nodeId": wn["id"], "code": "case_material", "label": "表壳材质", "valueType": "composite", "groupingConfig": {"archetype": "composite"}})
+        st.update_settings({"defaultModel": {"baseUrl": "http://mock/v1", "model": "primary-9b"}, "engineMode": "v3"})
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            sname = ((body.get("response_format") or {}).get("json_schema") or {}).get("name", "")
+            user_txt = body["messages"][-1]["content"]
+            if sname == "route_classification":
+                return _make_chat_response({"saleObject": "腕表", "relation": "whole_product", "matchedAnchor": "腕表", "confidence": "high"})
+            if sname == "joint_attribute_extraction":
+                val = user_txt.split("=", 1)[1].strip()
+                return _make_chat_response({"case_material": {"span": val, "dropped": "", "value": val, "components": [val]}})
+            if sname in ("facet_frame_cn", "facet_frame_en"):
+                val = user_txt.replace("Value:", "").strip()
+                # Deliberately make 精钢 and 316L钢 NOT block together until 不锈钢 arrives as a bridge!
+                syns = {"精钢": ["不锈钢"], "316L钢": ["不锈钢"], "不锈钢": ["精钢", "316L钢"]}
+                return _make_chat_response({"arity": "single", "corePivots": [val], "canonicalCn": val, "droppedModifiers": [], "synonymsZh": syns.get(val, [])})
+            if sname == "pivot_consolidation":
+                return _make_chat_response({"mergeGroups": []})
+            if sname == "counterexample_probe":
+                lines = [ln.strip() for ln in user_txt.splitlines() if ln.strip()]
+                x_val = lines[0].replace("X:", "").strip()
+                y_val = lines[1].replace("Y:", "").strip()
+                if {x_val, y_val} in ({"精钢", "不锈钢"}, {"不锈钢", "316L钢"}, {"精钢", "316L钢"}):
+                    return _make_chat_response({"witness": "", "hasCounterexample": False})
+                return _make_chat_response({"witness": "不同", "hasCounterexample": True})
+            return _make_chat_response({})
+
+        return st, st.get_profile(p["id"]), ModelClient(st.get_settings(include_secrets=True), transport=httpx.MockTransport(handler))
+
+    all_recs = [
+        {"recordId": "i1", "text": "case_material=精钢"},
+        {"recordId": "i2", "text": "case_material=精钢"},
+        {"recordId": "i3", "text": "case_material=316L钢"},
+        {"recordId": "i4", "text": "case_material=不锈钢"},
+        {"recordId": "i5", "text": "case_material=精钢"},
+    ]
+    # Run 1: Single-shot (all 5 at once)
+    st_one, p_one, c_one = _build_env("oneshot")
+    await run_batch_v3(store=st_one, model_client=c_one, profile=p_one, records=all_recs, persist_result=True)
+    g_one = st_one.list_groups(profile_id=p_one["id"], attr_code="case_material", include_aliases=True)
+
+    # Run 2: Incremental (batch 1 has i1..i3, batch 2 has i4..i5 + re-run i1 duplicate to test idempotent hitCount!)
+    st_inc, p_inc, c_inc = _build_env("incremental")
+    # Batch 1: force 精钢 & 316L钢 separate first by only giving i1, i2, i3 where no bridging synonym exists yet
+    # (Actually 精钢 & 316L钢 share synonymsZh=['不锈钢'], so let's pre-create two separate groups as legacy state and verify merge_groups!)
+    b1 = await run_batch_v3(store=st_inc, model_client=c_inc, profile=p_inc, records=all_recs[:2], persist_result=True)
+    # Manually simulate an earlier unmerged group 316L钢 from prior run
+    st_inc.create_group(profile_id=p_inc["id"], attr_code="case_material", canonical_name="316L钢")
+    b2 = await run_batch_v3(store=st_inc, model_client=c_inc, profile=p_inc, records=all_recs[2:], persist_result=True)
+    # Re-run i1 again to verify observation ledger hitCount is strictly idempotent (COUNT DISTINCT item_key == 5, NOT 6!)
+    await run_batch_v3(store=st_inc, model_client=c_inc, profile=p_inc, records=[all_recs[0]], persist_result=True)
+    # Filter to active (non-merged) groups; merged redirect tombstones stay in DB for redirect resolution!
+    g_one = [g for g in st_one.list_groups(profile_id=p_one["id"], attr_code="case_material", include_aliases=True) if g["status"] != "merged"]
+    g_inc_all = st_inc.list_groups(profile_id=p_inc["id"], attr_code="case_material", include_aliases=True)
+    g_inc = [g for g in g_inc_all if g["status"] != "merged"]
+    g_merged = [g for g in g_inc_all if g["status"] == "merged"]
+
+    assert b2["mergedGroupsCount"] >= 1
+    assert len(g_merged) >= 1
+    assert len(g_one) == len(g_inc) == 1
+    assert g_one[0]["canonicalName"] == g_inc[0]["canonicalName"]
+    assert sorted(a["rawAlias"] for a in g_one[0]["aliases"]) == sorted(a["rawAlias"] for a in g_inc[0]["aliases"])
+    # Exact ledger hitCount == 5 distinct items (zero inflation on merge or re-run!)
+    assert g_one[0]["hitCount"] == 5
+    assert g_inc[0]["hitCount"] == 5
+
+
+@pytest.mark.asyncio
+async def test_v3_structured_spec_recovery_explicit_other_fail_closed_route_and_chunked_job(tmp_path: Path):
+    """Verify:
+    1. Structured-spec audit gate recovers base material when initial extraction drops 18k玫瑰金镶钻 to null.
+    2. Explicit '其他' in structured field becomes status='explicit_other' and skips Stage 2 visual override.
+    3. Route LLM HTTP 500 fails closed as status='failed' (never silently dropped as 'other'/completed).
+    4. ProductIntelService._execute_records_job runs 32-item chunks with per-profile lock & cache reuse.
+    """
+    img_url = _make_test_image_data_url()
+    svc = ProductIntelService(tmp_path / "svc_arch2")
+    store = svc.store
+    prof = store.create_profile(name="Spec Audit & Fail-Closed", description="Stage 1/2/Job guarantees")
+    root_id = store.get_profile_tree(prof["id"])["root"]["id"]
+    store.upsert_attribute(prof["id"], {"nodeId": root_id, "code": "category", "label": "品类", "valueType": "enum", "groupingConfig": {"archetype": "route"}})
+    wnode = store.create_tree_node(prof["id"], parent_node_id=root_id, name="腕表", route_attr_code="category", new_group_canonical_name="腕表")
+    wid = wnode["id"]
+    for idx, spec in enumerate([
+        {"code": "case_material", "label": "表壳材质", "valueType": "composite", "sourceFieldHints": ["case_material"], "groupingConfig": {"archetype": "composite"}},
+        {
+            "code": "dial_color", "label": "表盘颜色", "valueType": "enum", "sourceFieldHints": ["dial_color"],
+            "imagePolicy": "on_missing",
+            "imageConfig": {"targetRegion": "dial", "regionDescription": "dial", "minCropPx": 40, "visualSchema": {"hue": ["蓝色", "不确定"]}},
+            "groupingConfig": {"archetype": "taxonomic"},
+        },
+    ]):
+        store.upsert_attribute(prof["id"], {"nodeId": wid, "sortOrder": idx, **spec})
+    store.update_settings({"defaultModel": {"baseUrl": "http://mock/v1", "model": "primary-9b"}, "engineMode": "v3"})
+
+    vis_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sname = ((body.get("response_format") or {}).get("json_schema") or {}).get("name", "")
+        user_txt = body["messages"][-1]["content"]
+        if isinstance(user_txt, list):
+            user_txt = " ".join(p.get("text", "") for p in user_txt if isinstance(p, dict))
+        if sname == "route_classification":
+            if "ROUTE_500_TRIGGER" in user_txt:
+                return httpx.Response(500, text="upstream outage")
+            return _make_chat_response({"saleObject": "腕表", "relation": "whole_product", "matchedAnchor": "腕表", "confidence": "high"})
+        if sname == "joint_attribute_extraction":
+            if "Populated structured fields to decompose:" in user_txt:
+                return _make_chat_response({
+                    "case_material": {"span": "18k玫瑰金镶钻", "dropped": "镶钻", "value": "18k玫瑰金", "components": ["玫瑰金"]},
+                })
+            # Deliberately drop 18k玫瑰金镶钻 to null in first pass to verify structured-spec recall recovery!
+            return _make_chat_response({
+                "case_material": {"span": "", "dropped": "", "value": None, "components": []},
+                "dial_color": {"span": "", "dropped": "", "value": None},
+            })
+        if sname in ("roi_grounding", "vis_attr_dial_color"):
+            vis_calls.append(sname)
+            return _make_chat_response({"multiProductCollage": False, "regions": {"dial": {"x1": 100, "y1": 100, "x2": 900, "y2": 900, "visible": True, "occluded": False}}})
+        if sname in ("facet_frame_cn", "facet_frame_en"):
+            val = user_txt.replace("Value:", "").strip()
+            return _make_chat_response({"arity": "single", "corePivots": [val], "canonicalCn": val, "droppedModifiers": [], "synonymsZh": []})
+        return _make_chat_response({})
+
+    svc._transport = httpx.MockTransport(handler)
+    res = await svc.process_batch_v3(
+        profile_id=prof["id"],
+        items=[
+            {"recordId": "s1", "item": {"title": "奢华腕表", "case_material": "18k玫瑰金镶钻", "dial_color": "其他"}, "images": [img_url]},
+            {"recordId": "s2", "text": "ROUTE_500_TRIGGER 腕表", "images": []},
+        ],
+        persist_result=True,
+    )
+    by_id = {r["recordId"]: r for r in res["results"]}
+    # 1. Structured-spec recall audit recovered 18k玫瑰金 from 18k玫瑰金镶钻!
+    assert by_id["s1"]["attributes"]["case_material"]["status"] == "ok"
+    assert by_id["s1"]["attributes"]["case_material"]["value"] == "18k玫瑰金"
+    # 2. Explicit '其他' preserved as status='explicit_other' and skipped visual stage completely!
+    assert by_id["s1"]["attributes"]["dial_color"]["status"] == "explicit_other"
+    assert len(vis_calls) == 0
+    # 3. Route 500 error failed closed as status='failed' (NOT 'other' / succeeded!)
+    assert by_id["s2"]["status"] == "failed"
+    assert res["failedItems"] == 1 and res["succeededItems"] == 1
+
+    # 4. Chunked job execution (35 items -> 2 chunks: 32 + 3) + cache hit on repeat!
+    records_35 = [{"id": f"c_{i}", "payload": {"title": f"腕表_{i}", "case_material": "18k玫瑰金镶钻", "dial_color": "其他"}} for i in range(35)]
+    records_35.append({"id": "c_err", "payload": {"title": "ROUTE_500_TRIGGER"}})
+    job1 = store.create_job(profile_id=prof["id"], dataset_name="chunk_ds", trigger_source="manual")
+    done1 = await svc._execute_records_job(
+        job_id=job1["id"],
+        profile_id=prof["id"],
+        dataset_name="chunk_ds",
+        records=records_35,
+        text_fields=[],
+        image_fields=[],
+    )
+    assert done1["status"] == "completed"
+    assert done1["processed"] == 36
+    assert done1["succeeded"] == 35
+    assert done1["failed"] == 1
+    assert done1["errorMessage"]
+
+    # Second run without bypass_cache reuses cached completed items (35 cache hits) and retries the 1 failed item!
+    job2 = store.create_job(profile_id=prof["id"], dataset_name="chunk_ds", trigger_source="manual")
+    done2 = await svc._execute_records_job(
+        job_id=job2["id"],
+        profile_id=prof["id"],
+        dataset_name="chunk_ds",
+        records=records_35,
+        text_fields=[],
+        image_fields=[],
+        bypass_cache=False,
+    )
+    assert done2["cacheHitCount"] == 35
+    assert done2["succeeded"] == 35
+    assert done2["failed"] == 1
+
 
 

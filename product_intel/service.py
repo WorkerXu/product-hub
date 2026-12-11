@@ -112,6 +112,14 @@ class ProductIntelService:
         self._transport = transport
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._profile_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_profile_lock(self, profile_id: str) -> asyncio.Lock:
+        lock = self._profile_locks.get(profile_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._profile_locks[profile_id] = lock
+        return lock
 
     def bind_event_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
         self._loop = loop
@@ -251,25 +259,28 @@ class ProductIntelService:
         model_client = self._build_model_client()
         try:
             if resolved_engine == "v3":
-                batch_res = await run_batch_v3(
-                    store=self.store,
-                    model_client=model_client,
-                    profile=profile,
-                    records=[{
-                        "recordId": source_record_id,
-                        "sourceDataset": source_dataset,
-                        "text": final_text,
-                        "item": raw_item,
-                        "images": final_images,
-                    }],
-                    concurrency=4,
-                    persist_result=persist_result,
-                )
+                async with self._get_profile_lock(profile["id"]):
+                    batch_res = await run_batch_v3(
+                        store=self.store,
+                        model_client=model_client,
+                        profile=profile,
+                        records=[{
+                            "recordId": source_record_id,
+                            "sourceDataset": source_dataset,
+                            "text": final_text,
+                            "item": raw_item,
+                            "images": final_images,
+                        }],
+                        concurrency=4,
+                        persist_result=persist_result,
+                    )
                 first = batch_res["results"][0]
                 return {
                     "itemId": first.get("itemId"),
                     "profileId": profile["id"],
                     "profileVersion": profile["version"],
+                    "status": first.get("status", "completed"),
+                    "error": first.get("error"),
                     "cacheHit": False,
                     "contentHash": content_hash,
                     "matchedNodePath": first["matchedNodePath"],
@@ -371,15 +382,16 @@ class ProductIntelService:
 
         model_client = self._build_model_client()
         try:
-            return await run_batch_v3(
-                store=self.store,
-                model_client=model_client,
-                profile=profile,
-                records=normalized_records,
-                concurrency=concurrency,
-                persist_result=persist_result,
-                use_secondary=use_secondary,
-            )
+            async with self._get_profile_lock(profile["id"]):
+                return await run_batch_v3(
+                    store=self.store,
+                    model_client=model_client,
+                    profile=profile,
+                    records=normalized_records,
+                    concurrency=concurrency,
+                    persist_result=persist_result,
+                    use_secondary=use_secondary,
+                )
         finally:
             await model_client.aclose()
 
@@ -414,8 +426,9 @@ class ProductIntelService:
         try:
             settings = self.store.get_settings(include_secrets=True)
             if str(settings.get("engineMode") or "v2") == "v3" and records:
-                # Production-eval parity: run full concurrent two-phase v3 batch engine!
-                batch_inputs: list[dict[str, Any]] = []
+                # Production-eval parity with per-profile locking, cache reuse, and 32-item fault-isolated chunks
+                profile = self.store.get_profile(profile_id)
+                pending_inputs: list[dict[str, Any]] = []
                 for rec in records:
                     rec_id = str(rec.get("id") or "") or None
                     payload = rec.get("payload") if "payload" in rec else rec
@@ -424,45 +437,91 @@ class ProductIntelService:
                         text_fields=text_fields,
                         image_fields=image_fields,
                     )
-                    batch_inputs.append({
+                    if not bypass_cache:
+                        c_hash = compute_content_hash(
+                            profile_id=profile["id"],
+                            profile_version=profile["version"],
+                            text=txt,
+                            images=imgs,
+                            item=payload if isinstance(payload, dict) else None,
+                        )
+                        cached = self.store.find_cached_item(profile["id"], profile["version"], c_hash)
+                        if cached is not None and cached.get("status") != "failed":
+                            cache_hits += 1
+                            succeeded += 1
+                            processed += 1
+                            continue
+                    pending_inputs.append({
                         "recordId": rec_id,
                         "sourceDataset": dataset_name,
                         "text": txt,
                         "item": payload if isinstance(payload, dict) else None,
                         "images": imgs,
                     })
-                v3_out = await self.process_batch_v3(
-                    profile_id=profile_id,
-                    items=batch_inputs,
-                    concurrency=16,
-                    persist_result=True,
-                )
-                v3_results = v3_out.get("results") or []
-                processed = len(records)
-                succeeded = len(v3_results)
-                failed = max(0, processed - succeeded)
-                image_triggered = sum(
-                    1 for r in v3_results if bool(((r.get("trace") or {}).get("step2Image") or {}).get("triggered"))
-                )
-                dict_hits = int(v3_out.get("dictHitCount") or 0)
-                llm_group_calls = int(v3_out.get("canonicalizeLlmCalls") or 0)
-                new_groups = int(v3_out.get("newGroupsCreated") or 0)
-                self.store.update_job(
-                    job_id,
-                    processed=processed,
-                    succeeded=succeeded,
-                    failed=failed,
-                    cacheHitCount=0,
-                    imageTriggeredCount=image_triggered,
-                    dictHitCount=dict_hits,
-                    llmGroupCalls=llm_group_calls,
-                    newGroupsCreated=new_groups,
-                    discoveriesFound=0,
-                )
+
+                if cache_hits > 0:
+                    self.store.update_job(
+                        job_id,
+                        processed=processed,
+                        succeeded=succeeded,
+                        failed=failed,
+                        cacheHitCount=cache_hits,
+                    )
+
+                chunk_size = 32
+                for offset in range(0, len(pending_inputs), chunk_size):
+                    chunk_inputs = pending_inputs[offset: offset + chunk_size]
+                    try:
+                        v3_out = await self.process_batch_v3(
+                            profile_id=profile_id,
+                            items=chunk_inputs,
+                            concurrency=16,
+                            persist_result=True,
+                        )
+                        v3_results = v3_out.get("results") or []
+                        chunk_ok = sum(1 for r in v3_results if r.get("status") != "failed")
+                        chunk_fail = max(0, len(chunk_inputs) - chunk_ok)
+                        succeeded += chunk_ok
+                        failed += chunk_fail
+                        if chunk_fail > 0:
+                            errs = [str(r.get("error") or "item failed") for r in v3_results if r.get("status") == "failed"]
+                            if errs:
+                                last_err = errs[-1]
+                        image_triggered += sum(
+                            1 for r in v3_results if bool(((r.get("trace") or {}).get("step2Image") or {}).get("triggered"))
+                        )
+                        dict_hits += int(v3_out.get("dictHitCount") or 0)
+                        llm_group_calls += int(v3_out.get("canonicalizeLlmCalls") or 0)
+                        new_groups += int(v3_out.get("newGroupsCreated") or 0)
+                    except Exception as chunk_exc:
+                        failed += len(chunk_inputs)
+                        last_err = str(chunk_exc)
+                        logger.warning(
+                            "ProductIntel v3 batch chunk failed (job=%s, offset=%s, size=%s): %s",
+                            job_id,
+                            offset,
+                            len(chunk_inputs),
+                            chunk_exc,
+                        )
+                    finally:
+                        processed += len(chunk_inputs)
+                        self.store.update_job(
+                            job_id,
+                            processed=processed,
+                            succeeded=succeeded,
+                            failed=failed,
+                            cacheHitCount=cache_hits,
+                            imageTriggeredCount=image_triggered,
+                            dictHitCount=dict_hits,
+                            llmGroupCalls=llm_group_calls,
+                            newGroupsCreated=new_groups,
+                            discoveriesFound=0,
+                        )
+
                 return self.store.update_job(
                     job_id,
                     status="completed" if (failed == 0 or succeeded > 0) else "failed",
-                    errorMessage=None,
+                    errorMessage=last_err if failed > 0 else None,
                     finishedAt=utc_now_iso(),
                 )
 

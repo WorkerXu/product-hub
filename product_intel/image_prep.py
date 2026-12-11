@@ -153,6 +153,81 @@ def crop_normalized_bbox(
     }
 
 
+def _srgb_to_lab(r: int, g: int, b: int) -> tuple[float, float, float]:
+    """Pure-Python sRGB (0..255) -> CIE L*a*b* (D65) conversion."""
+    def _lin(c: float) -> float:
+        c /= 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    rl, gl, bl = _lin(float(r)), _lin(float(g)), _lin(float(b))
+    x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047
+    y = (0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl) / 1.00000
+    z = (0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl) / 1.08883
+
+    def _f(t: float) -> float:
+        return t ** (1.0 / 3.0) if t > 0.008856 else (7.787 * t) + (16.0 / 116.0)
+
+    fx, fy, fz = _f(x), _f(y), _f(z)
+    return 116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)
+
+
+def analyze_roi_photometry(image: Image.Image) -> dict[str, Any]:
+    """Simple, generic CIE L*a*b* photometric check separating specular glare from diffuse bimodal color zones."""
+    thumb = image.convert("RGB")
+    thumb.thumbnail((80, 80), Image.Resampling.BILINEAR)
+    pixels = list(thumb.getdata())
+    total_fg = 0
+    specular_px = 0
+    diffuse_cnt = 0
+    achromatic_labs: list[tuple[float, float, float]] = []
+    warm_chroma_labs: list[tuple[float, float, float]] = []
+
+    for r, g, b in pixels:
+        if r >= 245 and g >= 245 and b >= 245:
+            continue
+        total_fg += 1
+        l_s, a_s, b_s = _srgb_to_lab(r, g, b)
+        chroma = math.hypot(a_s, b_s)
+        if l_s > 88.0:
+            specular_px += 1
+            continue
+        if 25.0 <= l_s <= 86.0:
+            diffuse_cnt += 1
+            if chroma < 11.0:
+                achromatic_labs.append((l_s, a_s, b_s))
+            elif chroma >= 15.0 and b_s >= 7.0:
+                warm_chroma_labs.append((l_s, a_s, b_s))
+
+    n_diff = max(1, diffuse_cnt)
+    achrom_ratio = len(achromatic_labs) / float(n_diff)
+    warm_ratio = len(warm_chroma_labs) / float(n_diff)
+    delta_e = 0.0
+    if achromatic_labs and warm_chroma_labs:
+        al = sum(p[0] for p in achromatic_labs) / len(achromatic_labs)
+        aa = sum(p[1] for p in achromatic_labs) / len(achromatic_labs)
+        ab = sum(p[2] for p in achromatic_labs) / len(achromatic_labs)
+        wl = sum(p[0] for p in warm_chroma_labs) / len(warm_chroma_labs)
+        wa = sum(p[1] for p in warm_chroma_labs) / len(warm_chroma_labs)
+        wb = sum(p[2] for p in warm_chroma_labs) / len(warm_chroma_labs)
+        delta_e = math.sqrt((al - wl) ** 2 + (aa - wa) ** 2 + (ab - wb) ** 2)
+
+    has_bimodal_tone = bool(
+        diffuse_cnt >= 80
+        and achrom_ratio >= 0.10
+        and warm_ratio >= 0.10
+        and delta_e >= 15.0
+    )
+    return {
+        "foregroundPixels": total_fg,
+        "diffusePixels": diffuse_cnt,
+        "specularRatio": round(specular_px / float(max(1, total_fg)), 4),
+        "achromaticDiffuseRatio": round(achrom_ratio, 4),
+        "warmChromaDiffuseRatio": round(warm_ratio, 4),
+        "bimodalDeltaE": round(delta_e, 2),
+        "hasBimodalMaterialTone": has_bimodal_tone,
+    }
+
+
 def apply_gray_world_white_balance(image: Image.Image) -> tuple[Image.Image, dict[str, Any]]:
     """Fast pure-Pillow Gray-World illuminant normalization with clamped gains."""
     rgb = image.convert("RGB")

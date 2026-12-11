@@ -318,6 +318,59 @@ class ProductIntelStore:
                     finished_at TEXT,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS pi_semantic_edges (
+                    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    domain_key TEXT NOT NULL,
+                    scope_key TEXT NOT NULL DEFAULT '',
+                    left_key TEXT NOT NULL,
+                    right_key TEXT NOT NULL,
+                    policy_hash TEXT NOT NULL DEFAULT '',
+                    relation TEXT NOT NULL,
+                    broader_key TEXT NOT NULL DEFAULT '',
+                    witness_text TEXT NOT NULL DEFAULT '',
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, domain_key, scope_key, left_key, right_key, policy_hash)
+                );
+                CREATE INDEX IF NOT EXISTS idx_pi_sem_edges_scope
+                    ON pi_semantic_edges (profile_id, domain_key, scope_key, policy_hash);
+
+                CREATE TABLE IF NOT EXISTS pi_concept_cards (
+                    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    domain_key TEXT NOT NULL,
+                    scope_key TEXT NOT NULL DEFAULT '',
+                    surface_key TEXT NOT NULL,
+                    policy_hash TEXT NOT NULL DEFAULT '',
+                    card_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, domain_key, scope_key, surface_key, policy_hash)
+                );
+
+                CREATE TABLE IF NOT EXISTS pi_taxonomy_edges (
+                    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    attr_code TEXT NOT NULL,
+                    scope_key TEXT NOT NULL DEFAULT '',
+                    child_group_id TEXT NOT NULL REFERENCES pi_attr_groups(id) ON DELETE CASCADE,
+                    parent_group_id TEXT NOT NULL REFERENCES pi_attr_groups(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, attr_code, scope_key, child_group_id, parent_group_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS pi_item_observations (
+                    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    item_key TEXT NOT NULL,
+                    attr_code TEXT NOT NULL,
+                    scope_key TEXT NOT NULL DEFAULT '',
+                    alias_id TEXT NOT NULL REFERENCES pi_attr_aliases(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL DEFAULT 'text',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, item_key, attr_code, scope_key, alias_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_pi_obs_alias
+                    ON pi_item_observations (alias_id);
+                CREATE INDEX IF NOT EXISTS idx_pi_obs_scope
+                    ON pi_item_observations (profile_id, attr_code, scope_key);
                 """
             )
             self._migrate_schema_conn(conn)
@@ -1653,7 +1706,20 @@ class ProductIntelStore:
             ).fetchall()
             aliases = [self._row_to_alias(a) for a in alias_rows]
             item["aliases"] = aliases
-            item["hitCount"] = sum(int(a.get("hitCount") or 0) for a in aliases)
+            obs_row = conn.execute(
+                """
+                SELECT COUNT(DISTINCT o.item_key) AS cnt
+                FROM pi_item_observations o
+                JOIN pi_attr_aliases a ON a.id = o.alias_id
+                WHERE a.group_id = ?
+                """,
+                (gid,),
+            ).fetchone()
+            obs_cnt = int(obs_row["cnt"]) if obs_row is not None else 0
+            if obs_cnt > 0:
+                item["hitCount"] = obs_cnt
+            else:
+                item["hitCount"] = sum(int(a.get("hitCount") or 0) for a in aliases)
         return item
 
     def _generate_group_code(self, conn: sqlite3.Connection, profile_id: str, attr_code: str, scope_key: str) -> str:
@@ -2276,7 +2342,7 @@ class ProductIntelStore:
                         INSERT OR IGNORE INTO pi_attr_aliases (
                             id, profile_id, attr_code, scope_key, group_id,
                             raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'merge_redirect', 1, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'merge_redirect', 0, ?, ?)
                         """,
                         (
                             f"als_{uuid.uuid4().hex[:10]}",
@@ -2958,3 +3024,326 @@ class ProductIntelStore:
             if row is None:
                 raise KeyError(f"Job not found: {job_id}")
             return self._row_to_job(row)
+
+    # ------------------------------------------------------------------
+    # Signed Semantic Edge Cache, Concept Cards, Subtype DAG & Ledger
+    # ------------------------------------------------------------------
+
+    def get_semantic_edges(
+        self,
+        *,
+        profile_id: str,
+        domain_key: str,
+        scope_key: str = "",
+        policy_hash: str = "",
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM pi_semantic_edges
+                WHERE profile_id = ? AND domain_key = ? AND scope_key = ? AND policy_hash = ?
+                """,
+                (profile_id, domain_key, scope_key, policy_hash),
+            ).fetchall()
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            out[(str(r["left_key"]), str(r["right_key"]))] = {
+                "leftKey": str(r["left_key"]),
+                "rightKey": str(r["right_key"]),
+                "relation": str(r["relation"]),
+                "broaderKey": str(r["broader_key"] or ""),
+                "witnessText": str(r["witness_text"] or ""),
+                "detail": _json_loads(r["detail_json"], {}),
+            }
+        return out
+
+    def upsert_semantic_edges(
+        self,
+        *,
+        profile_id: str,
+        domain_key: str,
+        scope_key: str = "",
+        policy_hash: str = "",
+        edges: list[dict[str, Any]],
+    ) -> None:
+        if not edges:
+            return
+        now = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
+            for e in edges:
+                lk, rk = str(e["leftKey"]), str(e["rightKey"])
+                if lk > rk:
+                    lk, rk = rk, lk
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO pi_semantic_edges (
+                        profile_id, domain_key, scope_key, left_key, right_key, policy_hash,
+                        relation, broader_key, witness_text, detail_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        profile_id,
+                        domain_key,
+                        scope_key,
+                        lk,
+                        rk,
+                        policy_hash,
+                        str(e["relation"]),
+                        str(e.get("broaderKey") or ""),
+                        str(e.get("witnessText") or ""),
+                        _json_dumps(e.get("detail") or {}),
+                        now,
+                    ),
+                )
+
+    def get_concept_cards(
+        self,
+        *,
+        profile_id: str,
+        domain_key: str,
+        scope_key: str = "",
+        policy_hash: str = "",
+    ) -> dict[str, dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT surface_key, card_json FROM pi_concept_cards
+                WHERE profile_id = ? AND domain_key = ? AND scope_key = ? AND policy_hash = ?
+                """,
+                (profile_id, domain_key, scope_key, policy_hash),
+            ).fetchall()
+        return {str(r["surface_key"]): _json_loads(r["card_json"], {}) for r in rows}
+
+    def upsert_concept_cards(
+        self,
+        *,
+        profile_id: str,
+        domain_key: str,
+        scope_key: str = "",
+        policy_hash: str = "",
+        cards: dict[str, dict[str, Any]],
+    ) -> None:
+        if not cards:
+            return
+        now = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
+            for skey, card in cards.items():
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO pi_concept_cards (
+                        profile_id, domain_key, scope_key, surface_key, policy_hash, card_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (profile_id, domain_key, scope_key, str(skey), policy_hash, _json_dumps(card), now),
+                )
+
+    def replace_taxonomy_edges(
+        self,
+        *,
+        profile_id: str,
+        attr_code: str,
+        scope_key: str = "",
+        edges: list[tuple[str, str]],
+    ) -> None:
+        now = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                "DELETE FROM pi_taxonomy_edges WHERE profile_id = ? AND attr_code = ? AND scope_key = ?",
+                (profile_id, attr_code, scope_key),
+            )
+            for child_gid, parent_gid in sorted(set(edges)):
+                if not child_gid or not parent_gid or child_gid == parent_gid:
+                    continue
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO pi_taxonomy_edges (
+                        profile_id, attr_code, scope_key, child_group_id, parent_group_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (profile_id, attr_code, scope_key, child_gid, parent_gid, now),
+                )
+
+    def list_taxonomy_edges(
+        self,
+        *,
+        profile_id: str,
+        attr_code: str | None = None,
+        scope_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["profile_id = ?"]
+        params: list[Any] = [profile_id]
+        if attr_code is not None:
+            clauses.append("attr_code = ?")
+            params.append(attr_code)
+        if scope_key is not None:
+            clauses.append("scope_key = ?")
+            params.append(scope_key)
+        where = " AND ".join(clauses)
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM pi_taxonomy_edges WHERE {where} ORDER BY attr_code, scope_key, child_group_id, parent_group_id",
+                params,
+            ).fetchall()
+        return [
+            {
+                "profileId": r["profile_id"],
+                "attrCode": r["attr_code"],
+                "scopeKey": r["scope_key"],
+                "childGroupId": r["child_group_id"],
+                "parentGroupId": r["parent_group_id"],
+            }
+            for r in rows
+        ]
+
+    def ensure_alias_row(
+        self,
+        *,
+        profile_id: str,
+        attr_code: str,
+        group_id: str,
+        raw_alias: str,
+        scope_key: str = "",
+        source: str = "v3_canonicalizer",
+    ) -> dict[str, Any]:
+        """Ensure alias row exists WITHOUT imperatively mutating hit_count (observation ledger owns hit_count)."""
+        norm_key = normalize_alias_key(raw_alias)
+        if not norm_key:
+            raise ValueError("Alias normalizes to empty string.")
+        now = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
+            resolved = self._resolve_group_row_conn(conn, group_id)
+            if resolved is None:
+                raise KeyError(f"Group not found: {group_id}")
+            final_gid = str(resolved["id"])
+            existing = conn.execute(
+                """
+                SELECT * FROM pi_attr_aliases
+                WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
+                """,
+                (profile_id, attr_code, scope_key, norm_key),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["group_id"]) != final_gid:
+                    conn.execute(
+                        "UPDATE pi_attr_aliases SET group_id = ? WHERE id = ?",
+                        (final_gid, existing["id"]),
+                    )
+                    existing = conn.execute("SELECT * FROM pi_attr_aliases WHERE id = ?", (existing["id"],)).fetchone()
+                return self._row_to_alias(existing)
+            aid = f"als_{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                """
+                INSERT INTO pi_attr_aliases (
+                    id, profile_id, attr_code, scope_key, group_id,
+                    raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (aid, profile_id, attr_code, scope_key, final_gid, raw_alias.strip(), norm_key, source, now, now),
+            )
+            created = conn.execute("SELECT * FROM pi_attr_aliases WHERE id = ?", (aid,)).fetchone()
+            return self._row_to_alias(created)
+
+    def rename_group_canonical(self, group_id: str, new_canonical_name: str) -> dict[str, Any] | None:
+        clean = str(new_canonical_name or "").strip()
+        if not clean:
+            return None
+        now = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
+            resolved = self._resolve_group_row_conn(conn, group_id)
+            if resolved is None:
+                return None
+            if str(resolved["canonical_name"]) == clean:
+                return self._row_to_group(conn, resolved, include_aliases=True)
+            conn.execute(
+                "UPDATE pi_attr_groups SET canonical_name = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                (clean, now, resolved["id"]),
+            )
+            updated = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (resolved["id"],)).fetchone()
+            return self._row_to_group(conn, updated, include_aliases=True) if updated else None
+
+    def record_item_observations(
+        self,
+        *,
+        profile_id: str,
+        item_keys_to_replace: list[str],
+        observations: list[dict[str, Any]],
+    ) -> dict[str, int]:
+        """Atomically record item->alias observations and recompute exact COUNT(DISTINCT item_key) hit counts."""
+        now = utc_now_iso()
+        touched_scopes: set[tuple[str, str]] = set()
+        with self._lock, closing(self._connect()) as conn, conn:
+            for ik in sorted(set(item_keys_to_replace)):
+                if not ik:
+                    continue
+                prev = conn.execute(
+                    "SELECT DISTINCT attr_code, scope_key FROM pi_item_observations WHERE profile_id = ? AND item_key = ?",
+                    (profile_id, ik),
+                ).fetchall()
+                for r in prev:
+                    touched_scopes.add((str(r["attr_code"]), str(r["scope_key"])))
+                conn.execute(
+                    "DELETE FROM pi_item_observations WHERE profile_id = ? AND item_key = ?",
+                    (profile_id, ik),
+                )
+
+            inserted = 0
+            for obs in observations:
+                ik = str(obs.get("itemKey") or "").strip()
+                ac = str(obs.get("attrCode") or "").strip()
+                sk = str(obs.get("scopeKey") or "")
+                aid = str(obs.get("aliasId") or "").strip()
+                src = str(obs.get("source") or "text")
+                if not ik or not ac or not aid:
+                    continue
+                touched_scopes.add((ac, sk))
+                cur = conn.execute(
+                    """
+                    INSERT OR REPLACE INTO pi_item_observations (
+                        profile_id, item_key, attr_code, scope_key, alias_id, source, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (profile_id, ik, ac, sk, aid, src, now),
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+
+            for ac, sk in sorted(touched_scopes):
+                conn.execute(
+                    """
+                    UPDATE pi_attr_aliases
+                    SET hit_count = COALESCE((
+                        SELECT COUNT(DISTINCT o.item_key)
+                        FROM pi_item_observations o
+                        WHERE o.alias_id = pi_attr_aliases.id
+                    ), 0),
+                    last_hit_at = ?
+                    WHERE profile_id = ? AND attr_code = ? AND scope_key = ?
+                    """,
+                    (now, profile_id, ac, sk),
+                )
+        return {"inserted": inserted, "touchedScopes": len(touched_scopes)}
+
+    def list_alias_observation_counts(
+        self,
+        *,
+        profile_id: str,
+        attr_code: str,
+        scope_key: str = "",
+    ) -> dict[str, int]:
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT a.raw_alias, COUNT(DISTINCT o.item_key) AS cnt
+                FROM pi_attr_aliases a
+                LEFT JOIN pi_item_observations o ON o.alias_id = a.id
+                WHERE a.profile_id = ? AND a.attr_code = ? AND a.scope_key = ?
+                GROUP BY a.id
+                """,
+                (profile_id, attr_code, scope_key),
+            ).fetchall()
+        out: dict[str, int] = {}
+        for r in rows:
+            raw = str(r["raw_alias"] or "").strip()
+            if raw:
+                out[raw] = out.get(raw, 0) + int(r["cnt"] or 0)
+        return out
