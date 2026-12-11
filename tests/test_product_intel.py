@@ -2953,8 +2953,8 @@ async def test_v2_vlm_open_exit_consistency_gate_pair_audit_and_multivalue_delim
         enable_thinking = ((body.get("chat_template_kwargs") or {}).get("enable_thinking"))
 
         if "证据一致性校验引擎" in sys_msg:
-            if "全镶钻" in txt and "精钢" in txt:
-                out = {"reason": "满钻无法确认金属底材，不应判为精钢", "consistent": False}
+            if ("全镶钻" in txt and "精钢" in txt) or ("玫瑰金色" in txt and "纯银色" in txt):
+                out = {"reason": "画面描述与观测颜色或候选值存在矛盾", "consistent": False}
             else:
                 out = {"reason": "客观一致", "consistent": True}
             return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
@@ -3104,5 +3104,99 @@ async def test_v2_vlm_open_exit_consistency_gate_pair_audit_and_multivalue_delim
 
         # 3. splitDelimiters preserved all 5 clean items instead of dropping the comma-joined string!
         assert res["attributes"]["features"]["normalizedValue"] == ["日期显示", "夜光", "大三针", "快速日期调校", "停秒"]
+        # 4. perAttr records full observations + mappedValue + rawEvidence for auditability!
+        assert res["trace"]["step2Image"]["perAttr"]["mat_c"]["observations"] == {"surface": "金属链节"}
+        assert res["trace"]["step2Image"]["perAttr"]["mat_c"]["mappedValue"] == "精钢"
+        assert "全镶钻" in res["trace"]["step2Image"]["perAttr"]["mat_c"]["rawEvidence"]
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_cross_script_grounded_only_and_reject_digits(tmp_path: Path):
+    """Verify:
+    1. `groupingConfig.crossScriptMergePolicy='grounded_only'` blocks ungrounded cross-script entity
+       merges (e.g. 'Speedmaster' into existing '碟飞' from another product) in 0 LLM calls, while
+       allowing co-grounded bilingual pairs when both appear in the same product text.
+    2. `parseConfig.rejectDigits=True` rejects alphanumeric codes leaked into digit-free enum attributes.
+    """
+    def _mock_llm(body: dict[str, Any], idx: int) -> dict[str, Any]:
+        sys_msg = body["messages"][0]["content"]
+        txt = str(body["messages"][1]["content"])
+        if "二元复核引擎" in sys_msg:
+            raise AssertionError("crossScriptMergePolicy='grounded_only' must decide cross-script pairs without LLM confabulation!")
+        if "单属性抽取引擎" in sys_msg:
+            if "目标属性：系列" in sys_msg:
+                if "Speedmaster" in txt:
+                    out = {"reason": "系列", "found": True, "evidence": "Speedmaster", "rawTerm": "Speedmaster", "normalizedTerm": "Speedmaster", "confidence": 0.96}
+                else:
+                    out = {"reason": "系列", "found": True, "evidence": "De Ville", "rawTerm": "De Ville", "normalizedTerm": "De Ville", "confidence": 0.96}
+            elif "目标属性：驱动类型" in sys_msg:
+                # Simulate 2B leaking caliber code with digits into drive type -> blocked by rejectDigits=True!
+                out = {"reason": "驱动", "found": True, "evidence": "机芯类型：劳力士L2235", "rawTerm": "劳力士L2235", "normalizedTerm": "劳力士L2235", "confidence": 0.95}
+            else:
+                out = {"reason": "无", "found": False, "evidence": None, "rawTerm": None, "normalizedTerm": None, "confidence": 0.0}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+        if "标准词同义判定引擎" in sys_msg:
+            # Simulate Stage 2 proposing merging BOTH Speedmaster and De Ville into existing '碟飞'
+            out = {"reason": "同义", "isExactSynonym": True, "matchedCanonical": "碟飞", "confidence": 0.9}
+            return {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out, ensure_ascii=False)}}]}
+        raise AssertionError(f"Unexpected call: {sys_msg[:100]}")
+
+    srv = _MockWeMMServer(_mock_llm)
+    try:
+        svc = ProductIntelService(data_dir=tmp_path / "data")
+        svc.store.update_settings({"defaultModel": {"baseUrl": srv.base_url, "model": "tencent/WeMM-Ecom-2B"}})
+        prof = svc.store.create_profile(name="跨语种落地与禁数字测试", discover_undiscovered=False)
+        pid = prof["id"]
+        root_id = prof["rootNodeId"]
+        assert root_id is not None
+
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": root_id,
+                "code": "series",
+                "label": "系列",
+                "extractionStrategy": "standard_guided",
+                "groupingConfig": {"crossScriptMergePolicy": "grounded_only"},
+                "sortOrder": 10,
+            },
+        )
+        svc.store.upsert_attribute(
+            pid,
+            {
+                "nodeId": root_id,
+                "code": "drive_type",
+                "label": "驱动类型",
+                "extractionStrategy": "standard_guided",
+                "parseConfig": {"rejectDigits": True},
+                "sortOrder": 20,
+            },
+        )
+        df_grp = svc.store.create_group(profile_id=pid, attr_code="series", canonical_name="碟飞")
+
+        # 1. Ungrounded cross-script merge ('Speedmaster' vs existing '碟飞', '碟飞' absent in text) -> BLOCKED!
+        r1 = await svc.process_single(
+            profile_id=pid,
+            text="title: 欧米茄 Speedmaster 324.23\n机芯类型：劳力士L2235",
+            item={"title": "欧米茄 Speedmaster 324.23"},
+            bypass_cache=True,
+        )
+        assert r1["groups"]["series"]["groupId"] != df_grp["id"]
+        assert r1["groups"]["series"]["canonicalName"] == "Speedmaster"
+        assert r1["trace"]["attributes"]["series"]["pairVerifyEvents"][0]["reason"] == "ungrounded_cross_script_blocked"
+        # '劳力士L2235' contains digits -> blocked by rejectDigits=True!
+        assert r1["attributes"]["drive_type"]["status"] == "missing"
+
+        # 2. Co-grounded cross-script merge ('De Ville' + '碟飞' both in item text) -> ALLOWED!
+        r2 = await svc.process_single(
+            profile_id=pid,
+            text="title: 欧米茄 碟飞 De Ville 4832.40.31",
+            item={"title": "欧米茄 碟飞 De Ville 4832.40.31"},
+            bypass_cache=True,
+        )
+        assert r2["groups"]["series"]["groupId"] == df_grp["id"]
+        assert r2["trace"]["attributes"]["series"]["pairVerifyEvents"][0]["reason"] == "co_grounded_bilingual_in_item"
     finally:
         srv.close()

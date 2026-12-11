@@ -687,29 +687,24 @@ def build_standard_guided_match_prompt(
 def build_standard_guided_pair_verify_prompt(attr: dict[str, Any]) -> str:
     """Focused pairwise equivalence verification prompt (100% domain-agnostic, ZERO aliases).
 
-    Verifies any proposed non-identical merge (both Stage 1 rewrites and Stage 2 matches) before
-    accepting the merge or writing a permanent alias.
+    Uses a strict 1->2->3 rule order so explicit business rules cleanly govern allowed normalizations
+    while hard bans prevent false entity/sub-series/hypernym merges without Thinking loops.
     """
     lines = [
-        "你是严格的电商商品属性同义词二元复核引擎。",
-        f"当前属性：【{attr['label']}】",
+        f"你是电商属性【{attr['label']}】的同义词二元复核引擎。",
     ]
     if attr.get("description"):
         lines.append(f"属性说明：{attr['description']}")
     if attr.get("extractionHint"):
-        lines.append(f"业务规则：{attr['extractionHint']}")
+        lines.append(f"归组规则：{attr['extractionHint']}")
     lines.extend(
         [
             "",
-            "请先按上方【业务规则】拆解值 A 与值 B 的核心词与修饰词（子系列/版本后缀、具体颜色/细分品种、工艺/涂层/纯度/品牌/部位修饰），再判断二者在当前属性的业务规范下是否应归入同一标准组：",
-            "应判为等价（same=true）的情况：",
-            "1. 同一品牌或实体的完整中英文对照、官方全称/简称、大小写或拼写变体（例如同一品牌的英文名与中文名、或“英文/中文”双语写法与其中文名，且不含额外子版本/子系列限定词）。",
-            "2. 同一规格值的公认同义表达、简繁变体，或上方【业务规则】明确规定应归并的表达（按【业务规则】去除指定非核心修饰如工艺、涂层、造型、纯度前缀、品牌标识、部位后缀后核心规范值完全一致）。",
-            "必须判为不等价（same=false）的情况：",
-            "1. 两个不同的品牌、型号、系列或独立实体（哪怕读音相近、字形相似或共享部分汉字，也绝对不能合并）。",
-            "2. 未被【业务规则】声明归并的上下位包含关系：具体细分品种/明确指定颜色或细分规格的子类，与笼统大类/未标明色系或细分的上位泛称之间绝不可合并，必须保留各自粒度。",
-            "3. 【业务规则】要求严格区分的不同材质成分、不同色系/明度颜色、不同结构形态，或一方比另一方多出独立的子系列/版本/世代限定后缀词（中英文对照时英文侧多出额外子系列或版本词必须判 false）。",
-            '按字段顺序输出严格 JSON（reason 限 45 字内）：{"reason": "拆解对比依据", "same": true或false}',
+            "请严格按 1→2→3 顺序判定：",
+            "1. 【先查禁止项】若值A与值B触犯上方【归组规则】明确列出的“禁止合并”条件，或分属不同品牌/系列/子系列（一方比另一方多出独立子系列或版本限定后缀），或属于未声明归并的上下位包含关系（具体细分品种与笼统大类），直接输出 same=false。",
+            "2. 【再查允许项】在不触犯第1条的前提下，若值A与值B符合上方【归组规则】明确列出的“允许归并”条件（含等价转换、同一品牌/实体的完整中英文对照/官方简称/简繁变体，或去除规定修饰词后核心相同），输出 same=true。",
+            "3. 【默认拒绝】其余未声明归并的不同材质、不同颜色、不同结构等不同表达一律输出 same=false。",
+            '按字段顺序输出严格 JSON（reason 限 30 字内，禁止使用双引号）：{"reason": "...", "same": true或false}',
         ]
     )
     return "\n".join(lines)
@@ -844,7 +839,7 @@ def build_single_attr_image_system_prompt(attr: dict[str, Any]) -> str:
 
 
 def build_vlm_evidence_consistency_prompt(attr: dict[str, Any]) -> str:
-    """Universal text-only VLM evidence-to-value consistency verification prompt (100% domain-agnostic)."""
+    """Universal text-only VLM evidence-observation-value consistency verification prompt (100% domain-agnostic)."""
     img_cfg = attr.get("imageConfig") or {}
     lines = [
         "你是严格的电商视觉抽取证据一致性校验引擎。",
@@ -855,13 +850,13 @@ def build_vlm_evidence_consistency_prompt(attr: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "请核对【画面描述（evidence）】与最终【候选值（value）】是否严格一致、无矛盾、且符合视觉判断规则：",
+            "请逐项核对【画面描述（evidence）】、【结构化观测（observations，若有）】与最终【候选值（value）】三者是否严格一致、无任何颜色/材质/形态矛盾，且符合视觉判断规则：",
             "必须判 consistent=false 的情况：",
-            "1. evidence 描述的客观材质/形态/特征与 value 明显矛盾，或 evidence 含明确否定词（如“非X/不是X/无X”）。",
+            "1. evidence 描述的颜色、材质、纹理或形态与 observations 中任一字段或 value 存在矛盾（例如 evidence 描述一种颜色/材质而 observations 颜色/材质字段或 value 输出另一种；或 evidence 含明确否定词如“非X/不是X/无X”）。",
             "2. evidence 描述了规则要求留空/拒判的情形（例如特殊材质无法辨别底材成分、模糊/遮挡/不确定等），却强行输出了具体分类值。",
             "3. evidence 根本未提供支持 value 的视觉依据。",
-            "仅当 evidence 客观、直接、无矛盾地支持 value 时判 consistent=true。",
-            '按字段顺序输出严格 JSON（reason 限 35 字内）：{"reason": "...", "consistent": true或false}',
+            "仅当 evidence、observations 与 value 三者客观、直接、无矛盾一致时判 consistent=true。",
+            '按字段顺序输出严格 JSON（reason 限 35 字内，禁止使用双引号）：{"reason": "...", "consistent": true或false}',
         ]
     )
     return "\n".join(lines)
@@ -1255,11 +1250,19 @@ async def run_tree_extraction(
             obj = obj["attributes"][code] if isinstance(obj["attributes"][code], dict) else {"rawValue": obj["attributes"][code]}
 
         llm_status = str(obj.get("status") or "").strip().lower() or None
+        raw_obs = obj.get("observations") if has_visual_schema and isinstance(obj.get("observations"), dict) else None
+        ev = str(obj.get("evidence") or "").strip()
+        step2_image_trace["perAttr"][code]["rawStatus"] = llm_status
+        step2_image_trace["perAttr"][code]["rawEvidence"] = ev
+        if raw_obs is not None:
+            step2_image_trace["perAttr"][code]["observations"] = raw_obs
+
         if llm_status in ("missing", "ambiguous"):
+            step2_image_trace["perAttr"][code]["mappedValue"] = None
             return None, 1
 
         if has_visual_schema:
-            obs = obj.get("observations")
+            obs = raw_obs
             rules = img_cfg.get("visualRules") or []
             default_val = img_cfg.get("visualDefaultValue")
             if isinstance(obs, dict) and isinstance(rules, list) and rules:
@@ -1269,9 +1272,9 @@ async def run_tree_extraction(
         else:
             raw_val = obj.get("rawValue") if "rawValue" in obj else obj.get("value")
 
+        step2_image_trace["perAttr"][code]["mappedValue"] = None if is_placeholder_value(raw_val) else str(raw_val).strip()
         if is_placeholder_value(raw_val):
             return None, 1
-        ev = str(obj.get("evidence") or "").strip()
         raw_val_str = str(raw_val).strip()
         vlm_calls_used = 1
 
@@ -1282,15 +1285,21 @@ async def run_tree_extraction(
             step2_image_trace["perAttr"][code]["evidenceConsistencyReason"] = "deterministic_negation_in_evidence"
             return None, vlm_calls_used
 
-        # 2. Universal text-only Evidence-Value Consistency Gate (enabled by default for visualSchema or opt-in)
+        # 2. Universal text-only Evidence-Observation-Value Consistency Gate (default True for visualSchema or opt-in)
         verify_consistency = bool(img_cfg.get("verifyEvidenceConsistency", has_visual_schema))
         if verify_consistency and ev:
             cons_sys = build_vlm_evidence_consistency_prompt(attr)
+            obs_line = f"\n结构化观测（observations）：{json.dumps(raw_obs, ensure_ascii=False)}" if raw_obs is not None else ""
             total_llm_calls += 1
             vlm_calls_used += 1
             cons_res = await model_client.chat_completion(
                 static_system_prompt=cons_sys,
-                user_content=f"目标属性：{attr['label']}\n画面描述（evidence）：{ev}\n候选值（value）：{raw_val_str}\n判断 evidence 与 value 是否严格一致。",
+                user_content=(
+                    f"目标属性：{attr['label']}\n"
+                    f"画面描述（evidence）：{ev}{obs_line}\n"
+                    f"最终候选值（value）：{raw_val_str}\n"
+                    "判断 evidence、observations 与 value 是否严格一致。"
+                ),
                 tier=vlm_tier,  # type: ignore[arg-type]
                 thinking=False,
                 expect_json=True,
@@ -1360,6 +1369,10 @@ async def run_tree_extraction(
         pair_verify_thinking_mode = str(
             (attr.get("groupingConfig") or {}).get("pairVerifyThinking") or "cross_script"
         ).strip().lower()
+        cross_script_merge_policy = str(
+            (attr.get("groupingConfig") or {}).get("crossScriptMergePolicy") or "verified"
+        ).strip().lower()
+        reject_digits = bool((attr.get("parseConfig") or {}).get("rejectDigits", False))
         new_status = _get_new_group_status(attr)
         model_tier = _get_model_tier(attr)
         eff_grounding_text = grounding_text if grounding_text is not None else user_input_text
@@ -1384,6 +1397,43 @@ async def run_tree_extraction(
             if not ka or not kb or ka == kb:
                 return True
             if _is_bilingual_slash_component(term_a, term_b) or _is_bilingual_slash_component(term_b, term_a):
+                return True
+            # High-cardinality cross-script guard: when `crossScriptMergePolicy == "grounded_only"`,
+            # never allow an ungrounded cross-script merge (e.g. English term into an unrelated Chinese group
+            # from another product) unless BOTH terms are explicitly co-grounded in the current product text!
+            if cross_script_merge_policy == "grounded_only" and _is_cross_script_pair(term_a, term_b):
+                both_grounded = bool(
+                    clean_text
+                    and is_evidence_grounded_in_text(term_a, clean_text)
+                    and is_evidence_grounded_in_text(term_b, clean_text)
+                )
+                if not both_grounded:
+                    pair_verify_called = True
+                    pair_verify_rejected = True
+                    pair_verify_events.append(
+                        {
+                            "termA": term_a,
+                            "termB": term_b,
+                            "thinking": False,
+                            "same": False,
+                            "reason": "ungrounded_cross_script_blocked",
+                            "cached": False,
+                            "fallbackUsed": False,
+                        }
+                    )
+                    return False
+                pair_verify_called = True
+                pair_verify_events.append(
+                    {
+                        "termA": term_a,
+                        "termB": term_b,
+                        "thinking": False,
+                        "same": True,
+                        "reason": "co_grounded_bilingual_in_item",
+                        "cached": False,
+                        "fallbackUsed": False,
+                    }
+                )
                 return True
             pair_key = (code, scope_key, min(ka, kb), max(ka, kb))
             if pair_key in pair_verify_cache:
@@ -1551,6 +1601,12 @@ async def run_tree_extraction(
             extract_evidence = ext["evidence"] or str(raw_term or "")
             extract_conf = float(ext["confidence"])
             legacy_direct_match = ext.get("legacyMatchedCanonical")
+
+            # Block alphanumeric identifier codes leaked into digit-free taxonomy attributes (e.g. caliber in movement_type)
+            if reject_digits and (
+                (raw_term and _DIGIT_RE.search(raw_term)) or (norm_term_val and _DIGIT_RE.search(norm_term_val))
+            ):
+                return _missing_result()
 
             # Grounding guard: verify evidence/rawTerm is genuinely grounded in the allowed text
             # (excluding spans belonging exclusively to other sibling attributes' source fields).
@@ -1903,6 +1959,7 @@ async def run_tree_extraction(
         # Strategy 1: standard_guided
         # ==================================================================
         if strategy == "standard_guided":
+            reject_digits_s0 = bool((attr.get("parseConfig") or {}).get("rejectDigits", False))
             # 1a. Source-field dictionary fast-path (0 LLM calls!)
             if source_val is not None:
                 vals_to_check = source_val if isinstance(source_val, list) else [source_val]
@@ -1912,6 +1969,9 @@ async def run_tree_extraction(
                 all_hit = True
                 for sv in vals_to_check:
                     sv_str = str(sv).strip()
+                    if reject_digits_s0 and _DIGIT_RE.search(sv_str):
+                        all_hit = False
+                        break
                     hit = store.lookup_alias(
                         profile_id,
                         code,
