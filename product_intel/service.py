@@ -259,21 +259,21 @@ class ProductIntelService:
         model_client = self._build_model_client()
         try:
             if resolved_engine == "v3":
-                async with self._get_profile_lock(profile["id"]):
-                    batch_res = await run_batch_v3(
-                        store=self.store,
-                        model_client=model_client,
-                        profile=profile,
-                        records=[{
-                            "recordId": source_record_id,
-                            "sourceDataset": source_dataset,
-                            "text": final_text,
-                            "item": raw_item,
-                            "images": final_images,
-                        }],
-                        concurrency=4,
-                        persist_result=persist_result,
-                    )
+                batch_res = await run_batch_v3(
+                    store=self.store,
+                    model_client=model_client,
+                    profile=profile,
+                    records=[{
+                        "recordId": source_record_id,
+                        "sourceDataset": source_dataset,
+                        "text": final_text,
+                        "item": raw_item,
+                        "images": final_images,
+                    }],
+                    concurrency=4,
+                    persist_result=persist_result,
+                    profile_lock=self._get_profile_lock(profile["id"]),
+                )
                 first = batch_res["results"][0]
                 return {
                     "itemId": first.get("itemId"),
@@ -373,7 +373,7 @@ class ProductIntelService:
                 if not imgs:
                     imgs = item_images
             normalized_records.append({
-                "recordId": entry.get("recordId") or entry.get("sourceRecordId") or f"batch_{idx}",
+                "recordId": entry.get("recordId") or entry.get("sourceRecordId"),
                 "sourceDataset": entry.get("sourceDataset"),
                 "text": txt,
                 "item": raw_item,
@@ -382,16 +382,16 @@ class ProductIntelService:
 
         model_client = self._build_model_client()
         try:
-            async with self._get_profile_lock(profile["id"]):
-                return await run_batch_v3(
-                    store=self.store,
-                    model_client=model_client,
-                    profile=profile,
-                    records=normalized_records,
-                    concurrency=concurrency,
-                    persist_result=persist_result,
-                    use_secondary=use_secondary,
-                )
+            return await run_batch_v3(
+                store=self.store,
+                model_client=model_client,
+                profile=profile,
+                records=normalized_records,
+                concurrency=concurrency,
+                persist_result=persist_result,
+                use_secondary=use_secondary,
+                profile_lock=self._get_profile_lock(profile["id"]),
+            )
         finally:
             await model_client.aclose()
 
@@ -608,6 +608,177 @@ class ProductIntelService:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    async def _execute_dataset_stream_job(
+        self,
+        *,
+        job_id: str,
+        profile_id: str,
+        dataset_name: str,
+        rule_id: str | None,
+        text_fields: list[str],
+        image_fields: list[str],
+        limit: int,
+        offset: int,
+        after_emitted_at: str | None,
+        after_record_id: str | None,
+        bypass_cache: bool,
+    ) -> dict[str, Any]:
+        """Cursor-paginated resumable streaming backfill for large datasets (no 200-row ceiling, O(page) RAM)."""
+        self.store.update_job(job_id, status="running", startedAt=utc_now_iso())
+        processed = 0
+        succeeded = 0
+        failed = 0
+        cache_hits = 0
+        image_triggered = 0
+        dict_hits = 0
+        llm_group_calls = 0
+        new_groups = 0
+        last_err: str | None = None
+        cur_ts = after_emitted_at
+        cur_ridx: int | None = None
+        cur_id = after_record_id
+        cur_offset = max(0, int(offset))
+        remaining = int(limit) if int(limit) > 0 else None  # None = full dataset backfill
+        page_size = 256
+        chunk_size = 32
+
+        try:
+            profile = self.store.get_profile(profile_id)
+            while True:
+                fetch_n = page_size if remaining is None else min(page_size, remaining)
+                if fetch_n <= 0:
+                    break
+                page = await asyncio.to_thread(
+                    self.desktop_store.query_emitted_records_cursor,
+                    dataset_name=dataset_name,
+                    rule_id=rule_id,
+                    after_emitted_at=cur_ts,
+                    after_record_index=cur_ridx,
+                    after_id=cur_id,
+                    offset=0 if cur_ts else cur_offset,
+                    limit=fetch_n,
+                )
+                recs = page.get("records") or []
+                if not recs:
+                    break
+                nxt = page.get("nextCursor") or {}
+                if nxt.get("afterEmittedAt"):
+                    cur_ts = str(nxt["afterEmittedAt"])
+                    cur_ridx = int(nxt["afterRecordIndex"]) if nxt.get("afterRecordIndex") is not None else None
+                    cur_id = str(nxt.get("afterRecordId") or "")
+                else:
+                    cur_offset += len(recs)
+                if remaining is not None:
+                    remaining -= len(recs)
+
+                pending_inputs: list[dict[str, Any]] = []
+                for rec in recs:
+                    rec_id = str(rec.get("id") or "") or None
+                    payload = rec.get("payload") if "payload" in rec else rec
+                    txt, imgs = extract_text_and_images_from_record(
+                        payload,
+                        text_fields=text_fields,
+                        image_fields=image_fields,
+                    )
+                    if not bypass_cache:
+                        c_hash = compute_content_hash(
+                            profile_id=profile["id"],
+                            profile_version=profile["version"],
+                            text=txt,
+                            images=imgs,
+                            item=payload if isinstance(payload, dict) else None,
+                        )
+                        cached = await asyncio.to_thread(
+                            self.store.find_cached_item, profile["id"], profile["version"], c_hash
+                        )
+                        if cached is not None and cached.get("status") != "failed":
+                            cache_hits += 1
+                            succeeded += 1
+                            processed += 1
+                            continue
+                    pending_inputs.append({
+                        "recordId": rec_id,
+                        "sourceDataset": dataset_name,
+                        "text": txt,
+                        "item": payload if isinstance(payload, dict) else None,
+                        "images": imgs,
+                    })
+
+                if cache_hits > 0 and not pending_inputs:
+                    self.store.update_job(
+                        job_id,
+                        total=max(processed, int(limit) if int(limit) > 0 else processed),
+                        processed=processed,
+                        succeeded=succeeded,
+                        failed=failed,
+                        cacheHitCount=cache_hits,
+                    )
+
+                for c_off in range(0, len(pending_inputs), chunk_size):
+                    chunk_inputs = pending_inputs[c_off : c_off + chunk_size]
+                    try:
+                        v3_out = await self.process_batch_v3(
+                            profile_id=profile_id,
+                            items=chunk_inputs,
+                            concurrency=16,
+                            persist_result=True,
+                        )
+                        v3_results = v3_out.get("results") or []
+                        chunk_ok = sum(1 for r in v3_results if r.get("status") != "failed")
+                        chunk_fail = max(0, len(chunk_inputs) - chunk_ok)
+                        succeeded += chunk_ok
+                        failed += chunk_fail
+                        if chunk_fail > 0:
+                            errs = [str(r.get("error") or "item failed") for r in v3_results if r.get("status") == "failed"]
+                            if errs:
+                                last_err = errs[-1]
+                        image_triggered += sum(
+                            1 for r in v3_results if bool(((r.get("trace") or {}).get("step2Image") or {}).get("triggered"))
+                        )
+                        dict_hits += int(v3_out.get("dictHitCount") or 0)
+                        llm_group_calls += int(v3_out.get("canonicalizeLlmCalls") or 0)
+                        new_groups += int(v3_out.get("newGroupsCreated") or 0)
+                    except Exception as chunk_exc:
+                        failed += len(chunk_inputs)
+                        last_err = str(chunk_exc)
+                        logger.warning("ProductIntel stream backfill chunk failed (job=%s): %s", job_id, chunk_exc)
+                    finally:
+                        processed += len(chunk_inputs)
+                        self.store.update_job(
+                            job_id,
+                            total=max(processed, int(limit) if int(limit) > 0 else processed),
+                            processed=processed,
+                            succeeded=succeeded,
+                            failed=failed,
+                            cacheHitCount=cache_hits,
+                            imageTriggeredCount=image_triggered,
+                            dictHitCount=dict_hits,
+                            llmGroupCalls=llm_group_calls,
+                            newGroupsCreated=new_groups,
+                            discoveriesFound=0,
+                        )
+
+                if not page.get("hasMore"):
+                    break
+
+            return self.store.update_job(
+                job_id,
+                total=processed,
+                processed=processed,
+                succeeded=succeeded,
+                failed=failed,
+                status="completed" if (failed == 0 or succeeded > 0 or processed == 0) else "failed",
+                errorMessage=last_err if failed > 0 else None,
+                finishedAt=utc_now_iso(),
+            )
+        except Exception as exc:
+            return self.store.update_job(
+                job_id,
+                status="failed",
+                errorMessage=str(exc),
+                finishedAt=utc_now_iso(),
+            )
+
     async def start_dataset_batch(
         self,
         *,
@@ -617,6 +788,9 @@ class ProductIntelService:
         text_fields: list[str] | None = None,
         image_fields: list[str] | None = None,
         limit: int = 200,
+        offset: int = 0,
+        after_emitted_at: str | None = None,
+        after_record_id: str | None = None,
         bypass_cache: bool = False,
         wait_for_completion: bool = False,
         trigger_source: str = "manual",
@@ -626,11 +800,44 @@ class ProductIntelService:
         if self.desktop_store is None:
             raise RuntimeError("Data Center store is not attached to ProductIntelService.")
 
+        settings = self.store.get_settings(include_secrets=True)
+        use_stream = (
+            str(settings.get("engineMode") or "v2") == "v3"
+            and hasattr(self.desktop_store, "query_emitted_records_cursor")
+            and (int(limit) <= 0 or int(limit) > 200 or int(offset) > 0 or bool(after_emitted_at))
+        )
+        if use_stream:
+            job = self.store.create_job(
+                profile_id=profile_id,
+                dataset_name=dataset_name,
+                total=max(0, int(limit)),
+                rule_id=rule_id,
+                binding_id=binding_id,
+                trigger_source=trigger_source,
+            )
+            coro = self._execute_dataset_stream_job(
+                job_id=job["id"],
+                profile_id=profile_id,
+                dataset_name=dataset_name,
+                rule_id=rule_id,
+                text_fields=list(text_fields or []),
+                image_fields=list(image_fields or []),
+                limit=int(limit),
+                offset=int(offset),
+                after_emitted_at=after_emitted_at,
+                after_record_id=after_record_id,
+                bypass_cache=bypass_cache,
+            )
+            if wait_for_completion:
+                return await coro
+            self._track_bg_task(coro)
+            return job
+
         queried = self.desktop_store.query_emitted_records(
             dataset_name=dataset_name,
             rule_id=rule_id,
-            limit=limit,
-            offset=0,
+            limit=max(1, int(limit)),
+            offset=max(0, int(offset)),
         )
         records = queried.get("records") or []
         job = self.store.create_job(

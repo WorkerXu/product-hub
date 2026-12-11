@@ -1151,8 +1151,8 @@ async def test_v3_incremental_merge_groups_and_exact_observation_ledger_hitcount
     # Batch 1: force 精钢 & 316L钢 separate first by only giving i1, i2, i3 where no bridging synonym exists yet
     # (Actually 精钢 & 316L钢 share synonymsZh=['不锈钢'], so let's pre-create two separate groups as legacy state and verify merge_groups!)
     b1 = await run_batch_v3(store=st_inc, model_client=c_inc, profile=p_inc, records=all_recs[:2], persist_result=True)
-    # Manually simulate an earlier unmerged group 316L钢 from prior run
-    st_inc.create_group(profile_id=p_inc["id"], attr_code="case_material", canonical_name="316L钢")
+    # Simulate an earlier v3-created unmerged group 316L钢 from prior run (non-manual)
+    st_inc.create_group(profile_id=p_inc["id"], attr_code="case_material", canonical_name="316L钢", alias_source="v3_canonicalizer")
     b2 = await run_batch_v3(store=st_inc, model_client=c_inc, profile=p_inc, records=all_recs[2:], persist_result=True)
     # Re-run i1 again to verify observation ledger hitCount is strictly idempotent (COUNT DISTINCT item_key == 5, NOT 6!)
     await run_batch_v3(store=st_inc, model_client=c_inc, profile=p_inc, records=[all_recs[0]], persist_result=True)
@@ -1282,6 +1282,225 @@ async def test_v3_structured_spec_recovery_explicit_other_fail_closed_route_and_
     assert done2["cacheHitCount"] == 35
     assert done2["succeeded"] == 35
     assert done2["failed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_v3_opus_p0_p1_production_scale_and_correctness_fixes(tmp_path: Path):
+    """Regression suite covering ALL Opus 5.5 xhigh P0/P1/P2 audit findings:
+    1. Immutable parent groupCode scopeKey: brand rename Rolex->劳力士 NEVER splits Datejust series scope!
+    2. Shared vocabDomain ALWAYS hashes excludeFacets -> zero policy leakage across attributes!
+    3. Manual canonical protection: update_group / manual canonical name NEVER overwritten by auto Phase 3!
+    4. Merged tombstones NEVER cause phantom re-merges on subsequent batches!
+    5. UNSURE TTL cache stops probe snowball when secondary returns 503!
+    6. Collision-free fallback item_key when recordId is None (two distinct batches accumulate hitCount=2)!
+    7. Pure-digit concept guard prevents '925' truncation from '925纯银'!
+    8. Paginated GET /groups (limit/offset/excludeMerged) & streaming cursor backfill (>200 records)!
+    """
+    from fastapi import FastAPI
+    from backend.product_intel_routes import create_product_intel_router
+
+    svc = ProductIntelService(tmp_path / "opus_fixes")
+    store = svc.store
+    prof = store.create_profile(name="Opus Scale & Correctness", description="Full P0/P1 guard")
+    root_id = store.get_profile_tree(prof["id"])["root"]["id"]
+    store.upsert_attribute(prof["id"], {"nodeId": root_id, "code": "category", "label": "品类", "valueType": "enum", "groupingConfig": {"archetype": "route"}})
+    wn = store.create_tree_node(prof["id"], parent_node_id=root_id, name="腕表", route_attr_code="category", new_group_canonical_name="腕表")
+    wid = wn["id"]
+    for idx, spec in enumerate([
+        {"code": "brand", "label": "品牌", "valueType": "text", "groupingConfig": {"archetype": "entity"}},
+        {"code": "series", "label": "系列", "valueType": "text", "scopeAttrCodes": ["brand"], "groupingConfig": {"archetype": "entity"}},
+        {"code": "case_material", "label": "表壳材质", "valueType": "composite", "groupingConfig": {"archetype": "composite", "vocabDomain": "material", "excludeFacets": ["purity_karat"]}},
+        {"code": "strap_material", "label": "表带材质", "valueType": "composite", "groupingConfig": {"archetype": "composite", "vocabDomain": "material", "excludeFacets": ["color"]}},
+    ]):
+        store.upsert_attribute(prof["id"], {"nodeId": wid, "sortOrder": idx, **spec})
+    store.update_settings({
+        "defaultModel": {"baseUrl": "http://mock/v1", "model": "primary-9b"},
+        "advancedModel": {"enabled": True, "baseUrl": "http://mock/v1", "model": "secondary-4b", "enableThinking": False},
+        "engineMode": "v3",
+    })
+
+    state = {"sec_down": False, "probe_calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body.get("model", "primary-9b")
+        is_sec = "secondary" in model
+        if is_sec and state["sec_down"]:
+            return httpx.Response(503, json={"error": "secondary_down"})
+        sname = ((body.get("response_format") or {}).get("json_schema") or {}).get("name", "")
+        sys_txt = body["messages"][0]["content"]
+        user_txt = body["messages"][-1]["content"]
+        if isinstance(user_txt, list):
+            user_txt = " ".join(p.get("text", "") for p in user_txt if isinstance(p, dict))
+
+        if sname == "route_classification":
+            return _make_chat_response({"saleObject": "腕表", "relation": "whole_product", "matchedAnchor": "腕表", "confidence": "high"}, model)
+        if sname == "joint_attribute_extraction":
+            slots: dict[str, Any] = {
+                "brand": {"span": "", "dropped": "", "value": None},
+                "series": {"span": "", "dropped": "", "value": None},
+                "case_material": {"span": "", "dropped": "", "value": None, "components": []},
+                "strap_material": {"span": "", "dropped": "", "value": None, "components": []},
+            }
+            import re as _re
+            for k, v in _re.findall(r"(\w+)=([^;\n]+)", user_txt):
+                k, v = k.strip(), v.strip()
+                if k == "case_material" and v == "925纯银":
+                    # Deliberately simulate LLM truncating 925纯银 -> bare "925"!
+                    slots[k] = {"span": "925纯银", "dropped": "", "value": "925", "components": ["925"]}
+                elif k in ("case_material", "strap_material"):
+                    slots[k] = {"span": v, "dropped": "", "value": v, "components": [v]}
+                elif k in slots:
+                    slots[k] = {"span": v, "dropped": "", "value": v}
+            return _make_chat_response(slots, model)
+        if sname == "independent_bilingual_recall":
+            ent = user_txt.replace("Entity name:", "").strip()
+            cards = {
+                "Rolex": ("劳力士", "Rolex", False),
+                "劳力士": ("劳力士", "Rolex", False),
+            }
+            cn, en, nick = cards.get(ent, (None, None, False))
+            return _make_chat_response({"officialChinese": cn, "officialEnglish": en, "isNicknameOrAlias": nick}, model)
+        if sname in ("facet_frame_cn", "facet_frame_en"):
+            val = user_txt.replace("Value:", "").strip()
+            syns = {"精钢": ["不锈钢"], "不锈钢": ["精钢", "316L钢"], "316L钢": ["不锈钢"]}
+            return _make_chat_response({"arity": "single", "corePivots": [val.lower()], "canonicalCn": val, "droppedModifiers": [], "synonymsZh": syns.get(val, [])}, model)
+        if sname == "pivot_consolidation":
+            return _make_chat_response({"mergeGroups": []}, model)
+        if sname == "counterexample_probe":
+            state["probe_calls"] += 1
+            lines = [ln.strip() for ln in user_txt.splitlines() if ln.strip()]
+            x_val = lines[0].replace("X:", "").strip()
+            y_val = lines[1].replace("Y:", "").strip()
+            folds_purity = "purity_karat" in sys_txt
+            if {x_val, y_val} == {"18K玫瑰金", "玫瑰金"}:
+                if not folds_purity and x_val == "玫瑰金" and y_val == "18K玫瑰金":
+                    return _make_chat_response({"witness": "14K玫瑰金", "hasCounterexample": True}, model)
+                return _make_chat_response({"witness": "", "hasCounterexample": False}, model)
+            if {x_val, y_val} in ({"精钢", "不锈钢"}, {"不锈钢", "316L钢"}, {"精钢", "316L钢"}):
+                return _make_chat_response({"witness": "", "hasCounterexample": False}, model)
+            return _make_chat_response({"witness": "不同", "hasCounterexample": True}, model)
+        return _make_chat_response({}, model)
+
+    svc._transport = httpx.MockTransport(handler)
+
+    # 1. Immutable scopeKey across brand rename (Rolex -> 劳力士) + pure-digit 925 guard!
+    r1 = await svc.process_batch_v3(
+        profile_id=prof["id"],
+        items=[{"recordId": "p1", "text": "brand=Rolex;series=Datejust;case_material=925纯银"}],
+        persist_result=True,
+    )
+    assert r1["results"][0]["attributes"]["case_material"]["value"] == "925纯银"  # NOT bare "925"!
+    await svc.process_batch_v3(
+        profile_id=prof["id"],
+        items=[{"recordId": "p2", "text": "brand=劳力士;series=Datejust"}],
+        persist_result=True,
+    )
+    series_gs = store.list_groups(profile_id=prof["id"], attr_code="series", exclude_merged=True, include_aliases=True)
+    assert len(series_gs) == 1
+    assert series_gs[0]["scopeKey"].startswith("brand:BRAND_")
+    assert series_gs[0]["hitCount"] == 2
+
+    # 2. Shared vocabDomain isolates different excludeFacets (case_material folds purity_karat; strap_material does NOT!)
+    await svc.process_batch_v3(
+        profile_id=prof["id"],
+        items=[
+            {"recordId": "v1", "text": "case_material=18K玫瑰金;strap_material=18K玫瑰金"},
+            {"recordId": "v2", "text": "case_material=玫瑰金;strap_material=玫瑰金"},
+        ],
+        persist_result=True,
+    )
+    case_names = {g["canonicalName"] for g in store.list_groups(profile_id=prof["id"], attr_code="case_material", exclude_merged=True)}
+    strap_names = {g["canonicalName"] for g in store.list_groups(profile_id=prof["id"], attr_code="strap_material", exclude_merged=True)}
+    assert "玫瑰金" in case_names and "18K玫瑰金" not in case_names  # case_material folded purity_karat!
+    assert {"18K玫瑰金", "玫瑰金"}.issubset(strap_names)  # strap_material did NOT get leaked cache!
+
+    # 3. Manual canonical protection: human renames 劳力士 -> 劳力士官方; next batch MUST NOT overwrite it!
+    brand_g = store.list_groups(profile_id=prof["id"], attr_code="brand", exclude_merged=True)[0]
+    store.update_group(brand_g["id"], canonical_name="劳力士官方")
+    await svc.process_batch_v3(
+        profile_id=prof["id"],
+        items=[{"recordId": "m1", "text": "brand=劳力士"}],
+        persist_result=True,
+    )
+    brand_after = store.list_groups(profile_id=prof["id"], attr_code="brand", exclude_merged=True)[0]
+    assert brand_after["canonicalName"] == "劳力士官方"
+
+    # 4. Tombstone non-phantom merge: real merge in batch A, ZERO phantom merges in batch B!
+    await svc.process_batch_v3(profile_id=prof["id"], items=[{"recordId": "t1", "text": "case_material=精钢"}], persist_result=True)
+    store.create_group(profile_id=prof["id"], attr_code="case_material", canonical_name="316L钢", alias_source="v3_canonicalizer")
+    tb_merge = await svc.process_batch_v3(profile_id=prof["id"], items=[{"recordId": "t2", "text": "case_material=不锈钢"}], persist_result=True)
+    assert tb_merge["mergedGroupsCount"] == 1
+    tb_next = await svc.process_batch_v3(profile_id=prof["id"], items=[{"recordId": "t3", "text": "case_material=316L钢"}, {"recordId": "t4", "text": "case_material=钛"}], persist_result=True)
+    assert tb_next["mergedGroupsCount"] == 0
+
+    # 5. UNSURE TTL caching prevents probe snowball when secondary returns 503!
+    state["sec_down"] = True
+    state["probe_calls"] = 0
+    await svc.process_batch_v3(profile_id=prof["id"], items=[{"recordId": "u1", "text": "strap_material=铂金"}, {"recordId": "u2", "text": "strap_material=铂金合金"}], persist_result=True)
+    first_probes = state["probe_calls"]
+    assert first_probes > 0
+    state["probe_calls"] = 0
+    await svc.process_batch_v3(profile_id=prof["id"], items=[{"recordId": "u3", "text": "strap_material=铂金"}, {"recordId": "u4", "text": "strap_material=铂金合金"}, {"recordId": "u5", "text": "strap_material=橡胶"}], persist_result=True)
+    # Cached UNSURE edge (铂金, 铂金合金) MUST NOT be re-probed within TTL!
+    assert state["probe_calls"] == 0
+    state["sec_down"] = False
+
+    # 6. Collision-free fallback item_key when recordId is omitted across two separate batches!
+    await svc.process_batch_v3(profile_id=prof["id"], items=[{"text": "brand=欧米茄;case_material=陶瓷A"}], persist_result=True)
+    await svc.process_batch_v3(profile_id=prof["id"], items=[{"text": "brand=欧米茄;case_material=陶瓷B"}], persist_result=True)
+    omega_g = next(g for g in store.list_groups(profile_id=prof["id"], attr_code="brand", exclude_merged=True) if g["canonicalName"] == "欧米茄")
+    assert omega_g["hitCount"] == 2
+
+    # 7. Paginated GET /groups API honors limit, offset, excludeMerged!
+    app = FastAPI()
+    app.include_router(create_product_intel_router(svc))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp_p = await client.get(f"/desktop/product-intel/groups?profileId={prof['id']}&attrCode=case_material&excludeMerged=true&limit=2&offset=0")
+    assert resp_p.status_code == 200
+    pbody = resp_p.json()
+    assert len(pbody["groups"]) == 2
+    assert pbody["total"] >= 3
+    assert all(g["status"] != "merged" for g in pbody["groups"])
+
+    # 8. Streaming cursor backfill processes >200 records cleanly (210 records in streaming pages)!
+    class _FakeCursorDesktopStore:
+        def __init__(self, n: int) -> None:
+            self.rows = [
+                {"id": f"rec_{i:04d}", "emittedAt": f"2026-12-11T00:{i // 60:02d}:{i % 60:02d}Z", "payload": {"title": f"brand=劳力士;case_material=精钢;id={i}"}}
+                for i in range(n)
+            ]
+
+        def query_emitted_records_cursor(
+            self,
+            *,
+            dataset_name: str,
+            rule_id=None,
+            after_emitted_at=None,
+            after_record_index=None,
+            after_id=None,
+            offset=0,
+            limit=256,
+        ):
+            if after_emitted_at:
+                rem = [r for r in self.rows if (r["emittedAt"], r["id"]) > (after_emitted_at, after_id or "")]
+            else:
+                rem = self.rows[offset:]
+            page = rem[:limit]
+            nxt = {"afterEmittedAt": page[-1]["emittedAt"], "afterRecordIndex": 0, "afterRecordId": page[-1]["id"]} if page else None
+            return {"records": page, "nextCursor": nxt, "hasMore": len(rem) > len(page)}
+
+    svc.desktop_store = _FakeCursorDesktopStore(210)
+    bf_job = await svc.start_dataset_batch(
+        profile_id=prof["id"],
+        dataset_name="big_ds",
+        limit=0,  # full dataset streaming backfill!
+        wait_for_completion=True,
+    )
+    assert bf_job["status"] == "completed"
+    assert bf_job["processed"] == 210
+    assert bf_job["succeeded"] == 210
+
 
 
 

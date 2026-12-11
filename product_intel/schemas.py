@@ -311,7 +311,10 @@ class BatchRunDatasetRequest(BaseModel):
     ruleId: str | None = None
     textFields: list[str] = Field(default_factory=list)
     imageFields: list[str] = Field(default_factory=list)
-    limit: int = Field(default=200, ge=1, le=5000)
+    limit: int = Field(default=200, ge=0, le=1000000)
+    offset: int = Field(default=0, ge=0)
+    afterEmittedAt: str | None = None
+    afterRecordId: str | None = None
     bypassCache: bool = False
     waitForCompletion: bool = False
     triggerSource: str = "manual"

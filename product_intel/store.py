@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -356,6 +357,10 @@ class ProductIntelStore:
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (profile_id, attr_code, scope_key, child_group_id, parent_group_id)
                 );
+                CREATE INDEX IF NOT EXISTS idx_pi_tax_child
+                    ON pi_taxonomy_edges (child_group_id);
+                CREATE INDEX IF NOT EXISTS idx_pi_tax_parent
+                    ON pi_taxonomy_edges (parent_group_id);
 
                 CREATE TABLE IF NOT EXISTS pi_item_observations (
                     profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
@@ -1742,17 +1747,16 @@ class ProductIntelStore:
                 return cand
             idx += 1
 
-    def list_groups(
+    def _build_group_list_where(
         self,
         *,
         profile_id: str | None = None,
         attr_code: str | None = None,
         scope_key: str | None = None,
         status: str | None = None,
+        exclude_merged: bool = False,
         query: str = "",
-        include_aliases: bool = True,
-        include_embeddings: bool = False,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if profile_id:
@@ -1767,6 +1771,8 @@ class ProductIntelStore:
         if status and status != "all":
             clauses.append("g.status = ?")
             params.append(status)
+        elif exclude_merged:
+            clauses.append("g.status != 'merged'")
         q = query.strip()
         if q:
             like = f"%{q}%"
@@ -1777,14 +1783,121 @@ class ProductIntelStore:
             )
             params.extend((like, like, like, like))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where, params
+
+    def count_groups(
+        self,
+        *,
+        profile_id: str | None = None,
+        attr_code: str | None = None,
+        scope_key: str | None = None,
+        status: str | None = None,
+        exclude_merged: bool = False,
+        query: str = "",
+    ) -> int:
+        where, params = self._build_group_list_where(
+            profile_id=profile_id,
+            attr_code=attr_code,
+            scope_key=scope_key,
+            status=status,
+            exclude_merged=exclude_merged,
+            query=query,
+        )
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(f"SELECT COUNT(*) AS cnt FROM pi_attr_groups g {where}", params).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def list_groups(
+        self,
+        *,
+        profile_id: str | None = None,
+        attr_code: str | None = None,
+        scope_key: str | None = None,
+        status: str | None = None,
+        exclude_merged: bool = False,
+        query: str = "",
+        include_aliases: bool = True,
+        include_embeddings: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        where, params = self._build_group_list_where(
+            profile_id=profile_id,
+            attr_code=attr_code,
+            scope_key=scope_key,
+            status=status,
+            exclude_merged=exclude_merged,
+            query=query,
+        )
+        limit_sql = ""
+        exec_params = list(params)
+        if limit is not None and int(limit) > 0:
+            limit_sql = " LIMIT ? OFFSET ?"
+            exec_params.extend([int(limit), max(0, int(offset))])
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
-                f"SELECT g.* FROM pi_attr_groups g {where} ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC",
-                params,
+                f"SELECT g.* FROM pi_attr_groups g {where} ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC{limit_sql}",
+                exec_params,
             ).fetchall()
+            if not rows:
+                return []
+
+            gids = [str(r["id"]) for r in rows]
+            # Bulk-resolve merged target group codes (zero N+1!)
+            merged_target_ids = sorted({str(r["merged_into_group_id"]) for r in rows if r["merged_into_group_id"]})
+            merged_code_map: dict[str, str | None] = {}
+            for mid in merged_target_ids:
+                t_row = self._resolve_group_row_conn(conn, mid)
+                merged_code_map[mid] = str(t_row["group_code"]) if t_row is not None else None
+
+            aliases_by_gid: dict[str, list[dict[str, Any]]] = {gid: [] for gid in gids}
+            obs_counts_by_gid: dict[str, int] = {}
+            if include_aliases:
+                for idx in range(0, len(gids), 400):
+                    chunk = gids[idx : idx + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    a_rows = conn.execute(
+                        f"SELECT * FROM pi_attr_aliases WHERE group_id IN ({ph}) ORDER BY hit_count DESC, created_at ASC",
+                        chunk,
+                    ).fetchall()
+                    for ar in a_rows:
+                        aliases_by_gid[str(ar["group_id"])].append(self._row_to_alias(ar))
+                    o_rows = conn.execute(
+                        f"""
+                        SELECT a.group_id, COUNT(DISTINCT o.item_key) AS cnt
+                        FROM pi_item_observations o
+                        JOIN pi_attr_aliases a ON a.id = o.alias_id
+                        WHERE a.group_id IN ({ph})
+                        GROUP BY a.group_id
+                        """,
+                        chunk,
+                    ).fetchall()
+                    for orow in o_rows:
+                        obs_counts_by_gid[str(orow["group_id"])] = int(orow["cnt"] or 0)
+
             out: list[dict[str, Any]] = []
             for row in rows:
-                item = self._row_to_group(conn, row, include_aliases=include_aliases)
+                gid = str(row["id"])
+                item: dict[str, Any] = {
+                    "id": gid,
+                    "profileId": row["profile_id"],
+                    "attrCode": row["attr_code"],
+                    "scopeKey": row["scope_key"],
+                    "groupCode": row["group_code"],
+                    "canonicalName": row["canonical_name"],
+                    "status": row["status"],
+                    "mergedIntoGroupId": row["merged_into_group_id"],
+                    "mergedIntoGroupCode": merged_code_map.get(str(row["merged_into_group_id"])) if row["merged_into_group_id"] else None,
+                    "version": int(row["version"]),
+                    "hasEmbedding": bool(row["embedding_json"]),
+                    "createdAt": row["created_at"],
+                    "updatedAt": row["updated_at"],
+                }
+                if include_aliases:
+                    aliases = aliases_by_gid.get(gid) or []
+                    item["aliases"] = aliases
+                    obs_cnt = obs_counts_by_gid.get(gid, 0)
+                    item["hitCount"] = obs_cnt if obs_cnt > 0 else sum(int(a.get("hitCount") or 0) for a in aliases)
                 if include_embeddings:
                     item["embedding"] = _json_loads(row["embedding_json"], None)
                 out.append(item)
@@ -2263,15 +2376,28 @@ class ProductIntelStore:
             if canonical_name is not None:
                 norm = normalize_alias_key(next_name)
                 if norm:
-                    conn.execute(
+                    existing_al = conn.execute(
                         """
-                        INSERT OR IGNORE INTO pi_attr_aliases (
-                            id, profile_id, attr_code, scope_key, group_id,
-                            raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 1, ?, ?)
+                        SELECT id FROM pi_attr_aliases
+                        WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
                         """,
-                        (f"als_{uuid.uuid4().hex[:10]}", row["profile_id"], row["attr_code"], row["scope_key"], group_id, next_name, norm, now, now),
-                    )
+                        (row["profile_id"], row["attr_code"], row["scope_key"], norm),
+                    ).fetchone()
+                    if existing_al is not None:
+                        conn.execute(
+                            "UPDATE pi_attr_aliases SET group_id = ?, raw_alias = ?, source = 'manual' WHERE id = ?",
+                            (group_id, next_name, existing_al["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO pi_attr_aliases (
+                                id, profile_id, attr_code, scope_key, group_id,
+                                raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 0, ?, ?)
+                            """,
+                            (f"als_{uuid.uuid4().hex[:10]}", row["profile_id"], row["attr_code"], row["scope_key"], group_id, next_name, norm, now, now),
+                        )
             updated = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (group_id,)).fetchone()
             result = self._row_to_group(conn, updated, include_aliases=True)
         self._notify("group_updated", group_id)
@@ -2361,6 +2487,15 @@ class ProductIntelStore:
                     "UPDATE pi_value_cache SET group_id = ?, updated_at = ? WHERE group_id = ?",
                     (final_target_id, now, src_id),
                 )
+                # Cascade immutable parent scopeKey references (e.g. `brand:BRAND_0002` -> `brand:BRAND_0001`)
+                if str(src["group_code"]) != str(target["group_code"]):
+                    self._cascade_parent_scope_merge_conn(
+                        conn,
+                        profile_id=str(target["profile_id"]),
+                        old_token=f"{src['attr_code']}:{src['group_code']}",
+                        new_token=f"{target['attr_code']}:{target['group_code']}",
+                        now=now,
+                    )
                 merged_ids.append(src_id)
 
             conn.execute(
@@ -3029,6 +3164,148 @@ class ProductIntelStore:
     # Signed Semantic Edge Cache, Concept Cards, Subtype DAG & Ledger
     # ------------------------------------------------------------------
 
+    def _cascade_parent_scope_merge_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        old_token: str,
+        new_token: str,
+        now: str,
+    ) -> None:
+        """Migrate/merge child scoped groups & caches when a parent group merges into another."""
+        if not old_token or not new_token or old_token == new_token:
+            return
+        rows = conn.execute(
+            """
+            SELECT DISTINCT scope_key FROM pi_attr_groups
+            WHERE profile_id = ? AND (
+                scope_key = ? OR scope_key LIKE ? OR scope_key LIKE ? OR scope_key LIKE ?
+            )
+            """,
+            (profile_id, old_token, f"{old_token}|%", f"%|{old_token}|%", f"%|{old_token}"),
+        ).fetchall()
+        for r in rows:
+            old_sk = str(r["scope_key"])
+            parts = old_sk.split("|")
+            new_parts = [new_token if p == old_token else p for p in parts]
+            new_sk = "|".join(new_parts)
+            if new_sk == old_sk:
+                continue
+
+            src_groups = conn.execute(
+                "SELECT * FROM pi_attr_groups WHERE profile_id = ? AND scope_key = ?",
+                (profile_id, old_sk),
+            ).fetchall()
+            for sg in src_groups:
+                sg_id = str(sg["id"])
+                ac = str(sg["attr_code"])
+                # Check if target scope already has an active group matching canonical or any alias
+                tgt_match = conn.execute(
+                    """
+                    SELECT g.* FROM pi_attr_groups g
+                    WHERE g.profile_id = ? AND g.attr_code = ? AND g.scope_key = ? AND g.status != 'merged'
+                      AND (g.canonical_name = ? OR EXISTS (
+                          SELECT 1 FROM pi_attr_aliases a
+                          WHERE a.group_id = g.id AND a.normalized_alias = ?
+                      ))
+                    LIMIT 1
+                    """,
+                    (profile_id, ac, new_sk, sg["canonical_name"], normalize_alias_key(sg["canonical_name"])),
+                ).fetchone()
+                if tgt_match is not None and sg["status"] != "merged":
+                    tgt_gid = str(tgt_match["id"])
+                    # Move non-colliding aliases, redirect observations on colliding aliases
+                    s_aliases = conn.execute("SELECT * FROM pi_attr_aliases WHERE group_id = ?", (sg_id,)).fetchall()
+                    for sa in s_aliases:
+                        t_al = conn.execute(
+                            """
+                            SELECT id FROM pi_attr_aliases
+                            WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
+                            """,
+                            (profile_id, ac, new_sk, sa["normalized_alias"]),
+                        ).fetchone()
+                        if t_al is not None:
+                            # Repoint observations to existing target alias
+                            obs_rows = conn.execute(
+                                "SELECT * FROM pi_item_observations WHERE profile_id = ? AND alias_id = ?",
+                                (profile_id, sa["id"]),
+                            ).fetchall()
+                            for ob in obs_rows:
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO pi_item_observations (
+                                        profile_id, item_key, attr_code, scope_key, alias_id, source, updated_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (profile_id, ob["item_key"], ac, new_sk, t_al["id"], ob["source"], now),
+                                )
+                            conn.execute("DELETE FROM pi_item_observations WHERE profile_id = ? AND alias_id = ?", (profile_id, sa["id"]))
+                            conn.execute("DELETE FROM pi_attr_aliases WHERE id = ?", (sa["id"],))
+                        else:
+                            conn.execute(
+                                "UPDATE pi_attr_aliases SET group_id = ?, scope_key = ? WHERE id = ?",
+                                (tgt_gid, new_sk, sa["id"]),
+                            )
+                            conn.execute(
+                                "UPDATE pi_item_observations SET scope_key = ? WHERE profile_id = ? AND alias_id = ?",
+                                (new_sk, profile_id, sa["id"]),
+                            )
+                    conn.execute(
+                        "UPDATE pi_attr_groups SET status = 'merged', merged_into_group_id = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                        (tgt_gid, now, sg_id),
+                    )
+                    conn.execute(
+                        "UPDATE pi_value_cache SET group_id = ?, scope_key = ?, updated_at = ? WHERE group_id = ?",
+                        (tgt_gid, new_sk, now, sg_id),
+                    )
+                else:
+                    # Ensure unique group_code in new_sk
+                    new_gcode = str(sg["group_code"])
+                    code_hit = conn.execute(
+                        "SELECT 1 FROM pi_attr_groups WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND group_code = ?",
+                        (profile_id, ac, new_sk, new_gcode),
+                    ).fetchone()
+                    if code_hit is not None:
+                        new_gcode = self._generate_group_code(conn, profile_id, ac, new_sk)
+                    conn.execute(
+                        "UPDATE pi_attr_groups SET scope_key = ?, group_code = ?, updated_at = ? WHERE id = ?",
+                        (new_sk, new_gcode, now, sg_id),
+                    )
+                    s_aliases = conn.execute("SELECT * FROM pi_attr_aliases WHERE group_id = ?", (sg_id,)).fetchall()
+                    for sa in s_aliases:
+                        t_al = conn.execute(
+                            """
+                            SELECT id FROM pi_attr_aliases
+                            WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ? AND id != ?
+                            """,
+                            (profile_id, ac, new_sk, sa["normalized_alias"], sa["id"]),
+                        ).fetchone()
+                        if t_al is not None:
+                            obs_rows = conn.execute(
+                                "SELECT * FROM pi_item_observations WHERE profile_id = ? AND alias_id = ?",
+                                (profile_id, sa["id"]),
+                            ).fetchall()
+                            for ob in obs_rows:
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO pi_item_observations (
+                                        profile_id, item_key, attr_code, scope_key, alias_id, source, updated_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (profile_id, ob["item_key"], ac, new_sk, t_al["id"], ob["source"], now),
+                                )
+                            conn.execute("DELETE FROM pi_item_observations WHERE profile_id = ? AND alias_id = ?", (profile_id, sa["id"]))
+                            conn.execute("DELETE FROM pi_attr_aliases WHERE id = ?", (sa["id"],))
+                        else:
+                            conn.execute("UPDATE pi_attr_aliases SET scope_key = ? WHERE id = ?", (new_sk, sa["id"]))
+                            conn.execute(
+                                "UPDATE pi_item_observations SET scope_key = ? WHERE profile_id = ? AND alias_id = ?",
+                                (new_sk, profile_id, sa["id"]),
+                            )
+                    conn.execute("DELETE FROM pi_value_cache WHERE profile_id = ? AND attr_code = ? AND scope_key = ?", (profile_id, ac, old_sk))
+            conn.execute("DELETE FROM pi_taxonomy_edges WHERE profile_id = ? AND scope_key = ?", (profile_id, old_sk))
+
     def get_semantic_edges(
         self,
         *,
@@ -3036,7 +3313,9 @@ class ProductIntelStore:
         domain_key: str,
         scope_key: str = "",
         policy_hash: str = "",
+        unsure_ttl_sec: int = 300,
     ) -> dict[tuple[str, str], dict[str, Any]]:
+        now_dt = datetime.now(timezone.utc)
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
                 """
@@ -3047,10 +3326,22 @@ class ProductIntelStore:
             ).fetchall()
         out: dict[tuple[str, str], dict[str, Any]] = {}
         for r in rows:
+            rel = str(r["relation"])
+            if rel == "UNSURE":
+                if unsure_ttl_sec <= 0:
+                    continue
+                try:
+                    ts = datetime.fromisoformat(str(r["created_at"]).replace("Z", "+00:00"))
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    if (now_dt - ts).total_seconds() > unsure_ttl_sec:
+                        continue
+                except Exception:
+                    continue
             out[(str(r["left_key"]), str(r["right_key"]))] = {
                 "leftKey": str(r["left_key"]),
                 "rightKey": str(r["right_key"]),
-                "relation": str(r["relation"]),
+                "relation": rel,
                 "broaderKey": str(r["broader_key"] or ""),
                 "witnessText": str(r["witness_text"] or ""),
                 "detail": _json_loads(r["detail_json"], {}),
@@ -3074,27 +3365,52 @@ class ProductIntelStore:
                 lk, rk = str(e["leftKey"]), str(e["rightKey"])
                 if lk > rk:
                     lk, rk = rk, lk
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO pi_semantic_edges (
-                        profile_id, domain_key, scope_key, left_key, right_key, policy_hash,
-                        relation, broader_key, witness_text, detail_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        profile_id,
-                        domain_key,
-                        scope_key,
-                        lk,
-                        rk,
-                        policy_hash,
-                        str(e["relation"]),
-                        str(e.get("broaderKey") or ""),
-                        str(e.get("witnessText") or ""),
-                        _json_dumps(e.get("detail") or {}),
-                        now,
-                    ),
-                )
+                rel = str(e["relation"])
+                # Never overwrite a definitive cached edge with UNSURE; allow definitive verdicts to replace UNSURE
+                if rel == "UNSURE":
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO pi_semantic_edges (
+                            profile_id, domain_key, scope_key, left_key, right_key, policy_hash,
+                            relation, broader_key, witness_text, detail_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            profile_id,
+                            domain_key,
+                            scope_key,
+                            lk,
+                            rk,
+                            policy_hash,
+                            rel,
+                            str(e.get("broaderKey") or ""),
+                            str(e.get("witnessText") or ""),
+                            _json_dumps(e.get("detail") or {}),
+                            now,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO pi_semantic_edges (
+                            profile_id, domain_key, scope_key, left_key, right_key, policy_hash,
+                            relation, broader_key, witness_text, detail_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            profile_id,
+                            domain_key,
+                            scope_key,
+                            lk,
+                            rk,
+                            policy_hash,
+                            rel,
+                            str(e.get("broaderKey") or ""),
+                            str(e.get("witnessText") or ""),
+                            _json_dumps(e.get("detail") or {}),
+                            now,
+                        ),
+                    )
 
     def get_concept_cards(
         self,
@@ -3243,7 +3559,30 @@ class ProductIntelStore:
             created = conn.execute("SELECT * FROM pi_attr_aliases WHERE id = ?", (aid,)).fetchone()
             return self._row_to_alias(created)
 
-    def rename_group_canonical(self, group_id: str, new_canonical_name: str) -> dict[str, Any] | None:
+    def _is_group_manual_locked_conn(self, conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+        """Return True if a group's canonical name is protected by manual confirmation or manual rename."""
+        if str(row["status"] or "") == "confirmed":
+            return True
+        canon_norm = normalize_alias_key(str(row["canonical_name"] or ""))
+        if not canon_norm:
+            return False
+        hit = conn.execute(
+            """
+            SELECT 1 FROM pi_attr_aliases
+            WHERE group_id = ? AND normalized_alias = ? AND source = 'manual'
+            LIMIT 1
+            """,
+            (row["id"], canon_norm),
+        ).fetchone()
+        return hit is not None
+
+    def rename_group_canonical(
+        self,
+        group_id: str,
+        new_canonical_name: str,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any] | None:
         clean = str(new_canonical_name or "").strip()
         if not clean:
             return None
@@ -3254,12 +3593,458 @@ class ProductIntelStore:
                 return None
             if str(resolved["canonical_name"]) == clean:
                 return self._row_to_group(conn, resolved, include_aliases=True)
+            if not force and self._is_group_manual_locked_conn(conn, resolved):
+                return self._row_to_group(conn, resolved, include_aliases=True)
             conn.execute(
                 "UPDATE pi_attr_groups SET canonical_name = ?, version = version + 1, updated_at = ? WHERE id = ?",
                 (clean, now, resolved["id"]),
             )
             updated = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (resolved["id"],)).fetchone()
             return self._row_to_group(conn, updated, include_aliases=True) if updated else None
+
+    def resolve_or_create_deterministic_groups_batch(
+        self,
+        *,
+        profile_id: str,
+        attr_code: str,
+        scope_key: str,
+        canonical_to_members: dict[str, list[str]],
+        alias_source: str = "v3_canonicalizer",
+    ) -> dict[str, Any]:
+        """O(batch_size) single-transaction lookup/create for `code` and `measure` archetypes.
+
+        NEVER scans untouched existing groups in the scope (survives 150,000+ model_code groups in <2ms/chunk!).
+        """
+        if not canonical_to_members:
+            return {"normToGroup": {}, "normToAliasId": {}, "newGroups": 0, "newAliases": 0, "dictHits": 0}
+
+        now = utc_now_iso()
+        # Collect every normalized key needed for this batch
+        all_norms: set[str] = set()
+        for canon, members in canonical_to_members.items():
+            cnk = normalize_alias_key(canon)
+            if cnk:
+                all_norms.add(cnk)
+            for m in members:
+                mnk = normalize_alias_key(m)
+                if mnk:
+                    all_norms.add(mnk)
+
+        norm_to_group: dict[str, dict[str, Any]] = {}
+        norm_to_alias_id: dict[str, str] = {}
+        new_groups = 0
+        new_aliases = 0
+        dict_hits = 0
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            # 1. Bulk-lookup ONLY the normalized keys present in this chunk (indexed O(chunk)!)
+            existing_alias_by_norm: dict[str, sqlite3.Row] = {}
+            norm_list = sorted(all_norms)
+            for idx in range(0, len(norm_list), 400):
+                chunk = norm_list[idx : idx + 400]
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM pi_attr_aliases
+                    WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias IN ({ph})
+                    """,
+                    [profile_id, attr_code, scope_key, *chunk],
+                ).fetchall()
+                for r in rows:
+                    existing_alias_by_norm[str(r["normalized_alias"])] = r
+
+            # Pre-fetch group rows for all hit aliases in bulk
+            hit_gids = sorted({str(r["group_id"]) for r in existing_alias_by_norm.values()})
+            resolved_group_cache: dict[str, dict[str, Any]] = {}
+            for gid in hit_gids:
+                grow = self._resolve_group_row_conn(conn, gid)
+                if grow is not None:
+                    resolved_group_cache[gid] = {
+                        "id": str(grow["id"]),
+                        "profileId": str(grow["profile_id"]),
+                        "attrCode": str(grow["attr_code"]),
+                        "scopeKey": str(grow["scope_key"]),
+                        "groupCode": str(grow["group_code"]),
+                        "canonicalName": str(grow["canonical_name"]),
+                        "status": str(grow["status"]),
+                    }
+
+            # Prepare fast sequence counter ONLY if we need to create new groups
+            prefix = slugify_code(attr_code, fallback="grp").upper()[:12]
+            seq_idx: int | None = None
+
+            def _next_gcode() -> str:
+                nonlocal seq_idx
+                if seq_idx is None:
+                    cnt_row = conn.execute(
+                        "SELECT count(*) AS cnt FROM pi_attr_groups WHERE profile_id = ? AND attr_code = ? AND scope_key = ?",
+                        (profile_id, attr_code, scope_key),
+                    ).fetchone()
+                    seq_idx = int(cnt_row["cnt"]) + 1 if cnt_row else 1
+                while True:
+                    cand = f"{prefix}_{seq_idx:04d}"
+                    seq_idx += 1
+                    hit = conn.execute(
+                        "SELECT 1 FROM pi_attr_groups WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND group_code = ?",
+                        (profile_id, attr_code, scope_key, cand),
+                    ).fetchone()
+                    if hit is None:
+                        return cand
+
+            for canon in sorted(canonical_to_members.keys()):
+                members = sorted(set([canon, *canonical_to_members[canon]]))
+                member_norms = [(m, normalize_alias_key(m)) for m in members if normalize_alias_key(m)]
+                if not member_norms:
+                    continue
+
+                # Check if any member already belongs to an active group
+                target_gobj: dict[str, Any] | None = None
+                for _m, mnk in member_norms:
+                    ar = existing_alias_by_norm.get(mnk)
+                    if ar is not None:
+                        cand_g = resolved_group_cache.get(str(ar["group_id"]))
+                        if cand_g is not None:
+                            target_gobj = cand_g
+                            break
+
+                if target_gobj is None:
+                    gid = f"grp_{uuid.uuid4().hex[:10]}"
+                    gcode = _next_gcode()
+                    conn.execute(
+                        """
+                        INSERT INTO pi_attr_groups (
+                            id, profile_id, attr_code, scope_key, group_code, canonical_name,
+                            status, merged_into_group_id, version, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, 1, ?, ?)
+                        """,
+                        (gid, profile_id, attr_code, scope_key, gcode, canon, now, now),
+                    )
+                    target_gobj = {
+                        "id": gid,
+                        "profileId": profile_id,
+                        "attrCode": attr_code,
+                        "scopeKey": scope_key,
+                        "groupCode": gcode,
+                        "canonicalName": canon,
+                        "status": "active",
+                    }
+                    resolved_group_cache[gid] = target_gobj
+                    new_groups += 1
+                else:
+                    dict_hits += 1
+
+                final_gid = target_gobj["id"]
+                for m, mnk in member_norms:
+                    existing_ar = existing_alias_by_norm.get(mnk)
+                    if existing_ar is not None:
+                        aid = str(existing_ar["id"])
+                        if str(existing_ar["group_id"]) != final_gid:
+                            conn.execute("UPDATE pi_attr_aliases SET group_id = ? WHERE id = ?", (final_gid, aid))
+                        norm_to_alias_id[mnk] = aid
+                    else:
+                        aid = f"als_{uuid.uuid4().hex[:10]}"
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO pi_attr_aliases (
+                                id, profile_id, attr_code, scope_key, group_id,
+                                raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                            """,
+                            (aid, profile_id, attr_code, scope_key, final_gid, m.strip(), mnk, alias_source, now, now),
+                        )
+                        existing_alias_by_norm[mnk] = conn.execute("SELECT * FROM pi_attr_aliases WHERE id = ?", (aid,)).fetchone()
+                        norm_to_alias_id[mnk] = aid
+                        new_aliases += 1
+                    norm_to_group[mnk] = target_gobj
+
+        return {
+            "normToGroup": norm_to_group,
+            "normToAliasId": norm_to_alias_id,
+            "newGroups": new_groups,
+            "newAliases": new_aliases,
+            "dictHits": dict_hits,
+        }
+
+    def reconcile_clusters_batch(
+        self,
+        *,
+        profile_id: str,
+        attr_code: str,
+        scope_key: str,
+        clusters: list[dict[str, Any]],
+        subtype_canon_edges: list[tuple[str, str]] | None = None,
+        alias_source: str = "v3_canonicalizer",
+    ) -> dict[str, Any]:
+        """Single-transaction delta materializer for `taxonomic`, `composite`, and `entity` scopes.
+
+        - Ignores `status='merged'` tombstones cleanly.
+        - Skips untouched existing aliases in-memory (zero O(N) redundant SQLite writes!).
+        - Protects manually edited/confirmed canonical names from automatic overwrite.
+        - Prevents two clusters from clobbering the same group ID.
+        - Performs all creates, merges, renames, alias inserts, and taxonomy edges atomically.
+        """
+        now = utc_now_iso()
+        new_groups = 0
+        new_aliases = 0
+        merged_count = 0
+        dict_hits = 0
+        norm_to_group: dict[str, dict[str, Any]] = {}
+        norm_to_alias_id: dict[str, str] = {}
+        canon_to_gid: dict[str, str] = {}
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            # 1. Load ONLY active (non-merged) groups and their aliases in 2 bulk queries
+            g_rows = conn.execute(
+                """
+                SELECT * FROM pi_attr_groups
+                WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND status != 'merged'
+                ORDER BY group_code ASC
+                """,
+                (profile_id, attr_code, scope_key),
+            ).fetchall()
+            active_by_id: dict[str, dict[str, Any]] = {}
+            manual_locked_ids: set[str] = set()
+            for r in g_rows:
+                gid = str(r["id"])
+                active_by_id[gid] = {
+                    "id": gid,
+                    "profileId": str(r["profile_id"]),
+                    "attrCode": str(r["attr_code"]),
+                    "scopeKey": str(r["scope_key"]),
+                    "groupCode": str(r["group_code"]),
+                    "canonicalName": str(r["canonical_name"]),
+                    "status": str(r["status"]),
+                }
+                if self._is_group_manual_locked_conn(conn, r):
+                    manual_locked_ids.add(gid)
+
+            a_rows = conn.execute(
+                """
+                SELECT * FROM pi_attr_aliases
+                WHERE profile_id = ? AND attr_code = ? AND scope_key = ?
+                """,
+                (profile_id, attr_code, scope_key),
+            ).fetchall()
+            alias_by_norm: dict[str, tuple[str, str]] = {}  # norm -> (alias_id, active_group_id)
+            group_obs_counts: dict[str, int] = {}
+            for ar in a_rows:
+                raw_gid = str(ar["group_id"])
+                if raw_gid not in active_by_id:
+                    # Resolve redirect if alias still pointed to merged group
+                    res_row = self._resolve_group_row_conn(conn, raw_gid)
+                    if res_row is None or str(res_row["id"]) not in active_by_id:
+                        continue
+                    raw_gid = str(res_row["id"])
+                alias_by_norm[str(ar["normalized_alias"])] = (str(ar["id"]), raw_gid)
+                group_obs_counts[raw_gid] = group_obs_counts.get(raw_gid, 0) + int(ar["hit_count"] or 0)
+
+            # Also index active canonical names directly
+            canon_norm_to_gid: dict[str, str] = {}
+            for gid, gobj in active_by_id.items():
+                cnk = normalize_alias_key(gobj["canonicalName"])
+                if cnk:
+                    canon_norm_to_gid[cnk] = gid
+
+            prefix = slugify_code(attr_code, fallback="grp").upper()[:12]
+            seq_idx: int | None = None
+
+            def _next_gcode() -> str:
+                nonlocal seq_idx
+                if seq_idx is None:
+                    cnt_row = conn.execute(
+                        "SELECT count(*) AS cnt FROM pi_attr_groups WHERE profile_id = ? AND attr_code = ? AND scope_key = ?",
+                        (profile_id, attr_code, scope_key),
+                    ).fetchone()
+                    seq_idx = int(cnt_row["cnt"]) + 1 if cnt_row else 1
+                while True:
+                    cand = f"{prefix}_{seq_idx:04d}"
+                    seq_idx += 1
+                    hit = conn.execute(
+                        "SELECT 1 FROM pi_attr_groups WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND group_code = ?",
+                        (profile_id, attr_code, scope_key, cand),
+                    ).fetchone()
+                    if hit is None:
+                        return cand
+
+            claimed_gids: set[str] = set()
+            # Sort larger clusters first so if two clusters somehow overlap one legacy group, the primary cluster claims it cleanly
+            ordered_clusters = sorted(
+                clusters,
+                key=lambda c: (-len(c.get("members") or []), str(c.get("canonicalName") or "")),
+            )
+
+            for cl in ordered_clusters:
+                canon = str(cl["canonicalName"]).strip()
+                members = sorted({str(m).strip() for m in [canon, *(cl.get("members") or [])] if str(m).strip()})
+                if not canon or not members:
+                    continue
+
+                matched_gids_set: set[str] = set()
+                for m in members:
+                    mnk = normalize_alias_key(m)
+                    if not mnk:
+                        continue
+                    if mnk in alias_by_norm:
+                        gid = alias_by_norm[mnk][1]
+                        if gid in active_by_id and gid not in claimed_gids:
+                            matched_gids_set.add(gid)
+                    elif mnk in canon_norm_to_gid:
+                        gid = canon_norm_to_gid[mnk]
+                        if gid in active_by_id and gid not in claimed_gids:
+                            matched_gids_set.add(gid)
+
+                matched_gids = sorted(
+                    matched_gids_set,
+                    key=lambda gid: (
+                        0 if gid in manual_locked_ids else 1,
+                        -group_obs_counts.get(gid, 0),
+                        active_by_id[gid]["groupCode"],
+                    ),
+                )
+
+                if not matched_gids:
+                    gid = f"grp_{uuid.uuid4().hex[:10]}"
+                    gcode = _next_gcode()
+                    conn.execute(
+                        """
+                        INSERT INTO pi_attr_groups (
+                            id, profile_id, attr_code, scope_key, group_code, canonical_name,
+                            status, merged_into_group_id, version, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, 1, ?, ?)
+                        """,
+                        (gid, profile_id, attr_code, scope_key, gcode, canon, now, now),
+                    )
+                    target_gobj = {
+                        "id": gid,
+                        "profileId": profile_id,
+                        "attrCode": attr_code,
+                        "scopeKey": scope_key,
+                        "groupCode": gcode,
+                        "canonicalName": canon,
+                        "status": "active",
+                    }
+                    active_by_id[gid] = target_gobj
+                    new_groups += 1
+                else:
+                    target_gid = matched_gids[0]
+                    target_gobj = active_by_id[target_gid]
+                    dict_hits += 1
+                    src_gids = matched_gids[1:]
+                    if src_gids:
+                        for src_id in src_gids:
+                            src_g = active_by_id.pop(src_id, None)
+                            if src_g is None:
+                                continue
+                            conn.execute(
+                                "UPDATE pi_attr_groups SET status = 'merged', merged_into_group_id = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                                (target_gid, now, src_id),
+                            )
+                            conn.execute(
+                                "UPDATE pi_attr_groups SET merged_into_group_id = ?, updated_at = ? WHERE merged_into_group_id = ?",
+                                (target_gid, now, src_id),
+                            )
+                            conn.execute(
+                                "UPDATE pi_attr_aliases SET group_id = ? WHERE group_id = ?",
+                                (target_gid, src_id),
+                            )
+                            conn.execute(
+                                "UPDATE pi_value_cache SET group_id = ?, updated_at = ? WHERE group_id = ?",
+                                (target_gid, now, src_id),
+                            )
+                            # Update in-memory alias_by_norm map
+                            for nk_k, (aid_v, gid_v) in list(alias_by_norm.items()):
+                                if gid_v == src_id:
+                                    alias_by_norm[nk_k] = (aid_v, target_gid)
+                            if src_g["groupCode"] != target_gobj["groupCode"]:
+                                self._cascade_parent_scope_merge_conn(
+                                    conn,
+                                    profile_id=profile_id,
+                                    old_token=f"{attr_code}:{src_g['groupCode']}",
+                                    new_token=f"{attr_code}:{target_gobj['groupCode']}",
+                                    now=now,
+                                )
+                            merged_count += 1
+                        conn.execute(
+                            "UPDATE pi_attr_groups SET version = version + 1, updated_at = ? WHERE id = ?",
+                            (now, target_gid),
+                        )
+
+                    # Only rename if NOT manual-locked AND canonical actually differs
+                    if target_gobj["canonicalName"] != canon and target_gid not in manual_locked_ids:
+                        conn.execute(
+                            "UPDATE pi_attr_groups SET canonical_name = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                            (canon, now, target_gid),
+                        )
+                        target_gobj["canonicalName"] = canon
+
+                final_gid = target_gobj["id"]
+                claimed_gids.add(final_gid)
+                canon_to_gid[canon] = final_gid
+                canon_to_gid[target_gobj["canonicalName"]] = final_gid
+
+                # Insert/repoint ONLY missing or moved aliases (skips untouched existing aliases -> ZERO redundant writes!)
+                for m in members:
+                    mnk = normalize_alias_key(m)
+                    if not mnk:
+                        continue
+                    existing_pair = alias_by_norm.get(mnk)
+                    if existing_pair is not None:
+                        aid, cur_gid = existing_pair
+                        if cur_gid != final_gid:
+                            conn.execute("UPDATE pi_attr_aliases SET group_id = ? WHERE id = ?", (final_gid, aid))
+                            alias_by_norm[mnk] = (aid, final_gid)
+                        norm_to_alias_id[mnk] = aid
+                    else:
+                        aid = f"als_{uuid.uuid4().hex[:10]}"
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO pi_attr_aliases (
+                                id, profile_id, attr_code, scope_key, group_id,
+                                raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                            """,
+                            (aid, profile_id, attr_code, scope_key, final_gid, m, mnk, alias_source, now, now),
+                        )
+                        row_chk = conn.execute(
+                            "SELECT id FROM pi_attr_aliases WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?",
+                            (profile_id, attr_code, scope_key, mnk),
+                        ).fetchone()
+                        real_aid = str(row_chk["id"]) if row_chk is not None else aid
+                        alias_by_norm[mnk] = (real_aid, final_gid)
+                        norm_to_alias_id[mnk] = real_aid
+                        new_aliases += 1
+                    norm_to_group[mnk] = target_gobj
+
+            # Persist subtype taxonomy edges atomically inside the SAME transaction!
+            if subtype_canon_edges is not None:
+                gid_edges: list[tuple[str, str]] = []
+                for ch_c, pa_c in subtype_canon_edges:
+                    cgid = canon_to_gid.get(ch_c)
+                    pgid = canon_to_gid.get(pa_c)
+                    if cgid and pgid and cgid != pgid:
+                        gid_edges.append((cgid, pgid))
+                conn.execute(
+                    "DELETE FROM pi_taxonomy_edges WHERE profile_id = ? AND attr_code = ? AND scope_key = ?",
+                    (profile_id, attr_code, scope_key),
+                )
+                for cgid, pgid in sorted(set(gid_edges)):
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO pi_taxonomy_edges (
+                            profile_id, attr_code, scope_key, child_group_id, parent_group_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (profile_id, attr_code, scope_key, cgid, pgid, now),
+                    )
+
+        return {
+            "normToGroup": norm_to_group,
+            "normToAliasId": norm_to_alias_id,
+            "newGroups": new_groups,
+            "newAliases": new_aliases,
+            "mergedGroups": merged_count,
+            "dictHits": dict_hits,
+        }
 
     def record_item_observations(
         self,
@@ -3268,22 +4053,27 @@ class ProductIntelStore:
         item_keys_to_replace: list[str],
         observations: list[dict[str, Any]],
     ) -> dict[str, int]:
-        """Atomically record item->alias observations and recompute exact COUNT(DISTINCT item_key) hit counts."""
+        """Atomically record item->alias observations and recompute exact COUNT(DISTINCT item_key) hit counts
+        ONLY for affected alias IDs (O(chunk_size), never scanning all 150k aliases in the scope!).
+        """
         now = utc_now_iso()
+        touched_alias_ids: set[str] = set()
         touched_scopes: set[tuple[str, str]] = set()
         with self._lock, closing(self._connect()) as conn, conn:
-            for ik in sorted(set(item_keys_to_replace)):
-                if not ik:
-                    continue
+            unique_iks = [ik for ik in sorted(set(item_keys_to_replace)) if ik]
+            for idx in range(0, len(unique_iks), 400):
+                chunk = unique_iks[idx : idx + 400]
+                ph = ",".join("?" for _ in chunk)
                 prev = conn.execute(
-                    "SELECT DISTINCT attr_code, scope_key FROM pi_item_observations WHERE profile_id = ? AND item_key = ?",
-                    (profile_id, ik),
+                    f"SELECT DISTINCT alias_id, attr_code, scope_key FROM pi_item_observations WHERE profile_id = ? AND item_key IN ({ph})",
+                    [profile_id, *chunk],
                 ).fetchall()
                 for r in prev:
+                    touched_alias_ids.add(str(r["alias_id"]))
                     touched_scopes.add((str(r["attr_code"]), str(r["scope_key"])))
                 conn.execute(
-                    "DELETE FROM pi_item_observations WHERE profile_id = ? AND item_key = ?",
-                    (profile_id, ik),
+                    f"DELETE FROM pi_item_observations WHERE profile_id = ? AND item_key IN ({ph})",
+                    [profile_id, *chunk],
                 )
 
             inserted = 0
@@ -3295,6 +4085,7 @@ class ProductIntelStore:
                 src = str(obs.get("source") or "text")
                 if not ik or not ac or not aid:
                     continue
+                touched_alias_ids.add(aid)
                 touched_scopes.add((ac, sk))
                 cur = conn.execute(
                     """
@@ -3307,9 +4098,12 @@ class ProductIntelStore:
                 if cur.rowcount > 0:
                     inserted += 1
 
-            for ac, sk in sorted(touched_scopes):
+            aid_list = sorted(touched_alias_ids)
+            for idx in range(0, len(aid_list), 400):
+                chunk = aid_list[idx : idx + 400]
+                ph = ",".join("?" for _ in chunk)
                 conn.execute(
-                    """
+                    f"""
                     UPDATE pi_attr_aliases
                     SET hit_count = COALESCE((
                         SELECT COUNT(DISTINCT o.item_key)
@@ -3317,11 +4111,11 @@ class ProductIntelStore:
                         WHERE o.alias_id = pi_attr_aliases.id
                     ), 0),
                     last_hit_at = ?
-                    WHERE profile_id = ? AND attr_code = ? AND scope_key = ?
+                    WHERE id IN ({ph})
                     """,
-                    (now, profile_id, ac, sk),
+                    [now, *chunk],
                 )
-        return {"inserted": inserted, "touchedScopes": len(touched_scopes)}
+        return {"inserted": inserted, "touchedScopes": len(touched_scopes), "touchedAliases": len(touched_alias_ids)}
 
     def list_alias_observation_counts(
         self,

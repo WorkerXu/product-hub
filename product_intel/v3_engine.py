@@ -40,7 +40,6 @@ import httpx
 
 from product_intel.extractor import compute_content_hash
 from product_intel.image_prep import (
-    analyze_roi_photometry,
     apply_gray_world_white_balance,
     compute_sharpness_score,
     crop_normalized_bbox,
@@ -844,6 +843,15 @@ def _audit_extracted_slots(
             audited[code] = {"status": "missing", "value": None, "values": [], "span": span, "dropped": dropped, "components": [], "source": "rejected_digits"}
             continue
 
+        # Block bare pure-numeric truncation on taxonomic/composite slots (e.g. "925" truncated from "925纯银")
+        if arch in ("taxonomic", "composite") and re.fullmatch(r"[\d.\s/+-]+", raw_val):
+            if span and not re.fullmatch(r"[\d.\s/+-]+", span) and _verify_span_in_source(span, product_text, raw_item):
+                raw_val = span
+            else:
+                audit_warnings.append({"attr": code, "reason": "rejected_pure_numeric_concept", "value": raw_val, "span": span})
+                audited[code] = {"status": "missing", "value": None, "values": [], "span": span, "dropped": dropped, "components": [], "source": "rejected_pure_numeric"}
+                continue
+
         # Apply ALL declarative parseConfig & groupingConfig cleaners (stripQuotes, stripSuffixes, etc.)
         final_val = _apply_declarative_parse_cleaners(raw_val, parse_cfg, gcfg)
         if not final_val or _is_unknown_sentinel(final_val):
@@ -1279,7 +1287,7 @@ def _enforce_visual_observation_consistency(
     else:
         raw_val = _nfkc_clean(parsed.get("value"))
 
-    if status != "ok" or not raw_val or _is_unknown_sentinel(raw_val):
+    if status != "ok" or not raw_val or _is_unknown_sentinel(raw_val) or _is_explicit_other_token(raw_val):
         return False, None, obs, f"open_exit_{status}"
 
     # Deterministic observationValueRules consistency check if declared in imageConfig
@@ -1315,6 +1323,7 @@ async def _supplement_visual_v3(
     extracted: dict[str, dict[str, Any]],
     images: list[str],
     image_budget: dict[str, Any],
+    product_text: str = "",
     use_secondary: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], int]:
     """ROI-grounded 3-way visual supplementation with white-balance flip abstention."""
@@ -1323,6 +1332,10 @@ async def _supplement_visual_v3(
         if str(a.get("imagePolicy") or "never") in ("on_missing", "on_ambiguous", "always")
         and (
             str(a.get("imagePolicy")) == "always"
+            or (
+                str(a.get("imagePolicy")) == "on_ambiguous"
+                and extracted.get(a["code"], {}).get("status") in ("missing", "ambiguous")
+            )
             or extracted.get(a["code"], {}).get("status") == "missing"
         )
     ]
@@ -1600,43 +1613,29 @@ async def _supplement_visual_v3(
                         "reason": f"heterogeneous_uncertain_obs_conflict:{obs_conflict}",
                     }, local_calls
 
-        # Simple generic photometric sanity gate (ONLY when profile declares `bimodalRequiredValues`,
-        # preventing monochrome glossy/coated surfaces under studio glare from asserting bimetallic composites)
+        # Optional declarative text-consistency guard (zero pixel-threshold heuristics!):
+        # prevents asserting precious composites when the product text explicitly declares surface coating/plating.
         bimodal_req = [normalize_alias_key(str(v), strip_punctuation=True) for v in (icfg.get("bimodalRequiredValues") or []) if str(v).strip()]
-        photometry = None
-        if bimodal_req and k1 in bimodal_req:
-            photometry = analyze_roi_photometry(crop_entry["rawImg"])
-            if not photometry.get("hasBimodalMaterialTone"):
-                return code, None, {
-                    "region": rkey,
-                    "cropMeta": crop_entry.get("cropMeta"),
-                    "wbMeta": crop_entry.get("wbMeta") if has_wb else None,
-                    "photometry": photometry,
-                    "view1": v1_raw,
-                    "view2": v2_raw,
-                    "view3": v3_raw,
-                    "observations": obs1,
-                    "decision": "abstain",
-                    "reason": f"photometry_no_bimodal_tone:{val1}",
-                }, local_calls
-            # Optional text-consistency guard: avoid asserting precious bimetallic when text explicitly mentions coating
-            conflict_tokens = [str(t).strip().casefold() for t in (icfg.get("bimodalConflictTextTokens") or []) if str(t).strip()]
-            if conflict_tokens:
-                all_text_vals = " ".join(
+        conflict_tokens = [str(t).strip().casefold() for t in (icfg.get("bimodalConflictTextTokens") or []) if str(t).strip()]
+        if bimodal_req and k1 in bimodal_req and conflict_tokens:
+            all_text_vals = (
+                product_text
+                + " "
+                + " ".join(
                     str(s.get("span") or "") + " " + str(s.get("value") or "")
                     for s in extracted.values()
                     if isinstance(s, dict) and s.get("status") == "ok"
-                ).casefold()
-                hit_tok = next((t for t in conflict_tokens if t in all_text_vals), None)
-                if hit_tok:
-                    return code, None, {
-                        "region": rkey,
-                        "cropMeta": crop_entry.get("cropMeta"),
-                        "photometry": photometry,
-                        "view1": v1_raw,
-                        "decision": "abstain",
-                        "reason": f"text_coating_conflict:{hit_tok}",
-                    }, local_calls
+                )
+            ).casefold()
+            hit_tok = next((t for t in conflict_tokens if t in all_text_vals), None)
+            if hit_tok:
+                return code, None, {
+                    "region": rkey,
+                    "cropMeta": crop_entry.get("cropMeta"),
+                    "view1": v1_raw,
+                    "decision": "abstain",
+                    "reason": f"text_coating_conflict:{hit_tok}",
+                }, local_calls
 
         slot_val = {
             "status": "ok",
@@ -1785,8 +1784,10 @@ def _char_bigrams(s: str) -> set[str]:
 def _build_zero_embedding_candidate_pairs(
     reps: list[str],
     frames: dict[str, dict[str, Any]],
+    *,
+    max_neighbors_per_rep: int = 20,
 ) -> set[tuple[str, str]]:
-    """Pure-CPU, zero-embedding, symmetric, order-invariant candidate pair blocker (scales to 5,000+ groups!)."""
+    """Pure-CPU, zero-embedding, symmetric, degree-bounded candidate pair blocker (scales smoothly past 5,000+ reps!)."""
     pairs: set[tuple[str, str]] = set()
     n = len(reps)
     if n < 2:
@@ -1797,6 +1798,7 @@ def _build_zero_embedding_candidate_pairs(
     norm_map: dict[str, str] = {}
     bigrams_map: dict[str, set[str]] = {}
     bigram_inv: dict[str, list[str]] = defaultdict(list)
+    rep_keys: dict[str, set[str]] = {}
 
     for r in reps:
         nk = normalize_alias_key(r, strip_punctuation=True)
@@ -1825,27 +1827,37 @@ def _build_zero_embedding_candidate_pairs(
             pstr = str(pv).strip()
             if pstr and len(pstr) >= 2:
                 keys.add(f"pv:{pstr}")
+        rep_keys[r] = keys
         for k in keys:
             key_inv[k].append(r)
 
-    for bucket in key_inv.values():
-        if 2 <= len(bucket) <= 120:
-            sb = sorted(set(bucket))
-            for i, a in enumerate(sb):
-                for b in sb[i + 1:]:
-                    pairs.add((a, b))
+    # Accumulate scored symmetric neighbor candidates per rep (high-frequency stop buckets capped to prevent quadratic blowup)
+    key_bucket_cap = 40
+    bigram_bucket_cap = 60
+    scored_neighbors: dict[str, dict[str, float]] = defaultdict(dict)
 
-    # Channel 2: Substring inclusion (symmetric, handles shorthand-vs-full, degree/grade prefixes, & hypernym traps)
-    # Channel 3: Character bigram Jaccard >= 0.45 via inverted index
+    for k, bucket in key_inv.items():
+        if not (2 <= len(bucket) <= key_bucket_cap):
+            continue
+        weight = 3.0 if k.startswith(("ik:", "cn:", "s:")) else 2.0
+        sb = sorted(set(bucket))
+        for i, a in enumerate(sb):
+            for b in sb[i + 1:]:
+                if weight > scored_neighbors[a].get(b, 0.0):
+                    scored_neighbors[a][b] = weight
+                if weight > scored_neighbors[b].get(a, 0.0):
+                    scored_neighbors[b][a] = weight
+
+    # Channel 2 & 3: Substring inclusion + Character bigram Jaccard >= 0.45 via bounded inverted index
     for r in reps:
         nk1 = norm_map[r]
         bg1 = bigrams_map[r]
         neighbor_cands: set[str] = set()
         for b in bg1:
             lst = bigram_inv.get(b) or []
-            if len(lst) <= 200:
+            if len(lst) <= bigram_bucket_cap:
                 neighbor_cands.update(lst)
-        if _cjk_char_len(nk1) == 1 and len(nk1) == 1:
+        if _cjk_char_len(nk1) == 1 and len(nk1) == 1 and n <= 400:
             for other in reps:
                 nk2 = norm_map[other]
                 if other != r and nk1 in nk2 and 2 <= len(nk2) <= 5:
@@ -1855,18 +1867,35 @@ def _build_zero_embedding_candidate_pairs(
                 continue
             nk2 = norm_map[other]
             min_l = min(len(nk1), len(nk2))
+            score = 0.0
             if min_l >= 2 and (nk1 in nk2 or nk2 in nk1):
-                pairs.add((r, other))
-                continue
-            if min_l == 1 and max(len(nk1), len(nk2)) <= 5 and (nk1 in nk2 or nk2 in nk1):
-                pairs.add((r, other))
-                continue
-            bg2 = bigrams_map[other]
-            if bg1 and bg2:
-                inter = len(bg1 & bg2)
-                union = len(bg1 | bg2)
-                if union > 0 and (inter / float(union)) >= 0.45:
-                    pairs.add((r, other))
+                score = 2.5
+            elif min_l == 1 and max(len(nk1), len(nk2)) <= 5 and (nk1 in nk2 or nk2 in nk1):
+                score = 1.5
+            else:
+                bg2 = bigrams_map[other]
+                if bg1 and bg2:
+                    inter = len(bg1 & bg2)
+                    union = len(bg1 | bg2)
+                    jacc = (inter / float(union)) if union > 0 else 0.0
+                    if jacc >= 0.45:
+                        score = 1.0 + jacc
+            if score > 0.0:
+                if score > scored_neighbors[r].get(other, 0.0):
+                    scored_neighbors[r][other] = score
+                if score > scored_neighbors[other].get(r, 0.0):
+                    scored_neighbors[other][r] = score
+
+    # Symmetric bounded degree selection: each rep keeps at most `max_neighbors_per_rep` strongest neighbors
+    cap = max(4, int(max_neighbors_per_rep))
+    for r in reps:
+        nmap = scored_neighbors.get(r)
+        if not nmap:
+            continue
+        top = sorted(nmap.items(), key=lambda kv: (-kv[1], kv[0]))[:cap]
+        for other, _sc in top:
+            a, b = (r, other) if r < other else (other, r)
+            pairs.add((a, b))
 
     return pairs
 
@@ -1899,13 +1928,15 @@ async def _canonicalize_concept_or_composite_attr(
     excl_str = ", ".join(exclude_facets) if exclude_facets else "none"
     llm_calls = 0
 
+    # ALWAYS include `exclude_facets` and `coordinateCompositeConcept` in `policy_hash` even for shared `vocabDomain`
+    # so attributes with different folding policies NEVER leak cached verdicts into each other!
     has_shared_domain = bool(str(gcfg.get("vocabDomain") or "").strip())
     policy_payload = json.dumps(
         {
-            "v": 2,
+            "v": 3,
             "domain": domain_key,
             "target": "" if has_shared_domain else target_facet,
-            "exclude": [] if has_shared_domain else sorted(exclude_facets),
+            "exclude": sorted(exclude_facets),
             "composite": two_tone_composite,
         },
         sort_keys=True,
@@ -1926,7 +1957,8 @@ async def _canonicalize_concept_or_composite_attr(
         return [{"canonicalName": canon, "members": members}], [], {"uniqueCount": len(members), "clusters": [[canon, members]]}, 0
 
     # Step 3.2.1: Cached Dual-View Context-Free Concept Card / Facet Decomposition
-    cached_cards = store.get_concept_cards(
+    cached_cards = await asyncio.to_thread(
+        store.get_concept_cards,
         profile_id=profile_id,
         domain_key=domain_key,
         scope_key=scope_key,
@@ -2085,7 +2117,8 @@ async def _canonicalize_concept_or_composite_attr(
             if fr["identityKey"] is not None:
                 savable["identityKey"] = [fr["identityKey"][0], list(fr["identityKey"][1])]
             new_cards_to_save[tk] = savable
-        store.upsert_concept_cards(
+        await asyncio.to_thread(
+            store.upsert_concept_cards,
             profile_id=profile_id,
             domain_key=domain_key,
             scope_key=scope_key,
@@ -2185,12 +2218,14 @@ async def _canonicalize_concept_or_composite_attr(
         if a != b and uf.can_merge(a, b)
     })
 
-    # Step 3.2.3: Architecture Solution #2 — Counterexample Witness Probe (Cached in pi_semantic_edges!)
-    cached_edges = store.get_semantic_edges(
+    # Step 3.2.3: Architecture Solution #2 — Counterexample Witness Probe (Cached in pi_semantic_edges with UNSURE TTL!)
+    cached_edges = await asyncio.to_thread(
+        store.get_semantic_edges,
         profile_id=profile_id,
         domain_key=domain_key,
         scope_key=scope_key,
         policy_hash=policy_hash,
+        unsure_ttl_sec=300,
     )
     pair_relations: dict[tuple[str, str], dict[str, Any]] = {}
     uncached_pairs: list[tuple[str, str]] = []
@@ -2215,6 +2250,31 @@ async def _canonicalize_concept_or_composite_attr(
         else:
             uncached_pairs.append((a, b))
 
+    # Hard per-call uncached probe budget guard (protects large cold-start spikes from holding locks forever)
+    max_new_probes = 160
+    deferred_pairs: list[tuple[str, str]] = []
+    if len(uncached_pairs) > max_new_probes:
+        # Prioritize pairs sharing concept-card identity/canonical/synonym keys, then substring, deterministically
+        def _pair_priority(pair: tuple[str, str]) -> tuple[int, str, str]:
+            pa, pb = pair
+            fa, fb = frames.get(pa) or {}, frames.get(pb) or {}
+            same_ik = 0 if (fa.get("identityKey") is not None and fa.get("identityKey") == fb.get("identityKey")) else 1
+            nka, nkb = normalize_alias_key(pa, strip_punctuation=True), normalize_alias_key(pb, strip_punctuation=True)
+            is_sub = 0 if (min(len(nka), len(nkb)) >= 2 and (nka in nkb or nkb in nka)) else 1
+            return (same_ik, is_sub, pa, pb)
+
+        uncached_pairs.sort(key=_pair_priority)
+        deferred_pairs = uncached_pairs[max_new_probes:]
+        uncached_pairs = uncached_pairs[:max_new_probes]
+        for a, b in deferred_pairs:
+            pair_relations[(a, b)] = {
+                "relation": "UNSURE",
+                "broaderKey": "",
+                "witnessText": "",
+                "cached": False,
+                "detail": {"deferredByBudget": True},
+            }
+
     if uncached_pairs:
         probe_schema = {
             "type": "json_schema",
@@ -2232,15 +2292,19 @@ async def _canonicalize_concept_or_composite_attr(
                 },
             },
         }
+        probe_domain_hdr = (
+            f"共享词汇域「{domain_key}」" if has_shared_domain else f"属性「{label}」（{attr['code']}）"
+        )
+        probe_facet_line = "" if has_shared_domain else f"核心判别维度：{target_facet}\n"
         probe_sys = (
-            f"你是属性「{label}」（{attr['code']}）的严谨反例见证专家。\n"
-            f"核心判别维度：{target_facet}\n"
-            f"允许折叠忽略的非核心修饰差异（仅在此列出的差异不构成反例）：{excl_str}\n"
-            "任务：判断是否存在真实商品，其该属性可以准确描述为「X」，但描述为「Y」是错误或不准确的。\n"
-            "严格规则：\n"
-            "1. 如果「X」是未指明细分种类的上位泛称，而「Y」是具体细分子类（例如泛称包含不属于「Y」的其他并列子类），则一定存在反例：请先在 `witness` 中写出具体反例子类名称，并设 `hasCounterexample=true`。\n"
-            "2. 如果二者属于不同基础物质、不同核心类别，或一个是单材质而另一个是双材质复合，则一定存在反例：写出反例并设 `hasCounterexample=true`。\n"
-            "3. 如果所有属于「X」的商品（忽略上面列出的允许折叠修饰后）都完全可以准确描述为「Y」（例如行业同义词、简称与全称、或「X」本身是「Y」的真子集），则设 `witness=\"\"` 且 `hasCounterexample=false`。\n"
+            f"你是{probe_domain_hdr}的严谨等价性与反例见证专家。\n"
+            f"{probe_facet_line}"
+            f"【第一步必须先忽略的非核心修饰维度】：{excl_str}\n"
+            "任务：判断是否存在真实商品，在忽略上述非核心修饰维度后，可以准确描述为「X」，但描述为「Y」是错误的。\n"
+            "严格执行顺序（必须先判断第 1 条，再判断第 2–3 条）：\n"
+            "1. 【忽略修饰与行业同义优先折叠】：先把「X」和「Y」中仅属于上述忽略维度（如纯度/标号/等级/合金写法/品牌专利商业称呼/色调深浅修饰/表面纹理工艺/镀层修饰/展示后缀等）的修饰差异剥离掉。如果剥离后二者指向同一基础核心概念，或二者属于行业公认同义词、简称与全称、俗称与学名，则不构成反例，必须返回 `witness=\"\"` 且 `hasCounterexample=false`！\n"
+            "2. 【真上位泛称 vs 核心细分子类】：只有在剥离忽略维度后，「X」仍然是未指明核心子类的上位泛称，而「Y」是其中一个具体核心子类（即存在属于「X」但核心本质完全不属于「Y」的并列子类）时，才存在反例：请在 `witness` 中写出具体反例并设 `hasCounterexample=true`。\n"
+            "3. 【核心异类或单双元冲突】：若二者剥离忽略修饰后仍是不同核心基础物质/类别，或一个是单一物质而另一个是双物质复合，则必存在反例：写出反例并设 `hasCounterexample=true`。\n"
             "仅返回严格 JSON。"
         )
         has_sec = bool(use_secondary_critic and model_client.has_secondary_model())
@@ -2255,7 +2319,7 @@ async def _canonicalize_concept_or_composite_attr(
                     llm_calls += 1
                     res = await model_client.chat_completion(
                         static_system_prompt=probe_sys,
-                        user_content=f"X: {x}\nY: {y}\n问：是否存在真实商品，其「{label}」可准确描述为「{x}」，但描述为「{y}」是错误的？",
+                        user_content=f"X: {x}\nY: {y}\n问：在忽略允许折叠的非核心修饰后，是否存在真实商品可准确描述为「{x}」，但描述为「{y}」是错误的？",
                         tier="advanced" if tier == "secondary" else "default",
                         thinking=False,
                         expect_json=True,
@@ -2336,7 +2400,8 @@ async def _canonicalize_concept_or_composite_attr(
             pair_relations[(a, b)] = info
             ka = normalize_alias_key(a, strip_punctuation=True)
             kb = normalize_alias_key(b, strip_punctuation=True)
-            if info["relation"] != "UNSURE" and ka and kb and ka != kb:
+            # Cache BOTH definitive verdicts AND transient UNSURE verdicts (UNSURE expires via TTL=300s!)
+            if ka and kb and ka != kb:
                 if ka < kb:
                     lk, rk, crel = ka, kb, info["relation"]
                 else:
@@ -2354,7 +2419,8 @@ async def _canonicalize_concept_or_composite_attr(
                     "witnessText": info["witnessText"],
                     "detail": info["detail"],
                 })
-        store.upsert_semantic_edges(
+        await asyncio.to_thread(
+            store.upsert_semantic_edges,
             profile_id=profile_id,
             domain_key=domain_key,
             scope_key=scope_key,
@@ -2362,9 +2428,10 @@ async def _canonicalize_concept_or_composite_attr(
             edges=edges_to_cache,
         )
 
-    # Step 3.2.4: Fixed-Point Brother-Witness Monotone Veto
+    # Step 3.2.4: Fast O(E * deg) Indexed Fixed-Point Brother-Witness Monotone Veto
     sub_pairs: set[tuple[str, str]] = set()
-    disjoint_pairs: set[tuple[str, str]] = set()
+    sub_children_of: dict[str, set[str]] = defaultdict(set)
+    disjoint_of: dict[str, set[str]] = defaultdict(set)
     equiv_pairs: dict[tuple[str, str], dict[str, Any]] = {}
 
     for (a, b), info in sorted(pair_relations.items()):
@@ -2373,39 +2440,38 @@ async def _canonicalize_concept_or_composite_attr(
             equiv_pairs[(a, b)] = info
         elif rel == "LEFT_SUBTYPE_OF_RIGHT":
             sub_pairs.add((a, b))
+            sub_children_of[b].add(a)
         elif rel == "RIGHT_SUBTYPE_OF_LEFT":
             sub_pairs.add((b, a))
+            sub_children_of[a].add(b)
         elif rel == "DISJOINT":
-            disjoint_pairs.add((a, b))
-            disjoint_pairs.add((b, a))
+            disjoint_of[a].add(b)
+            disjoint_of[b].add(a)
 
     changed_bw = True
     brother_vetoes: list[dict[str, str]] = []
     while changed_bw:
         changed_bw = False
         for (a, b) in sorted(list(equiv_pairs.keys())):
-            downgraded = False
-            for c in reps:
-                if c == a or c == b:
-                    continue
-                if (c, b) in sub_pairs and (c, a) in disjoint_pairs:
-                    del equiv_pairs[(a, b)]
-                    sub_pairs.add((a, b))
-                    pair_relations[(a, b)]["relation"] = "LEFT_SUBTYPE_OF_RIGHT"
-                    brother_vetoes.append({"child": a, "parent": b, "witness": c})
-                    changed_bw = True
-                    downgraded = True
-                    break
-                if (c, a) in sub_pairs and (c, b) in disjoint_pairs:
-                    del equiv_pairs[(a, b)]
-                    sub_pairs.add((b, a))
-                    pair_relations[(a, b)]["relation"] = "RIGHT_SUBTYPE_OF_LEFT"
-                    brother_vetoes.append({"child": b, "parent": a, "witness": c})
-                    changed_bw = True
-                    downgraded = True
-                    break
-            if downgraded:
-                break
+            witnesses_ab = (sub_children_of.get(b) or set()) & (disjoint_of.get(a) or set())
+            if witnesses_ab:
+                w = sorted(witnesses_ab)[0]
+                del equiv_pairs[(a, b)]
+                sub_pairs.add((a, b))
+                sub_children_of[b].add(a)
+                pair_relations[(a, b)]["relation"] = "LEFT_SUBTYPE_OF_RIGHT"
+                brother_vetoes.append({"child": a, "parent": b, "witness": w})
+                changed_bw = True
+                continue
+            witnesses_ba = (sub_children_of.get(a) or set()) & (disjoint_of.get(b) or set())
+            if witnesses_ba:
+                w = sorted(witnesses_ba)[0]
+                del equiv_pairs[(a, b)]
+                sub_pairs.add((b, a))
+                sub_children_of[a].add(b)
+                pair_relations[(a, b)]["relation"] = "RIGHT_SUBTYPE_OF_LEFT"
+                brother_vetoes.append({"child": b, "parent": a, "witness": w})
+                changed_bw = True
 
     # Apply hard CANNOT_LINK barriers for ALL non-EQUIV relations (SUB, DISJOINT, UNSURE)
     for (a, b), info in sorted(pair_relations.items()):
@@ -2487,6 +2553,7 @@ async def _canonicalize_entity_scope(
     model_client: ModelClient,
     sem: asyncio.Semaphore,
     attr: dict[str, Any],
+    scope_key: str,
     scope_label: str,
     unique_values: list[str],
     freqs: Counter[str],
@@ -2499,10 +2566,10 @@ async def _canonicalize_entity_scope(
 
     gcfg = attr.get("groupingConfig") or {}
     strip_sfx = [str(x) for x in (gcfg.get("stripSuffixes") or []) if str(x)]
-    is_scoped = bool(scope_label)
+    is_scoped = bool(scope_key or scope_label)
     label = attr.get("label") or attr["code"]
     domain_key = f"entity:{attr['code']}"
-    policy_hash = hashlib.sha256(f"entity_v2:{attr['code']}:{scope_label}".encode("utf-8")).hexdigest()[:16]
+    policy_hash = hashlib.sha256(f"entity_v3:{attr['code']}:{scope_key}".encode("utf-8")).hexdigest()[:16]
     llm_calls = 0
 
     # Step 3.3.1: Same-script deterministic normalization (case-fold + safe suffix strip)
@@ -2547,12 +2614,13 @@ async def _canonicalize_entity_scope(
                 uf.try_merge(r1, r2)
                 pivot_links.append({"source": "model_code_pivot", "a": r1, "b": r2, "shared": sorted(p1 & p2)})
 
-    # Step 3.3.4: Cached Zero-Embedding Formal Concept Cards (links nicknames/slang + bilingual names at 5,000+ scale!)
+    # Step 3.3.4: Cached Zero-Embedding Formal Concept Cards (keyed by immutable scope_key; prompt uses display scope_label!)
     scope_desc = f" under parent `{scope_label}`" if scope_label else ""
-    cached_cards = store.get_concept_cards(
+    cached_cards = await asyncio.to_thread(
+        store.get_concept_cards,
         profile_id=profile_id,
         domain_key=domain_key,
-        scope_key=scope_label,
+        scope_key=scope_key,
         policy_hash=policy_hash,
     )
     know_schema = {
@@ -2620,10 +2688,11 @@ async def _canonicalize_entity_scope(
             entity_cards[r] = card
             rk = normalize_alias_key(_strip_entity_suffixes(r, strip_sfx), strip_punctuation=True) or normalize_alias_key(r, strip_punctuation=True)
             to_save[rk] = card
-        store.upsert_concept_cards(
+        await asyncio.to_thread(
+            store.upsert_concept_cards,
             profile_id=profile_id,
             domain_key=domain_key,
-            scope_key=scope_label,
+            scope_key=scope_key,
             policy_hash=policy_hash,
             cards=to_save,
         )
@@ -2734,12 +2803,13 @@ async def run_batch_v3(
     concurrency: int = 16,
     persist_result: bool = True,
     use_secondary: bool = True,
+    profile_lock: asyncio.Lock | None = None,
 ) -> dict[str, Any]:
     """Execute full Two-Phase Concurrent, Order-Invariant Extraction & Cold-Start Canonicalization."""
     t_start = time.perf_counter()
     profile_id = profile["id"]
     profile_version = int(profile["version"])
-    tree = store.get_profile_tree(profile_id)
+    tree = await asyncio.to_thread(store.get_profile_tree, profile_id)
     root_node = tree["root"]
     image_budget = (model_client.settings or {}).get("imageBudget") or {}
 
@@ -2856,6 +2926,7 @@ async def run_batch_v3(
                         extracted=node_ext,
                         images=images,
                         image_budget=image_budget,
+                        product_text=product_text,
                         use_secondary=use_secondary,
                     )
                     item_calls += vcalls
@@ -2950,491 +3021,529 @@ async def run_batch_v3(
     t_after_extract = time.perf_counter()
 
     # ------------------------------------------------------------------
-    # PHASE 3: Order-Invariant Corpus Reconciliation + Real merge_groups
+    # PHASE 3 & 4: Profile-Locked Corpus Reconciliation & Atomic Commit
+    # (Phase 1/2 above ran completely lock-free for maximum GPU utilization!)
     # ------------------------------------------------------------------
-    all_attr_defs: dict[str, dict[str, Any]] = {}
-    for evr in evrs:
-        if evr.get("itemError"):
-            continue
-        for code, adef in evr["activeAttrDefs"].items():
-            all_attr_defs.setdefault(code, adef)
-
-    # Topological order: unscoped attributes first (so `brand` resolves before scoped `series`!)
-    attr_codes_sorted = sorted(
-        all_attr_defs.keys(),
-        key=lambda c: (1 if all_attr_defs[c].get("scopeAttrCodes") else 0, c),
-    )
-
-    canonical_lookup: dict[tuple[str, str, str], dict[str, Any]] = {}
-    alias_id_lookup: dict[tuple[str, str, str], str] = {}
-    canon_traces: dict[str, Any] = {}
-    canon_llm_calls = 0
-
-    dict_hit_count = 0
-    new_groups_created = 0
-    new_aliases_created = 0
-    merged_groups_count = 0
-
-    def _reconcile_cluster(
-        attr_code: str,
-        scope_key: str,
-        canonical_name: str,
-        members: list[str],
-        existing_alias_to_gid: dict[str, str],
-        existing_groups_by_id: dict[str, dict[str, Any]],
-    ) -> dict[str, Any]:
-        nonlocal new_groups_created, new_aliases_created, merged_groups_count
-
-        # Find ALL distinct existing active DB groups touched by this reconciled component
-        touched_gids: list[str] = []
-        seen_gids: set[str] = set()
-        for cand in [canonical_name, *members]:
-            nk = normalize_alias_key(cand, strip_punctuation=True)
-            gid = existing_alias_to_gid.get(nk)
-            if gid and gid not in seen_gids:
-                seen_gids.add(gid)
-                touched_gids.append(gid)
-        touched_gids.sort()
-
-        if not touched_gids:
-            matched_group, created_now = store.create_group_for_value_atomic(
-                profile_id=profile_id,
-                attr_code=attr_code,
-                scope_key=scope_key,
-                raw_value=canonical_name,
-                normalized_alias=normalize_alias_key(canonical_name),
-                canonical_name=canonical_name,
-                status="active",
-                alias_source="v3_canonicalizer",
-            )
-            keep_gid = str(matched_group["id"])
-            existing_groups_by_id[keep_gid] = matched_group
-            if created_now:
-                new_groups_created += 1
-        else:
-            keep_gid = touched_gids[0]
-            if len(touched_gids) >= 2:
-                # Retroactively unify split groups across incremental batches via real store.merge_groups!
-                merge_res = store.merge_groups(
-                    source_group_ids=touched_gids[1:],
-                    target_group_id=keep_gid,
-                )
-                merged_groups_count += len(merge_res.get("mergedGroupIds") or [])
-                matched_group = merge_res["targetGroup"]
-                existing_groups_by_id[keep_gid] = matched_group
-                for drop_gid in touched_gids[1:]:
-                    for k_al, v_gid in list(existing_alias_to_gid.items()):
-                        if v_gid == drop_gid:
-                            existing_alias_to_gid[k_al] = keep_gid
-            else:
-                matched_group = existing_groups_by_id[keep_gid]
-
-            # Update canonical display name deterministically if reconciliation elected a superior attested label
-            if matched_group.get("canonicalName") != canonical_name:
-                renamed = store.rename_group_canonical(keep_gid, canonical_name)
-                if renamed is not None:
-                    matched_group = renamed
-                    existing_groups_by_id[keep_gid] = renamed
-
-        # Ensure every member alias exists without imperatively mutating hit_count (ledger owns hit_count!)
-        for m in sorted(set([canonical_name, *members])):
-            if not m:
-                continue
-            nk = normalize_alias_key(m, strip_punctuation=True)
-            existed = nk in existing_alias_to_gid
-            try:
-                al_row = store.ensure_alias_row(
-                    profile_id=profile_id,
-                    attr_code=attr_code,
-                    group_id=keep_gid,
-                    raw_alias=m,
-                    scope_key=scope_key,
-                    source="v3_canonicalizer",
-                )
-                alias_id_lookup[(attr_code, scope_key, m)] = str(al_row["id"])
-                existing_alias_to_gid[nk] = keep_gid
-                if not existed:
-                    new_aliases_created += 1
-            except Exception:
-                continue
-
-        return {
-            "groupId": keep_gid,
-            "groupCode": matched_group.get("groupCode") or "",
-            "canonicalName": matched_group["canonicalName"],
-        }
-
-    # Resolve route attributes first (binding preset anchor IDs cleanly & tracking alias IDs for ledger)
-    route_codes = set()
-    for evr in evrs:
-        if evr.get("itemError"):
-            continue
-        for rt in evr["routeTraces"]:
-            route_codes.add(rt["attrCode"])
-
-    unscoped_codes = [c for c in attr_codes_sorted if not all_attr_defs[c].get("scopeAttrCodes") and c not in route_codes]
-    scoped_codes = [c for c in attr_codes_sorted if all_attr_defs[c].get("scopeAttrCodes") and c not in route_codes]
-
-    for rcode in sorted(route_codes):
-        existing = store.list_groups(profile_id=profile_id, attr_code=rcode, include_aliases=True)
-        existing_alias_to_gid: dict[str, str] = {}
-        existing_groups_by_id: dict[str, dict[str, Any]] = {}
-        for g in existing:
-            gid = str(g["id"])
-            existing_groups_by_id[gid] = g
-            existing_alias_to_gid[normalize_alias_key(g["canonicalName"], strip_punctuation=True)] = gid
-            for al in (g.get("aliases") or []):
-                existing_alias_to_gid[normalize_alias_key(al.get("rawAlias"), strip_punctuation=True)] = gid
-                alias_id_lookup[(rcode, "", str(al.get("rawAlias") or ""))] = str(al["id"])
-
+    async def _run_phase3_and_4() -> dict[str, Any]:
+        all_attr_defs: dict[str, dict[str, Any]] = {}
         for evr in evrs:
             if evr.get("itemError"):
                 continue
-            slot = evr["extracted"].get(rcode)
-            if not slot or slot.get("status") != "ok":
-                continue
-            val = str(slot.get("value") or "").strip()
-            if not val:
-                continue
-            if slot.get("presetGroup"):
-                pg = slot["presetGroup"]
-                canonical_lookup[(rcode, "", val)] = {
-                    "groupId": pg["groupId"],
-                    "groupCode": pg.get("groupCode") or "",
-                    "canonicalName": pg["canonicalName"],
-                }
-                if (rcode, "", val) not in alias_id_lookup:
-                    try:
-                        al_row = store.ensure_alias_row(
-                            profile_id=profile_id,
-                            attr_code=rcode,
-                            group_id=pg["groupId"],
-                            raw_alias=pg["canonicalName"],
-                            scope_key="",
-                            source="manual",
-                        )
-                        alias_id_lookup[(rcode, "", val)] = str(al_row["id"])
-                    except Exception:
-                        pass
-            else:
-                g_info = _reconcile_cluster(
-                    rcode,
-                    "",
-                    val,
-                    [val],
-                    existing_alias_to_gid,
-                    existing_groups_by_id,
-                )
-                canonical_lookup[(rcode, "", val)] = g_info
+            for code, adef in evr["activeAttrDefs"].items():
+                all_attr_defs.setdefault(code, adef)
 
-    async def _solve_attribute(code: str) -> tuple[str, dict[str, Any], int]:
-        nonlocal dict_hit_count
-        adef = all_attr_defs[code]
-        arch = resolve_archetype(adef)
-        scope_attrs = [str(s) for s in (adef.get("scopeAttrCodes") or []) if str(s)]
-        local_calls = 0
+        # Topological order: unscoped attributes first (so `brand` resolves before scoped `series`!)
+        attr_codes_sorted = sorted(
+            all_attr_defs.keys(),
+            key=lambda c: (1 if all_attr_defs[c].get("scopeAttrCodes") else 0, c),
+        )
 
-        scoped_freqs: dict[str, Counter[str]] = defaultdict(Counter)
-        scoped_components: dict[str, dict[str, set[tuple[str, ...]]]] = defaultdict(lambda: defaultdict(set))
-        scoped_bilingual: dict[str, list[tuple[str, str]]] = defaultdict(list)
-        scoped_model_pivots: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+        canonical_lookup: dict[tuple[str, str, str], dict[str, Any]] = {}
+        alias_id_lookup: dict[tuple[str, str, str], str] = {}
+        canon_traces: dict[str, Any] = {}
+        canon_llm_calls = 0
 
-        for evr in evrs:
-            if evr.get("itemError"):
-                continue
-            slot = evr["extracted"].get(code)
-            if not slot or slot.get("status") != "ok":
-                continue
-            vals = slot.get("values") or ([slot["value"]] if slot.get("value") else [])
-            vals = [_nfkc_clean(v) for v in vals if _nfkc_clean(v) and not _is_unknown_sentinel(v)]
-            if not vals:
-                continue
+        dict_hit_count = 0
+        new_groups_created = 0
+        new_aliases_created = 0
+        merged_groups_count = 0
 
-            scope_parts: list[str] = []
+        def _compute_item_scope(evr: dict[str, Any], scope_attrs: list[str]) -> tuple[str, str]:
+            """Return `(immutable_scope_key, human_display_label)`.
+
+            Uses immutable parent `groupCode` (e.g. `parent_attr:PARENT_0001`) for DB `scope_key` so renaming
+            a parent entity (`AliasA` -> `CanonicalB`) NEVER splits child scopes!
+            """
+            if not scope_attrs:
+                return "", ""
+            key_parts: list[str] = []
+            lbl_parts: list[str] = []
             for sa in scope_attrs:
                 pslot = evr["extracted"].get(sa)
                 if pslot and pslot.get("status") == "ok" and pslot.get("value"):
                     pval = _nfkc_clean(pslot["value"])
                     pg = canonical_lookup.get((sa, "", pval))
-                    scope_parts.append(pg["canonicalName"] if pg else pval)
-            scope_key = " / ".join(scope_parts)
+                    if pg and pg.get("groupCode"):
+                        key_parts.append(f"{sa}:{pg['groupCode']}")
+                        lbl_parts.append(str(pg.get("canonicalName") or pval))
+                    else:
+                        key_parts.append(f"{sa}:{pval}")
+                        lbl_parts.append(pval)
+            return "|".join(key_parts), " / ".join(lbl_parts)
 
-            for v in vals:
-                scoped_freqs[scope_key][v] += 1
-                comps = tuple(sorted(set(slot.get("components") or [])))
-                if comps:
-                    scoped_components[scope_key][v].add(comps)
-                pivot_id_attrs = (adef.get("groupingConfig") or {}).get("pivotIdentifierAttrs") or []
-                if arch == "entity" and pivot_id_attrs:
-                    for cc in pivot_id_attrs:
-                        cslot = evr["extracted"].get(str(cc))
-                        if cslot and cslot.get("status") == "ok" and cslot.get("value"):
-                            calnum = re.sub(r"[^A-Z0-9]", "", str(cslot["value"]).upper())
-                            if len(calnum) >= 5:
-                                scoped_model_pivots[scope_key][v].add(f"{cc}:{calnum}")
+        # Resolve route attributes first (binding preset anchor IDs cleanly & excluding merged tombstones!)
+        route_codes = set()
+        for evr in evrs:
+            if evr.get("itemError"):
+                continue
+            for rt in evr["routeTraces"]:
+                route_codes.add(rt["attrCode"])
 
-            if arch == "entity":
-                for etr in evr["extractTraces"].values():
-                    bw = (etr.get("bilingualWitnesses") or {}).get(code) or []
-                    for pair in bw:
-                        if len(pair) == 2 and pair[0] and pair[1]:
-                            scoped_bilingual[scope_key].append((pair[0], pair[1]))
+        unscoped_codes = [c for c in attr_codes_sorted if not all_attr_defs[c].get("scopeAttrCodes") and c not in route_codes]
+        scoped_codes = [c for c in attr_codes_sorted if all_attr_defs[c].get("scopeAttrCodes") and c not in route_codes]
 
-        attr_trace: dict[str, Any] = {"archetype": arch, "scopes": {}}
-        for sk in sorted(scoped_freqs.keys()):
-            freqs = scoped_freqs[sk]
-            uniq = sorted(freqs.keys())
-            existing = store.list_groups(profile_id=profile_id, attr_code=code, scope_key=sk, include_aliases=True)
+        for rcode in sorted(route_codes):
+            existing = await asyncio.to_thread(
+                store.list_groups,
+                profile_id=profile_id,
+                attr_code=rcode,
+                exclude_merged=True,
+                include_aliases=True,
+            )
             existing_alias_to_gid: dict[str, str] = {}
-            existing_groups_by_id: dict[str, dict[str, Any]] = {}
-            all_existing_aliases: list[str] = []
             for g in existing:
                 gid = str(g["id"])
-                existing_groups_by_id[gid] = g
-                all_existing_aliases.append(g["canonicalName"])
                 existing_alias_to_gid[normalize_alias_key(g["canonicalName"], strip_punctuation=True)] = gid
                 for al in (g.get("aliases") or []):
                     ra = str(al.get("rawAlias") or "").strip()
                     if ra:
-                        all_existing_aliases.append(ra)
                         existing_alias_to_gid[normalize_alias_key(ra, strip_punctuation=True)] = gid
-                        alias_id_lookup[(code, sk, ra)] = str(al["id"])
+                        alias_id_lookup[(rcode, "", ra)] = str(al["id"])
 
-            novel_vals = [u for u in uniq if normalize_alias_key(u, strip_punctuation=True) not in existing_alias_to_gid]
-            hit_vals = [u for u in uniq if normalize_alias_key(u, strip_punctuation=True) in existing_alias_to_gid]
-            for hv in hit_vals:
-                dict_hit_count += freqs[hv]
-
-            if not novel_vals:
-                for hv in hit_vals:
-                    gid = existing_alias_to_gid[normalize_alias_key(hv, strip_punctuation=True)]
-                    g = existing_groups_by_id[gid]
-                    canonical_lookup[(code, sk, hv)] = {
-                        "groupId": gid,
-                        "groupCode": g.get("groupCode") or "",
-                        "canonicalName": g["canonicalName"],
+            non_preset_vals: list[str] = []
+            for evr in evrs:
+                if evr.get("itemError"):
+                    continue
+                slot = evr["extracted"].get(rcode)
+                if not slot or slot.get("status") != "ok":
+                    continue
+                val = str(slot.get("value") or "").strip()
+                if not val:
+                    continue
+                if slot.get("presetGroup"):
+                    pg = slot["presetGroup"]
+                    canonical_lookup[(rcode, "", val)] = {
+                        "groupId": pg["groupId"],
+                        "groupCode": pg.get("groupCode") or "",
+                        "canonicalName": pg["canonicalName"],
                     }
-                    if (code, sk, hv) not in alias_id_lookup:
+                    if (rcode, "", val) not in alias_id_lookup:
                         try:
-                            al_row = store.ensure_alias_row(
+                            al_row = await asyncio.to_thread(
+                                store.ensure_alias_row,
                                 profile_id=profile_id,
-                                attr_code=code,
-                                group_id=gid,
-                                raw_alias=hv,
-                                scope_key=sk,
-                                source="v3_dict_hit",
+                                attr_code=rcode,
+                                group_id=pg["groupId"],
+                                raw_alias=pg["canonicalName"],
+                                scope_key="",
+                                source="manual",
                             )
-                            alias_id_lookup[(code, sk, hv)] = str(al_row["id"])
+                            alias_id_lookup[(rcode, "", val)] = str(al_row["id"])
                         except Exception:
                             pass
-                attr_trace["scopes"][sk] = {"dictHitAll": True, "uniqueCount": len(uniq), "novelCount": 0}
-                continue
+                else:
+                    non_preset_vals.append(val)
 
-            # Full scope reconciliation over ALL active aliases (previously judged pairs hit SQLite edge cache!)
-            # Combine historical ledger counts + current batch freqs for arrival-order-invariant canonical naming!
-            hist_counts = store.list_alias_observation_counts(profile_id=profile_id, attr_code=code, scope_key=sk)
-            combined_freqs = Counter(hist_counts)
-            combined_freqs.update(freqs)
-            solve_pool = sorted(set(uniq) | set(all_existing_aliases))
-            subtype_canon_edges: list[tuple[str, str]] = []
-
-            if arch in ("measure", "code"):
-                norm_buckets: dict[str, list[str]] = defaultdict(list)
-                for u in solve_pool:
-                    nk = normalize_alias_key(u, strip_punctuation=(arch == "code"))
-                    norm_buckets[nk].append(u)
-                clusters = [
-                    {"canonicalName": _elect_canonical_name(sorted(ms), combined_freqs, prefer_cjk=False), "members": sorted(ms)}
-                    for _, ms in sorted(norm_buckets.items())
-                ]
-                strace = {
-                    "deterministic": True,
-                    "uniqueCount": len(uniq),
-                    "novelCount": len(novel_vals),
-                    "clusters": [[c["canonicalName"], c["members"]] for c in clusters],
-                }
-            elif arch == "entity":
-                clusters, strace, calls = await _canonicalize_entity_scope(
-                    store=store,
+            if non_preset_vals:
+                uniq_np = sorted(set(non_preset_vals))
+                res_np = await asyncio.to_thread(
+                    store.resolve_or_create_deterministic_groups_batch,
                     profile_id=profile_id,
-                    model_client=model_client,
-                    sem=sem_primary,
-                    attr=adef,
-                    scope_label=sk,
-                    unique_values=solve_pool,
-                    freqs=combined_freqs,
-                    bilingual_pairs=scoped_bilingual[sk],
-                    model_code_pivots=scoped_model_pivots[sk],
+                    attr_code=rcode,
+                    scope_key="",
+                    canonical_to_members={v: [v] for v in uniq_np},
+                    alias_source="v3_canonicalizer",
                 )
-                local_calls += calls
-            else:
-                clusters, subtype_canon_edges, strace, calls = await _canonicalize_concept_or_composite_attr(
-                    store=store,
-                    profile_id=profile_id,
-                    scope_key=sk,
-                    model_client=model_client,
-                    sem_primary=sem_primary,
-                    sem_secondary=sem_secondary,
-                    attr=adef,
-                    unique_values=solve_pool,
-                    freqs=combined_freqs,
-                    extracted_components=scoped_components[sk],
-                    use_secondary_critic=use_secondary,
-                )
-                local_calls += calls
+                new_groups_created += res_np["newGroups"]
+                new_aliases_created += res_np["newAliases"]
+                for v in uniq_np:
+                    vnk = normalize_alias_key(v)
+                    gobj = res_np["normToGroup"].get(vnk)
+                    aid = res_np["normToAliasId"].get(vnk)
+                    if gobj:
+                        canonical_lookup[(rcode, "", v)] = {
+                            "groupId": gobj["id"],
+                            "groupCode": gobj["groupCode"],
+                            "canonicalName": gobj["canonicalName"],
+                        }
+                    if aid:
+                        alias_id_lookup[(rcode, "", v)] = aid
 
-            attr_trace["scopes"][sk] = strace
-            canon_to_gid: dict[str, str] = {}
-            for cl in clusters:
-                g_info = _reconcile_cluster(
-                    code,
-                    sk,
-                    cl["canonicalName"],
-                    cl["members"],
-                    existing_alias_to_gid,
-                    existing_groups_by_id,
-                )
-                canon_to_gid[cl["canonicalName"]] = g_info["groupId"]
-                for m in cl["members"]:
-                    canonical_lookup[(code, sk, m)] = g_info
-
-            # Persist directed SUBTYPE_OF taxonomy DAG edges (child_group -> parent_group)
-            if subtype_canon_edges:
-                gid_edges = [
-                    (canon_to_gid[ch], canon_to_gid[pa])
-                    for ch, pa in subtype_canon_edges
-                    if ch in canon_to_gid and pa in canon_to_gid
-                ]
-                store.replace_taxonomy_edges(profile_id=profile_id, attr_code=code, scope_key=sk, edges=gid_edges)
-
-        return code, attr_trace, local_calls
-
-    # Wave 1: all unscoped attributes in parallel!
-    wave1 = await asyncio.gather(*[_solve_attribute(c) for c in unscoped_codes])
-    for c, tr, calls in wave1:
-        canon_traces[c] = tr
-        canon_llm_calls += calls
-
-    # Wave 2: all parent-scoped attributes (e.g., `series` scoped by canonical `brand`) in parallel!
-    wave2 = await asyncio.gather(*[_solve_attribute(c) for c in scoped_codes])
-    for c, tr, calls in wave2:
-        canon_traces[c] = tr
-        canon_llm_calls += calls
-
-    t_after_canon = time.perf_counter()
-
-    # ------------------------------------------------------------------
-    # PHASE 4: Assemble Final Canonicalized Item Outputs & Ledger Commit
-    # ------------------------------------------------------------------
-    results: list[dict[str, Any]] = []
-    total_extract_calls = 0
-    failed_items = 0
-    ledger_item_keys: list[str] = []
-    ledger_observations: list[dict[str, Any]] = []
-
-    for evr in evrs:
-        total_extract_calls += evr["llmCalls"]
-        item_error = evr.get("itemError")
-
-        chash = compute_content_hash(
-            profile_id=profile_id,
-            profile_version=profile_version,
-            text=evr["text"],
-            images=evr["images"],
-            item=evr.get("rawItem"),
-        )
-        stable_item_key = (
-            f"{evr.get('sourceDataset') or ''}:{evr.get('recordId')}"
-            if evr.get("recordId")
-            else f"hash:{chash}:{evr['index']}"
-        )
-
-        if item_error:
-            failed_items += 1
-            full_trace = {
-                "engine": "v3_two_phase",
-                "matchedNodePath": evr["matchedNodePath"],
-                "routeTraces": evr["routeTraces"],
-                "extractTraces": evr["extractTraces"],
-                "step2Image": evr["visualTrace"],
-                "llmCalls": evr["llmCalls"],
-                "extractElapsedSec": evr["extractElapsedSec"],
-                "error": item_error,
-            }
-            item_id = None
-            if persist_result:
-                saved = store.save_item(
-                    profile_id=profile_id,
-                    profile_version=profile_version,
-                    input_text=evr["text"],
-                    input_images=evr["images"],
-                    attributes={},
-                    groups={},
-                    discovered_attributes=[],
-                    matched_node_path=evr["matchedNodePath"],
-                    trace=full_trace,
-                    content_hash=chash,
-                    image_triggered=bool((evr["visualTrace"] or {}).get("triggered")),
-                    source_dataset=evr.get("sourceDataset"),
-                    source_record_id=str(evr.get("recordId") or "") or None,
-                    status="failed",
-                    error_message=item_error,
-                )
-                item_id = saved["id"]
-            results.append({
-                "index": evr["index"],
-                "itemId": item_id,
-                "recordId": evr.get("recordId"),
-                "sourceDataset": evr.get("sourceDataset"),
-                "profileId": profile_id,
-                "profileVersion": profile_version,
-                "status": "failed",
-                "errorMessage": item_error,
-                "matchedNodePath": evr["matchedNodePath"],
-                "attributes": {},
-                "groups": {},
-                "trace": full_trace,
-            })
-            continue
-
-        attributes_out: dict[str, Any] = {}
-        groups_out: dict[str, Any] = {}
-        ledger_item_keys.append(stable_item_key)
-
-        for code in sorted(evr["extracted"].keys()):
-            slot = evr["extracted"][code]
-            adef = all_attr_defs.get(code) or {}
+        async def _solve_attribute(code: str) -> tuple[str, dict[str, Any], int]:
+            nonlocal dict_hit_count, new_groups_created, new_aliases_created, merged_groups_count
+            adef = all_attr_defs[code]
+            arch = resolve_archetype(adef)
             scope_attrs = [str(s) for s in (adef.get("scopeAttrCodes") or []) if str(s)]
-            scope_parts: list[str] = []
-            for sa in scope_attrs:
-                pslot = evr["extracted"].get(sa)
-                if pslot and pslot.get("status") == "ok" and pslot.get("value"):
-                    pval = _nfkc_clean(pslot["value"])
-                    pg = canonical_lookup.get((sa, "", pval))
-                    scope_parts.append(pg["canonicalName"] if pg else pval)
-            scope_key = " / ".join(scope_parts)
+            local_calls = 0
 
-            if slot.get("status") != "ok":
-                st_out = "explicit_other" if slot.get("status") == "explicit_other" else "missing"
-                attributes_out[code] = {
-                    "status": st_out,
-                    "value": None,
-                    "span": slot.get("span") or "",
-                    "source": slot.get("source") or "none",
+            scoped_freqs: dict[str, Counter[str]] = defaultdict(Counter)
+            scope_labels: dict[str, str] = {}
+            scoped_components: dict[str, dict[str, set[tuple[str, ...]]]] = defaultdict(lambda: defaultdict(set))
+            scoped_bilingual: dict[str, list[tuple[str, str]]] = defaultdict(list)
+            scoped_model_pivots: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+
+            for evr in evrs:
+                if evr.get("itemError"):
+                    continue
+                slot = evr["extracted"].get(code)
+                if not slot or slot.get("status") != "ok":
+                    continue
+                vals = slot.get("values") or ([slot["value"]] if slot.get("value") else [])
+                vals = [_nfkc_clean(v) for v in vals if _nfkc_clean(v) and not _is_unknown_sentinel(v)]
+                if not vals:
+                    continue
+
+                scope_key, scope_lbl = _compute_item_scope(evr, scope_attrs)
+                scope_labels[scope_key] = scope_lbl
+
+                for v in vals:
+                    scoped_freqs[scope_key][v] += 1
+                    comps = tuple(sorted(set(slot.get("components") or [])))
+                    if comps:
+                        scoped_components[scope_key][v].add(comps)
+                    pivot_id_attrs = (adef.get("groupingConfig") or {}).get("pivotIdentifierAttrs") or []
+                    if arch == "entity" and pivot_id_attrs:
+                        for cc in pivot_id_attrs:
+                            cslot = evr["extracted"].get(str(cc))
+                            if cslot and cslot.get("status") == "ok" and cslot.get("value"):
+                                calnum = re.sub(r"[^A-Z0-9]", "", str(cslot["value"]).upper())
+                                if len(calnum) >= 5:
+                                    scoped_model_pivots[scope_key][v].add(f"{cc}:{calnum}")
+
+                if arch == "entity":
+                    for etr in evr["extractTraces"].values():
+                        bw = (etr.get("bilingualWitnesses") or {}).get(code) or []
+                        for pair in bw:
+                            if len(pair) == 2 and pair[0] and pair[1]:
+                                scoped_bilingual[scope_key].append((pair[0], pair[1]))
+
+            attr_trace: dict[str, Any] = {"archetype": arch, "scopes": {}}
+            for sk in sorted(scoped_freqs.keys()):
+                freqs = scoped_freqs[sk]
+                uniq = sorted(freqs.keys())
+
+                # FAST O(chunk_size) PATH FOR `measure` & `code`:
+                # NEVER scans 150,000 existing model_code groups! Runs in <2ms/chunk!
+                if arch in ("measure", "code"):
+                    norm_buckets: dict[str, list[str]] = defaultdict(list)
+                    for u in uniq:
+                        nk = normalize_alias_key(u, strip_punctuation=(arch == "code"))
+                        norm_buckets[nk].append(u)
+                    canon_to_members: dict[str, list[str]] = {}
+                    for _nk, ms in sorted(norm_buckets.items()):
+                        canon = _elect_canonical_name(sorted(ms), freqs, prefer_cjk=False)
+                        canon_to_members[canon] = sorted(ms)
+
+                    batch_res = await asyncio.to_thread(
+                        store.resolve_or_create_deterministic_groups_batch,
+                        profile_id=profile_id,
+                        attr_code=code,
+                        scope_key=sk,
+                        canonical_to_members=canon_to_members,
+                        alias_source="v3_canonicalizer",
+                    )
+                    new_groups_created += batch_res["newGroups"]
+                    new_aliases_created += batch_res["newAliases"]
+                    dict_hit_count += batch_res["dictHits"]
+
+                    for canon, members in canon_to_members.items():
+                        for m in members:
+                            mnk = normalize_alias_key(m)
+                            gobj = batch_res["normToGroup"].get(mnk) or batch_res["normToGroup"].get(normalize_alias_key(canon))
+                            aid = batch_res["normToAliasId"].get(mnk) or batch_res["normToAliasId"].get(normalize_alias_key(canon))
+                            if gobj:
+                                canonical_lookup[(code, sk, m)] = {
+                                    "groupId": gobj["id"],
+                                    "groupCode": gobj["groupCode"],
+                                    "canonicalName": gobj["canonicalName"],
+                                }
+                            if aid:
+                                alias_id_lookup[(code, sk, m)] = aid
+
+                    attr_trace["scopes"][sk] = {
+                        "deterministicFastPath": True,
+                        "uniqueCount": len(uniq),
+                        "newGroups": batch_res["newGroups"],
+                        "dictHits": batch_res["dictHits"],
+                    }
+                    continue
+
+                # Active-only load (excludes merged tombstones!) for `taxonomic`, `composite`, `entity`
+                existing = await asyncio.to_thread(
+                    store.list_groups,
+                    profile_id=profile_id,
+                    attr_code=code,
+                    scope_key=sk,
+                    exclude_merged=True,
+                    include_aliases=True,
+                )
+                existing_alias_to_gid: dict[str, str] = {}
+                existing_groups_by_id: dict[str, dict[str, Any]] = {}
+                all_existing_aliases: list[str] = []
+                for g in existing:
+                    gid = str(g["id"])
+                    existing_groups_by_id[gid] = g
+                    all_existing_aliases.append(g["canonicalName"])
+                    existing_alias_to_gid[normalize_alias_key(g["canonicalName"], strip_punctuation=True)] = gid
+                    for al in (g.get("aliases") or []):
+                        ra = str(al.get("rawAlias") or "").strip()
+                        if ra:
+                            all_existing_aliases.append(ra)
+                            existing_alias_to_gid[normalize_alias_key(ra, strip_punctuation=True)] = gid
+                            alias_id_lookup[(code, sk, ra)] = str(al["id"])
+
+                novel_vals = [u for u in uniq if normalize_alias_key(u, strip_punctuation=True) not in existing_alias_to_gid]
+                hit_vals = [u for u in uniq if normalize_alias_key(u, strip_punctuation=True) in existing_alias_to_gid]
+                for hv in hit_vals:
+                    dict_hit_count += freqs[hv]
+
+                if not novel_vals:
+                    for hv in hit_vals:
+                        gid = existing_alias_to_gid[normalize_alias_key(hv, strip_punctuation=True)]
+                        g = existing_groups_by_id[gid]
+                        canonical_lookup[(code, sk, hv)] = {
+                            "groupId": gid,
+                            "groupCode": g.get("groupCode") or "",
+                            "canonicalName": g["canonicalName"],
+                        }
+                        if (code, sk, hv) not in alias_id_lookup:
+                            try:
+                                al_row = await asyncio.to_thread(
+                                    store.ensure_alias_row,
+                                    profile_id=profile_id,
+                                    attr_code=code,
+                                    group_id=gid,
+                                    raw_alias=hv,
+                                    scope_key=sk,
+                                    source="v3_dict_hit",
+                                )
+                                alias_id_lookup[(code, sk, hv)] = str(al_row["id"])
+                            except Exception:
+                                pass
+                    attr_trace["scopes"][sk] = {"dictHitAll": True, "uniqueCount": len(uniq), "novelCount": 0}
+                    continue
+
+                # Combine historical ledger counts + current batch freqs for arrival-order-invariant canonical naming!
+                hist_counts = await asyncio.to_thread(
+                    store.list_alias_observation_counts,
+                    profile_id=profile_id,
+                    attr_code=code,
+                    scope_key=sk,
+                )
+                combined_freqs = Counter(hist_counts)
+                combined_freqs.update(freqs)
+                solve_pool = sorted(set(uniq) | set(all_existing_aliases))
+                subtype_canon_edges: list[tuple[str, str]] | None = None
+
+                if arch == "entity":
+                    clusters, strace, calls = await _canonicalize_entity_scope(
+                        store=store,
+                        profile_id=profile_id,
+                        model_client=model_client,
+                        sem=sem_primary,
+                        attr=adef,
+                        scope_key=sk,
+                        scope_label=scope_labels.get(sk, ""),
+                        unique_values=solve_pool,
+                        freqs=combined_freqs,
+                        bilingual_pairs=scoped_bilingual[sk],
+                        model_code_pivots=scoped_model_pivots[sk],
+                    )
+                    local_calls += calls
+                else:
+                    clusters, subtype_canon_edges, strace, calls = await _canonicalize_concept_or_composite_attr(
+                        store=store,
+                        profile_id=profile_id,
+                        scope_key=sk,
+                        model_client=model_client,
+                        sem_primary=sem_primary,
+                        sem_secondary=sem_secondary,
+                        attr=adef,
+                        unique_values=solve_pool,
+                        freqs=combined_freqs,
+                        extracted_components=scoped_components[sk],
+                        use_secondary_critic=use_secondary,
+                    )
+                    local_calls += calls
+
+                attr_trace["scopes"][sk] = strace
+                # Single-transaction delta materializer (skips untouched aliases, protects manual canonical names!)
+                rec_res = await asyncio.to_thread(
+                    store.reconcile_clusters_batch,
+                    profile_id=profile_id,
+                    attr_code=code,
+                    scope_key=sk,
+                    clusters=clusters,
+                    subtype_canon_edges=subtype_canon_edges,
+                    alias_source="v3_canonicalizer",
+                )
+                new_groups_created += rec_res["newGroups"]
+                new_aliases_created += rec_res["newAliases"]
+                merged_groups_count += rec_res["mergedGroups"]
+
+                for cl in clusters:
+                    for m in cl["members"]:
+                        mnk = normalize_alias_key(m)
+                        gobj = rec_res["normToGroup"].get(mnk)
+                        aid = rec_res["normToAliasId"].get(mnk)
+                        if gobj:
+                            canonical_lookup[(code, sk, m)] = {
+                                "groupId": gobj["id"],
+                                "groupCode": gobj["groupCode"],
+                                "canonicalName": gobj["canonicalName"],
+                            }
+                        if aid:
+                            alias_id_lookup[(code, sk, m)] = aid
+
+            return code, attr_trace, local_calls
+
+        # Wave 1: all unscoped attributes in parallel!
+        wave1 = await asyncio.gather(*[_solve_attribute(c) for c in unscoped_codes])
+        for c, tr, calls in wave1:
+            canon_traces[c] = tr
+            canon_llm_calls += calls
+
+        # Wave 2: all parent-scoped attributes (e.g. `series` keyed by immutable parent `groupCode`!) in parallel!
+        wave2 = await asyncio.gather(*[_solve_attribute(c) for c in scoped_codes])
+        for c, tr, calls in wave2:
+            canon_traces[c] = tr
+            canon_llm_calls += calls
+
+        t_after_canon = time.perf_counter()
+
+        # ------------------------------------------------------------------
+        # PHASE 4: Assemble Final Canonicalized Item Outputs & Ledger Commit
+        # ------------------------------------------------------------------
+        results: list[dict[str, Any]] = []
+        total_extract_calls = 0
+        failed_items = 0
+        ledger_item_keys: list[str] = []
+        ledger_observations: list[dict[str, Any]] = []
+
+        for evr in evrs:
+            total_extract_calls += evr["llmCalls"]
+            item_error = evr.get("itemError")
+
+            chash = compute_content_hash(
+                profile_id=profile_id,
+                profile_version=profile_version,
+                text=evr["text"],
+                images=evr["images"],
+                item=evr.get("rawItem"),
+            )
+            stable_item_key = (
+                f"{evr.get('sourceDataset') or ''}:{evr.get('recordId')}"
+                if evr.get("recordId")
+                else f"hash:{chash}"
+            )
+
+            if item_error:
+                failed_items += 1
+                full_trace = {
+                    "engine": "v3_two_phase",
+                    "matchedNodePath": evr["matchedNodePath"],
+                    "routeTraces": evr["routeTraces"],
+                    "extractTraces": evr["extractTraces"],
+                    "step2Image": evr["visualTrace"],
+                    "llmCalls": evr["llmCalls"],
+                    "extractElapsedSec": evr["extractElapsedSec"],
+                    "error": item_error,
                 }
+                item_id = None
+                if persist_result:
+                    saved = await asyncio.to_thread(
+                        store.save_item,
+                        profile_id=profile_id,
+                        profile_version=profile_version,
+                        input_text=evr["text"],
+                        input_images=evr["images"],
+                        attributes={},
+                        groups={},
+                        discovered_attributes=[],
+                        matched_node_path=evr["matchedNodePath"],
+                        trace=full_trace,
+                        content_hash=chash,
+                        image_triggered=bool((evr["visualTrace"] or {}).get("triggered")),
+                        source_dataset=evr.get("sourceDataset"),
+                        source_record_id=str(evr.get("recordId") or "") or None,
+                        status="failed",
+                        error_message=item_error,
+                    )
+                    item_id = saved["id"]
+                results.append({
+                    "index": evr["index"],
+                    "itemId": item_id,
+                    "recordId": evr.get("recordId"),
+                    "sourceDataset": evr.get("sourceDataset"),
+                    "profileId": profile_id,
+                    "profileVersion": profile_version,
+                    "status": "failed",
+                    "errorMessage": item_error,
+                    "matchedNodePath": evr["matchedNodePath"],
+                    "attributes": {},
+                    "groups": {},
+                    "trace": full_trace,
+                })
                 continue
 
-            if adef.get("multiValue"):
-                vals = slot.get("values") or []
-                g_items: list[dict[str, Any]] = []
-                canon_vals: list[str] = []
-                for v in vals:
-                    g = canonical_lookup.get((code, scope_key, v))
+            attributes_out: dict[str, Any] = {}
+            groups_out: dict[str, Any] = {}
+            ledger_item_keys.append(stable_item_key)
+
+            for code in sorted(evr["extracted"].keys()):
+                slot = evr["extracted"][code]
+                adef = all_attr_defs.get(code) or {}
+                scope_attrs = [str(s) for s in (adef.get("scopeAttrCodes") or []) if str(s)]
+                scope_key, _scope_lbl = _compute_item_scope(evr, scope_attrs)
+
+                if slot.get("status") != "ok":
+                    st_out = "explicit_other" if slot.get("status") == "explicit_other" else "missing"
+                    attributes_out[code] = {
+                        "status": st_out,
+                        "value": None,
+                        "span": slot.get("span") or "",
+                        "source": slot.get("source") or "none",
+                    }
+                    continue
+
+                if adef.get("multiValue"):
+                    vals = slot.get("values") or []
+                    g_items: list[dict[str, Any]] = []
+                    canon_vals: list[str] = []
+                    for v in vals:
+                        g = canonical_lookup.get((code, scope_key, v))
+                        if g:
+                            g_items.append({**g, "rawValue": v, "path": "v3_batch_canonicalized"})
+                            if g["canonicalName"] not in canon_vals:
+                                canon_vals.append(g["canonicalName"])
+                        aid = alias_id_lookup.get((code, scope_key, v))
+                        if aid:
+                            ledger_observations.append({
+                                "itemKey": stable_item_key,
+                                "attrCode": code,
+                                "scopeKey": scope_key,
+                                "aliasId": aid,
+                                "source": slot.get("source") or "text",
+                            })
+                    attributes_out[code] = {
+                        "status": "ok",
+                        "value": canon_vals,
+                        "rawValues": vals,
+                        "span": slot.get("span") or "",
+                        "source": slot.get("source") or "text",
+                    }
+                    groups_out[code] = {"multiValue": True, "items": g_items}
+                else:
+                    raw_v = _nfkc_clean(slot.get("value"))
+                    g = canonical_lookup.get((code, scope_key, raw_v))
+                    attributes_out[code] = {
+                        "status": "ok",
+                        "value": g["canonicalName"] if g else raw_v,
+                        "rawValue": raw_v,
+                        "span": slot.get("span") or "",
+                        "dropped": slot.get("dropped") or "",
+                        "source": slot.get("source") or "text",
+                    }
+                    if slot.get("parsedValue") is not None:
+                        attributes_out[code]["parsedValue"] = slot["parsedValue"]
                     if g:
-                        g_items.append({**g, "rawValue": v, "path": "v3_batch_canonicalized"})
-                        if g["canonicalName"] not in canon_vals:
-                            canon_vals.append(g["canonicalName"])
-                    aid = alias_id_lookup.get((code, scope_key, v))
+                        groups_out[code] = {
+                            **g,
+                            "scopeKey": scope_key,
+                            "path": "v3_batch_canonicalized",
+                            "rawValue": raw_v,
+                        }
+                    aid = alias_id_lookup.get((code, scope_key, raw_v))
                     if aid:
                         ledger_observations.append({
                             "itemKey": stable_item_key,
@@ -3443,115 +3552,85 @@ async def run_batch_v3(
                             "aliasId": aid,
                             "source": slot.get("source") or "text",
                         })
-                attributes_out[code] = {
-                    "status": "ok",
-                    "value": canon_vals,
-                    "rawValues": vals,
-                    "span": slot.get("span") or "",
-                    "source": slot.get("source") or "text",
-                }
-                groups_out[code] = {"multiValue": True, "items": g_items}
-            else:
-                raw_v = _nfkc_clean(slot.get("value"))
-                g = canonical_lookup.get((code, scope_key, raw_v))
-                attributes_out[code] = {
-                    "status": "ok",
-                    "value": g["canonicalName"] if g else raw_v,
-                    "rawValue": raw_v,
-                    "span": slot.get("span") or "",
-                    "dropped": slot.get("dropped") or "",
-                    "source": slot.get("source") or "text",
-                }
-                if slot.get("parsedValue") is not None:
-                    attributes_out[code]["parsedValue"] = slot["parsedValue"]
-                if g:
-                    groups_out[code] = {
-                        **g,
-                        "scopeKey": scope_key,
-                        "path": "v3_batch_canonicalized",
-                        "rawValue": raw_v,
-                    }
-                aid = alias_id_lookup.get((code, scope_key, raw_v))
-                if aid:
-                    ledger_observations.append({
-                        "itemKey": stable_item_key,
-                        "attrCode": code,
-                        "scopeKey": scope_key,
-                        "aliasId": aid,
-                        "source": slot.get("source") or "text",
-                    })
 
-        full_trace = {
-            "engine": "v3_two_phase",
-            "matchedNodePath": evr["matchedNodePath"],
-            "routeTraces": evr["routeTraces"],
-            "extractTraces": evr["extractTraces"],
-            "step2Image": evr["visualTrace"],
-            "llmCalls": evr["llmCalls"],
-            "extractElapsedSec": evr["extractElapsedSec"],
-        }
+            full_trace = {
+                "engine": "v3_two_phase",
+                "matchedNodePath": evr["matchedNodePath"],
+                "routeTraces": evr["routeTraces"],
+                "extractTraces": evr["extractTraces"],
+                "step2Image": evr["visualTrace"],
+                "llmCalls": evr["llmCalls"],
+                "extractElapsedSec": evr["extractElapsedSec"],
+            }
 
-        item_id = None
-        if persist_result:
-            saved = store.save_item(
+            item_id = None
+            if persist_result:
+                saved = await asyncio.to_thread(
+                    store.save_item,
+                    profile_id=profile_id,
+                    profile_version=profile_version,
+                    input_text=evr["text"],
+                    input_images=evr["images"],
+                    attributes=attributes_out,
+                    groups=groups_out,
+                    discovered_attributes=[],
+                    matched_node_path=evr["matchedNodePath"],
+                    trace=full_trace,
+                    content_hash=chash,
+                    image_triggered=bool((evr["visualTrace"] or {}).get("triggered")),
+                    source_dataset=evr.get("sourceDataset"),
+                    source_record_id=str(evr.get("recordId") or "") or None,
+                    status="completed",
+                )
+                item_id = saved["id"]
+
+            results.append({
+                "index": evr["index"],
+                "itemId": item_id,
+                "recordId": evr.get("recordId"),
+                "sourceDataset": evr.get("sourceDataset"),
+                "profileId": profile_id,
+                "profileVersion": profile_version,
+                "status": "completed",
+                "matchedNodePath": evr["matchedNodePath"],
+                "attributes": attributes_out,
+                "groups": groups_out,
+                "trace": full_trace,
+            })
+
+        # Atomically commit observation ledger -> exact COUNT(DISTINCT item_key) hit counts!
+        if persist_result and ledger_item_keys:
+            await asyncio.to_thread(
+                store.record_item_observations,
                 profile_id=profile_id,
-                profile_version=profile_version,
-                input_text=evr["text"],
-                input_images=evr["images"],
-                attributes=attributes_out,
-                groups=groups_out,
-                discovered_attributes=[],
-                matched_node_path=evr["matchedNodePath"],
-                trace=full_trace,
-                content_hash=chash,
-                image_triggered=bool((evr["visualTrace"] or {}).get("triggered")),
-                source_dataset=evr.get("sourceDataset"),
-                source_record_id=str(evr.get("recordId") or "") or None,
-                status="completed",
+                item_keys_to_replace=ledger_item_keys,
+                observations=ledger_observations,
             )
-            item_id = saved["id"]
 
-        results.append({
-            "index": evr["index"],
-            "itemId": item_id,
-            "recordId": evr.get("recordId"),
-            "sourceDataset": evr.get("sourceDataset"),
+        total_elapsed = round(time.perf_counter() - t_start, 2)
+        return {
+            "engine": "v3_two_phase",
             "profileId": profile_id,
             "profileVersion": profile_version,
-            "status": "completed",
-            "matchedNodePath": evr["matchedNodePath"],
-            "attributes": attributes_out,
-            "groups": groups_out,
-            "trace": full_trace,
-        })
+            "totalItems": len(records),
+            "succeededItems": len(records) - failed_items,
+            "failedItems": failed_items,
+            "extractElapsedSec": round(t_after_extract - t_start, 2),
+            "canonicalizeElapsedSec": round(t_after_canon - t_after_extract, 2),
+            "totalElapsedSec": total_elapsed,
+            "avgSecPerItem": round(total_elapsed / max(1, len(records)), 3),
+            "extractLlmCalls": total_extract_calls,
+            "canonicalizeLlmCalls": canon_llm_calls,
+            "totalLlmCalls": total_extract_calls + canon_llm_calls,
+            "dictHitCount": dict_hit_count,
+            "newGroupsCreated": new_groups_created,
+            "newAliasesCreated": new_aliases_created,
+            "mergedGroupsCount": merged_groups_count,
+            "canonicalizationTrace": canon_traces,
+            "results": results,
+        }
 
-    # Atomically commit observation ledger -> exact COUNT(DISTINCT item_key) hit counts!
-    if persist_result and ledger_item_keys:
-        store.record_item_observations(
-            profile_id=profile_id,
-            item_keys_to_replace=ledger_item_keys,
-            observations=ledger_observations,
-        )
-
-    total_elapsed = round(time.perf_counter() - t_start, 2)
-    return {
-        "engine": "v3_two_phase",
-        "profileId": profile_id,
-        "profileVersion": profile_version,
-        "totalItems": len(records),
-        "succeededItems": len(records) - failed_items,
-        "failedItems": failed_items,
-        "extractElapsedSec": round(t_after_extract - t_start, 2),
-        "canonicalizeElapsedSec": round(t_after_canon - t_after_extract, 2),
-        "totalElapsedSec": total_elapsed,
-        "avgSecPerItem": round(total_elapsed / max(1, len(records)), 3),
-        "extractLlmCalls": total_extract_calls,
-        "canonicalizeLlmCalls": canon_llm_calls,
-        "totalLlmCalls": total_extract_calls + canon_llm_calls,
-        "dictHitCount": dict_hit_count,
-        "newGroupsCreated": new_groups_created,
-        "newAliasesCreated": new_aliases_created,
-        "mergedGroupsCount": merged_groups_count,
-        "canonicalizationTrace": canon_traces,
-        "results": results,
-    }
+    if profile_lock is not None:
+        async with profile_lock:
+            return await _run_phase3_and_4()
+    return await _run_phase3_and_4()

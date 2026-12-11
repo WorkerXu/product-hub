@@ -4914,6 +4914,76 @@ class DesktopStore:
             "datasetOptions": summary["datasetOptions"],
         }
 
+    def query_emitted_records_cursor(
+        self,
+        *,
+        dataset_name: str,
+        rule_id: str | None = None,
+        after_emitted_at: str | None = None,
+        after_record_index: int | None = None,
+        after_id: str | None = None,
+        offset: int = 0,
+        limit: int = 256,
+    ) -> dict[str, Any]:
+        """Cursor/keyset-paginated forward scan of `emitted_records` aligned with `idx_emitted_records_ds_time`."""
+        t_rec = self._db.t("emitted_records")
+        clauses = ["dataset_name = ?"]
+        params: list[Any] = [dataset_name.strip()]
+        if rule_id and str(rule_id).strip():
+            clauses.append("rule_id = ?")
+            params.append(str(rule_id).strip())
+
+        has_cursor = bool(after_emitted_at and str(after_emitted_at).strip())
+        if has_cursor:
+            ts = str(after_emitted_at).strip()
+            aid = str(after_id or "").strip()
+            clauses.append("emitted_at >= ?")
+            params.append(ts)
+            if after_record_index is not None and aid:
+                ridx = int(after_record_index)
+                clauses.append("(emitted_at > ? OR (emitted_at = ? AND (record_index > ? OR (record_index = ? AND id > ?))))")
+                params.extend([ts, ts, ridx, ridx, aid])
+            elif aid:
+                clauses.append("(emitted_at > ? OR (emitted_at = ? AND id > ?))")
+                params.extend([ts, ts, aid])
+            else:
+                clauses.append("emitted_at > ?")
+                params.append(ts)
+
+        where = f"WHERE {' AND '.join(clauses)}"
+        page_size = max(1, min(1000, int(limit)))
+        with self._lock, closing(self._connect()) as conn:
+            if has_cursor:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM {t_rec}
+                    {where}
+                    ORDER BY emitted_at ASC, record_index ASC, id ASC
+                    LIMIT ?
+                    """,
+                    [*params, page_size],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM {t_rec}
+                    {where}
+                    ORDER BY emitted_at ASC, record_index ASC, id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*params, page_size, max(0, int(offset))],
+                ).fetchall()
+            records = [self._row_to_emitted_record(r, include_payload=True) for r in rows]
+            next_cursor = None
+            if records:
+                last = records[-1]
+                next_cursor = {
+                    "afterEmittedAt": last.get("emittedAt"),
+                    "afterRecordIndex": int(last.get("recordIndex") or 0),
+                    "afterRecordId": last.get("id"),
+                }
+        return {"records": records, "nextCursor": next_cursor, "hasMore": len(records) >= page_size}
+
     def get_emitted_record(self, record_id: str) -> dict[str, Any]:
         t_rec = self._db.t("emitted_records")
         with self._lock, closing(self._connect()) as conn:

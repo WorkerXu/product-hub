@@ -236,17 +236,36 @@ def create_product_intel_router(
         attrCode: str | None = None,
         scopeKey: str | None = None,
         status: str | None = None,
+        excludeMerged: bool = False,
         q: str = "",
+        limit: int | None = Query(default=None, ge=1, le=5000),
+        offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        groups = store.list_groups(
+        groups = await asyncio.to_thread(
+            store.list_groups,
             profile_id=profileId,
             attr_code=attrCode,
             scope_key=scopeKey,
             status=status,
+            exclude_merged=excludeMerged,
             query=q,
             include_aliases=True,
+            limit=limit,
+            offset=offset,
         )
-        return {"groups": groups, "total": len(groups)}
+        if limit is not None:
+            total = await asyncio.to_thread(
+                store.count_groups,
+                profile_id=profileId,
+                attr_code=attrCode,
+                scope_key=scopeKey,
+                status=status,
+                exclude_merged=excludeMerged,
+                query=q,
+            )
+        else:
+            total = len(groups)
+        return {"groups": groups, "total": total, "limit": limit, "offset": offset}
 
     @router.post("/groups", status_code=201)
     async def create_group(req: GroupCreateRequest) -> dict[str, Any]:
@@ -536,6 +555,9 @@ def create_product_intel_router(
                 text_fields=req.textFields,
                 image_fields=req.imageFields,
                 limit=req.limit,
+                offset=req.offset,
+                after_emitted_at=req.afterEmittedAt,
+                after_record_id=req.afterRecordId,
                 bypass_cache=req.bypassCache,
                 wait_for_completion=req.waitForCompletion,
                 trigger_source=req.triggerSource,
