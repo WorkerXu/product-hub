@@ -17,6 +17,7 @@ from product_intel.extractor import compute_content_hash
 from product_intel.model_client import ModelClient
 from product_intel.store import ProductIntelStore
 from product_intel.tree_runner import run_tree_extraction
+from product_intel.v3_engine import run_batch_v3
 
 logger = logging.getLogger("product_intel")
 
@@ -195,9 +196,16 @@ class ProductIntelService:
         bypass_cache: bool = False,
         source_dataset: str | None = None,
         source_record_id: str | None = None,
+        engine: str = "auto",
     ) -> dict[str, Any]:
-        """Execute recursive focused 2B tree extraction pipeline on one product item."""
+        """Execute recursive tree extraction pipeline on one product item (v2 or v3)."""
         profile = self.store.get_profile(profile_id)
+        settings = self.store.get_settings(include_secrets=True)
+        resolved_engine = (
+            engine
+            if engine in ("v2", "v3")
+            else str(settings.get("engineMode") or "v2")
+        )
 
         final_text = str(text or "").strip()
         final_images = [str(r).strip() for r in (images or []) if str(r or "").strip()]
@@ -241,15 +249,50 @@ class ProductIntelService:
                 }
 
         model_client = self._build_model_client()
+        try:
+            if resolved_engine == "v3":
+                batch_res = await run_batch_v3(
+                    store=self.store,
+                    model_client=model_client,
+                    profile=profile,
+                    records=[{
+                        "recordId": source_record_id,
+                        "sourceDataset": source_dataset,
+                        "text": final_text,
+                        "item": raw_item,
+                        "images": final_images,
+                    }],
+                    concurrency=4,
+                    persist_result=persist_result,
+                )
+                first = batch_res["results"][0]
+                return {
+                    "itemId": first.get("itemId"),
+                    "profileId": profile["id"],
+                    "profileVersion": profile["version"],
+                    "cacheHit": False,
+                    "contentHash": content_hash,
+                    "matchedNodePath": first["matchedNodePath"],
+                    "attributes": first["attributes"],
+                    "groups": first["groups"],
+                    "discoveredAttributes": [],
+                    "trace": {
+                        **first["trace"],
+                        "cacheHit": False,
+                        "contentHash": content_hash,
+                    },
+                }
 
-        tree_result = await run_tree_extraction(
-            store=self.store,
-            model_client=model_client,
-            profile=profile,
-            text=final_text,
-            images=final_images,
-            raw_item=raw_item,
-        )
+            tree_result = await run_tree_extraction(
+                store=self.store,
+                model_client=model_client,
+                profile=profile,
+                text=final_text,
+                images=final_images,
+                raw_item=raw_item,
+            )
+        finally:
+            await model_client.aclose()
         attributes_map = tree_result["attributes"]
         groups_map = tree_result["groups"]
         discovered = tree_result["discoveredAttributes"]
@@ -295,6 +338,50 @@ class ProductIntelService:
             "discoveredAttributes": discovered,
             "trace": full_trace,
         }
+
+    async def process_batch_v3(
+        self,
+        *,
+        profile_id: str,
+        items: list[dict[str, Any]],
+        concurrency: int = 16,
+        persist_result: bool = True,
+        use_secondary: bool = True,
+    ) -> dict[str, Any]:
+        """Run high-throughput concurrent Two-Phase v3 extraction + order-invariant canonicalization."""
+        profile = self.store.get_profile(profile_id)
+        normalized_records: list[dict[str, Any]] = []
+        for idx, entry in enumerate(items):
+            raw_item = entry.get("item") if isinstance(entry.get("item"), dict) else None
+            txt = str(entry.get("text") or "").strip()
+            imgs = [str(u).strip() for u in (entry.get("images") or []) if str(u or "").strip()]
+            if raw_item is not None:
+                item_text, item_images = extract_text_and_images_from_record(raw_item)
+                if not txt:
+                    txt = item_text
+                if not imgs:
+                    imgs = item_images
+            normalized_records.append({
+                "recordId": entry.get("recordId") or entry.get("sourceRecordId") or f"batch_{idx}",
+                "sourceDataset": entry.get("sourceDataset"),
+                "text": txt,
+                "item": raw_item,
+                "images": imgs,
+            })
+
+        model_client = self._build_model_client()
+        try:
+            return await run_batch_v3(
+                store=self.store,
+                model_client=model_client,
+                profile=profile,
+                records=normalized_records,
+                concurrency=concurrency,
+                persist_result=persist_result,
+                use_secondary=use_secondary,
+            )
+        finally:
+            await model_client.aclose()
 
     # ------------------------------------------------------------------
     # Dataset Batch Processing & Auto-Trigger Hook

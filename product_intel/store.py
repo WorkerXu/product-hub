@@ -531,6 +531,9 @@ class ProductIntelStore:
             for section in ("defaultModel", "advancedModel", "embeddingModel", "imageBudget"):
                 if isinstance(saved.get(section), dict):
                     merged[section].update(saved[section])
+            if saved.get("engineMode") in ("v2", "v3"):
+                merged["engineMode"] = saved["engineMode"]
+        merged.setdefault("engineMode", "v2")
 
         if not include_secrets:
             for section in ("defaultModel", "advancedModel", "embeddingModel"):
@@ -567,6 +570,9 @@ class ProductIntelStore:
                     target[key] = value
             if clear_key and "apiKey" in target:
                 target["apiKey"] = ""
+
+        if patch.get("engineMode") in ("v2", "v3"):
+            current["engineMode"] = patch["engineMode"]
 
         now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn, conn:

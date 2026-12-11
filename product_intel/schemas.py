@@ -107,6 +107,7 @@ class ModelSettingsUpdateRequest(BaseModel):
     advancedModel: ModelEndpointPatch | None = None
     embeddingModel: ModelEndpointPatch | None = None
     imageBudget: ImageBudgetPatch | None = None
+    engineMode: Literal["v2", "v3"] | None = None
 
 
 class ModelSettingsTestRequest(BaseModel):
@@ -256,6 +257,22 @@ class DiscoveryAdoptRequest(BaseModel):
     groupingConfig: dict[str, Any] = Field(default_factory=dict)
 
 
+class BatchRunItemInput(BaseModel):
+    recordId: str | None = None
+    sourceDataset: str | None = None
+    text: str = ""
+    item: dict[str, Any] | None = None
+    images: list[str] = Field(default_factory=list)
+
+
+class RunBatchRequest(BaseModel):
+    profileId: str = Field(min_length=1)
+    items: list[BatchRunItemInput] = Field(min_length=1, max_length=2000)
+    concurrency: int = Field(default=16, ge=1, le=64)
+    persistResult: bool = True
+    useSecondary: bool = True
+
+
 class RunSingleRequest(BaseModel):
     profileId: str = Field(min_length=1)
     text: str = ""
@@ -265,6 +282,7 @@ class RunSingleRequest(BaseModel):
     bypassCache: bool = False
     sourceDataset: str | None = None
     sourceRecordId: str | None = None
+    engine: Literal["auto", "v2", "v3"] = "auto"
 
 
 class DatasetBindingUpsertRequest(BaseModel):

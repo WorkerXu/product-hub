@@ -17,7 +17,7 @@ from typing import Any, Literal
 from urllib.parse import unquote, urlparse
 
 import httpx
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps, ImageStat
 
 
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # 20 MB per image guard
@@ -74,33 +74,127 @@ def _resize_to_pixel_budget(
     return image
 
 
-def preprocess_image_bytes(
-    raw_bytes: bytes,
+def decode_rgb_image(raw_bytes: bytes) -> Image.Image:
+    """Decode raw image bytes with EXIF transpose and solid white RGB alpha compositing."""
+    with Image.open(io.BytesIO(raw_bytes)) as source:
+        transposed = ImageOps.exif_transpose(source)
+        rgba = transposed.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(background, rgba).convert("RGB")
+
+
+def compute_sharpness_score(image: Image.Image) -> float:
+    """Fast pure-Pillow edge-variance sharpness metric on a normalized 256px grayscale view."""
+    thumb = image.convert("L")
+    thumb.thumbnail((256, 256), Image.Resampling.BILINEAR)
+    edges = thumb.filter(ImageFilter.FIND_EDGES)
+    stat = ImageStat.Stat(edges)
+    return round(float(stat.var[0] if stat.var else 0.0), 2)
+
+
+def crop_normalized_bbox(
+    image: Image.Image,
+    bbox: list[float] | tuple[float, ...] | None,
+    *,
+    pad_ratio: float = 0.06,
+    min_px: int = 32,
+) -> tuple[Image.Image | None, dict[str, Any]]:
+    """Crop an ROI from native-res RGB image given [x1, y1, x2, y2] in [0..1000] or [0..1]."""
+    w, h = image.size
+    if not bbox or len(bbox) != 4 or w <= 0 or h <= 0:
+        return None, {"valid": False, "reason": "invalid_bbox"}
+    try:
+        x1, y1, x2, y2 = [float(v) for v in bbox]
+    except (TypeError, ValueError):
+        return None, {"valid": False, "reason": "non_numeric_bbox"}
+    if x2 <= x1 or y2 <= y1:
+        return None, {"valid": False, "reason": "degenerate_bbox"}
+
+    # Normalize coordinates: <= 1.01 means [0..1], <= 1005 means Qwen [0..1000], else native px
+    max_coord = max(x1, y1, x2, y2)
+    if max_coord <= 1.01:
+        px1, py1, px2, py2 = x1 * w, y1 * h, x2 * w, y2 * h
+    elif max_coord <= 1005.0 and (max(w, h) > 1005 or max_coord <= 1000.0):
+        px1, py1, px2, py2 = (x1 / 1000.0) * w, (y1 / 1000.0) * h, (x2 / 1000.0) * w, (y2 / 1000.0) * h
+    else:
+        px1, py1, px2, py2 = x1, y1, x2, y2
+
+    bw = max(0.0, px2 - px1)
+    bh = max(0.0, py2 - py1)
+    raw_w = int(round(bw))
+    raw_h = int(round(bh))
+    if raw_w < min_px or raw_h < min_px:
+        return None, {
+            "valid": False,
+            "reason": "roi_too_small",
+            "nativeWidth": raw_w,
+            "nativeHeight": raw_h,
+            "minPx": min_px,
+        }
+
+    pad_x = bw * pad_ratio
+    pad_y = bh * pad_ratio
+    ix1 = max(0, int(math.floor(px1 - pad_x)))
+    iy1 = max(0, int(math.floor(py1 - pad_y)))
+    ix2 = min(w, int(math.ceil(px2 + pad_x)))
+    iy2 = min(h, int(math.ceil(py2 + pad_y)))
+    if ix2 <= ix1 or iy2 <= iy1:
+        return None, {"valid": False, "reason": "empty_crop"}
+
+    cropped = image.crop((ix1, iy1, ix2, iy2))
+    return cropped, {
+        "valid": True,
+        "boxPx": [ix1, iy1, ix2, iy2],
+        "nativeWidth": raw_w,
+        "nativeHeight": raw_h,
+        "cropWidth": cropped.size[0],
+        "cropHeight": cropped.size[1],
+        "imageSize": [w, h],
+    }
+
+
+def apply_gray_world_white_balance(image: Image.Image) -> tuple[Image.Image, dict[str, Any]]:
+    """Fast pure-Pillow Gray-World illuminant normalization with clamped gains."""
+    rgb = image.convert("RGB")
+    stat = ImageStat.Stat(rgb)
+    means = stat.mean[:3]
+    r_mean, g_mean, b_mean = [max(1.0, float(m)) for m in means]
+    avg_gray = (r_mean + g_mean + b_mean) / 3.0
+    r_gain = max(0.65, min(1.55, avg_gray / r_mean))
+    g_gain = max(0.65, min(1.55, avg_gray / g_mean))
+    b_gain = max(0.65, min(1.55, avg_gray / b_mean))
+    wb_shift = round(math.sqrt((r_gain - 1.0) ** 2 + (g_gain - 1.0) ** 2 + (b_gain - 1.0) ** 2), 4)
+
+    r_lut = [min(255, max(0, int(round(i * r_gain)))) for i in range(256)]
+    g_lut = [min(255, max(0, int(round(i * g_gain)))) for i in range(256)]
+    b_lut = [min(255, max(0, int(round(i * b_gain)))) for i in range(256)]
+    balanced = rgb.point(r_lut + g_lut + b_lut)
+    return balanced, {
+        "means": [round(r_mean, 1), round(g_mean, 1), round(b_mean, 1)],
+        "gains": [round(r_gain, 3), round(g_gain, 3), round(b_gain, 3)],
+        "wbShift": wb_shift,
+    }
+
+
+def encode_pil_image(
+    image: Image.Image,
     *,
     index: int = 0,
     source_ref: str = "",
     budget_mode: Literal["standard", "ocr"] = "standard",
-    standard_max_pixels: int = 256 * 28 * 28,
-    ocr_max_pixels: int = 1280 * 28 * 28,
+    max_pixels: int = 256 * 28 * 28,
     min_pixels: int = 0,
-    output_format: Literal["PNG", "JPEG"] = "PNG",
+    output_format: Literal["PNG", "JPEG"] = "JPEG",
     jpeg_quality: int = 90,
 ) -> PreparedImage:
-    """Apply EXIF transpose, RGBA->white RGB composite, pixel budget resize, and base64 encode."""
-    with Image.open(io.BytesIO(raw_bytes)) as source:
-        transposed = ImageOps.exif_transpose(source)
-        original_size = transposed.size
-        rgba = transposed.convert("RGBA")
-        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        rgb = Image.alpha_composite(background, rgba).convert("RGB")
-
-    max_pixels = ocr_max_pixels if budget_mode == "ocr" else standard_max_pixels
+    """Resize a PIL RGB image to pixel budget and encode as a PreparedImage data URL."""
+    rgb = image.convert("RGB")
+    original_size = rgb.size
     resized = _resize_to_pixel_budget(
         rgb,
         max_pixels=max_pixels,
         min_pixels=min_pixels if budget_mode == "ocr" else 0,
     )
-
     fmt = "JPEG" if str(output_format).upper() == "JPEG" else "PNG"
     mime_type = "image/jpeg" if fmt == "JPEG" else "image/png"
     buf = io.BytesIO()
@@ -122,6 +216,33 @@ def preprocess_image_bytes(
         pixelArea=w * h,
         budgetMode=budget_mode,
         mimeType=mime_type,
+    )
+
+
+def preprocess_image_bytes(
+    raw_bytes: bytes,
+    *,
+    index: int = 0,
+    source_ref: str = "",
+    budget_mode: Literal["standard", "ocr"] = "standard",
+    standard_max_pixels: int = 256 * 28 * 28,
+    ocr_max_pixels: int = 1280 * 28 * 28,
+    min_pixels: int = 0,
+    output_format: Literal["PNG", "JPEG"] = "PNG",
+    jpeg_quality: int = 90,
+) -> PreparedImage:
+    """Apply EXIF transpose, RGBA->white RGB composite, pixel budget resize, and base64 encode."""
+    rgb = decode_rgb_image(raw_bytes)
+    max_pixels = ocr_max_pixels if budget_mode == "ocr" else standard_max_pixels
+    return encode_pil_image(
+        rgb,
+        index=index,
+        source_ref=source_ref,
+        budget_mode=budget_mode,
+        max_pixels=max_pixels,
+        min_pixels=min_pixels,
+        output_format=output_format,
+        jpeg_quality=jpeg_quality,
     )
 
 

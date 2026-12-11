@@ -49,6 +49,7 @@ class ChatCompletionResult:
     usage: dict[str, Any]
     latencyMs: float
     requestPayload: dict[str, Any]
+    logprobs: list[dict[str, Any]] | None = None
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -196,6 +197,22 @@ class ModelClient:
     ) -> None:
         self._settings = settings or DEFAULT_MODEL_SETTINGS
         self._transport = transport
+        self._shared_client: httpx.AsyncClient | None = None
+
+    async def aclose(self) -> None:
+        if self._shared_client is not None:
+            try:
+                await self._shared_client.aclose()
+            finally:
+                self._shared_client = None
+
+    def has_secondary_model(self) -> bool:
+        adv_cfg = self._settings.get("advancedModel") or {}
+        return bool(
+            adv_cfg.get("enabled")
+            and str(adv_cfg.get("baseUrl") or "").strip()
+            and str(adv_cfg.get("model") or "").strip()
+        )
 
     def update_settings(self, settings: dict[str, Any]) -> None:
         self._settings = settings
@@ -277,16 +294,21 @@ class ModelClient:
         max_completion_tokens: int,
         thinking: bool = False,
         sampling_override: dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
+        logprobs: bool = False,
+        top_logprobs: int = 0,
+        temperature_override: float | None = None,
     ) -> dict[str, Any]:
         """Build JSON body for OpenAI-compatible /chat/completions (vLLM / SGLang)."""
         sampling = self.build_sampling_profile(thinking=thinking, sampling_override=sampling_override)
         extra_body = sampling["extra_body"]
+        temp_val = float(temperature_override) if temperature_override is not None else sampling["temperature"]
         # vLLM & SGLang OpenAI-compatible servers accept extra_body keys merged at top level
         body: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "max_completion_tokens": int(max_completion_tokens),
-            "temperature": sampling["temperature"],
+            "temperature": temp_val,
             "top_p": sampling["top_p"],
             "presence_penalty": sampling["presence_penalty"],
             "top_k": extra_body["top_k"],
@@ -294,6 +316,12 @@ class ModelClient:
             "repetition_penalty": extra_body["repetition_penalty"],
             "chat_template_kwargs": dict(extra_body["chat_template_kwargs"]),
         }
+        if response_format is not None:
+            body["response_format"] = response_format
+        if logprobs:
+            body["logprobs"] = True
+            if top_logprobs > 0:
+                body["top_logprobs"] = int(top_logprobs)
         return body
 
     def build_prefix_cached_messages(
@@ -320,10 +348,22 @@ class ModelClient:
         return [{"role": "user", "content": f"{static_system_prompt}\n\n{user_content}"}]
 
     def _make_async_client(self, timeout: float) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": timeout, "trust_env": False}
+        kwargs: dict[str, Any] = {
+            "timeout": timeout,
+            "trust_env": False,
+            "limits": httpx.Limits(max_connections=96, max_keepalive_connections=64),
+        }
         if self._transport is not None:
             kwargs["transport"] = self._transport
         return httpx.AsyncClient(**kwargs)
+
+    def _get_pooled_client(self, timeout: float) -> tuple[httpx.AsyncClient, bool]:
+        """Return (client, should_close). Uses persistent pool when no mock transport is injected."""
+        if self._transport is not None:
+            return self._make_async_client(timeout), True
+        if self._shared_client is None or self._shared_client.is_closed:
+            self._shared_client = self._make_async_client(max(timeout, 120.0))
+        return self._shared_client, False
 
     async def chat_completion(
         self,
@@ -336,6 +376,10 @@ class ModelClient:
         max_completion_tokens_override: int | None = None,
         endpoint_override: dict[str, Any] | None = None,
         retry_on_truncation: bool = True,
+        response_format: dict[str, Any] | None = None,
+        logprobs: bool = False,
+        top_logprobs: int = 0,
+        temperature_override: float | None = None,
     ) -> ChatCompletionResult:
         cfg, resolved_tier = self._resolve_chat_endpoint(tier, override=endpoint_override)
         base_url = _normalize_base_url(cfg.get("baseUrl", ""))
@@ -370,71 +414,101 @@ class ModelClient:
         started = time.perf_counter()
         retried = False
         attempt_tokens = base_max_tokens
+        active_response_format = response_format
         last_error: Exception | None = None
 
         max_attempts = 2 if retry_on_truncation else 1
-        for attempt in range(max_attempts):
-            payload = self.build_chat_request_body(
-                messages=messages,
-                model=model,
-                max_completion_tokens=attempt_tokens,
-                thinking=use_thinking,
-                sampling_override=sampling_override,
-            )
-            async with self._make_async_client(timeout) as client:
+        client, should_close = self._get_pooled_client(timeout)
+        try:
+            for attempt in range(max_attempts):
+                payload = self.build_chat_request_body(
+                    messages=messages,
+                    model=model,
+                    max_completion_tokens=attempt_tokens,
+                    thinking=use_thinking,
+                    sampling_override=sampling_override,
+                    response_format=active_response_format,
+                    logprobs=logprobs,
+                    top_logprobs=top_logprobs,
+                    temperature_override=temperature_override,
+                )
                 try:
-                    resp = await client.post(url, headers=headers, json=payload)
+                    resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
                 except httpx.HTTPError as exc:
                     raise ModelClientError(f"Failed to call model endpoint {url}: {exc}") from exc
 
-            if resp.status_code >= 400:
-                raise ModelClientError(f"Model endpoint returned HTTP {resp.status_code}: {resp.text[:500]}")
-            try:
-                data = resp.json()
-            except Exception as exc:
-                raise ModelClientError(f"Invalid JSON response from model endpoint: {exc}") from exc
-
-            choices = data.get("choices") or []
-            if not choices:
-                raise ModelClientError("Model response contained no choices.")
-            choice = choices[0]
-            finish_reason = str(choice.get("finish_reason") or "")
-            message = choice.get("message") or {}
-            parsed_reasoning = message.get("reasoning") or message.get("reasoning_content")
-            raw_content = message.get("content")
-
-            try:
-                if finish_reason == "length":
-                    raise ModelTruncationError(
-                        f"Generation truncated (finish_reason='length') at max_completion_tokens={attempt_tokens}."
+                # Graceful fallback if backend rejects json_schema response_format
+                if resp.status_code == 400 and active_response_format is not None:
+                    active_response_format = None
+                    payload = self.build_chat_request_body(
+                        messages=messages,
+                        model=model,
+                        max_completion_tokens=attempt_tokens,
+                        thinking=use_thinking,
+                        sampling_override=sampling_override,
+                        response_format=None,
+                        logprobs=logprobs,
+                        top_logprobs=top_logprobs,
+                        temperature_override=temperature_override,
                     )
-                reasoning, final_content = split_reasoning_and_content(
-                    raw_content,
-                    parsed_reasoning=parsed_reasoning,
-                    thinking_expected=use_thinking,
-                )
-                parsed_json = extract_json_from_text(final_content) if expect_json else None
-                latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-                return ChatCompletionResult(
-                    content=final_content,
-                    reasoning=reasoning,
-                    parsedJson=parsed_json,
-                    model=str(data.get("model") or model),
-                    tier=resolved_tier,
-                    thinkingMode=use_thinking,
-                    finishReason=finish_reason or "stop",
-                    retriedForTruncation=retried,
-                    usage=dict(data.get("usage") or {}),
-                    latencyMs=latency_ms,
-                    requestPayload=payload,
-                )
-            except ModelTruncationError as exc:
-                last_error = exc
-                if attempt == 0:
-                    retried = True
-                    attempt_tokens = min(max(attempt_tokens * 2, attempt_tokens + 2048), 32768)
-                    continue
-                raise
+                    try:
+                        resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
+                    except httpx.HTTPError as exc:
+                        raise ModelClientError(f"Failed to call model endpoint {url}: {exc}") from exc
+
+                if resp.status_code >= 400:
+                    raise ModelClientError(f"Model endpoint returned HTTP {resp.status_code}: {resp.text[:500]}")
+                try:
+                    data = resp.json()
+                except Exception as exc:
+                    raise ModelClientError(f"Invalid JSON response from model endpoint: {exc}") from exc
+
+                choices = data.get("choices") or []
+                if not choices:
+                    raise ModelClientError("Model response contained no choices.")
+                choice = choices[0]
+                finish_reason = str(choice.get("finish_reason") or "")
+                message = choice.get("message") or {}
+                parsed_reasoning = message.get("reasoning") or message.get("reasoning_content")
+                raw_content = message.get("content")
+                raw_logprobs = (choice.get("logprobs") or {}).get("content") if isinstance(choice.get("logprobs"), dict) else None
+
+                try:
+                    if finish_reason == "length":
+                        raise ModelTruncationError(
+                            f"Generation truncated (finish_reason='length') at max_completion_tokens={attempt_tokens}."
+                        )
+                    reasoning, final_content = split_reasoning_and_content(
+                        raw_content,
+                        parsed_reasoning=parsed_reasoning,
+                        thinking_expected=use_thinking,
+                    )
+                    parsed_json = extract_json_from_text(final_content) if expect_json else None
+                    latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                    return ChatCompletionResult(
+                        content=final_content,
+                        reasoning=reasoning,
+                        parsedJson=parsed_json,
+                        model=str(data.get("model") or model),
+                        tier=resolved_tier,
+                        thinkingMode=use_thinking,
+                        finishReason=finish_reason or "stop",
+                        retriedForTruncation=retried,
+                        usage=dict(data.get("usage") or {}),
+                        latencyMs=latency_ms,
+                        requestPayload=payload,
+                        logprobs=raw_logprobs if isinstance(raw_logprobs, list) else None,
+                    )
+                except ModelTruncationError as exc:
+                    last_error = exc
+                    if attempt == 0:
+                        retried = True
+                        attempt_tokens = min(max(attempt_tokens * 2, attempt_tokens + 2048), 32768)
+                        continue
+                    raise
+        finally:
+            if should_close:
+                await client.aclose()
 
         raise last_error or ModelTruncationError("Model completion truncated after retry.")
 

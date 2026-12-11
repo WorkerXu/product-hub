@@ -24,6 +24,7 @@ from product_intel.schemas import (
     ModelSettingsUpdateRequest,
     ProfileCreateRequest,
     ProfileUpdateRequest,
+    RunBatchRequest,
     RunSingleRequest,
     TreeNodeCreateRequest,
     TreeNodeUpdateRequest,
@@ -379,11 +380,27 @@ def create_product_intel_router(
                 bypass_cache=req.bypassCache,
                 source_dataset=req.sourceDataset,
                 source_record_id=req.sourceRecordId,
+                engine=req.engine,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"属性抽取执行失败：{exc}") from exc
+
+    @router.post("/run-batch")
+    async def run_batch(req: RunBatchRequest) -> dict[str, Any]:
+        try:
+            return await pi_service.process_batch_v3(
+                profile_id=req.profileId,
+                items=[it.model_dump() for it in req.items],
+                concurrency=req.concurrency,
+                persist_result=req.persistResult,
+                use_secondary=req.useSecondary,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"批量属性抽取执行失败：{exc}") from exc
 
     @router.get("/items")
     async def list_items(
