@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: timeout-question
+expected_outcome: |
+  Explains timeoutSeconds is configurable per flow (default 1800, range 1-86400) via create/update_code_flow; schedules have no own timeout so all schedules of that flow share it; dry-run defaults to 300s and can be raised via dry_run_code_flow timeoutSeconds.

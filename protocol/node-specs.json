@@ -1,0 +1,3016 @@
+{
+  "version": "1.0",
+  "categories": [
+    {
+      "key": "context",
+      "label": "会话与导航",
+      "description": "浏览器环境初始化、页面跳转、多标签页作用域与无竞态网络监听",
+      "color": "#79aefc",
+      "icon": "Globe"
+    },
+    {
+      "key": "interact",
+      "label": "页面交互",
+      "description": "拟人点击（内置弹窗/响应守卫）、表单输入、触底滚动与 DOM 净化",
+      "color": "#79d9ef",
+      "icon": "MousePointerClick"
+    },
+    {
+      "key": "wait",
+      "label": "同步等待",
+      "description": "多模态智能等待：元素状态、URL 匹配、网络空闲与 JS 断言",
+      "color": "#ffc36f",
+      "icon": "Clock"
+    },
+    {
+      "key": "extract",
+      "label": "数据提取",
+      "description": "结构化列表/详情多字段提取、单值读取、XHR 接口缓冲抽数与媒体捕获",
+      "color": "#70dfbf",
+      "icon": "DatabaseZap"
+    },
+    {
+      "key": "control",
+      "label": "流程控制",
+      "description": "多路分支、全能循环（含自动翻页与元素遍历）、嵌套异常捕获容器",
+      "color": "#bfabfa",
+      "icon": "GitBranch"
+    },
+    {
+      "key": "data",
+      "label": "数据与扩展",
+      "description": "协程安全状态累加去重、JMESPath 清洗、JS/Playwright 脚本与标准数据交付",
+      "color": "#f3a9bd",
+      "icon": "Sparkles"
+    },
+    {
+      "key": "network",
+      "label": "网络与通知",
+      "description": "脱离浏览器的高并发 HTTP API 请求，以及飞书/钉钉/企微/邮件消息通知",
+      "color": "#38bdf8",
+      "icon": "Send"
+    },
+    {
+      "key": "ai_doc",
+      "label": "AI 与文档",
+      "description": "大模型文本/视觉推理、通用文档 OCR 文字提取，以及 PDF/Excel/HTML/RSS 解析",
+      "color": "#a78bfa",
+      "icon": "BrainCircuit"
+    },
+    {
+      "key": "storage",
+      "label": "缓存与存储",
+      "description": "Redis/本地 TTL 缓存去重、本地文件安全读写、SQLite/MySQL/Postgres 与受控本地命令",
+      "color": "#f59e0b",
+      "icon": "HardDrive"
+    },
+    {
+      "key": "cloak",
+      "label": "指纹对抗",
+      "description": "CloakBrowser 专用底层指纹切换、环境自检与隔离档案作用域（需启用 CloakBrowser 引擎）",
+      "color": "#10b981",
+      "icon": "ShieldCheck"
+    }
+  ],
+  "nodes": [
+    {
+      "type": "flow.start",
+      "category": "context",
+      "label": "流程入口与环境",
+      "defaultSlug": "start",
+      "description": "工作流唯一起点：配置外部入参、初始状态槽、浏览器启动策略、视口、代理、登录会话与静态资源加速策略。",
+      "isEntry": true,
+      "isContainer": false,
+      "hasInput": false,
+      "outputHandles": [{ "id": "out", "label": "开始" }],
+      "defaultConfig": {
+        "browserMode": "lazy",
+        "viewportWidth": 1440,
+        "viewportHeight": 900,
+        "userAgent": "",
+        "locale": "",
+        "timezoneId": "",
+        "fingerprintMode": "inherit",
+        "fingerprintSeed": "",
+        "fingerprintPlatform": "inherit",
+        "geoipMode": "inherit",
+        "webrtcMode": "inherit",
+        "viewportMode": "inherit",
+        "humanizePreset": "inherit",
+        "proxyMode": "inherit",
+        "proxyProfileId": "",
+        "syncProxyTimezone": false,
+        "proxyUrl": "",
+        "blockResources": [],
+        "extraHeaders": [],
+        "cookiesJson": ""
+      },
+      "params": [
+        {
+          "key": "browserMode",
+          "label": "浏览器启动模式",
+          "kind": "select",
+          "options": [
+            { "label": "按需启动浏览器（推荐 · 纯接口/缓存/文档流程不启动 Chromium）", "value": "lazy" },
+            { "label": "启动流程时立即打开浏览器（eager）", "value": "eager" },
+            { "label": "纯无浏览器模式（禁止拉起浏览器）", "value": "none" }
+          ]
+        },
+        { "key": "viewportWidth", "label": "视口宽度 (px)", "kind": "number", "default": 1440 },
+        { "key": "viewportHeight", "label": "视口高度 (px)", "kind": "number", "default": 900 },
+        { "key": "userAgent", "label": "自定义 User-Agent", "kind": "string", "placeholder": "留空使用真实浏览器默认 UA" },
+        { "key": "locale", "label": "语言区域 (Locale)", "kind": "string", "default": "", "placeholder": "留空跟随代理 IPGEO 或浏览器默认" },
+        { "key": "timezoneId", "label": "时区 (Timezone)", "kind": "string", "default": "", "placeholder": "留空跟随代理 IPGEO 或浏览器默认" },
+        {
+          "key": "fingerprintMode",
+          "label": "指纹生成策略 (CloakBrowser)",
+          "kind": "select",
+          "options": [
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "每次运行随机指纹", "value": "random_per_run" },
+            { "label": "持久设备指纹", "value": "profile_persistent" },
+            { "label": "固定指纹种子", "value": "fixed" }
+          ]
+        },
+        {
+          "key": "fingerprintSeed",
+          "label": "固定指纹种子 (10000-99999)",
+          "kind": "string",
+          "showWhen": { "fingerprintMode": ["fixed"] },
+          "placeholder": "10000 - 99999，支持 {{ 变量 }}"
+        },
+        {
+          "key": "fingerprintPlatform",
+          "label": "伪装操作系统平台",
+          "kind": "select",
+          "options": [
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "Windows", "value": "windows" },
+            { "label": "macOS", "value": "macos" },
+            { "label": "Linux", "value": "linux" }
+          ]
+        },
+        {
+          "key": "geoipMode",
+          "label": "IPGEO 时区语言对齐",
+          "kind": "select",
+          "options": [
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "自动按出口 IP 对齐时区与语言", "value": "auto" },
+            { "label": "关闭自动对齐", "value": "off" }
+          ]
+        },
+        {
+          "key": "webrtcMode",
+          "label": "WebRTC 防泄露策略",
+          "kind": "select",
+          "options": [
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "自动对齐出口 IP 防泄露", "value": "auto" },
+            { "label": "关闭强制替换", "value": "off" }
+          ]
+        },
+        {
+          "key": "viewportMode",
+          "label": "视口伪装模式",
+          "kind": "select",
+          "options": [
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "Cloak 原生视口（防穿帮）", "value": "native" },
+            { "label": "按上方宽高强制设置", "value": "custom" }
+          ]
+        },
+        {
+          "key": "humanizePreset",
+          "label": "拟人交互强度预设",
+          "kind": "select",
+          "options": [
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "关闭（最快采集速度）", "value": "off" },
+            { "label": "标准拟人 (default)", "value": "default" },
+            { "label": "谨慎拟人 (careful)", "value": "careful" }
+          ]
+        },
+        {
+          "key": "proxyMode",
+          "label": "代理网络策略",
+          "kind": "select",
+          "options": [
+            { "label": "跟随任务设置或直连（默认）", "value": "inherit" },
+            { "label": "选用已配置代理网络", "value": "profile" },
+            { "label": "自定义代理地址 / 变量", "value": "custom" },
+            { "label": "强制直连（不使用代理）", "value": "direct" }
+          ]
+        },
+        { "key": "proxyProfileId", "label": "选择代理网络", "kind": "string", "showWhen": { "proxyMode": ["profile"] } },
+        { "key": "syncProxyTimezone", "label": "同步代理出口所在时区", "kind": "boolean", "default": false, "showWhen": { "proxyMode": ["profile"] } },
+        { "key": "proxyUrl", "label": "代理地址 (可选)", "kind": "string", "showWhen": { "proxyMode": ["custom"] }, "placeholder": "http://127.0.0.1:7890 或 socks5://user:pass@host:port" },
+        {
+          "key": "blockResources",
+          "label": "屏蔽静态资源 (加速采集)",
+          "kind": "multiselect",
+          "options": [
+            { "label": "图片 (image)", "value": "image" },
+            { "label": "媒体音视频 (media)", "value": "media" },
+            { "label": "字体 (font)", "value": "font" },
+            { "label": "样式表 (stylesheet)", "value": "stylesheet" }
+          ]
+        },
+        { "key": "extraHeaders", "label": "全局附加请求头", "kind": "kv" },
+        { "key": "cookiesJson", "label": "注入初始 Cookies (JSON 数组)", "kind": "json", "placeholder": "[{\"name\":\"sid\",\"value\":\"...\",\"domain\":\".example.com\"}]" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "startedAt", "type": "string" },
+          { "name": "viewport", "type": "object" },
+          { "name": "fingerprint", "type": "object" }
+        ]
+      }
+    },
+    {
+      "type": "page.navigate",
+      "category": "context",
+      "label": "页面导航",
+      "defaultSlug": "open_page",
+      "description": "控制当前标签页打开 URL、前进、后退或刷新，可选在跳转同时无竞态捕获首屏匹配的 API JSON 响应。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "action": "goto",
+        "url": "https://example.com",
+        "waitUntil": "domcontentloaded",
+        "referer": "",
+        "captureResponsePattern": ""
+      },
+      "params": [
+        {
+          "key": "action",
+          "label": "导航动作",
+          "kind": "select",
+          "options": [
+            { "label": "打开 URL (goto)", "value": "goto" },
+            { "label": "刷新页面 (reload)", "value": "reload" },
+            { "label": "后退 (goBack)", "value": "goBack" },
+            { "label": "前进 (goForward)", "value": "goForward" }
+          ]
+        },
+        { "key": "url", "label": "目标 URL", "kind": "string", "required": true, "showWhen": { "action": ["goto"] }, "placeholder": "https://... 支持 {{ 变量 }}" },
+        {
+          "key": "waitUntil",
+          "label": "加载完成判定",
+          "kind": "select",
+          "options": [
+            { "label": "DOM 解析完成 (domcontentloaded - 推荐)", "value": "domcontentloaded" },
+            { "label": "全部资源加载 (load)", "value": "load" },
+            { "label": "网络空闲 (networkidle)", "value": "networkidle" },
+            { "label": "收到响应头 (commit)", "value": "commit" }
+          ]
+        },
+        { "key": "referer", "label": "自定义 Referer (可选)", "kind": "string", "showWhen": { "action": ["goto"] } },
+        { "key": "captureResponsePattern", "label": "同步捕获首屏接口 (URL 通配符/正则，可选)", "kind": "string", "placeholder": "**/api/v1/list*" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "url", "type": "url" },
+          { "name": "title", "type": "string" },
+          { "name": "status", "type": "number" },
+          { "name": "capturedResponse", "type": "any" }
+        ]
+      }
+    },
+    {
+      "type": "page.tab_scope",
+      "category": "context",
+      "label": "新标签页 / 弹窗作用域",
+      "defaultSlug": "detail_tab",
+      "description": "容器节点：在新开标签页或点击弹出的新窗口中执行内部子节点，离开作用域自动关闭页签并切回原页面，无需手动维护页面 ID。",
+      "isContainer": true,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "继续主流程" }],
+      "defaultConfig": {
+        "mode": "newTab",
+        "url": "",
+        "triggerLocator": { "strategy": "css", "selector": "", "nth": "first" },
+        "waitUntil": "domcontentloaded",
+        "autoClose": true
+      },
+      "params": [
+        {
+          "key": "mode",
+          "label": "建页方式",
+          "kind": "select",
+          "options": [
+            { "label": "主动打开新标签页 URL", "value": "newTab" },
+            { "label": "点击元素并捕获弹出窗口 (expect_popup)", "value": "capturePopup" }
+          ]
+        },
+        { "key": "url", "label": "新标签页 URL", "kind": "string", "showWhen": { "mode": ["newTab"] }, "placeholder": "{{ card_loop.item.url }}" },
+        { "key": "triggerLocator", "label": "触发弹窗的元素定位器", "kind": "locator", "showWhen": { "mode": ["capturePopup"] } },
+        {
+          "key": "waitUntil",
+          "label": "页面等待条件",
+          "kind": "select",
+          "options": [
+            { "label": "DOM 解析完成", "value": "domcontentloaded" },
+            { "label": "全部资源加载", "value": "load" },
+            { "label": "网络空闲", "value": "networkidle" }
+          ]
+        },
+        { "key": "autoClose", "label": "子流程结束后自动关闭该页签", "kind": "boolean", "default": true }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "tabUrl", "type": "url" },
+          { "name": "tabTitle", "type": "string" }
+        ]
+      }
+    },
+    {
+      "type": "page.network_tap",
+      "category": "context",
+      "label": "网络嗅探与路由拦截",
+      "defaultSlug": "net_tap",
+      "description": "开启后台 XHR/Fetch 响应环形缓冲区（彻底消除先点击后监听的时序竞态），或 Mock / 拦截匹配的请求。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "已挂载" }],
+      "defaultConfig": {
+        "mode": "bufferResponses",
+        "tapName": "api_feed",
+        "urlPattern": "**/api/**",
+        "mockStatus": 200,
+        "mockBody": "{}",
+        "headers": []
+      },
+      "params": [
+        {
+          "key": "mode",
+          "label": "网络动作",
+          "kind": "select",
+          "options": [
+            { "label": "后台监听并缓存响应 (bufferResponses)", "value": "bufferResponses" },
+            { "label": "中止匹配请求 (abort)", "value": "abort" },
+            { "label": "返回模拟响应 (mock)", "value": "mock" },
+            { "label": "覆写请求头 (injectHeaders)", "value": "injectHeaders" }
+          ]
+        },
+        { "key": "tapName", "label": "嗅探通道名称", "kind": "string", "showWhen": { "mode": ["bufferResponses"] }, "placeholder": "api_feed" },
+        { "key": "urlPattern", "label": "URL 匹配模式 (支持 * 通配符或正则)", "kind": "string", "required": true, "placeholder": "**/api/v2/items*" },
+        { "key": "mockStatus", "label": "模拟状态码", "kind": "number", "showWhen": { "mode": ["mock"] }, "default": 200 },
+        { "key": "mockBody", "label": "模拟响应内容", "kind": "json", "showWhen": { "mode": ["mock"] } },
+        { "key": "headers", "label": "注入请求头", "kind": "kv", "showWhen": { "mode": ["injectHeaders"] } }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "tapName", "type": "string" },
+          { "name": "urlPattern", "type": "string" }
+        ]
+      }
+    },
+    {
+      "type": "page.emulate",
+      "category": "context",
+      "label": "视口与媒体模拟",
+      "defaultSlug": "emulate_page",
+      "description": "在流程中调整当前页的视口宽高，或切换屏幕、打印、深浅色和动画偏好。",
+      "keywords": ["响应式", "viewport", "emulateMedia", "resize", "dark mode"],
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": { "operation": "viewport", "width": 1280, "height": 800, "media": "null", "colorScheme": "null", "reducedMotion": "null" },
+      "params": [
+        { "key": "operation", "label": "模拟类型", "kind": "select", "options": [
+          { "label": "调整视口大小", "value": "viewport" }, { "label": "设置 CSS 媒体偏好", "value": "media" }
+        ] },
+        { "key": "width", "label": "视口宽度（px）", "kind": "number", "showWhen": { "operation": ["viewport"] } },
+        { "key": "height", "label": "视口高度（px）", "kind": "number", "showWhen": { "operation": ["viewport"] } },
+        { "key": "media", "label": "媒体类型", "kind": "select", "showWhen": { "operation": ["media"] }, "options": [
+          { "label": "浏览器默认", "value": "null" }, { "label": "屏幕", "value": "screen" }, { "label": "打印", "value": "print" }
+        ] },
+        { "key": "colorScheme", "label": "颜色模式", "kind": "select", "showWhen": { "operation": ["media"] }, "options": [
+          { "label": "浏览器默认", "value": "null" }, { "label": "浅色", "value": "light" }, { "label": "深色", "value": "dark" }
+        ] },
+        { "key": "reducedMotion", "label": "动画偏好", "kind": "select", "showWhen": { "operation": ["media"] }, "options": [
+          { "label": "浏览器默认", "value": "null" }, { "label": "无动画偏好", "value": "no-preference" }, { "label": "减少动画", "value": "reduce" }
+        ] }
+      ],
+      "outputSchema": { "type": "object", "properties": [
+        { "name": "width", "type": "number" }, { "name": "height", "type": "number" },
+        { "name": "media", "type": "string" }, { "name": "colorScheme", "type": "string" }, { "name": "reducedMotion", "type": "boolean" }
+      ] }
+    },
+    {
+      "type": "page.storage",
+      "category": "context",
+      "label": "页面存储",
+      "defaultSlug": "page_storage",
+      "description": "读取、写入或移除当前页面 localStorage / sessionStorage 中指定的键。",
+      "keywords": ["浏览器缓存", "localStorage", "sessionStorage", "键值"],
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": { "storage": "localStorage", "operation": "get", "key": "", "value": "" },
+      "params": [
+        { "key": "storage", "label": "存储区域", "kind": "select", "options": [
+          { "label": "本地存储 (localStorage)", "value": "localStorage" }, { "label": "会话存储 (sessionStorage)", "value": "sessionStorage" }
+        ] },
+        { "key": "operation", "label": "操作", "kind": "select", "options": [
+          { "label": "读取", "value": "get" }, { "label": "写入", "value": "set" }, { "label": "移除", "value": "remove" }
+        ] },
+        { "key": "key", "label": "键名", "kind": "string", "required": true },
+        { "key": "value", "label": "写入值", "kind": "string", "showWhen": { "operation": ["set"] } }
+      ],
+      "outputSchema": { "type": "object", "properties": [
+        { "name": "key", "type": "string" }, { "name": "value", "type": "any" }, { "name": "found", "type": "boolean" }
+      ] }
+    },
+    {
+      "type": "interact.click",
+      "category": "interact",
+      "label": "智能点击",
+      "defaultSlug": "click_el",
+      "description": "模拟真实鼠标点击，支持前置挂载原生弹窗处理器（alert/confirm/prompt）及动作包裹式网络响应捕获。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "locator": { "strategy": "css", "selector": "", "nth": "first" },
+        "button": "left",
+        "clickCount": 1,
+        "modifiers": [],
+        "trial": false,
+        "scrollIntoView": true,
+        "force": false,
+        "dialogAction": "none",
+        "dialogPromptText": "",
+        "awaitResponsePattern": "",
+        "awaitNavigation": false,
+        "humanize": "inherit"
+      },
+      "params": [
+        { "key": "locator", "label": "目标元素定位器", "kind": "locator", "required": true },
+        {
+          "key": "button",
+          "label": "鼠标按键",
+          "kind": "select",
+          "options": [
+            { "label": "左键 (left)", "value": "left" },
+            { "label": "右键 (right)", "value": "right" },
+            { "label": "中键 (middle)", "value": "middle" }
+          ]
+        },
+        { "key": "clickCount", "label": "点击次数 (1=单击, 2=双击)", "kind": "number", "default": 1 },
+        { "key": "modifiers", "label": "组合键", "kind": "multiselect", "options": [
+          { "label": "Shift", "value": "Shift" }, { "label": "Ctrl", "value": "Control" }, { "label": "Alt", "value": "Alt" },
+          { "label": "Meta", "value": "Meta" }, { "label": "Ctrl / Cmd", "value": "ControlOrMeta" }
+        ] },
+        { "key": "trial", "label": "只检查是否可点击", "kind": "boolean", "default": false },
+        { "key": "scrollIntoView", "label": "点击前自动滚动至可见", "kind": "boolean", "default": true },
+        { "key": "force", "label": "强制穿透遮挡点击 (force)", "kind": "boolean", "default": false },
+        {
+          "key": "dialogAction",
+          "label": "前置原生弹窗守卫 (Alert/Confirm/Prompt)",
+          "kind": "select",
+          "options": [
+            { "label": "不拦截", "value": "none" },
+            { "label": "自动确认 (accept)", "value": "accept" },
+            { "label": "自动取消 (dismiss)", "value": "dismiss" }
+          ]
+        },
+        { "key": "dialogPromptText", "label": "Prompt 弹窗输入文本", "kind": "string", "showWhen": { "dialogAction": ["accept"] } },
+        { "key": "awaitResponsePattern", "label": "同步等待点击触发的接口响应 (可选)", "kind": "string", "placeholder": "**/api/search*" },
+        { "key": "awaitNavigation", "label": "等待页面跳转稳定", "kind": "boolean", "default": false },
+        {
+          "key": "humanize",
+          "label": "拟人轨迹覆盖",
+          "kind": "select",
+          "options": [
+            { "label": "跟随会话全局设置", "value": "inherit" },
+            { "label": "关闭（直接快速点击）", "value": "off" },
+            { "label": "标准拟人轨迹 (default)", "value": "default" },
+            { "label": "谨慎慢速拟人 (careful)", "value": "careful" }
+          ]
+        }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "clicked", "type": "boolean" },
+          { "name": "actionable", "type": "boolean" },
+          { "name": "dialogMessage", "type": "string" },
+          { "name": "response", "type": "any" }
+        ]
+      }
+    },
+    {
+      "type": "interact.input",
+      "category": "interact",
+      "label": "文本输入与按键",
+      "defaultSlug": "fill_input",
+      "description": "向输入框极速填充、拟人逐字敲击键盘或发送快捷键组合（如回车提交）。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "locator": { "strategy": "css", "selector": "", "nth": "first" },
+        "mode": "fill",
+        "text": "",
+        "key": "Enter",
+        "clearFirst": true,
+        "charDelayMs": 40,
+        "pressEnterAfter": false,
+        "humanize": "inherit"
+      },
+      "params": [
+        { "key": "locator", "label": "目标元素定位器", "kind": "locator", "required": true },
+        {
+          "key": "mode",
+          "label": "输入方式",
+          "kind": "select",
+          "options": [
+            { "label": "极速填充 (fill)", "value": "fill" },
+            { "label": "拟人逐字输入 (pressSequentially)", "value": "typeSequentially" },
+            { "label": "发送键盘按键/组合键 (pressKey)", "value": "pressKey" },
+            { "label": "清空输入框 (clear)", "value": "clear" }
+          ]
+        },
+        { "key": "text", "label": "输入文本内容", "kind": "string", "showWhen": { "mode": ["fill", "typeSequentially"] }, "placeholder": "支持 {{ $input.keyword }}" },
+        { "key": "clearFirst", "label": "输入前先清空原有内容", "kind": "boolean", "showWhen": { "mode": ["typeSequentially"] }, "default": true },
+        { "key": "charDelayMs", "label": "单字符敲击间隔 (ms)", "kind": "number", "showWhen": { "mode": ["typeSequentially"] }, "default": 40 },
+        { "key": "pressEnterAfter", "label": "输入完毕后自动按 Enter 提交", "kind": "boolean", "showWhen": { "mode": ["fill", "typeSequentially"] }, "default": false },
+        { "key": "key", "label": "按键名称", "kind": "string", "showWhen": { "mode": ["pressKey"] }, "placeholder": "Enter / Escape / Control+a / ArrowDown" },
+        {
+          "key": "humanize",
+          "label": "拟人敲键覆盖",
+          "kind": "select",
+          "showWhen": { "mode": ["fill", "typeSequentially"] },
+          "options": [
+            { "label": "跟随会话全局设置", "value": "inherit" },
+            { "label": "关闭（默认速度）", "value": "off" },
+            { "label": "标准拟人敲键 (default)", "value": "default" },
+            { "label": "谨慎慢速敲键 (careful)", "value": "careful" }
+          ]
+        }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [{ "name": "value", "type": "string" }]
+      }
+    },
+    {
+      "type": "interact.form",
+      "category": "interact",
+      "label": "下拉选择 / 勾选 / 上传",
+      "defaultSlug": "form_ctl",
+      "description": "操作原生 <select> 下拉框、复选框/单选框状态或上传本地文件。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "locator": { "strategy": "css", "selector": "", "nth": "first" },
+        "controlType": "select",
+        "selectBy": "value",
+        "selectValue": "",
+        "checked": true,
+        "filePaths": ""
+      },
+      "params": [
+        { "key": "locator", "label": "表单控件定位器", "kind": "locator", "required": true },
+        {
+          "key": "controlType",
+          "label": "控件类型",
+          "kind": "select",
+          "options": [
+            { "label": "下拉选择框 (<select>)", "value": "select" },
+            { "label": "复选框 / 单选框 (Checkbox/Radio)", "value": "checkbox" },
+            { "label": "文件上传 (<input type=file>)", "value": "upload" }
+          ]
+        },
+        {
+          "key": "selectBy",
+          "label": "匹配方式",
+          "kind": "select",
+          "showWhen": { "controlType": ["select"] },
+          "options": [
+            { "label": "按选项 value", "value": "value" },
+            { "label": "按显示文本 label", "value": "label" },
+            { "label": "按序号 index (从0开始)", "value": "index" }
+          ]
+        },
+        { "key": "selectValue", "label": "目标选项值", "kind": "string", "showWhen": { "controlType": ["select"] } },
+        { "key": "checked", "label": "目标勾选状态", "kind": "boolean", "showWhen": { "controlType": ["checkbox"] }, "default": true },
+        { "key": "filePaths", "label": "上传文件路径 (多文件用逗号分隔)", "kind": "string", "showWhen": { "controlType": ["upload"] } }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [{ "name": "result", "type": "any" }]
+      }
+    },
+    {
+      "type": "interact.scroll_mouse",
+      "category": "interact",
+      "label": "滚动与鼠标动作",
+      "defaultSlug": "scroll_page",
+      "description": "支持窗口滚动、滚动至元素、无限流触底懒加载滚动（直到页面高度不再增长）、鼠标悬停与拖拽。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "action": "scrollToBottomUntilIdle",
+        "locator": { "strategy": "css", "selector": "", "nth": "first" },
+        "targetLocator": { "strategy": "css", "selector": "", "nth": "first" },
+        "deltaX": 0,
+        "deltaY": 800,
+        "maxScrolls": 5,
+        "scrollPauseMs": 800,
+        "humanize": "inherit"
+      },
+      "params": [
+        {
+          "key": "action",
+          "label": "交互类型",
+          "kind": "select",
+          "options": [
+            { "label": "触底懒加载自动滚动 (scrollToBottomUntilIdle)", "value": "scrollToBottomUntilIdle" },
+            { "label": "按像素滚动窗口 (scrollWindow)", "value": "scrollWindow" },
+            { "label": "滚动至目标元素可见 (scrollElementIntoView)", "value": "scrollElementIntoView" },
+            { "label": "鼠标悬停激活菜单 (hover)", "value": "hover" },
+            { "label": "元素拖拽释放 (dragAndDrop)", "value": "dragAndDrop" }
+          ]
+        },
+        { "key": "locator", "label": "目标/源元素定位器", "kind": "locator", "showWhen": { "action": ["scrollElementIntoView", "hover", "dragAndDrop"] } },
+        { "key": "targetLocator", "label": "拖拽放置目标定位器", "kind": "locator", "showWhen": { "action": ["dragAndDrop"] } },
+        { "key": "deltaX", "label": "水平滚动距离 (px)", "kind": "number", "showWhen": { "action": ["scrollWindow"] }, "default": 0 },
+        { "key": "deltaY", "label": "垂直滚动距离 (px)", "kind": "number", "showWhen": { "action": ["scrollWindow"] }, "default": 800 },
+        { "key": "maxScrolls", "label": "最大连续滚动轮次", "kind": "number", "showWhen": { "action": ["scrollToBottomUntilIdle"] }, "default": 5 },
+        { "key": "scrollPauseMs", "label": "每轮滚动等待加载间隔 (ms)", "kind": "number", "showWhen": { "action": ["scrollToBottomUntilIdle"] }, "default": 800 },
+        {
+          "key": "humanize",
+          "label": "拟人滚动与悬停覆盖",
+          "kind": "select",
+          "options": [
+            { "label": "跟随会话全局设置", "value": "inherit" },
+            { "label": "关闭（直接滚动/悬停）", "value": "off" },
+            { "label": "标准拟人分步 (default)", "value": "default" },
+            { "label": "谨慎慢速拟人 (careful)", "value": "careful" }
+          ]
+        }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "scrollCount", "type": "number" },
+          { "name": "reachedBottom", "type": "boolean" }
+        ]
+      }
+    },
+    {
+      "type": "interact.dom_patch",
+      "category": "interact",
+      "label": "DOM 净化与样式注入",
+      "defaultSlug": "clean_dom",
+      "description": "参数化安全移除遮挡弹窗/蒙层/Cookie 横幅、修改 DOM 属性或注入自定义 CSS。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "action": "removeElements",
+        "locator": { "strategy": "css", "selector": "", "nth": "all" },
+        "attributeName": "",
+        "attributeValue": "",
+        "cssText": ""
+      },
+      "params": [
+        {
+          "key": "action",
+          "label": "DOM 操作",
+          "kind": "select",
+          "options": [
+            { "label": "移除匹配元素 (removeElements)", "value": "removeElements" },
+            { "label": "设置元素属性 (setAttribute)", "value": "setAttribute" },
+            { "label": "移除元素属性 (removeAttribute)", "value": "removeAttribute" },
+            { "label": "注入 CSS 样式 (injectCss)", "value": "injectCss" }
+          ]
+        },
+        { "key": "locator", "label": "目标元素定位器", "kind": "locator", "showWhen": { "action": ["removeElements", "setAttribute", "removeAttribute"] } },
+        { "key": "attributeName", "label": "属性名", "kind": "string", "showWhen": { "action": ["setAttribute", "removeAttribute"] }, "placeholder": "style / disabled / readonly" },
+        { "key": "attributeValue", "label": "属性值", "kind": "string", "showWhen": { "action": ["setAttribute"] }, "placeholder": "display: none !important;" },
+        { "key": "cssText", "label": "CSS 样式代码", "kind": "code", "showWhen": { "action": ["injectCss"] } }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [{ "name": "affectedCount", "type": "number" }]
+      }
+    },
+    {
+      "type": "interact.focus",
+      "category": "interact",
+      "label": "元素焦点与选中文字",
+      "defaultSlug": "focus_element",
+      "description": "将焦点交给指定元素、移出焦点，或选中整个字段的文字。",
+      "keywords": ["选择文字", "focus", "blur", "selectText", "input"],
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": { "operation": "focus", "locator": { "strategy": "css", "selector": "", "nth": "first" } },
+      "params": [
+        { "key": "operation", "label": "焦点动作", "kind": "select", "options": [
+          { "label": "聚焦", "value": "focus" }, { "label": "失焦", "value": "blur" }, { "label": "选中全部文字", "value": "selectText" }
+        ] },
+        { "key": "locator", "label": "目标元素", "kind": "locator", "required": true }
+      ],
+      "outputSchema": { "type": "object", "properties": [
+        { "name": "operation", "type": "string" }, { "name": "focused", "type": "boolean" }
+      ] }
+    },
+    {
+      "type": "interact.keyboard",
+      "category": "interact",
+      "label": "页面键盘",
+      "defaultSlug": "send_keys",
+      "description": "向当前页面发送快捷键，或在已聚焦的位置直接插入文本。",
+      "keywords": ["按键", "快捷键", "keyboard.press", "insertText", "Enter", "Tab"],
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": { "operation": "press", "key": "Enter", "text": "" },
+      "params": [
+        { "key": "operation", "label": "键盘动作", "kind": "select", "options": [
+          { "label": "按键或快捷键", "value": "press" }, { "label": "插入文本", "value": "insertText" }
+        ] },
+        { "key": "key", "label": "按键", "kind": "string", "required": true, "showWhen": { "operation": ["press"] }, "placeholder": "Escape / Tab / ControlOrMeta+A" },
+        { "key": "text", "label": "文本", "kind": "string", "showWhen": { "operation": ["insertText"] } }
+      ],
+      "outputSchema": { "type": "object", "properties": [
+        { "name": "operation", "type": "string" }, { "name": "performed", "type": "boolean" }
+      ] }
+    },
+    {
+      "type": "interact.pointer",
+      "category": "interact",
+      "label": "坐标鼠标",
+      "defaultSlug": "move_pointer",
+      "description": "在浏览器视口中按坐标点击、移动指针，或在当前位置滚动鼠标滚轮。适用于 Canvas 和自绘图表。",
+      "keywords": ["画布", "坐标点击", "鼠标", "mouse.click", "mouse.move", "mouse.wheel", "canvas"],
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": { "operation": "click", "x": 0, "y": 0, "button": "left", "deltaX": 0, "deltaY": 500, "humanize": "inherit" },
+      "params": [
+        { "key": "operation", "label": "鼠标动作", "kind": "select", "options": [
+          { "label": "坐标点击", "value": "click" }, { "label": "移动指针", "value": "move" }, { "label": "滚动滚轮", "value": "wheel" }
+        ] },
+        { "key": "x", "label": "视口 X 坐标", "kind": "number", "showWhen": { "operation": ["click", "move"] } },
+        { "key": "y", "label": "视口 Y 坐标", "kind": "number", "showWhen": { "operation": ["click", "move"] } },
+        { "key": "button", "label": "鼠标键", "kind": "select", "showWhen": { "operation": ["click"] }, "options": [
+          { "label": "左键", "value": "left" }, { "label": "右键", "value": "right" }, { "label": "中键", "value": "middle" }
+        ] },
+        { "key": "deltaX", "label": "水平滚动量（px）", "kind": "number", "showWhen": { "operation": ["wheel"] } },
+        { "key": "deltaY", "label": "垂直滚动量（px）", "kind": "number", "showWhen": { "operation": ["wheel"] } },
+        {
+          "key": "humanize",
+          "label": "拟人轨迹覆盖",
+          "kind": "select",
+          "options": [
+            { "label": "跟随会话全局设置", "value": "inherit" },
+            { "label": "关闭（直达坐标）", "value": "off" },
+            { "label": "标准拟人轨迹 (default)", "value": "default" },
+            { "label": "谨慎慢速拟人 (careful)", "value": "careful" }
+          ]
+        }
+      ],
+      "outputSchema": { "type": "object", "properties": [
+        { "name": "operation", "type": "string" }, { "name": "x", "type": "number" }, { "name": "y", "type": "number" },
+        { "name": "deltaX", "type": "number" }, { "name": "deltaY", "type": "number" }
+      ] }
+    },
+    {
+      "type": "wait.until",
+      "category": "wait",
+      "label": "多模态智能等待",
+      "defaultSlug": "wait_ready",
+      "description": "挂起直到满足条件：元素出现/消失、URL 变更、网络空闲、JS 函数断言成立或拟人随机等待。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "就绪" }],
+      "defaultConfig": {
+        "waitMode": "selectorState",
+        "locator": { "strategy": "css", "selector": "", "nth": "first" },
+        "elementState": "visible",
+        "urlPattern": "",
+        "loadState": "networkidle",
+        "jsPredicate": "() => document.readyState === 'complete'",
+        "pollingMs": 200,
+        "delayMs": 1000,
+        "jitterMs": 200
+      },
+      "params": [
+        {
+          "key": "waitMode",
+          "label": "等待模式",
+          "kind": "select",
+          "options": [
+            { "label": "等待元素状态 (selectorState - 首选)", "value": "selectorState" },
+            { "label": "等待网络加载状态 (loadState)", "value": "loadState" },
+            { "label": "等待 URL 匹配 (urlMatch)", "value": "urlMatch" },
+            { "label": "等待自定义 JS 条件 (jsFunction)", "value": "jsFunction" },
+            { "label": "固定/随机微延时 (delay)", "value": "delay" }
+          ]
+        },
+        { "key": "locator", "label": "监听元素定位器", "kind": "locator", "showWhen": { "waitMode": ["selectorState"] } },
+        {
+          "key": "elementState",
+          "label": "目标元素状态",
+          "kind": "select",
+          "showWhen": { "waitMode": ["selectorState"] },
+          "options": [
+            { "label": "可见 (visible)", "value": "visible" },
+            { "label": "隐藏/消失 (hidden)", "value": "hidden" },
+            { "label": "挂载至 DOM (attached)", "value": "attached" },
+            { "label": "从 DOM 移除 (detached)", "value": "detached" }
+          ]
+        },
+        {
+          "key": "loadState",
+          "label": "网络/文档状态",
+          "kind": "select",
+          "showWhen": { "waitMode": ["loadState"] },
+          "options": [
+            { "label": "网络空闲 (networkidle)", "value": "networkidle" },
+            { "label": "全部加载 (load)", "value": "load" },
+            { "label": "DOM 解析完 (domcontentloaded)", "value": "domcontentloaded" }
+          ]
+        },
+        { "key": "urlPattern", "label": "URL 匹配模式", "kind": "string", "showWhen": { "waitMode": ["urlMatch"] }, "placeholder": "**/dashboard**" },
+        { "key": "jsPredicate", "label": "JS 布尔断言函数", "kind": "code", "showWhen": { "waitMode": ["jsFunction"] } },
+        { "key": "pollingMs", "label": "JS 轮询间隔 (ms)", "kind": "number", "showWhen": { "waitMode": ["jsFunction"] }, "default": 200 },
+        { "key": "delayMs", "label": "基础等待时长 (ms)", "kind": "number", "showWhen": { "waitMode": ["delay"] }, "default": 1000 },
+        { "key": "jitterMs", "label": "随机抖动上限 (ms)", "kind": "number", "showWhen": { "waitMode": ["delay"] }, "default": 200 }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "matched", "type": "boolean" },
+          { "name": "elapsedMs", "type": "number" }
+        ]
+      }
+    },
+    {
+      "type": "wait.assert",
+      "category": "wait",
+      "label": "页面断言",
+      "defaultSlug": "assert_page",
+      "description": "等待元素状态、文本或数量达到预期，也可验证页面标题或 URL。超时会按节点的容错策略处理。",
+      "keywords": ["校验", "验证", "文本出现", "数量", "expect", "assertion", "toHaveText", "toHaveCount"],
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "通过" }],
+      "defaultConfig": { "assertion": "visible", "locator": { "strategy": "css", "selector": "", "nth": "first" }, "expectedText": "", "expectedCount": 1 },
+      "params": [
+        { "key": "assertion", "label": "断言条件", "kind": "select", "options": [
+          { "label": "元素可见", "value": "visible" }, { "label": "元素隐藏或不存在", "value": "hidden" },
+          { "label": "元素已启用", "value": "enabled" }, { "label": "元素可编辑", "value": "editable" },
+          { "label": "元素已勾选", "value": "checked" }, { "label": "文本等于", "value": "text" },
+          { "label": "文本包含", "value": "containsText" }, { "label": "匹配元素数量等于", "value": "count" },
+          { "label": "页面标题等于", "value": "title" }, { "label": "页面 URL 匹配", "value": "url" }
+        ] },
+        { "key": "locator", "label": "目标元素", "kind": "locator", "required": true,
+          "showWhen": { "assertion": ["visible", "hidden", "enabled", "editable", "checked", "text", "containsText", "count"] } },
+        { "key": "expectedText", "label": "预期文本或 URL 模式", "kind": "string",
+          "showWhen": { "assertion": ["text", "containsText", "title", "url"] } },
+        { "key": "expectedCount", "label": "预期数量（统计全部匹配项）", "kind": "number", "showWhen": { "assertion": ["count"] } }
+      ],
+      "outputSchema": { "type": "object", "properties": [
+        { "name": "matched", "type": "boolean" }, { "name": "assertion", "type": "string" },
+        { "name": "expected", "type": "any" }, { "name": "elapsedMs", "type": "number" }
+      ] }
+    },
+    {
+      "type": "extract.structured",
+      "category": "extract",
+      "label": "结构化多字段提取",
+      "defaultSlug": "extract_items",
+      "description": "核心提取节点：无需写代码，在一个节点内从重复列表卡片或详情页一次性提取多字段结构化对象/数组，自动补全相对 URL 并实时推导下游字段 Schema。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "产出数据" }],
+      "defaultConfig": {
+        "mode": "list",
+        "containerLocator": { "strategy": "css", "selector": "article, .item", "nth": "all" },
+        "limit": 0,
+        "skipEmptyRows": true,
+        "fields": [
+          {
+            "name": "title",
+            "type": "string",
+            "selector": "h2, h3, a",
+            "strategy": "css",
+            "source": "innerText",
+            "attribute": "",
+            "multiple": false,
+            "defaultValue": "",
+            "transforms": ["trim"]
+          },
+          {
+            "name": "url",
+            "type": "url",
+            "selector": "a",
+            "strategy": "css",
+            "source": "resolvedUrl",
+            "attribute": "href",
+            "multiple": false,
+            "defaultValue": "",
+            "transforms": ["trim"]
+          }
+        ]
+      },
+      "params": [
+        {
+          "key": "mode",
+          "label": "提取维度",
+          "kind": "select",
+          "options": [
+            { "label": "列表多卡片模式 -> 输出 Array<Object>", "value": "list" },
+            { "label": "单页面/详情对象模式 -> 输出 Object", "value": "single" }
+          ]
+        },
+        { "key": "containerLocator", "label": "列表项卡片容器定位器 (每项对应一条记录)", "kind": "locator", "showWhen": { "mode": ["list"] } },
+        { "key": "limit", "label": "最大提取条数 (0=不限)", "kind": "number", "showWhen": { "mode": ["list"] }, "default": 0 },
+        { "key": "skipEmptyRows", "label": "自动过滤所有字段全空的无效行", "kind": "boolean", "showWhen": { "mode": ["list"] }, "default": true },
+        { "key": "fields", "label": "结构化字段提取规则表", "kind": "fieldExtractorList", "required": true }
+      ],
+      "outputSchemaRule": "fromStructuredFields"
+    },
+    {
+      "type": "extract.scalar",
+      "category": "extract",
+      "label": "单值与状态提取",
+      "defaultSlug": "read_val",
+      "description": "轻量读取单个值或数组：元素文本、属性、HTML、元素数量、可见性布尔判定、当前 URL/标题、Cookies 或 Web Storage。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "产出值" }],
+      "defaultConfig": {
+        "target": "text",
+        "locator": { "strategy": "css", "selector": "", "nth": "first" },
+        "attributeName": "href",
+        "storageKey": "",
+        "multiple": false,
+        "trim": true,
+        "outerHtml": false
+      },
+      "params": [
+        {
+          "key": "target",
+          "label": "读取目标",
+          "kind": "select",
+          "options": [
+            { "label": "元素文本 (innerText)", "value": "text" },
+            { "label": "元素属性 (attribute)", "value": "attribute" },
+            { "label": "完整解析链接 (resolvedUrl)", "value": "resolvedUrl" },
+            { "label": "HTML 源码 (innerHTML/outerHTML)", "value": "html" },
+            { "label": "表单输入值 (inputValue)", "value": "inputValue" },
+            { "label": "匹配元素数量 (count -> number)", "value": "count" },
+            { "label": "元素是否可见 (isVisible -> boolean)", "value": "isVisible" },
+            { "label": "当前页面 URL (pageUrl)", "value": "pageUrl" },
+            { "label": "当前页面标题 (pageTitle)", "value": "pageTitle" },
+            { "label": "当前会话 Cookies", "value": "cookies" },
+            { "label": "读取 localStorage", "value": "localStorage" },
+            { "label": "读取 sessionStorage", "value": "sessionStorage" }
+          ]
+        },
+        { "key": "locator", "label": "元素定位器 (HTML 为空则取整页源码)", "kind": "locator", "showWhen": { "target": ["text", "attribute", "resolvedUrl", "html", "inputValue", "count", "isVisible"] } },
+        { "key": "attributeName", "label": "属性名", "kind": "string", "showWhen": { "target": ["attribute", "resolvedUrl"] }, "default": "href" },
+        { "key": "storageKey", "label": "Storage 键名 (留空读取全部)", "kind": "string", "showWhen": { "target": ["localStorage", "sessionStorage"] } },
+        { "key": "multiple", "label": "提取全部匹配项组成数组", "kind": "boolean", "showWhen": { "target": ["text", "attribute", "resolvedUrl", "html"] }, "default": false },
+        { "key": "trim", "label": "去除首尾空白", "kind": "boolean", "showWhen": { "target": ["text"] }, "default": true },
+        { "key": "outerHtml", "label": "包含元素自身标签 (outerHTML)", "kind": "boolean", "showWhen": { "target": ["html"] }, "default": false }
+      ],
+      "outputSchemaRule": "fromScalarTarget"
+    },
+    {
+      "type": "extract.api_tap",
+      "category": "extract",
+      "label": "网络接口数据提取",
+      "defaultSlug": "read_api",
+      "description": "读取由「网络嗅探」节点缓存的 XHR/Fetch JSON 数据包，并支持用 JMESPath 一步投影成干净的数据列表。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "产出 JSON" }],
+      "defaultConfig": {
+        "tapName": "api_feed",
+        "consumeMode": "latest",
+        "waitTimeoutMs": 5000,
+        "jmespath": ""
+      },
+      "params": [
+        { "key": "tapName", "label": "嗅探通道名称", "kind": "string", "required": true, "placeholder": "api_feed" },
+        {
+          "key": "consumeMode",
+          "label": "读取方式",
+          "kind": "select",
+          "options": [
+            { "label": "最新一条响应 JSON (latest)", "value": "latest" },
+            { "label": "取出并清空缓冲队列全部响应 (popAll)", "value": "popAll" },
+            { "label": "保留并读取全部缓冲响应 (all)", "value": "all" }
+          ]
+        },
+        { "key": "waitTimeoutMs", "label": "若缓冲区暂空最长等待 (ms)", "kind": "number", "default": 5000 },
+        { "key": "jmespath", "label": "JMESPath 提取投影 (可选)", "kind": "string", "placeholder": "data.items[*].{title: title, url: link}" }
+      ],
+      "outputSchema": { "type": "any" }
+    },
+    {
+      "type": "extract.media",
+      "category": "extract",
+      "label": "截图 / PDF / 文件下载",
+      "defaultSlug": "save_media",
+      "description": "捕获整页或局部截图、导出 PDF、或复用当前登录态下载附件到本地产物仓，零外部云存储强绑。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "产出文件" }],
+      "defaultConfig": {
+        "mediaType": "screenshot",
+        "locator": { "strategy": "css", "selector": "", "nth": "first" },
+        "url": "",
+        "fullPage": false,
+        "imageFormat": "png",
+        "quality": 85,
+        "pdfFormat": "A4",
+        "useBrowserFetch": false,
+        "filenameHint": ""
+      },
+      "params": [
+        {
+          "key": "mediaType",
+          "label": "捕获类型",
+          "kind": "select",
+          "options": [
+            { "label": "网页 / 元素截图 (screenshot)", "value": "screenshot" },
+            { "label": "导出页面 PDF (pdf)", "value": "pdf" },
+            { "label": "点击触发文件下载 (downloadByClick)", "value": "downloadByClick" },
+            { "label": "携带会话直接下载 URL (downloadByUrl)", "value": "downloadByUrl" }
+          ]
+        },
+        { "key": "locator", "label": "目标元素 (截图留空则截全视口；点击下载必填)", "kind": "locator", "showWhen": { "mediaType": ["screenshot", "downloadByClick"] } },
+        { "key": "fullPage", "label": "滚动截取整页长图", "kind": "boolean", "showWhen": { "mediaType": ["screenshot"] }, "default": false },
+        {
+          "key": "imageFormat",
+          "label": "图片格式",
+          "kind": "select",
+          "showWhen": { "mediaType": ["screenshot"] },
+          "options": [
+            { "label": "PNG", "value": "png" },
+            { "label": "JPEG", "value": "jpeg" }
+          ]
+        },
+        { "key": "url", "label": "下载文件 URL", "kind": "string", "showWhen": { "mediaType": ["downloadByUrl"] }, "placeholder": "{{ item.attachmentUrl }}" },
+        { "key": "useBrowserFetch", "label": "使用页面原生 fetch 下载 (规避独立请求指纹差异)", "kind": "boolean", "showWhen": { "mediaType": ["downloadByUrl"] }, "default": false },
+        { "key": "pdfFormat", "label": "PDF 纸张尺寸", "kind": "string", "showWhen": { "mediaType": ["pdf"] }, "default": "A4" },
+        { "key": "filenameHint", "label": "保存文件名前缀提示 (可选)", "kind": "string" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "artifactId", "type": "string" },
+          { "name": "path", "type": "string" },
+          { "name": "filename", "type": "string" },
+          { "name": "mimeType", "type": "string" },
+          { "name": "sizeBytes", "type": "number" },
+          { "name": "sha256", "type": "string" }
+        ]
+      }
+    },
+    {
+      "type": "extract.element_info",
+      "category": "extract",
+      "label": "元素信息",
+      "defaultSlug": "inspect_element",
+      "description": "读取元素相对视口的位置和尺寸、浏览器计算后的 CSS，或 ARIA 无障碍树快照。",
+      "keywords": ["位置", "尺寸", "样式", "无障碍", "boundingBox", "computedStyle", "ariaSnapshot"],
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": { "inspect": "boundingBox", "locator": { "strategy": "css", "selector": "", "nth": "first" }, "property": "display" },
+      "params": [
+        { "key": "inspect", "label": "读取内容", "kind": "select", "options": [
+          { "label": "位置与尺寸", "value": "boundingBox" }, { "label": "ARIA 快照", "value": "ariaSnapshot" },
+          { "label": "计算后的 CSS 属性", "value": "computedStyle" }
+        ] },
+        { "key": "locator", "label": "目标元素", "kind": "locator", "required": true },
+        { "key": "property", "label": "CSS 属性名", "kind": "string", "required": true, "showWhen": { "inspect": ["computedStyle"] }, "placeholder": "display / font-size" }
+      ],
+      "outputSchema": { "type": "object", "properties": [
+        { "name": "format", "type": "string" }, { "name": "value", "type": "any" }
+      ] }
+    },
+    {
+      "type": "extract.table",
+      "category": "extract",
+      "label": "HTML 表格提取",
+      "defaultSlug": "extract_table",
+      "description": "把 HTML 表格转换成结构化行与列。识别表头，展开合并单元格，支持行数限制。",
+      "keywords": ["采集表格", "行列", "table", "thead", "rowspan", "colspan"],
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": { "locator": { "strategy": "css", "selector": "table", "nth": "first" }, "header": "auto", "limit": 100 },
+      "params": [
+        { "key": "locator", "label": "HTML table 定位器", "kind": "locator", "required": true },
+        { "key": "header", "label": "列名来源", "kind": "select", "options": [
+          { "label": "自动识别表头", "value": "auto" }, { "label": "用首行作为表头", "value": "firstRow" },
+          { "label": "自动编号列名", "value": "none" }
+        ] },
+        { "key": "limit", "label": "提取行数上限（1–5000）", "kind": "number" }
+      ],
+      "outputSchema": { "type": "object", "properties": [
+        { "name": "columns", "type": "array", "items": { "type": "string" } },
+        { "name": "items", "type": "array", "items": { "type": "object" } },
+        { "name": "count", "type": "number" }
+      ] }
+    },
+    {
+      "type": "control.branch",
+      "category": "control",
+      "label": "多路条件分支",
+      "defaultSlug": "check_cond",
+      "description": "可视化条件或安全表达式路由，支持 If / Else If / Else 多分支控制，语法前后端完全一致。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [
+        { "id": "if_true", "label": "满足条件 (True)", "color": "#16a34a" },
+        { "id": "else", "label": "否则 (Else)", "color": "#64748b" }
+      ],
+      "defaultConfig": {
+        "mode": "structured",
+        "left": "",
+        "operator": "notEmpty",
+        "right": "",
+        "expression": ""
+      },
+      "params": [
+        {
+          "key": "mode",
+          "label": "判定方式",
+          "kind": "select",
+          "options": [
+            { "label": "结构化比较器 (零代码推荐)", "value": "structured" },
+            { "label": "安全表达式 (JMESPath / 逻辑运算)", "value": "expression" }
+          ]
+        },
+        { "key": "left", "label": "左值 (支持引用上游变量)", "kind": "any", "showWhen": { "mode": ["structured"] } },
+        {
+          "key": "operator",
+          "label": "比较运算符",
+          "kind": "select",
+          "showWhen": { "mode": ["structured"] },
+          "options": [
+            { "label": "非空 (notEmpty)", "value": "notEmpty" },
+            { "label": "为空 (isEmpty)", "value": "isEmpty" },
+            { "label": "等于 (==)", "value": "eq" },
+            { "label": "不等于 (!=)", "value": "neq" },
+            { "label": "包含子串/元素 (contains)", "value": "contains" },
+            { "label": "正则匹配 (matches)", "value": "matches" },
+            { "label": "大于 (>)", "value": "gt" },
+            { "label": "大于等于 (>=)", "value": "gte" },
+            { "label": "小于 (<)", "value": "lt" },
+            { "label": "小于等于 (<=)", "value": "lte" }
+          ]
+        },
+        { "key": "right", "label": "右值", "kind": "any", "showWhen": { "mode": ["structured"] } },
+        { "key": "expression", "label": "布尔表达式", "kind": "string", "showWhen": { "mode": ["expression"] }, "placeholder": "length(extract_items.items) > 0" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "matched", "type": "boolean" },
+          { "name": "branch", "type": "string" }
+        ]
+      }
+    },
+    {
+      "type": "control.loop",
+      "category": "control",
+      "label": "全能循环容器",
+      "defaultSlug": "loop",
+      "description": "容器节点：支持遍历数据数组、遍历页面实时 DOM 元素、自动点击下一页翻页循环与固定次数循环；向内部子节点注入具名作用域变量 {{ <slug>.item }} 与 {{ <slug>.index }}。",
+      "isContainer": true,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "循环结束" }],
+      "defaultConfig": {
+        "loopMode": "forEachData",
+        "items": { "$kind": "ref", "path": "" },
+        "elementLocator": { "strategy": "css", "selector": "", "nth": "all" },
+        "nextPageLocator": { "strategy": "css", "selector": "a.next, button[aria-label*='下一页']", "nth": "first" },
+        "pageWaitMs": 1200,
+        "whileExpression": "",
+        "maxIterations": 10,
+        "concurrency": 1,
+        "collectFrom": ""
+      },
+      "params": [
+        {
+          "key": "loopMode",
+          "label": "循环模式",
+          "kind": "select",
+          "options": [
+            { "label": "遍历上游数据列表 (forEachData)", "value": "forEachData" },
+            { "label": "自动翻页循环 (pagination - 爬虫刚需)", "value": "pagination" },
+            { "label": "遍历当前页 DOM 元素 (forEachElement)", "value": "forEachElement" },
+            { "label": "固定次数循环 (count)", "value": "count" },
+            { "label": "条件循环 (while)", "value": "while" }
+          ]
+        },
+        { "key": "items", "label": "要遍历的数组来源", "kind": "any", "showWhen": { "loopMode": ["forEachData"] } },
+        { "key": "concurrency", "label": "并发页签数 (仅数据列表遍历且子流程新建页签时建议 >1)", "kind": "number", "showWhen": { "loopMode": ["forEachData"] }, "default": 1 },
+        { "key": "nextPageLocator", "label": "「下一页 / 加载更多」按钮定位器 (找不到或不可点自动结束翻页)", "kind": "locator", "showWhen": { "loopMode": ["pagination"] } },
+        { "key": "pageWaitMs", "label": "翻页点击后稳定等待 (ms)", "kind": "number", "showWhen": { "loopMode": ["pagination"] }, "default": 1200 },
+        { "key": "elementLocator", "label": "要逐个遍历的页面元素列表定位器", "kind": "locator", "showWhen": { "loopMode": ["forEachElement"] } },
+        { "key": "whileExpression", "label": "继续循环条件表达式", "kind": "string", "showWhen": { "loopMode": ["while"] } },
+        { "key": "maxIterations", "label": "最大迭代次数 / 最大翻页页数上限", "kind": "number", "default": 10 },
+        { "key": "collectFrom", "label": "每轮自动汇总的子节点表达式 (可选，如 inner_extract.items)", "kind": "string", "placeholder": "留空则可通过内部状态节点累加" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "iterations", "type": "number" },
+          { "name": "collected", "type": "array", "items": { "type": "any" } }
+        ]
+      }
+    },
+    {
+      "type": "control.loop_exit",
+      "category": "control",
+      "label": "跳出 / 继续循环",
+      "defaultSlug": "exit_loop",
+      "description": "在循环容器内部提前终止整个循环 (break) 或跳过本轮剩余步骤进入下一轮 (continue)。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [],
+      "defaultConfig": {
+        "exitMode": "break",
+        "reason": ""
+      },
+      "params": [
+        {
+          "key": "exitMode",
+          "label": "控制动作",
+          "kind": "select",
+          "options": [
+            { "label": "立即终止所在循环 (break)", "value": "break" },
+            { "label": "跳过本轮进入下一轮 (continue)", "value": "continue" }
+          ]
+        },
+        { "key": "reason", "label": "备注原因 (写入执行轨迹)", "kind": "string" }
+      ],
+      "outputSchema": { "type": "object", "properties": [] }
+    },
+    {
+      "type": "control.try_catch",
+      "category": "control",
+      "label": "异常捕获容器",
+      "defaultSlug": "safe_block",
+      "description": "容器节点：保护内部任意层级的子节点执行；一旦内部抛错立即捕获异常并导向右侧 Catch 恢复分支（注入 $error 上下文），不中断整体流程。",
+      "isContainer": true,
+      "hasInput": true,
+      "outputHandles": [
+        { "id": "out", "label": "正常/恢复后继续", "color": "#16a34a" },
+        { "id": "catch", "label": "异常处理 (Catch)", "color": "#f59e0b" }
+      ],
+      "defaultConfig": {
+        "captureScreenshotOnError": true
+      },
+      "params": [
+        { "key": "captureScreenshotOnError", "label": "捕获异常时自动保存现场网页截图", "kind": "boolean", "default": true }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "ok", "type": "boolean" },
+          { "name": "error", "type": "object" }
+        ]
+      }
+    },
+    {
+      "type": "data.transform",
+      "category": "data",
+      "label": "数据清洗与状态汇总",
+      "defaultSlug": "collect_data",
+      "description": "向跨循环全局状态槽 ($state) 协程安全地追加/按主键去重合并记录，或使用 JMESPath / 字段映射组装新对象。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "operation": "upsertState",
+        "stateKey": "items",
+        "dedupeKey": "url",
+        "inputValue": { "$kind": "ref", "path": "" },
+        "fields": [],
+        "expression": ""
+      },
+      "params": [
+        {
+          "key": "operation",
+          "label": "数据操作",
+          "kind": "select",
+          "options": [
+            { "label": "按主键去重追加至 $state 列表 (upsertState - 推荐)", "value": "upsertState" },
+            { "label": "直接追加记录/展开数组至 $state 列表 (appendState)", "value": "appendState" },
+            { "label": "覆写 $state 变量值 (setState)", "value": "setState" },
+            { "label": "按字段映射构造新记录 (composeObject)", "value": "composeObject" },
+            { "label": "JMESPath 查询与转换 (jmespath)", "value": "jmespath" }
+          ]
+        },
+        { "key": "stateKey", "label": "目标状态槽名称 ($state.<name>)", "kind": "string", "showWhen": { "operation": ["upsertState", "appendState", "setState"] }, "default": "items" },
+        { "key": "dedupeKey", "label": "去重主键字段名 (留空则不去重)", "kind": "string", "showWhen": { "operation": ["upsertState"] }, "default": "url" },
+        { "key": "inputValue", "label": "输入数据源 (支持单条对象或对象数组)", "kind": "any", "showWhen": { "operation": ["upsertState", "appendState", "setState", "jmespath"] } },
+        { "key": "fields", "label": "字段映射 (目标字段名 -> 值或引用)", "kind": "kv", "showWhen": { "operation": ["composeObject"] } },
+        { "key": "expression", "label": "JMESPath 表达式", "kind": "string", "showWhen": { "operation": ["jmespath"] }, "placeholder": "[?views > `100`].{title: title, url: url}" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "value", "type": "any" },
+          { "name": "totalInState", "type": "number" }
+        ]
+      }
+    },
+    {
+      "type": "code.script",
+      "category": "data",
+      "label": "高自由度脚本 (JS / Python)",
+      "defaultSlug": "custom_script",
+      "description": "100% 释放底层能力：支持页面 JS、原生 Python Playwright，以及不启动浏览器的纯 Python (purePython) 脚本。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "产出结果" }],
+      "defaultConfig": {
+        "runtime": "browserJs",
+        "code": "async ({ args }) => {\n  return { title: document.title, links: document.links.length };\n}",
+        "args": [],
+        "declaredFields": []
+      },
+      "params": [
+        {
+          "key": "runtime",
+          "label": "脚本运行时",
+          "kind": "select",
+          "options": [
+            { "label": "浏览器页面 JavaScript (page.evaluate)", "value": "browserJs" },
+            { "label": "原生 Python Playwright (async def run(ctx))", "value": "playwrightPython" },
+            { "label": "纯 Python 逻辑脚本 (purePython，不启动浏览器)", "value": "purePython" }
+          ]
+        },
+        { "key": "args", "label": "传入脚本参数绑定 (在脚本中通过 args.<key> 读取)", "kind": "kv" },
+        { "key": "code", "label": "脚本源码", "kind": "code", "required": true },
+        { "key": "declaredFields", "label": "声明返回字段名 (可选，用于下游自动补全)", "kind": "stringList" }
+      ],
+      "outputSchemaRule": "fromDeclaredFields"
+    },
+    {
+      "type": "output.emit",
+      "category": "data",
+      "label": "标准结果输出",
+      "defaultSlug": "emit_result",
+      "description": "纯净爬虫结果交付终点：默认持久化至工作台数据中心，并可选同步推送至 Kafka、RabbitMQ、Redis Stream、Webhook 或本地文件。",
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "source": { "$kind": "ref", "path": "$state.items" },
+        "datasetName": "default",
+        "dedupeKey": "",
+        "outputTargets": ["local_db"],
+        "onTargetError": "fail_task",
+        "deliveryMode": "per_record",
+        "wrapEnvelope": true,
+        "kafkaTargetId": "",
+        "kafkaTopic": "",
+        "kafkaKeyField": "",
+        "rabbitmqTargetId": "",
+        "rabbitmqExchange": "",
+        "rabbitmqRoutingKey": "",
+        "rabbitmqQueue": "",
+        "redisTargetId": "",
+        "redisStreamKey": "",
+        "webhookTargetId": "",
+        "exportFormat": "none",
+        "exportPath": "",
+        "webhookUrl": ""
+      },
+      "params": [
+        { "key": "source", "label": "输出数据源 (如 $state.items 或提取节点结果)", "kind": "any", "required": true },
+        { "key": "datasetName", "label": "数据集名称", "kind": "string", "default": "default" },
+        { "key": "dedupeKey", "label": "幂等业务主键字段 (如 record_key / url，留空不去重)", "kind": "string", "default": "" },
+        {
+          "key": "outputTargets",
+          "label": "输出目标",
+          "kind": "multiselect",
+          "options": [
+            { "label": "数据中心入库", "value": "local_db" },
+            { "label": "Kafka 消息队列", "value": "kafka" },
+            { "label": "RabbitMQ 消息队列", "value": "rabbitmq" },
+            { "label": "Redis Stream", "value": "redis_stream" },
+            { "label": "HTTP Webhook", "value": "webhook" },
+            { "label": "本地文件导出", "value": "local_file" }
+          ]
+        },
+        {
+          "key": "onTargetError",
+          "label": "外部目标推送失败策略",
+          "kind": "select",
+          "options": [
+            { "label": "使当前任务失败", "value": "fail_task" },
+            { "label": "记录异常日志并继续", "value": "continue_and_log" }
+          ]
+        },
+        {
+          "key": "deliveryMode",
+          "label": "MQ / Webhook 投递粒度",
+          "kind": "select",
+          "options": [
+            { "label": "逐条发送 (每条数据一条消息)", "value": "per_record" },
+            { "label": "按批发送 (整批打包一条消息)", "value": "batch" }
+          ]
+        },
+        { "key": "wrapEnvelope", "label": "附加任务元数据信封 (runId/ruleId/datasetName)", "kind": "boolean", "default": true },
+        { "key": "kafkaTargetId", "label": "Kafka 连接器", "kind": "string", "showWhen": { "outputTargets": ["kafka"] } },
+        { "key": "kafkaTopic", "label": "覆盖 Kafka Topic (留空使用连接器默认值)", "kind": "string", "showWhen": { "outputTargets": ["kafka"] } },
+        { "key": "kafkaKeyField", "label": "Kafka 分区 Key 字段名 (可选)", "kind": "string", "showWhen": { "outputTargets": ["kafka"] } },
+        { "key": "rabbitmqTargetId", "label": "RabbitMQ 连接器", "kind": "string", "showWhen": { "outputTargets": ["rabbitmq"] } },
+        { "key": "rabbitmqExchange", "label": "覆盖 Exchange (可选)", "kind": "string", "showWhen": { "outputTargets": ["rabbitmq"] } },
+        { "key": "rabbitmqRoutingKey", "label": "覆盖 Routing Key (可选)", "kind": "string", "showWhen": { "outputTargets": ["rabbitmq"] } },
+        { "key": "rabbitmqQueue", "label": "覆盖 Queue (可选)", "kind": "string", "showWhen": { "outputTargets": ["rabbitmq"] } },
+        { "key": "redisTargetId", "label": "Redis Stream 连接器", "kind": "string", "showWhen": { "outputTargets": ["redis_stream"] } },
+        { "key": "redisStreamKey", "label": "覆盖 Stream Key (留空使用连接器默认值)", "kind": "string", "showWhen": { "outputTargets": ["redis_stream"] } },
+        { "key": "redisMaxLen", "label": "Stream 最大长度近似裁剪 (可选)", "kind": "number", "showWhen": { "outputTargets": ["redis_stream"] } },
+        { "key": "webhookTargetId", "label": "Webhook 连接器", "kind": "string", "showWhen": { "outputTargets": ["webhook"] } },
+        {
+          "key": "exportFormat",
+          "label": "本地文件导出格式 (可选)",
+          "kind": "select",
+          "options": [
+            { "label": "仅内存/流式返回 (不落盘文件)", "value": "none" },
+            { "label": "JSON Lines (.jsonl)", "value": "jsonl" },
+            { "label": "格式化 JSON (.json)", "value": "json" },
+            { "label": "表格 CSV (.csv)", "value": "csv" },
+            { "label": "Excel (.xlsx)", "value": "xlsx" }
+          ]
+        },
+        { "key": "exportPath", "label": "导出文件相对路径 (留空自动存入 artifacts/)", "kind": "string", "showWhen": { "exportFormat": ["jsonl", "json", "csv", "xlsx"] } },
+        { "key": "webhookUrl", "label": "标准 HTTP Webhook 接收地址 (可选 POST JSON)", "kind": "string", "placeholder": "https://your-service/webhook" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "datasetName", "type": "string" },
+          { "name": "emittedCount", "type": "number" },
+          { "name": "persistedCount", "type": "number" },
+          { "name": "deliverySkipped", "type": "boolean" },
+          { "name": "deliveries", "type": "array" },
+          { "name": "exportFile", "type": "string" }
+        ]
+      }
+    },
+    {
+      "type": "control.human_checkpoint",
+      "category": "control",
+      "label": "人工介入 / 等待确认",
+      "defaultSlug": "human_wait",
+      "description": "执行到此节点时暂停流程并提示用户；适用于账号登录、二次验证、人机检查或敏感操作人工审批，完成后点击继续执行。",
+      "keywords": ["人工", "暂停", "接管", "确认", "登录", "校验", "human", "checkpoint", "pause"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "继续执行" }],
+      "defaultConfig": {
+        "title": "等待人工完成操作",
+        "instructions": "请在实时浏览器页面中完成登录、验证或检查后，点击「已完成操作，继续流程」。",
+        "openBrowserView": true,
+        "inputFields": [],
+        "timeoutSeconds": 300
+      },
+      "params": [
+        { "key": "title", "label": "提示标题", "kind": "string", "required": true, "default": "等待人工完成操作" },
+        { "key": "instructions", "label": "给操作人的说明", "kind": "string" },
+        { "key": "openBrowserView", "label": "暂停时自动提示查看实时浏览器画面", "kind": "boolean", "default": true },
+        { "key": "inputFields", "label": "可选人工表单字段 (JSON 数组，如 [{\"key\":\"note\",\"label\":\"备注\"}])", "kind": "json", "placeholder": "[{\"key\":\"remark\",\"label\":\"审批备注\",\"default\":\"\"}]" },
+        { "key": "timeoutSeconds", "label": "最长等待超时 (秒)", "kind": "number", "default": 300 }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "resumed", "type": "boolean" },
+          { "name": "userInputs", "type": "object" },
+          { "name": "waitedMs", "type": "number" },
+          { "name": "timedOut", "type": "boolean" }
+        ]
+      }
+    },
+    {
+      "type": "data.text_parse",
+      "category": "data",
+      "label": "文本、正则与编解码",
+      "defaultSlug": "parse_text",
+      "description": "零代码文本与二进制处理：正则提取/替换、分隔合并、Base64 互转（支持产物图片转 Base64）、URL/JSON 编解码、Hash/HMAC 签名、日期格式与 UUID。",
+      "keywords": ["正则", "regex", "base64", "hash", "md5", "sha256", "hmac", "json", "split", "url", "uuid", "编码"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "operation": "regexExtract",
+        "input": "",
+        "artifactId": "",
+        "pattern": "",
+        "replacement": "",
+        "groupIndex": 0,
+        "flags": "",
+        "separator": ",",
+        "algorithm": "sha256",
+        "secretKey": "",
+        "dateFormat": "%Y-%m-%d %H:%M:%S"
+      },
+      "params": [
+        {
+          "key": "operation",
+          "label": "处理操作",
+          "kind": "select",
+          "options": [
+            { "label": "正则提取首个匹配 (regexExtract)", "value": "regexExtract" },
+            { "label": "正则提取全部匹配 (regexExtractAll)", "value": "regexExtractAll" },
+            { "label": "正则替换 (regexReplace)", "value": "regexReplace" },
+            { "label": "按分隔符拆分数组 (split)", "value": "split" },
+            { "label": "数组拼接字符串 (join)", "value": "join" },
+            { "label": "Base64 编码 (base64Encode)", "value": "base64Encode" },
+            { "label": "Base64 解码 (base64Decode)", "value": "base64Decode" },
+            { "label": "产物文件转 Base64 (artifactToBase64)", "value": "artifactToBase64" },
+            { "label": "URL 编码 (urlEncode)", "value": "urlEncode" },
+            { "label": "URL 解码 (urlDecode)", "value": "urlDecode" },
+            { "label": "解析 JSON 字符串 (jsonParse)", "value": "jsonParse" },
+            { "label": "序列化为 JSON 字符串 (jsonStringify)", "value": "jsonStringify" },
+            { "label": "摘要哈希 MD5/SHA256 (hash)", "value": "hash" },
+            { "label": "HMAC 签名 (hmac)", "value": "hmac" },
+            { "label": "时间格式转换 (formatDate)", "value": "formatDate" },
+            { "label": "生成 UUID (uuid)", "value": "uuid" }
+          ]
+        },
+        {
+          "key": "input",
+          "label": "输入文本 / 数据",
+          "kind": "any",
+          "showWhen": { "operation": ["regexExtract", "regexExtractAll", "regexReplace", "split", "join", "base64Encode", "base64Decode", "urlEncode", "urlDecode", "jsonParse", "jsonStringify", "hash", "hmac", "formatDate"] }
+        },
+        { "key": "artifactId", "label": "产物 ID 或文件路径", "kind": "string", "showWhen": { "operation": ["artifactToBase64"] }, "placeholder": "{{ save_media.artifactId }}" },
+        { "key": "pattern", "label": "正则表达式", "kind": "string", "showWhen": { "operation": ["regexExtract", "regexExtractAll", "regexReplace"] } },
+        { "key": "replacement", "label": "替换文本", "kind": "string", "showWhen": { "operation": ["regexReplace"] } },
+        { "key": "groupIndex", "label": "提取分组序号 (0=整段匹配)", "kind": "number", "showWhen": { "operation": ["regexExtract", "regexExtractAll"] }, "default": 0 },
+        { "key": "flags", "label": "正则标志 (i=忽略大小写, m=多行, s=点匹配换行)", "kind": "string", "showWhen": { "operation": ["regexExtract", "regexExtractAll", "regexReplace"] } },
+        { "key": "separator", "label": "分隔符", "kind": "string", "showWhen": { "operation": ["split", "join"] }, "default": "," },
+        {
+          "key": "algorithm",
+          "label": "哈希算法",
+          "kind": "select",
+          "showWhen": { "operation": ["hash", "hmac"] },
+          "options": [
+            { "label": "SHA-256", "value": "sha256" },
+            { "label": "MD5", "value": "md5" },
+            { "label": "SHA-1", "value": "sha1" },
+            { "label": "SHA-512", "value": "sha512" }
+          ]
+        },
+        { "key": "secretKey", "label": "HMAC 密钥", "kind": "string", "showWhen": { "operation": ["hmac"] } },
+        { "key": "dateFormat", "label": "目标时间格式 (strftime)", "kind": "string", "showWhen": { "operation": ["formatDate"] }, "default": "%Y-%m-%d %H:%M:%S" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "value", "type": "any" },
+          { "name": "matches", "type": "array", "items": { "type": "string" } },
+          { "name": "groups", "type": "object" }
+        ]
+      }
+    },
+    {
+      "type": "data.batch",
+      "category": "data",
+      "label": "列表与集合运算",
+      "defaultSlug": "batch_ops",
+      "description": "面向数组数据的批量运算：条件过滤、排序、按主键去重、分组聚合、分块切分 (chunk)、字段重命名及双数组 Join 关联。",
+      "keywords": ["过滤", "排序", "去重", "分组", "分块", "重命名", "filter", "sort", "dedupe", "groupBy", "chunk", "join"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "operation": "dedupe",
+        "items": { "$kind": "ref", "path": "" },
+        "rightItems": { "$kind": "ref", "path": "" },
+        "field": "url",
+        "operator": "notEmpty",
+        "compareValue": "",
+        "order": "asc",
+        "chunkSize": 10,
+        "fieldMap": [],
+        "leftKey": "id",
+        "rightKey": "id",
+        "joinType": "left"
+      },
+      "params": [
+        {
+          "key": "operation",
+          "label": "集合操作",
+          "kind": "select",
+          "options": [
+            { "label": "按主键去重 (dedupe)", "value": "dedupe" },
+            { "label": "条件过滤 (filter)", "value": "filter" },
+            { "label": "排序 (sort)", "value": "sort" },
+            { "label": "分组聚合 (groupBy)", "value": "groupBy" },
+            { "label": "按批切分分块 (chunk)", "value": "chunk" },
+            { "label": "批量字段重命名/投影 (renameFields)", "value": "renameFields" },
+            { "label": "双数组主键合并 (join)", "value": "join" }
+          ]
+        },
+        { "key": "items", "label": "主输入数组", "kind": "any", "required": true },
+        { "key": "rightItems", "label": "右表数组 (Join)", "kind": "any", "showWhen": { "operation": ["join"] } },
+        { "key": "field", "label": "目标字段名 (点分路径，如 meta.id)", "kind": "string", "showWhen": { "operation": ["dedupe", "filter", "sort", "groupBy"] } },
+        {
+          "key": "operator",
+          "label": "过滤比较条件",
+          "kind": "select",
+          "showWhen": { "operation": ["filter"] },
+          "options": [
+            { "label": "非空 (notEmpty)", "value": "notEmpty" },
+            { "label": "为空 (isEmpty)", "value": "isEmpty" },
+            { "label": "等于 (eq)", "value": "eq" },
+            { "label": "不等于 (neq)", "value": "neq" },
+            { "label": "包含 (contains)", "value": "contains" },
+            { "label": "正则匹配 (matches)", "value": "matches" },
+            { "label": "大于 (gt)", "value": "gt" },
+            { "label": "大于等于 (gte)", "value": "gte" },
+            { "label": "小于 (lt)", "value": "lt" },
+            { "label": "小于等于 (lte)", "value": "lte" }
+          ]
+        },
+        { "key": "compareValue", "label": "比较右值", "kind": "any", "showWhen": { "operation": ["filter"] } },
+        {
+          "key": "order",
+          "label": "排序方向",
+          "kind": "select",
+          "showWhen": { "operation": ["sort"] },
+          "options": [
+            { "label": "升序 (asc)", "value": "asc" },
+            { "label": "降序 (desc)", "value": "desc" }
+          ]
+        },
+        { "key": "chunkSize", "label": "每块条数", "kind": "number", "showWhen": { "operation": ["chunk"] }, "default": 10 },
+        { "key": "fieldMap", "label": "字段映射 (新字段名 -> 原字段名)", "kind": "kv", "showWhen": { "operation": ["renameFields"] } },
+        { "key": "leftKey", "label": "主数组关联键", "kind": "string", "showWhen": { "operation": ["join"] }, "default": "id" },
+        { "key": "rightKey", "label": "右表关联键", "kind": "string", "showWhen": { "operation": ["join"] }, "default": "id" },
+        {
+          "key": "joinType",
+          "label": "关联方式",
+          "kind": "select",
+          "showWhen": { "operation": ["join"] },
+          "options": [
+            { "label": "左连接 (left)", "value": "left" },
+            { "label": "内连接 (inner)", "value": "inner" }
+          ]
+        }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "items", "type": "array", "items": { "type": "any" } },
+          { "name": "count", "type": "number" },
+          { "name": "chunks", "type": "array", "items": { "type": "any" } },
+          { "name": "groups", "type": "object" }
+        ]
+      }
+    },
+    {
+      "type": "net.http_request",
+      "category": "network",
+      "label": "HTTP / API 请求",
+      "defaultSlug": "http_request",
+      "description": "脱离浏览器直发 HTTP/HTTPS 请求（GET/POST/PUT/PATCH/DELETE），支持复用服务鉴权配置、继承浏览器会话 Cookie/UA、Multipart 上传产物文件、JMESPath 抽取与二进制落盘。",
+      "keywords": ["http", "https", "requests", "api", "fetch", "get", "post", "接口", "请求"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "收到响应" }],
+      "defaultConfig": {
+        "profileId": "",
+        "method": "GET",
+        "url": "https://httpbin.org/get",
+        "queryParams": [],
+        "headers": [],
+        "bodyType": "none",
+        "jsonBody": "{}",
+        "formFields": [],
+        "rawBody": "",
+        "multipartFiles": [],
+        "inheritBrowserSession": false,
+        "proxyMode": "inherit",
+        "proxyProfileId": "",
+        "proxyUrl": "",
+        "timeoutSeconds": 30,
+        "followRedirects": true,
+        "verifySsl": true,
+        "responseType": "auto",
+        "jmespath": ""
+      },
+      "params": [
+        { "key": "profileId", "label": "可选服务鉴权配置 (Base URL / API Key)", "kind": "profileSelect" },
+        {
+          "key": "method",
+          "label": "请求方法",
+          "kind": "select",
+          "options": [
+            { "label": "GET", "value": "GET" },
+            { "label": "POST", "value": "POST" },
+            { "label": "PUT", "value": "PUT" },
+            { "label": "PATCH", "value": "PATCH" },
+            { "label": "DELETE", "value": "DELETE" },
+            { "label": "HEAD", "value": "HEAD" }
+          ]
+        },
+        { "key": "url", "label": "请求 URL（若已选含 Base URL 的配置，可填相对路径）", "kind": "string", "required": true, "placeholder": "https://api.example.com/v1/items 或 /v1/items" },
+        { "key": "queryParams", "label": "URL 查询参数 (Query)", "kind": "kv" },
+        { "key": "headers", "label": "请求头 (Headers)", "kind": "kv" },
+        {
+          "key": "bodyType",
+          "label": "请求体类型",
+          "kind": "select",
+          "showWhen": { "method": ["POST", "PUT", "PATCH", "DELETE"] },
+          "options": [
+            { "label": "无请求体 (none)", "value": "none" },
+            { "label": "JSON 对象 (json)", "value": "json" },
+            { "label": "表单 (application/x-www-form-urlencoded)", "value": "form" },
+            { "label": "Multipart 文件与字段 (支持传 artifactId)", "value": "multipart" },
+            { "label": "纯文本 / Raw Body", "value": "raw" }
+          ]
+        },
+        { "key": "jsonBody", "label": "JSON 请求体", "kind": "json", "showWhen": { "bodyType": ["json"] } },
+        { "key": "formFields", "label": "表单字段", "kind": "kv", "showWhen": { "bodyType": ["form", "multipart"] } },
+        { "key": "multipartFiles", "label": "上传文件 (字段名 -> artifactId 或本地文件路径)", "kind": "kv", "showWhen": { "bodyType": ["multipart"] } },
+        { "key": "rawBody", "label": "Raw 文本请求体", "kind": "code", "showWhen": { "bodyType": ["raw"] } },
+        { "key": "inheritBrowserSession", "label": "继承当前浏览器会话 Cookie 与 User-Agent", "kind": "boolean", "default": false },
+        {
+          "key": "proxyMode",
+          "label": "代理网络策略",
+          "kind": "select",
+          "options": [
+            { "label": "跟随当前流程代理（默认）", "value": "inherit" },
+            { "label": "选用已配置代理网络", "value": "profile" },
+            { "label": "自定义代理地址 / 变量", "value": "custom" },
+            { "label": "强制本节点直连", "value": "direct" }
+          ]
+        },
+        { "key": "proxyProfileId", "label": "选择代理网络", "kind": "string", "showWhen": { "proxyMode": ["profile"] } },
+        { "key": "proxyUrl", "label": "独立代理地址 (可选)", "kind": "string", "showWhen": { "proxyMode": ["custom"] }, "placeholder": "http://127.0.0.1:7890 或 socks5://..." },
+        { "key": "timeoutSeconds", "label": "请求超时 (秒)", "kind": "number", "default": 30 },
+        { "key": "followRedirects", "label": "自动跟随重定向", "kind": "boolean", "default": true },
+        { "key": "verifySsl", "label": "校验 HTTPS SSL 证书", "kind": "boolean", "default": true },
+        {
+          "key": "responseType",
+          "label": "响应解析方式",
+          "kind": "select",
+          "options": [
+            { "label": "自动识别 (JSON / 文本 / 二进制保存产物)", "value": "auto" },
+            { "label": "强制 JSON", "value": "json" },
+            { "label": "纯文本", "value": "text" },
+            { "label": "二进制文件保存至产物仓 (artifact)", "value": "artifact" }
+          ]
+        },
+        { "key": "jmespath", "label": "JMESPath 响应投影 (可选)", "kind": "string", "placeholder": "data.list[*].{title: title, url: url}" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "status", "type": "number" },
+          { "name": "ok", "type": "boolean" },
+          { "name": "url", "type": "url" },
+          { "name": "headers", "type": "object" },
+          { "name": "json", "type": "any" },
+          { "name": "text", "type": "string" },
+          { "name": "data", "type": "any" },
+          { "name": "artifact", "type": "object" },
+          { "name": "elapsedMs", "type": "number" }
+        ]
+      }
+    },
+    {
+      "type": "net.proxy",
+      "category": "network",
+      "label": "切换代理网络",
+      "defaultSlug": "switch_proxy",
+      "description": "在流程执行过程中动态切换、按组轮换或关闭浏览器与 HTTP 请求使用的代理网络，支持保留登录态与可选重载当前页面。",
+      "keywords": ["proxy", "代理", "切换ip", "轮换", "socks5", "ip", "rotate"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "已切换" }],
+      "defaultConfig": {
+        "action": "profile",
+        "proxyProfileId": "",
+        "groupName": "",
+        "rotateStrategy": "round_robin",
+        "proxyUrl": "",
+        "applyScope": "all",
+        "preserveBrowserState": true,
+        "reopenCurrentUrl": false,
+        "syncTimezone": false,
+        "syncGeoFingerprint": true,
+        "fingerprintAction": "keep",
+        "fingerprintSeed": ""
+      },
+      "params": [
+        {
+          "key": "action",
+          "label": "切换方式",
+          "kind": "select",
+          "options": [
+            { "label": "切换至指定代理配置", "value": "profile" },
+            { "label": "从启用代理池轮换下一条", "value": "rotate" },
+            { "label": "自定义代理地址 / 变量", "value": "custom" },
+            { "label": "切回本机直连", "value": "direct" }
+          ]
+        },
+        { "key": "proxyProfileId", "label": "目标代理配置", "kind": "string", "showWhen": { "action": ["profile"] } },
+        { "key": "groupName", "label": "限定代理分组 (可选)", "kind": "string", "showWhen": { "action": ["rotate"] }, "placeholder": "留空则从全部已启用代理中轮换" },
+        {
+          "key": "rotateStrategy",
+          "label": "轮换策略",
+          "kind": "select",
+          "showWhen": { "action": ["rotate"] },
+          "options": [
+            { "label": "顺序轮询 (Round Robin)", "value": "round_robin" },
+            { "label": "随机选取 (Random)", "value": "random" }
+          ]
+        },
+        { "key": "proxyUrl", "label": "代理地址 (支持 {{ 变量 }})", "kind": "string", "showWhen": { "action": ["custom"] }, "placeholder": "http://127.0.0.1:7890 或 {{ fetch_ip.data.proxy }}" },
+        {
+          "key": "applyScope",
+          "label": "生效范围",
+          "kind": "select",
+          "options": [
+            { "label": "浏览器与 HTTP 请求同步切换", "value": "all" },
+            { "label": "仅后续 HTTP / API 请求", "value": "http_only" },
+            { "label": "仅后续浏览器上下文", "value": "browser_only" }
+          ]
+        },
+        { "key": "preserveBrowserState", "label": "保留当前登录态 (Cookies / LocalStorage)", "kind": "boolean", "default": true, "showWhen": { "applyScope": ["all", "browser_only"] } },
+        { "key": "reopenCurrentUrl", "label": "切换后自动重开当前网页", "kind": "boolean", "default": false, "showWhen": { "applyScope": ["all", "browser_only"] } },
+        { "key": "syncTimezone", "label": "同步新代理出口所在时区", "kind": "boolean", "default": false, "showWhen": { "applyScope": ["all", "browser_only"] } },
+        { "key": "syncGeoFingerprint", "label": "同步出口地理指纹 (IPGEO 时区 / 语言 / WebRTC)", "kind": "boolean", "default": true, "showWhen": { "applyScope": ["all", "browser_only"] } },
+        {
+          "key": "fingerprintAction",
+          "label": "CloakBrowser 指纹联动",
+          "kind": "select",
+          "showWhen": { "applyScope": ["all", "browser_only"] },
+          "options": [
+            { "label": "保持当前指纹种子（仅换代理与地理环境）", "value": "keep" },
+            { "label": "连带随机切换新指纹种子", "value": "rotate_random" },
+            { "label": "切换到指定固定种子", "value": "fixed" }
+          ]
+        },
+        {
+          "key": "fingerprintSeed",
+          "label": "指定指纹种子 (10000-99999)",
+          "kind": "string",
+          "showWhen": { "fingerprintAction": ["fixed"] },
+          "placeholder": "10000 - 99999，支持 {{ 变量 }}"
+        }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "switched", "type": "boolean" },
+          { "name": "action", "type": "string" },
+          { "name": "proxyId", "type": "string" },
+          { "name": "proxyName", "type": "string" },
+          { "name": "protocol", "type": "string" },
+          { "name": "exitIp", "type": "string" },
+          { "name": "countryCode", "type": "string" },
+          { "name": "timezone", "type": "string" },
+          { "name": "contextRestarted", "type": "boolean" },
+          { "name": "fingerprintSeed", "type": "number" },
+          { "name": "locale", "type": "string" },
+          { "name": "webrtcIp", "type": "string" },
+          { "name": "processRestarted", "type": "boolean" }
+        ]
+      }
+    },
+    {
+      "type": "net.notify",
+      "category": "network",
+      "label": "消息通知与告警",
+      "defaultSlug": "send_notify",
+      "description": "使用节点管理器配置好的通道发送结构化消息或异常告警：支持飞书、钉钉、企业微信、通用 Webhook 与 SMTP 邮件。",
+      "keywords": ["通知", "告警", "飞书", "钉钉", "企微", "邮件", "notify", "webhook", "smtp", "feishu", "dingtalk"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "已发送" }],
+      "defaultConfig": {
+        "profileId": "",
+        "title": "GeeFox 采集通知",
+        "content": "",
+        "format": "markdown",
+        "atAll": false,
+        "extraJson": "{}"
+      },
+      "params": [
+        { "key": "profileId", "label": "通知通道配置 (在节点管理器管理)", "kind": "profileSelect" },
+        { "key": "title", "label": "消息标题 / 邮件主题", "kind": "string", "required": true },
+        { "key": "content", "label": "正文内容 (支持 {{ 变量 }} 插值)", "kind": "code", "required": true },
+        {
+          "key": "format",
+          "label": "消息格式",
+          "kind": "select",
+          "options": [
+            { "label": "Markdown / 富文本", "value": "markdown" },
+            { "label": "纯文本 (Text)", "value": "text" }
+          ]
+        },
+        { "key": "atAll", "label": "@所有人 (群机器人生效)", "kind": "boolean", "default": false },
+        { "key": "extraJson", "label": "额外自定义负载 (JSON 对象，仅通用 Webhook)", "kind": "json" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "sent", "type": "boolean" },
+          { "name": "provider", "type": "string" },
+          { "name": "status", "type": "number" },
+          { "name": "detail", "type": "string" }
+        ]
+      }
+    },
+    {
+      "type": "io.cache",
+      "category": "storage",
+      "label": "缓存数据库读写与去重",
+      "defaultSlug": "cache_ops",
+      "description": "支持 Redis / Valkey / Memcached 与本地 SQLite 持久化 TTL 缓存：支持只读增量过滤 (checkNew)、落库后提交去重键 (commitKeys)、单调递增水位线 (advanceWatermark)、以及单条读写与清理。",
+      "keywords": ["redis", "cache", "缓存", "去重", "增量", "水位线", "过期", "ttl", "sqlite", "dedupe", "memcached"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "profileId": "",
+        "operation": "checkNew",
+        "namespace": "{{ $workflow.id }}",
+        "items": { "$kind": "ref", "path": "" },
+        "itemKeyExpr": "url",
+        "itemValueExpr": "",
+        "writeMode": "none",
+        "key": "",
+        "hashKey": true,
+        "value": "",
+        "condition": "always",
+        "ttlSeconds": "",
+        "slidingTtl": false,
+        "defaultValue": null,
+        "deleteByPrefix": false
+      },
+      "params": [
+        { "key": "profileId", "label": "缓存连接配置 (Redis / 本地 SQLite)", "kind": "profileSelect" },
+        {
+          "key": "operation",
+          "label": "缓存操作",
+          "kind": "select",
+          "options": [
+            { "label": "只读增量检测未采集项 (checkNew - 推荐：落库前只读探测)", "value": "checkNew" },
+            { "label": "批量增量过滤去重 (filterNew)", "value": "filterNew" },
+            { "label": "落库后提交已采集去重键 (commitKeys - 推荐：output.emit 后执行)", "value": "commitKeys" },
+            { "label": "单调推进水位线 (advanceWatermark - 仅大于当前值时更新)", "value": "advanceWatermark" },
+            { "label": "检查键是否存在 (exists)", "value": "exists" },
+            { "label": "读取缓存值 (get)", "value": "get" },
+            { "label": "写入缓存并设过期时间 (set)", "value": "set" },
+            { "label": "批量写入缓存 (setBatch)", "value": "setBatch" },
+            { "label": "更新键过期时间 (expire)", "value": "expire" },
+            { "label": "删除或按命名空间清理 (delete)", "value": "delete" }
+          ]
+        },
+        { "key": "namespace", "label": "命名空间隔离 (如新闻域名或 {{ $workflow.id }})", "kind": "string", "default": "{{ $workflow.id }}" },
+        { "key": "items", "label": "待过滤/批量写入的记录数组", "kind": "any", "showWhen": { "operation": ["checkNew", "filterNew", "commitKeys", "setBatch"] } },
+        { "key": "itemKeyExpr", "label": "单条记录去重键字段或模板 (如 record_key / url)", "kind": "string", "showWhen": { "operation": ["checkNew", "filterNew", "commitKeys", "setBatch"] }, "default": "url" },
+        { "key": "itemValueExpr", "label": "写入值模板 (留空默认存整条记录)", "kind": "any", "showWhen": { "operation": ["filterNew", "commitKeys", "setBatch"] } },
+        {
+          "key": "writeMode",
+          "label": "过滤时写入策略",
+          "kind": "select",
+          "showWhen": { "operation": ["filterNew"] },
+          "options": [
+            { "label": "仅探测不写入 (等 output.emit 成功后用 commitKeys 标记 - 推荐)", "value": "none" },
+            { "label": "立刻标记未命中项为已缓存 (markImmediately)", "value": "markImmediately" },
+            { "label": "原子抢占锁定未命中项 (claimNx - 防并发重复抓)", "value": "claimNx" }
+          ]
+        },
+        { "key": "commitOnFilter", "label": "过滤时是否允许写入缓存 (false 强制只读)", "kind": "boolean", "showWhen": { "operation": ["filterNew"] }, "default": false },
+        { "key": "key", "label": "缓存键 Key (如 {{ $input.symbol }} 或 {{ loop.item.url }})", "kind": "string", "showWhen": { "operation": ["exists", "get", "set", "advanceWatermark", "expire", "delete"] } },
+        { "key": "hashKey", "label": "对原始 Key 自动 SHA-256 哈希 (推荐用于长 URL)", "kind": "boolean", "default": true },
+        { "key": "value", "label": "写入内容 / 候选水位线值", "kind": "any", "showWhen": { "operation": ["set", "advanceWatermark"] } },
+        {
+          "key": "condition",
+          "label": "写入条件",
+          "kind": "select",
+          "showWhen": { "operation": ["set", "commitKeys", "setBatch"] },
+          "options": [
+            { "label": "总是覆盖写入 (always)", "value": "always" },
+            { "label": "仅不存在时写入 (ifAbsent / NX)", "value": "ifAbsent" },
+            { "label": "仅已存在时更新 (ifExists / XX)", "value": "ifExists" }
+          ]
+        },
+        { "key": "ttlSeconds", "label": "过期时间 TTL (秒，留空继承配置默认，0=永不过期)", "kind": "string", "showWhen": { "operation": ["filterNew", "commitKeys", "advanceWatermark", "set", "setBatch", "expire"] }, "placeholder": "例如 86400 (1天) 或 604800 (7天)" },
+        { "key": "slidingTtl", "label": "滑动过期 (get 命中时自动续期 TTL)", "kind": "boolean", "showWhen": { "operation": ["get"] }, "default": false },
+        { "key": "defaultValue", "label": "未命中时默认返回值", "kind": "any", "showWhen": { "operation": ["get"] } },
+        { "key": "deleteByPrefix", "label": "按前缀批量清理当前 Key/命名空间", "kind": "boolean", "showWhen": { "operation": ["delete"] }, "default": false }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "exists", "type": "boolean" },
+          { "name": "found", "type": "boolean" },
+          { "name": "value", "type": "any" },
+          { "name": "written", "type": "boolean" },
+          { "name": "updated", "type": "boolean" },
+          { "name": "ttlRemaining", "type": "number" },
+          { "name": "key", "type": "string" },
+          { "name": "freshItems", "type": "array", "items": { "type": "any" } },
+          { "name": "cachedItems", "type": "array", "items": { "type": "any" } },
+          { "name": "freshCount", "type": "number" },
+          { "name": "cachedCount", "type": "number" },
+          { "name": "writtenCount", "type": "number" },
+          { "name": "skippedCount", "type": "number" },
+          { "name": "deletedCount", "type": "number" },
+          { "name": "keysChecked", "type": "number" }
+        ]
+      }
+    },
+    {
+      "type": "doc.parse",
+      "category": "ai_doc",
+      "label": "文档与静态网页解析",
+      "defaultSlug": "parse_doc",
+      "description": "脱离浏览器高速解析静态 HTML、XML/RSS 订阅源、PDF 文档、Excel (.xlsx)、CSV 表格与 Word (.docx) 为结构化文本与记录。",
+      "keywords": ["pdf", "excel", "xlsx", "csv", "word", "docx", "html", "xml", "rss", "文档", "解析"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "解析完成" }],
+      "defaultConfig": {
+        "sourceType": "text",
+        "content": "",
+        "artifactId": "",
+        "filePath": "",
+        "format": "auto",
+        "itemSelector": "",
+        "selector": "",
+        "fields": [],
+        "sheetName": "",
+        "maxRows": 500
+      },
+      "params": [
+        {
+          "key": "sourceType",
+          "label": "输入来源",
+          "kind": "select",
+          "options": [
+            { "label": "文本 / HTML / XML 字符串 (来自上游 HTTP 节点)", "value": "text" },
+            { "label": "产物文件 ID (artifactId)", "value": "artifact" },
+            { "label": "本地文件路径", "value": "file" }
+          ]
+        },
+        { "key": "content", "label": "文本内容", "kind": "any", "showWhen": { "sourceType": ["text"] } },
+        { "key": "artifactId", "label": "产物 ID", "kind": "string", "showWhen": { "sourceType": ["artifact"] }, "placeholder": "{{ http_request.artifact.artifactId }}" },
+        { "key": "filePath", "label": "本地文件路径", "kind": "string", "showWhen": { "sourceType": ["file"] } },
+        {
+          "key": "format",
+          "label": "文档格式",
+          "kind": "select",
+          "options": [
+            { "label": "自动识别 (auto)", "value": "auto" },
+            { "label": "HTML 静态网页", "value": "html" },
+            { "label": "RSS / Atom / XML", "value": "rss" },
+            { "label": "PDF 文档", "value": "pdf" },
+            { "label": "Excel 表格 (.xlsx)", "value": "xlsx" },
+            { "label": "CSV 表格 (.csv)", "value": "csv" },
+            { "label": "Word 文档 (.docx)", "value": "docx" }
+          ]
+        },
+        { "key": "itemSelector", "label": "列表项 CSS 选择器 (HTML 提取列表时填写)", "kind": "string", "showWhen": { "format": ["auto", "html"] }, "placeholder": "article.post, ul.news > li" },
+        { "key": "selector", "label": "目标文本 CSS 选择器 (单文本提取，可选)", "kind": "string", "showWhen": { "format": ["auto", "html"] } },
+        { "key": "fields", "label": "结构化字段映射 (字段名 -> CSS 选择器，attr 可加 @href，如 a@href)", "kind": "kv", "showWhen": { "format": ["auto", "html"] } },
+        { "key": "sheetName", "label": "Excel 工作表名称 (留空取首个工作表)", "kind": "string", "showWhen": { "format": ["auto", "xlsx"] } },
+        { "key": "maxRows", "label": "最大读取行数/条数", "kind": "number", "default": 500 }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "format", "type": "string" },
+          { "name": "text", "type": "string" },
+          { "name": "items", "type": "array", "items": { "type": "any" } },
+          { "name": "tables", "type": "array", "items": { "type": "any" } },
+          { "name": "count", "type": "number" },
+          { "name": "metadata", "type": "object" }
+        ]
+      }
+    },
+    {
+      "type": "ai.llm",
+      "category": "ai_doc",
+      "label": "大模型文本 / 视觉推理",
+      "defaultSlug": "llm_infer",
+      "description": "调用 OpenAI 兼容大模型（可在节点管理器配置复用桌面模型或独立模型）：支持内容摘要、分类打标、多模态看图分析与严格 JSON 结构化抽取。",
+      "keywords": ["llm", "ai", "gpt", "大模型", "视觉", "提取", "摘要", "分类", "json"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "生成完成" }],
+      "defaultConfig": {
+        "profileId": "",
+        "systemPrompt": "你是一位严谨的数据结构化助手。",
+        "prompt": "",
+        "inputData": "",
+        "imageArtifactIds": [],
+        "outputMode": "text",
+        "jsonSchema": "{}",
+        "temperature": 0.2,
+        "maxTokens": 2048
+      },
+      "params": [
+        { "key": "profileId", "label": "模型服务配置 (在节点管理器管理)", "kind": "profileSelect" },
+        { "key": "systemPrompt", "label": "系统提示词 (System Prompt)", "kind": "code" },
+        { "key": "prompt", "label": "用户提示词 / 任务指令", "kind": "code", "required": true },
+        { "key": "inputData", "label": "上下文输入数据 (可选引用上游变量)", "kind": "any" },
+        { "key": "imageArtifactIds", "label": "多模态图片产物 ID 列表 (可选，逗号分隔)", "kind": "stringList" },
+        {
+          "key": "outputMode",
+          "label": "输出格式",
+          "kind": "select",
+          "options": [
+            { "label": "自由文本 (text)", "value": "text" },
+            { "label": "结构化 JSON 对象 (json)", "value": "json" }
+          ]
+        },
+        { "key": "jsonSchema", "label": "期望 JSON 结构示例或 JSON Schema (可选)", "kind": "json", "showWhen": { "outputMode": ["json"] } },
+        { "key": "temperature", "label": "Temperature (0-2)", "kind": "number", "default": 0.2 },
+        { "key": "maxTokens", "label": "最大输出 Token 数", "kind": "number", "default": 2048 }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "text", "type": "string" },
+          { "name": "data", "type": "any" },
+          { "name": "model", "type": "string" },
+          { "name": "usage", "type": "object" }
+        ]
+      }
+    },
+    {
+      "type": "doc.ocr",
+      "category": "ai_doc",
+      "label": "通用文档 OCR 文字识别",
+      "defaultSlug": "ocr_doc",
+      "description": "面向单据、发票、PDF 扫描件与图表截图的通用文字提取：将产物图片/文件发往节点管理器配置的 OCR HTTP 接口并返回纯文本、行明细与坐标。",
+      "keywords": ["ocr", "识别", "文字", "发票", "单据", "扫描", "图片"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "识别完成" }],
+      "defaultConfig": {
+        "profileId": "",
+        "sourceType": "artifact",
+        "artifactId": "",
+        "filePath": "",
+        "base64Data": "",
+        "language": "zh",
+        "extraParams": "{}"
+      },
+      "params": [
+        { "key": "profileId", "label": "OCR 服务接口配置 (在节点管理器管理)", "kind": "profileSelect" },
+        {
+          "key": "sourceType",
+          "label": "图像输入来源",
+          "kind": "select",
+          "options": [
+            { "label": "产物文件 ID (artifactId)", "value": "artifact" },
+            { "label": "本地图片路径", "value": "file" },
+            { "label": "Base64 图片字符串", "value": "base64" }
+          ]
+        },
+        { "key": "artifactId", "label": "产物 ID", "kind": "string", "showWhen": { "sourceType": ["artifact"] }, "placeholder": "{{ save_media.artifactId }}" },
+        { "key": "filePath", "label": "本地文件路径", "kind": "string", "showWhen": { "sourceType": ["file"] } },
+        { "key": "base64Data", "label": "Base64 数据", "kind": "any", "showWhen": { "sourceType": ["base64"] } },
+        { "key": "language", "label": "识别语言代码 (可选)", "kind": "string", "default": "zh" },
+        { "key": "extraParams", "label": "附加请求参数 (JSON 对象)", "kind": "json" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "text", "type": "string" },
+          { "name": "lines", "type": "array", "items": { "type": "any" } },
+          { "name": "lineCount", "type": "number" },
+          { "name": "raw", "type": "any" }
+        ]
+      }
+    },
+    {
+      "type": "product.extract_and_group",
+      "category": "ai_doc",
+      "label": "商品属性抽取与归组",
+      "defaultSlug": "extract_product_attrs",
+      "description": "调用本地属性中心引擎，按所选属性方案执行文本抽取、按需多图补抽、可配置属性归组与未定义属性发现（零浏览器执行）。",
+      "keywords": ["product", "attribute", "group", "wemm", "属性中心", "属性抽取", "归组", "商品", "看图补抽"],
+      "isContainer": false,
+      "hasInput": true,
+      "requiresPage": false,
+      "outputHandles": [{ "id": "out", "label": "抽取归组完成" }],
+      "defaultConfig": {
+        "profileId": "",
+        "text": "",
+        "item": "",
+        "images": [],
+        "persistResult": false,
+        "bypassCache": false
+      },
+      "params": [
+        { "key": "profileId", "label": "属性方案 ID", "kind": "string", "required": true, "placeholder": "prof_xxxxxxxxxx" },
+        { "key": "text", "label": "商品文本描述", "kind": "code", "placeholder": "{{ parse_item.text }}" },
+        { "key": "item", "label": "商品对象 (可选，自动提取文本与图片)", "kind": "any" },
+        { "key": "images", "label": "商品图片列表或 URL (可选)", "kind": "any" },
+        { "key": "persistResult", "label": "结果持久化到属性中心与发现池", "kind": "boolean", "default": false },
+        { "key": "bypassCache", "label": "忽略内容哈希缓存强制重跑", "kind": "boolean", "default": false }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "profileId", "type": "string" },
+          { "name": "itemId", "type": "string" },
+          { "name": "cacheHit", "type": "boolean" },
+          { "name": "attributes", "type": "object" },
+          { "name": "groups", "type": "object" },
+          { "name": "discoveredAttributes", "type": "array", "items": { "type": "object" } },
+          { "name": "trace", "type": "object" }
+        ]
+      }
+    },
+    {
+      "type": "io.file",
+      "category": "storage",
+      "label": "本地文件安全读写",
+      "defaultSlug": "local_file",
+      "description": "在节点管理器授权根目录作用域内读写 JSON、JSONL、CSV、Excel 与文本文件，列举目录，或与产物仓 (Artifact) 互相转换。",
+      "keywords": ["文件", "目录", "读取", "写入", "file", "json", "csv", "excel", "artifact"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "profileId": "",
+        "operation": "readJson",
+        "path": "",
+        "content": "",
+        "data": "",
+        "artifactId": "",
+        "encoding": "utf-8",
+        "globPattern": "*"
+      },
+      "params": [
+        { "key": "profileId", "label": "授权目录配置 (在节点管理器管理)", "kind": "profileSelect" },
+        {
+          "key": "operation",
+          "label": "文件操作",
+          "kind": "select",
+          "options": [
+            { "label": "读取纯文本 (readText)", "value": "readText" },
+            { "label": "读取 JSON (readJson)", "value": "readJson" },
+            { "label": "读取 CSV 为数组 (readCsv)", "value": "readCsv" },
+            { "label": "读取 Excel 为数组 (readExcel)", "value": "readExcel" },
+            { "label": "写入纯文本 (writeText)", "value": "writeText" },
+            { "label": "追加文本 (appendText)", "value": "appendText" },
+            { "label": "写入 JSON (writeJson)", "value": "writeJson" },
+            { "label": "写入 CSV (writeCsv)", "value": "writeCsv" },
+            { "label": "列举目录文件 (listDir)", "value": "listDir" },
+            { "label": "导入到产物仓 (toArtifact)", "value": "toArtifact" },
+            { "label": "保存产物到该目录 (fromArtifact)", "value": "fromArtifact" }
+          ]
+        },
+        { "key": "path", "label": "相对授权根目录的路径", "kind": "string", "required": true, "placeholder": "inputs/tasks.csv 或 outputs/result.json" },
+        { "key": "content", "label": "写入文本内容", "kind": "code", "showWhen": { "operation": ["writeText", "appendText"] } },
+        { "key": "data", "label": "写入结构化数据", "kind": "any", "showWhen": { "operation": ["writeJson", "writeCsv"] } },
+        { "key": "artifactId", "label": "来源产物 ID", "kind": "string", "showWhen": { "operation": ["fromArtifact"] } },
+        { "key": "encoding", "label": "字符编码", "kind": "string", "default": "utf-8" },
+        { "key": "globPattern", "label": "通配符过滤 (listDir)", "kind": "string", "showWhen": { "operation": ["listDir"] }, "default": "*" }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "path", "type": "string" },
+          { "name": "content", "type": "string" },
+          { "name": "items", "type": "array", "items": { "type": "any" } },
+          { "name": "count", "type": "number" },
+          { "name": "files", "type": "array", "items": { "type": "any" } },
+          { "name": "artifact", "type": "object" },
+          { "name": "sizeBytes", "type": "number" }
+        ]
+      }
+    },
+    {
+      "type": "io.database",
+      "category": "storage",
+      "label": "数据库读写 (SQL)",
+      "defaultSlug": "sql_db",
+      "description": "连接节点管理器配置的 SQLite、PostgreSQL 或 MySQL 数据库，支持参数化查询、SQL 执行及批量 Upsert 增量入库。",
+      "keywords": ["数据库", "sql", "sqlite", "mysql", "postgres", "postgresql", "upsert", "入库"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "profileId": "",
+        "operation": "query",
+        "sql": "SELECT 1 AS ok",
+        "params": "[]",
+        "table": "items",
+        "items": { "$kind": "ref", "path": "" },
+        "conflictKeys": ["url"]
+      },
+      "params": [
+        { "key": "profileId", "label": "数据库连接配置 (在节点管理器管理)", "kind": "profileSelect" },
+        {
+          "key": "operation",
+          "label": "数据库操作",
+          "kind": "select",
+          "options": [
+            { "label": "参数化查询 (query -> 返回 rows)", "value": "query" },
+            { "label": "执行写入/DDL 语句 (execute)", "value": "execute" },
+            { "label": "批量写入 / Upsert 增量入库 (upsertBatch)", "value": "upsertBatch" }
+          ]
+        },
+        { "key": "sql", "label": "SQL 语句 (参数统一使用 :name 或 ? 占位)", "kind": "code", "showWhen": { "operation": ["query", "execute"] } },
+        { "key": "params", "label": "SQL 参数 (JSON 数组或对象)", "kind": "json", "showWhen": { "operation": ["query", "execute"] } },
+        { "key": "table", "label": "目标数据表名", "kind": "string", "showWhen": { "operation": ["upsertBatch"] } },
+        { "key": "items", "label": "写入记录数组", "kind": "any", "showWhen": { "operation": ["upsertBatch"] } },
+        { "key": "conflictKeys", "label": "主键 / 唯一冲突列 (逗号分隔)", "kind": "stringList", "showWhen": { "operation": ["upsertBatch"] } }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "rows", "type": "array", "items": { "type": "object" } },
+          { "name": "rowCount", "type": "number" },
+          { "name": "affected", "type": "number" },
+          { "name": "columns", "type": "array", "items": { "type": "string" } }
+        ]
+      }
+    },
+    {
+      "type": "system.shell",
+      "category": "storage",
+      "label": "受控本地命令执行",
+      "defaultSlug": "run_shell",
+      "description": "高敏扩展（默认禁用）：仅在节点管理器显式确认风险并配置命令白名单后可执行本机 CLI（如 ffmpeg/python）并返回退出码与输出。",
+      "keywords": ["shell", "cli", "command", "ffmpeg", "命令", "命令行"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "profileId": "",
+        "command": "",
+        "args": [],
+        "cwd": "",
+        "timeoutSeconds": 30
+      },
+      "params": [
+        { "key": "profileId", "label": "命令白名单授权配置 (在节点管理器管理)", "kind": "profileSelect" },
+        { "key": "command", "label": "可执行命令名 (须在白名单中)", "kind": "string", "required": true, "placeholder": "ffmpeg" },
+        { "key": "args", "label": "参数数组 (逗号分隔，按参数安全传递，防拼串注入)", "kind": "stringList" },
+        { "key": "cwd", "label": "工作目录 (可选)", "kind": "string" },
+        { "key": "timeoutSeconds", "label": "超时时间 (秒)", "kind": "number", "default": 30 }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "exitCode", "type": "number" },
+          { "name": "stdout", "type": "string" },
+          { "name": "stderr", "type": "string" },
+          { "name": "durationMs", "type": "number" },
+          { "name": "ok", "type": "boolean" }
+        ]
+      }
+    },
+    {
+      "type": "cloak.identity_switch",
+      "category": "cloak",
+      "label": "切换指纹身份 (CloakBrowser)",
+      "defaultSlug": "switch_identity",
+      "description": "在流程中切换 CloakBrowser 底层 C++ 指纹种子、硬件特征或切换至命名档案，并支持重新探测动态代理的 IPGEO 与 WebRTC IP。",
+      "keywords": ["cloak", "fingerprint", "identity", "seed", "webrtc", "geoip", "指纹", "切换身份", "种子", "伪装"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "mode": "random",
+        "seed": "",
+        "profileName": "",
+        "platform": "inherit",
+        "hardwareConcurrency": 0,
+        "gpuVendor": "",
+        "gpuRenderer": "",
+        "geoipMode": "inherit",
+        "webrtcMode": "inherit",
+        "viewportMode": "inherit",
+        "refreshGeoip": true,
+        "preserveBrowserState": false,
+        "reopenCurrentUrl": false
+      },
+      "params": [
+        {
+          "key": "mode",
+          "label": "身份切换模式",
+          "kind": "select",
+          "options": [
+            { "label": "生成全新随机指纹身份", "value": "random" },
+            { "label": "切换到指定固定种子", "value": "fixed" },
+            { "label": "切换并绑定命名档案 (Profile Vault)", "value": "profile" },
+            { "label": "仅刷新代理 IPGEO 与 WebRTC 对齐", "value": "refresh_geoip" }
+          ]
+        },
+        { "key": "seed", "label": "目标指纹种子 (10000-99999)", "kind": "string", "showWhen": { "mode": ["fixed"] }, "placeholder": "10000 - 99999，支持 {{ 变量 }}" },
+        { "key": "profileName", "label": "命名指纹档案名 (不存在则自动创建)", "kind": "string", "required": true, "showWhen": { "mode": ["profile"] }, "placeholder": "例如：us_store_01 或 亚马逊美区A" },
+        {
+          "key": "platform",
+          "label": "目标操作系统平台",
+          "kind": "select",
+          "options": [
+            { "label": "保持当前 / 运行环境默认", "value": "inherit" },
+            { "label": "Windows", "value": "windows" },
+            { "label": "macOS", "value": "macos" },
+            { "label": "Linux", "value": "linux" }
+          ]
+        },
+        { "key": "hardwareConcurrency", "label": "CPU 逻辑核心数覆盖 (0=自动)", "kind": "number", "default": 0 },
+        { "key": "gpuVendor", "label": "GPU 厂商覆盖 (如 NVIDIA / Intel)", "kind": "string", "placeholder": "留空按种子自动生成" },
+        { "key": "gpuRenderer", "label": "GPU 渲染器字符串覆盖 (可选)", "kind": "string", "placeholder": "留空按种子自动生成" },
+        {
+          "key": "geoipMode",
+          "label": "IPGEO 对齐策略",
+          "kind": "select",
+          "options": [
+            { "label": "保持当前 / 运行环境默认", "value": "inherit" },
+            { "label": "自动按出口 IP 对齐时区与语言", "value": "auto" },
+            { "label": "关闭自动对齐", "value": "off" }
+          ]
+        },
+        {
+          "key": "webrtcMode",
+          "label": "WebRTC 策略",
+          "kind": "select",
+          "options": [
+            { "label": "保持当前 / 运行环境默认", "value": "inherit" },
+            { "label": "自动对齐出口 IP 防泄露", "value": "align_proxy" },
+            { "label": "浏览器默认", "value": "default" }
+          ]
+        },
+        {
+          "key": "viewportMode",
+          "label": "视口伪装模式",
+          "kind": "select",
+          "options": [
+            { "label": "保持当前 / 运行环境默认", "value": "inherit" },
+            { "label": "Cloak 原生视口（防穿帮）", "value": "native" },
+            { "label": "受控宽高视口", "value": "custom" }
+          ]
+        },
+        { "key": "refreshGeoip", "label": "强制重探最新代理出口 IP（动态隧道代理推荐）", "kind": "boolean", "default": true },
+        { "key": "preserveBrowserState", "label": "继承当前 Cookies / LocalStorage", "kind": "boolean", "default": false },
+        { "key": "reopenCurrentUrl", "label": "重启进程后自动重开当前网页", "kind": "boolean", "default": false }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "switched", "type": "boolean" },
+          { "name": "mode", "type": "string" },
+          { "name": "seed", "type": "number" },
+          { "name": "platform", "type": "string" },
+          { "name": "profileName", "type": "string" },
+          { "name": "timezone", "type": "string" },
+          { "name": "locale", "type": "string" },
+          { "name": "webrtcIp", "type": "string" },
+          { "name": "exitIp", "type": "string" },
+          { "name": "countryCode", "type": "string" },
+          { "name": "processRestarted", "type": "boolean" }
+        ]
+      }
+    },
+    {
+      "type": "cloak.fingerprint_probe",
+      "category": "cloak",
+      "label": "指纹自检探针 (CloakBrowser)",
+      "defaultSlug": "probe_fingerprint",
+      "description": "实时采集当前 CloakBrowser 页面的 WebDriver、UA、语言、时区、WebGL、Canvas 哈希、WebRTC ICE 与代理出口 IP，校验地理一致性并可按需阻断异常。",
+      "keywords": ["cloak", "probe", "fingerprint", "webrtc", "webgl", "canvas", "自检", "探针", "风控", "一致性"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "checkExitIp": true,
+        "checkWebRtcLeak": true,
+        "failOnMismatch": false
+      },
+      "params": [
+        { "key": "checkExitIp", "label": "探测当前实际出口 IP 与 IPGEO 一致性", "kind": "boolean", "default": true },
+        { "key": "checkWebRtcLeak", "label": "检测浏览器 WebRTC ICE IP 泄露状态", "kind": "boolean", "default": true },
+        { "key": "failOnMismatch", "label": "检测到高危泄露或地区不一致时立即报错中断", "kind": "boolean", "default": false }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "seed", "type": "number" },
+          { "name": "platform", "type": "string" },
+          { "name": "webdriver", "type": "boolean" },
+          { "name": "userAgent", "type": "string" },
+          { "name": "languages", "type": "array", "items": { "type": "string" } },
+          { "name": "timezone", "type": "string" },
+          { "name": "hardwareConcurrency", "type": "number" },
+          { "name": "deviceMemory", "type": "number" },
+          { "name": "webglVendor", "type": "string" },
+          { "name": "webglRenderer", "type": "string" },
+          { "name": "canvasHash", "type": "string" },
+          { "name": "viewport", "type": "object" },
+          { "name": "webrtcLeakedIps", "type": "array", "items": { "type": "string" } },
+          { "name": "exitIp", "type": "string" },
+          { "name": "countryCode", "type": "string" },
+          { "name": "ipTimezone", "type": "string" },
+          { "name": "ipGeoConsistent", "type": "boolean" },
+          { "name": "warnings", "type": "array", "items": { "type": "string" } }
+        ]
+      }
+    },
+    {
+      "type": "cloak.profile_scope",
+      "category": "cloak",
+      "label": "独立指纹档案作用域 (容器)",
+      "defaultSlug": "cloak_scope",
+      "description": "在容器内拉起一个完全独立进程、独立缓存目录、可选绑定命名档案或随机指纹及独立代理的子 CloakBrowser 会话；内部可通过 {{ $cloak.* }} 读取当前身份，退出容器自动释放子进程。",
+      "keywords": ["cloak", "profile", "scope", "vault", "container", "指纹档案", "作用域", "隔离浏览器", "容器"],
+      "isContainer": true,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "identityMode": "ephemeral_random",
+        "profileName": "",
+        "seed": "",
+        "platform": "inherit",
+        "geoipMode": "auto",
+        "webrtcMode": "align_proxy",
+        "viewportMode": "inherit",
+        "proxyMode": "inherit",
+        "proxyProfileId": "",
+        "proxyUrl": "",
+        "initialUrl": "",
+        "waitUntil": "domcontentloaded"
+      },
+      "params": [
+        {
+          "key": "identityMode",
+          "label": "独立身份来源",
+          "kind": "select",
+          "options": [
+            { "label": "临时随机独立指纹（退出即销毁）", "value": "ephemeral_random" },
+            { "label": "临时固定种子（退出销毁目录）", "value": "ephemeral_fixed" },
+            { "label": "持久命名指纹档案 (Profile Vault)", "value": "vault_profile" }
+          ]
+        },
+        { "key": "profileName", "label": "命名指纹档案名称", "kind": "string", "required": true, "showWhen": { "identityMode": ["vault_profile"] }, "placeholder": "例如：shop_account_us_01（不存在时自动创建）" },
+        { "key": "seed", "label": "固定指纹种子 (10000-99999)", "kind": "string", "showWhen": { "identityMode": ["ephemeral_fixed"] }, "placeholder": "10000 - 99999，支持 {{ 变量 }}" },
+        {
+          "key": "platform",
+          "label": "操作系统平台伪装",
+          "kind": "select",
+          "options": [
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "Windows", "value": "windows" },
+            { "label": "macOS", "value": "macos" },
+            { "label": "Linux", "value": "linux" }
+          ]
+        },
+        {
+          "key": "geoipMode",
+          "label": "IPGEO 对齐策略",
+          "kind": "select",
+          "options": [
+            { "label": "自动按出口 IP 对齐时区与语言", "value": "auto" },
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "关闭自动对齐", "value": "off" }
+          ]
+        },
+        {
+          "key": "webrtcMode",
+          "label": "WebRTC 防泄露策略",
+          "kind": "select",
+          "options": [
+            { "label": "自动对齐出口 IP 防泄露", "value": "align_proxy" },
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "浏览器默认", "value": "default" }
+          ]
+        },
+        {
+          "key": "viewportMode",
+          "label": "视口伪装模式",
+          "kind": "select",
+          "options": [
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "Cloak 原生视口（防穿帮）", "value": "native" },
+            { "label": "按配置宽高强制设置", "value": "custom" }
+          ]
+        },
+        {
+          "key": "proxyMode",
+          "label": "作用域独立代理策略",
+          "kind": "select",
+          "options": [
+            { "label": "继承外层会话代理", "value": "inherit" },
+            { "label": "选用已配置代理网络", "value": "profile" },
+            { "label": "自定义代理地址 / 变量", "value": "custom" },
+            { "label": "强制本作用域直连", "value": "direct" }
+          ]
+        },
+        { "key": "proxyProfileId", "label": "选用代理配置", "kind": "string", "showWhen": { "proxyMode": ["profile"] } },
+        { "key": "proxyUrl", "label": "自定义代理地址", "kind": "string", "showWhen": { "proxyMode": ["custom"] }, "placeholder": "http://127.0.0.1:7890 或 {{ item.proxy }}" },
+        { "key": "initialUrl", "label": "进入作用域时打开网址 (可选)", "kind": "string", "placeholder": "https://example.com（留空则由内部节点打开）" },
+        {
+          "key": "waitUntil",
+          "label": "初始页等待条件",
+          "kind": "select",
+          "options": [
+            { "label": "DOM 加载完成 (domcontentloaded)", "value": "domcontentloaded" },
+            { "label": "页面完全加载 (load)", "value": "load" },
+            { "label": "首包提交即就绪 (commit)", "value": "commit" }
+          ]
+        }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "identityMode", "type": "string" },
+          { "name": "profileName", "type": "string" },
+          { "name": "seed", "type": "number" },
+          { "name": "platform", "type": "string" },
+          { "name": "timezone", "type": "string" },
+          { "name": "locale", "type": "string" },
+          { "name": "webrtcIp", "type": "string" },
+          { "name": "exitIp", "type": "string" },
+          { "name": "finalUrl", "type": "string" },
+          { "name": "stepsExecuted", "type": "number" }
+        ]
+      }
+    },
+    {
+      "type": "cloak.swarm_pool",
+      "category": "cloak",
+      "label": "多指纹并发执行池 (容器)",
+      "defaultSlug": "swarm_pool",
+      "description": "并发编排容器：在单任务内按并发上限同时调度多个完全独立的 CloakBrowser 进程（独立指纹、独立缓存目录、独立代理与 IPGEO），支持 Worker 池、按条独立身份与多身份并行探针，停止/异常自动回收所有子进程。",
+      "keywords": ["cloak", "swarm", "pool", "concurrent", "worker", "fingerprint", "并发", "多开", "多指纹", "工作池"],
+      "isContainer": true,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "全部完成" }],
+      "defaultConfig": {
+        "dispatchMode": "worker_pool",
+        "items": null,
+        "instanceCount": 3,
+        "concurrency": 2,
+        "maxItems": 50,
+        "identityStrategy": "ephemeral_random",
+        "profileNames": "",
+        "seeds": "",
+        "platform": "inherit",
+        "proxyStrategy": "inherit",
+        "proxyGroupName": "",
+        "proxyList": "",
+        "geoipMode": "auto",
+        "webrtcMode": "align_proxy",
+        "viewportMode": "inherit",
+        "rotateIdentityEvery": 0,
+        "retryOnError": 0,
+        "failFast": false,
+        "collectFrom": ""
+      },
+      "params": [
+        {
+          "key": "dispatchMode",
+          "label": "并发调度模式",
+          "kind": "select",
+          "options": [
+            { "label": "Worker 并发池（N 个独立浏览器消费数据队列）", "value": "worker_pool" },
+            { "label": "每条数据独立指纹（单条新建并在完成后销毁）", "value": "per_item" },
+            { "label": "多身份并发（同一子流程用 N 个指纹同时跑）", "value": "multi_identity" }
+          ]
+        },
+        {
+          "key": "items",
+          "label": "待处理列表数据",
+          "kind": "any",
+          "showWhen": { "dispatchMode": ["worker_pool", "per_item"] },
+          "placeholder": "绑定上游列表变量，例如 {{ extract.items }}"
+        },
+        {
+          "key": "instanceCount",
+          "label": "并发指纹实例数",
+          "kind": "number",
+          "showWhen": { "dispatchMode": ["multi_identity"] },
+          "default": 3
+        },
+        {
+          "key": "concurrency",
+          "label": "同时运行浏览器数（受扩展包上限约束）",
+          "kind": "number",
+          "default": 2
+        },
+        {
+          "key": "maxItems",
+          "label": "最大处理条数上限",
+          "kind": "number",
+          "showWhen": { "dispatchMode": ["worker_pool", "per_item"] },
+          "default": 50
+        },
+        {
+          "key": "identityStrategy",
+          "label": "指纹身份分配策略",
+          "kind": "select",
+          "options": [
+            { "label": "每次分配全新随机指纹（临时隔离）", "value": "ephemeral_random" },
+            { "label": "从命名指纹档案库 (Profile Vault) 分配", "value": "vault_profiles" },
+            { "label": "按固定种子列表轮流分配", "value": "seed_list" }
+          ]
+        },
+        {
+          "key": "profileNames",
+          "label": "命名指纹档案列表（逗号或换行分隔）",
+          "kind": "string",
+          "showWhen": { "identityStrategy": ["vault_profiles"] },
+          "placeholder": "shop_us_01, shop_us_02"
+        },
+        {
+          "key": "seeds",
+          "label": "固定指纹种子列表（10000-99999，逗号或换行分隔）",
+          "kind": "string",
+          "showWhen": { "identityStrategy": ["seed_list"] },
+          "placeholder": "21001, 21002, 21003"
+        },
+        {
+          "key": "platform",
+          "label": "操作系统平台伪装",
+          "kind": "select",
+          "options": [
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "Windows", "value": "windows" },
+            { "label": "macOS", "value": "macos" },
+            { "label": "Linux", "value": "linux" },
+            { "label": "按槽位轮换操作系统 (Win/Mac/Linux)", "value": "rotate_os" }
+          ]
+        },
+        {
+          "key": "proxyStrategy",
+          "label": "多实例代理分配策略",
+          "kind": "select",
+          "options": [
+            { "label": "继承外层会话代理", "value": "inherit" },
+            { "label": "从启用代理池按槽位轮流分配", "value": "rotate_pool" },
+            { "label": "使用自定义代理 URL 列表", "value": "custom_list" },
+            { "label": "全部实例强制直连", "value": "direct" }
+          ]
+        },
+        {
+          "key": "proxyGroupName",
+          "label": "限定代理分组 (可选)",
+          "kind": "string",
+          "showWhen": { "proxyStrategy": ["rotate_pool"] },
+          "placeholder": "留空使用全部启用代理"
+        },
+        {
+          "key": "proxyList",
+          "label": "代理 URL 列表（每行或逗号分隔）",
+          "kind": "string",
+          "showWhen": { "proxyStrategy": ["custom_list"] },
+          "placeholder": "http://127.0.0.1:7890, socks5://user:pass@host:1080"
+        },
+        {
+          "key": "geoipMode",
+          "label": "IPGEO 对齐策略",
+          "kind": "select",
+          "options": [
+            { "label": "自动按出口 IP 对齐时区与语言", "value": "auto" },
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "关闭自动对齐", "value": "off" }
+          ]
+        },
+        {
+          "key": "webrtcMode",
+          "label": "WebRTC 防泄露策略",
+          "kind": "select",
+          "options": [
+            { "label": "自动对齐出口 IP 防泄露", "value": "align_proxy" },
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "浏览器默认", "value": "default" }
+          ]
+        },
+        {
+          "key": "viewportMode",
+          "label": "视口伪装模式",
+          "kind": "select",
+          "options": [
+            { "label": "跟随运行环境默认", "value": "inherit" },
+            { "label": "Cloak 原生视口（防穿帮）", "value": "native" },
+            { "label": "按配置宽高强制设置", "value": "custom" }
+          ]
+        },
+        {
+          "key": "rotateIdentityEvery",
+          "label": "每处理 N 条轮换一次指纹身份 (0=不轮换)",
+          "kind": "number",
+          "showWhen": { "dispatchMode": ["worker_pool"] },
+          "default": 0
+        },
+        {
+          "key": "retryOnError",
+          "label": "单条失败换新身份重试次数",
+          "kind": "number",
+          "default": 0
+        },
+        {
+          "key": "failFast",
+          "label": "任一失败立即中止整个并发池",
+          "kind": "boolean",
+          "default": false
+        },
+        {
+          "key": "collectFrom",
+          "label": "聚合收集结果表达式 (可选)",
+          "kind": "string",
+          "placeholder": "例如：detail_extract 或 compose1.value"
+        }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "dispatchMode", "type": "string" },
+          { "name": "concurrency", "type": "number" },
+          { "name": "totalTasks", "type": "number" },
+          { "name": "succeeded", "type": "number" },
+          { "name": "failed", "type": "number" },
+          { "name": "collected", "type": "array" },
+          { "name": "workers", "type": "array" },
+          { "name": "errors", "type": "array" }
+        ]
+      }
+    },
+    {
+      "type": "cloak.human_action",
+      "category": "cloak",
+      "label": "高阶拟人行为",
+      "defaultSlug": "human_action",
+      "description": "开源纯 Python 拟人行为节点：支持 Fitts 贝塞尔点击、自然阅读预热、对数正态敲键（含微误打纠正）与无 CDP 静默等待（需启用 CloakBrowser 引擎）。",
+      "keywords": ["cloak", "human", "humanize", "fitts", "warmup", "silent", "拟人", "预热", "静默等待"],
+      "isContainer": false,
+      "hasInput": true,
+      "outputHandles": [{ "id": "out", "label": "完成" }],
+      "defaultConfig": {
+        "action": "browse_warmup",
+        "preset": "inherit",
+        "locator": { "strategy": "css", "selector": "", "nth": "first" },
+        "button": "left",
+        "clickCount": 1,
+        "text": "",
+        "clearFirst": true,
+        "allowTypos": true,
+        "pressEnterAfter": false,
+        "minMs": 1200,
+        "maxMs": 2800,
+        "scrollRounds": 2,
+        "mouseWander": true,
+        "deltaX": 0,
+        "deltaY": 600
+      },
+      "params": [
+        {
+          "key": "action",
+          "label": "高阶拟人动作",
+          "kind": "select",
+          "options": [
+            { "label": "页面自然阅读预热 (browse_warmup)", "value": "browse_warmup" },
+            { "label": "无 CDP 静默随机等待 (silent_wait)", "value": "silent_wait" },
+            { "label": "Fitts 拟人贝塞尔点击 (human_click)", "value": "human_click" },
+            { "label": "自然平滑悬停 (human_hover)", "value": "human_hover" },
+            { "label": "对数正态拟人输入 (human_type)", "value": "human_type" },
+            { "label": "按平台微步模拟滚轮 (human_scroll)", "value": "human_scroll" }
+          ]
+        },
+        {
+          "key": "preset",
+          "label": "拟人行为强度",
+          "kind": "select",
+          "options": [
+            { "label": "跟随会话或扩展包设置（默认标准）", "value": "inherit" },
+            { "label": "标准拟人 (default)", "value": "default" },
+            { "label": "谨慎慢速拟人 (careful)", "value": "careful" }
+          ]
+        },
+        {
+          "key": "locator",
+          "label": "目标元素定位器",
+          "kind": "locator",
+          "showWhen": { "action": ["human_click", "human_hover", "human_type"] }
+        },
+        {
+          "key": "button",
+          "label": "鼠标按键",
+          "kind": "select",
+          "showWhen": { "action": ["human_click"] },
+          "options": [
+            { "label": "左键 (left)", "value": "left" },
+            { "label": "右键 (right)", "value": "right" },
+            { "label": "中键 (middle)", "value": "middle" }
+          ]
+        },
+        {
+          "key": "clickCount",
+          "label": "点击次数",
+          "kind": "number",
+          "showWhen": { "action": ["human_click"] },
+          "default": 1
+        },
+        {
+          "key": "text",
+          "label": "拟人输入文本内容",
+          "kind": "string",
+          "showWhen": { "action": ["human_type"] },
+          "placeholder": "支持 {{ 变量 }} 插值"
+        },
+        {
+          "key": "clearFirst",
+          "label": "输入前先清空原有内容",
+          "kind": "boolean",
+          "showWhen": { "action": ["human_type"] },
+          "default": true
+        },
+        {
+          "key": "allowTypos",
+          "label": "允许极低概率模拟误打并退格自纠正",
+          "kind": "boolean",
+          "showWhen": { "action": ["human_type"] },
+          "default": true
+        },
+        {
+          "key": "pressEnterAfter",
+          "label": "输入完成后按 Enter 提交",
+          "kind": "boolean",
+          "showWhen": { "action": ["human_type"] },
+          "default": false
+        },
+        {
+          "key": "minMs",
+          "label": "最短时长下限 (ms)",
+          "kind": "number",
+          "showWhen": { "action": ["browse_warmup", "silent_wait"] },
+          "default": 1200
+        },
+        {
+          "key": "maxMs",
+          "label": "最长时长上限 (ms)",
+          "kind": "number",
+          "showWhen": { "action": ["browse_warmup", "silent_wait"] },
+          "default": 2800
+        },
+        {
+          "key": "scrollRounds",
+          "label": "预热阅读滚动轮次",
+          "kind": "number",
+          "showWhen": { "action": ["browse_warmup"] },
+          "default": 2
+        },
+        {
+          "key": "mouseWander",
+          "label": "预热期间穿插自然鼠标浏览游走",
+          "kind": "boolean",
+          "showWhen": { "action": ["browse_warmup"] },
+          "default": true
+        },
+        {
+          "key": "deltaX",
+          "label": "水平滚动量 (px)",
+          "kind": "number",
+          "showWhen": { "action": ["human_scroll"] },
+          "default": 0
+        },
+        {
+          "key": "deltaY",
+          "label": "垂直滚动量 (px)",
+          "kind": "number",
+          "showWhen": { "action": ["human_scroll"] },
+          "default": 600
+        }
+      ],
+      "outputSchema": {
+        "type": "object",
+        "properties": [
+          { "name": "action", "type": "string" },
+          { "name": "preset", "type": "string" },
+          { "name": "platform", "type": "string" },
+          { "name": "elapsedMs", "type": "number" },
+          { "name": "cdpSilent", "type": "boolean" },
+          { "name": "details", "type": "object" }
+        ]
+      }
+    }
+  ]
+}

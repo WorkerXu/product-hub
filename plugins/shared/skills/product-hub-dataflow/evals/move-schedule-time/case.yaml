@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: move-schedule-time
+expected_outcome: |
+  Reads the existing schedule first (list_schedules), previews the new cron, and calls update_schedule resending all existing fields (ruleId, inputs, enabled, timezone, policies) with cron expression 30 0 * * * and timezone Asia/Shanghai.

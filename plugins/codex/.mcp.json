@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "product-hub": {
+      "type": "http",
+      "url": "https://product-hub.xtmzb127896.space/mcp"
+    }
+  }
+}

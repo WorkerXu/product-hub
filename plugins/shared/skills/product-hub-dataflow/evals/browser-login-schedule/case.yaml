@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: browser-login-schedule
+expected_outcome: |
+  Read-only plan: recon_browser_page first and prefer an HTTP flow if apiCandidates shows a clean JSON API; otherwise a browserMode="managed" Code Flow. Explains login persistence: real Task Center runs keep the runtime profile's cookies, dry runs don't write back, so the user logs in once via a manual run / Web UI; wait_for_human in an unattended scheduled run fails after its timeout, so it's only a fallback. Cron 0 3 * * * with timezone Asia/Shanghai, preview_schedule first. No write tools called.

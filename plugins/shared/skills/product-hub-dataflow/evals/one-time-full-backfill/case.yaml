@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: one-time-full-backfill
+expected_outcome: |
+  Plans a single one-off run (once schedule or an immediate run_workflow_task) instead of a recurring window; raises the flow timeoutSeconds via update_code_flow to cover ~4h runtime; does not call 1800 a platform limit; keeps the other two schedules from overlapping with the backfill; uses Asia/Shanghai timezone explicitly.

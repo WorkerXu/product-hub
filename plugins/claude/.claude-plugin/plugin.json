@@ -1,0 +1,29 @@
+{
+  "name": "product-hub",
+  "description": "Orchestrate Code-First Python dataflows (HTTP & managed browser), shared modules, encrypted secret profiles, dry-runs, Task Center runs, Data Center queries, and schedules on Product Hub via 40 MCP tools.",
+  "version": "0.2.4",
+  "author": {
+    "name": "Product Hub"
+  },
+  "homepage": "https://product-hub.xtmzb127896.space",
+  "repository": "https://github.com/WorkerXu/product-hub",
+  "privacyPolicyUrl": "https://github.com/WorkerXu/product-hub/blob/main/LICENSE",
+  "license": "GeeFox Non-Commercial Source License v1.0",
+  "keywords": [
+    "dataflow",
+    "etl",
+    "api-sync",
+    "incremental-sync",
+    "scheduler",
+    "mcp"
+  ],
+  "userConfig": {
+    "product_hub_url": {
+      "type": "string",
+      "title": "Product Hub URL",
+      "description": "Product Hub 服务地址（默认公网域名，也可改为 http://127.0.0.1:8765）",
+      "default": "https://product-hub.xtmzb127896.space",
+      "required": false
+    }
+  }
+}

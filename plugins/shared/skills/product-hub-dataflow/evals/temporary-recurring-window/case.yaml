@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: temporary-recurring-window
+expected_outcome: |
+  Uses window_interval (or cron) with startDate 2026-12-11 and endDate 2026-12-17 (or interval with startAt/endAt) so the schedule auto-completes, passes timezone Asia/Shanghai, previews before creating, and does not tell the user to manually disable it later.

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "product-hub": {
+      "type": "http",
+      "url": "${user_config.product_hub_url}/mcp"
+    }
+  }
+}

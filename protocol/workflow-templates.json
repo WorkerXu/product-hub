@@ -1,0 +1,2137 @@
+{
+  "version": "1.0",
+  "templates": [
+    {
+      "pattern": "list_to_detail",
+      "shortLabel": "列表进详情深采",
+      "badge": "二级深采",
+      "title": "列表进详情深采（单条异常隔离 + 节流重试）",
+      "whenToUse": "列表仅含标题/摘要/链接，需逐条打开详情页补全正文、作者、标签等完整字段。",
+      "realWorldScenarios": [
+        "新闻博客文章（列表标题+时间 → 详情完整正文/作者/标签）",
+        "电商商品搜索/类目页（列表缩略信息 → 详情规格参数/描述）",
+        "招聘职位/招标公告列表 → 详情正文与附件链接"
+      ],
+      "adaptationChecklist": [
+        "替换 `open_list.config.url` 为实际目标页，并用 `actuator_test_locator` 验证列表卡片与详情正文选择器。",
+        "按网站实际情况调整 `extract_list.fields` 与 `read_detail.fields`，并删除页内不存在的多余字段。",
+        "反爬敏感站点可保留 `detail_tab.policy.jitterDelayMs` 随机延迟，或在 `article_loop` 设合适的 `maxIterations`。"
+      ],
+      "pitfalls": [
+        "必须用 `control.try_catch` 包裹单条详情页流程，否则单条 404/超时/下架会中断整批采集。",
+        "`wait_detail`、`read_detail`、`compose_record`、`collect_items` 都必须设 `parentId=\"detail_tab\"` 才可访问详情标签页 DOM 并写入 `$state.items`。",
+        "跳出循环后顶层 `output.emit` 的 `connectFromId` 必须指向 `article_loop`，数据源绑定 `$state.items`。"
+      ],
+      "inputs": [],
+      "stateSchema": [
+        {
+          "name": "items",
+          "type": "array",
+          "initialValue": []
+        }
+      ],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "流程入口与静态资源屏蔽",
+          "config": {
+            "browserMode": "lazy",
+            "blockResources": [
+              "media",
+              "font"
+            ]
+          }
+        },
+        {
+          "id": "open_list",
+          "type": "page.navigate",
+          "label": "打开目标列表页",
+          "connectFromId": "start",
+          "config": {
+            "action": "goto",
+            "url": "https://example.com/news",
+            "waitUntil": "domcontentloaded"
+          },
+          "policy": {
+            "timeoutMs": 30000,
+            "retryCount": 2,
+            "retryBackoffMs": 1500
+          }
+        },
+        {
+          "id": "wait_list",
+          "type": "wait.until",
+          "label": "等待列表卡片渲染可见",
+          "connectFromId": "open_list",
+          "config": {
+            "waitMode": "selectorState",
+            "locator": {
+              "strategy": "css",
+              "selector": "article.post-card",
+              "nth": "first"
+            },
+            "elementState": "visible"
+          }
+        },
+        {
+          "id": "extract_list",
+          "type": "extract.structured",
+          "label": "提取列表摘要与详情链接",
+          "connectFromId": "wait_list",
+          "config": {
+            "mode": "list",
+            "containerLocator": {
+              "strategy": "css",
+              "selector": "article.post-card",
+              "nth": "all"
+            },
+            "skipEmptyRows": true,
+            "fields": [
+              {
+                "name": "title",
+                "selector": "h2 a",
+                "strategy": "css",
+                "source": "innerText",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "url",
+                "selector": "h2 a",
+                "strategy": "css",
+                "source": "resolvedUrl",
+                "attribute": "href"
+              },
+              {
+                "name": "publishedAt",
+                "selector": "time, .date",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "summary",
+                "selector": "p.summary, .desc",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "collapseWhitespace"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "article_loop",
+          "type": "control.loop",
+          "label": "逐条遍历列表项",
+          "connectFromId": "extract_list",
+          "config": {
+            "loopMode": "forEachData",
+            "items": {
+              "$kind": "ref",
+              "path": "extract_list.items"
+            },
+            "maxIterations": 10
+          }
+        },
+        {
+          "id": "safe_detail",
+          "type": "control.try_catch",
+          "label": "单条详情异常容错隔离",
+          "parentId": "article_loop",
+          "config": {
+            "captureScreenshotOnError": false
+          }
+        },
+        {
+          "id": "detail_tab",
+          "type": "page.tab_scope",
+          "label": "新标签页打开详情并自动回收",
+          "parentId": "safe_detail",
+          "config": {
+            "mode": "newTab",
+            "url": "{{ $loop.item.url }}",
+            "waitUntil": "domcontentloaded",
+            "autoClose": true
+          },
+          "policy": {
+            "timeoutMs": 25000,
+            "retryCount": 1,
+            "retryBackoffMs": 1200,
+            "jitterDelayMs": [
+              400,
+              1000
+            ]
+          }
+        },
+        {
+          "id": "wait_detail",
+          "type": "wait.until",
+          "label": "等待详情正文主体可见",
+          "parentId": "detail_tab",
+          "config": {
+            "waitMode": "selectorState",
+            "locator": {
+              "strategy": "css",
+              "selector": "h1, article, .content",
+              "nth": "first"
+            },
+            "elementState": "visible"
+          }
+        },
+        {
+          "id": "read_detail",
+          "type": "extract.structured",
+          "label": "提取详情完整正文与元信息",
+          "parentId": "detail_tab",
+          "connectFromId": "wait_detail",
+          "config": {
+            "mode": "single",
+            "fields": [
+              {
+                "name": "detailTitle",
+                "selector": "h1",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "author",
+                "selector": ".author, [rel='author']",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "publishedAt",
+                "selector": "time, .published-at",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "tags",
+                "selector": ".tags a, .tag",
+                "strategy": "css",
+                "source": "innerText",
+                "multiple": true,
+                "defaultValue": [],
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "body",
+                "selector": "article, .article-content, .content",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "collapseWhitespace"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "compose_record",
+          "type": "data.transform",
+          "label": "合并列表与详情字段",
+          "parentId": "detail_tab",
+          "connectFromId": "read_detail",
+          "config": {
+            "operation": "composeObject",
+            "fields": [
+              {
+                "key": "title",
+                "value": "{{ $loop.item.title }}"
+              },
+              {
+                "key": "url",
+                "value": "{{ $loop.item.url }}"
+              },
+              {
+                "key": "detailTitle",
+                "value": {
+                  "$kind": "ref",
+                  "path": "read_detail.detailTitle"
+                }
+              },
+              {
+                "key": "author",
+                "value": {
+                  "$kind": "ref",
+                  "path": "read_detail.author"
+                }
+              },
+              {
+                "key": "publishedAt",
+                "value": {
+                  "$kind": "ref",
+                  "path": "read_detail.publishedAt"
+                }
+              },
+              {
+                "key": "tags",
+                "value": {
+                  "$kind": "ref",
+                  "path": "read_detail.tags"
+                }
+              },
+              {
+                "key": "summary",
+                "value": "{{ $loop.item.summary }}"
+              },
+              {
+                "key": "body",
+                "value": {
+                  "$kind": "ref",
+                  "path": "read_detail.body"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "collect_items",
+          "type": "data.transform",
+          "label": "按 URL 去重写入共享状态",
+          "parentId": "detail_tab",
+          "connectFromId": "compose_record",
+          "config": {
+            "operation": "upsertState",
+            "stateKey": "items",
+            "dedupeKey": "url",
+            "inputValue": {
+              "$kind": "ref",
+              "path": "compose_record.value"
+            }
+          }
+        },
+        {
+          "id": "emit",
+          "type": "output.emit",
+          "label": "输出完整详情数据集",
+          "parentId": "",
+          "connectFromId": "article_loop",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "$state.items"
+            },
+            "datasetName": "articles"
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "paginated_list_to_detail",
+      "shortLabel": "多页翻页进详情",
+      "badge": "两段深采",
+      "title": "两阶段深采：多页翻页攒链接 + 批量进详情",
+      "whenToUse": "列表既需要跨多页翻页、又要进入每条详情页抓正文，两段式分离避免翻页现场失效。",
+      "realWorldScenarios": [
+        "多页技术博客/新闻站前 N 页全部文章正文采集",
+        "多页电商类目商品链接批量入详情抓取参数"
+      ],
+      "adaptationChecklist": [
+        "阶段一在 `pager_loop` 中配置好 `nextPageLocator` 与 `maxIterations` 翻页上限，把链接暂存进 `$state.links`。",
+        "阶段二在 `detail_loop` 中通过 `$state.links` 读取全量去重链接并逐条进入详情写入 `$state.items`。"
+      ],
+      "pitfalls": [
+        "切勿把 `forEachData` + `tab_scope` 直接塞进 `pagination` 循环内造成三层深嵌套；先翻页攒链接再集中进详情更抗断连、方便限流。",
+        "`save_links` 必须写入独立槽位 `stateKey=\"links\"`，避免与详情输出槽 `$state.items` 冲突。"
+      ],
+      "inputs": [],
+      "stateSchema": [
+        {
+          "name": "links",
+          "type": "array",
+          "initialValue": []
+        },
+        {
+          "name": "items",
+          "type": "array",
+          "initialValue": []
+        }
+      ],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "流程入口与静态资源屏蔽",
+          "config": {
+            "browserMode": "lazy",
+            "blockResources": [
+              "media",
+              "font"
+            ]
+          }
+        },
+        {
+          "id": "open_list",
+          "type": "page.navigate",
+          "label": "打开列表首页",
+          "connectFromId": "start",
+          "config": {
+            "action": "goto",
+            "url": "https://example.com/news",
+            "waitUntil": "domcontentloaded"
+          },
+          "policy": {
+            "timeoutMs": 30000,
+            "retryCount": 2,
+            "retryBackoffMs": 1500
+          }
+        },
+        {
+          "id": "pager_loop",
+          "type": "control.loop",
+          "label": "阶段一：多页翻页采集链接",
+          "connectFromId": "open_list",
+          "config": {
+            "loopMode": "pagination",
+            "nextPageLocator": {
+              "strategy": "css",
+              "selector": "a.next, a[rel='next']",
+              "nth": "first"
+            },
+            "pageWaitMs": 1200,
+            "maxIterations": 5
+          }
+        },
+        {
+          "id": "wait_page",
+          "type": "wait.until",
+          "label": "等待当前页卡片加载",
+          "parentId": "pager_loop",
+          "config": {
+            "waitMode": "selectorState",
+            "locator": {
+              "strategy": "css",
+              "selector": "article.post-card",
+              "nth": "first"
+            },
+            "elementState": "visible"
+          }
+        },
+        {
+          "id": "extract_page_links",
+          "type": "extract.structured",
+          "label": "提取当页标题与链接",
+          "parentId": "pager_loop",
+          "connectFromId": "wait_page",
+          "config": {
+            "mode": "list",
+            "containerLocator": {
+              "strategy": "css",
+              "selector": "article.post-card",
+              "nth": "all"
+            },
+            "skipEmptyRows": true,
+            "fields": [
+              {
+                "name": "title",
+                "selector": "h2 a",
+                "strategy": "css",
+                "source": "innerText",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "url",
+                "selector": "h2 a",
+                "strategy": "css",
+                "source": "resolvedUrl",
+                "attribute": "href"
+              },
+              {
+                "name": "publishedAt",
+                "selector": "time, .date",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "trim"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "save_links",
+          "type": "data.transform",
+          "label": "按 URL 去重暂存链接池",
+          "parentId": "pager_loop",
+          "connectFromId": "extract_page_links",
+          "config": {
+            "operation": "upsertState",
+            "stateKey": "links",
+            "dedupeKey": "url",
+            "inputValue": {
+              "$kind": "ref",
+              "path": "extract_page_links.items"
+            }
+          }
+        },
+        {
+          "id": "detail_loop",
+          "type": "control.loop",
+          "label": "阶段二：遍历链接池抓详情",
+          "parentId": "",
+          "connectFromId": "pager_loop",
+          "config": {
+            "loopMode": "forEachData",
+            "items": {
+              "$kind": "ref",
+              "path": "$state.links"
+            },
+            "maxIterations": 50
+          }
+        },
+        {
+          "id": "safe_detail",
+          "type": "control.try_catch",
+          "label": "单条详情异常保护",
+          "parentId": "detail_loop",
+          "config": {
+            "captureScreenshotOnError": false
+          }
+        },
+        {
+          "id": "detail_tab",
+          "type": "page.tab_scope",
+          "label": "新标签页打开详情",
+          "parentId": "safe_detail",
+          "config": {
+            "mode": "newTab",
+            "url": "{{ $loop.item.url }}",
+            "waitUntil": "domcontentloaded",
+            "autoClose": true
+          },
+          "policy": {
+            "timeoutMs": 25000,
+            "retryCount": 1,
+            "retryBackoffMs": 1200,
+            "jitterDelayMs": [
+              400,
+              1000
+            ]
+          }
+        },
+        {
+          "id": "wait_detail",
+          "type": "wait.until",
+          "label": "等待详情主体可见",
+          "parentId": "detail_tab",
+          "config": {
+            "waitMode": "selectorState",
+            "locator": {
+              "strategy": "css",
+              "selector": "h1, article, .content",
+              "nth": "first"
+            },
+            "elementState": "visible"
+          }
+        },
+        {
+          "id": "read_detail",
+          "type": "extract.structured",
+          "label": "提取作者与完整正文",
+          "parentId": "detail_tab",
+          "connectFromId": "wait_detail",
+          "config": {
+            "mode": "single",
+            "fields": [
+              {
+                "name": "author",
+                "selector": ".author, [rel='author']",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "body",
+                "selector": "article, .article-content, .content",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "collapseWhitespace"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "compose_record",
+          "type": "data.transform",
+          "label": "组装完整文章记录",
+          "parentId": "detail_tab",
+          "connectFromId": "read_detail",
+          "config": {
+            "operation": "composeObject",
+            "fields": [
+              {
+                "key": "title",
+                "value": "{{ $loop.item.title }}"
+              },
+              {
+                "key": "url",
+                "value": "{{ $loop.item.url }}"
+              },
+              {
+                "key": "publishedAt",
+                "value": "{{ $loop.item.publishedAt }}"
+              },
+              {
+                "key": "author",
+                "value": {
+                  "$kind": "ref",
+                  "path": "read_detail.author"
+                }
+              },
+              {
+                "key": "body",
+                "value": {
+                  "$kind": "ref",
+                  "path": "read_detail.body"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "collect_articles",
+          "type": "data.transform",
+          "label": "去重写入 $state.items",
+          "parentId": "detail_tab",
+          "connectFromId": "compose_record",
+          "config": {
+            "operation": "upsertState",
+            "stateKey": "items",
+            "dedupeKey": "url",
+            "inputValue": {
+              "$kind": "ref",
+              "path": "compose_record.value"
+            }
+          }
+        },
+        {
+          "id": "emit",
+          "type": "output.emit",
+          "label": "输出全部详情结果",
+          "parentId": "",
+          "connectFromId": "detail_loop",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "$state.items"
+            },
+            "datasetName": "articles"
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "list_pagination",
+      "shortLabel": "多页列表采集",
+      "badge": "列表翻页",
+      "title": "多页列表采集（去遮挡弹窗 + 等待渲染 + 数值清洗）",
+      "whenToUse": "所需字段都在多页列表卡片内（如热榜/商品卡片），无需进详情页，需翻页并去重。",
+      "realWorldScenarios": [
+        "多页咨询榜单/社区帖子（标题、链接、阅读数、发布时间）",
+        "电商多页搜索卡片（商品名、价格转数字、店铺、详情 URL）"
+      ],
+      "adaptationChecklist": [
+        "若勘探报告 `dom.overlays` 为空可删去 `dismiss_overlay`；否则填真实弹窗选择器，其 `onError=continue_with_null` 可保证无弹窗时不报错。",
+        "将 `pager_loop.config.nextPageLocator` 替换为勘探识别出的翻页按钮选择器。"
+      ],
+      "pitfalls": [
+        "`extract.structured` 与 `collect_items` 都要设 `parentId=\"pager_loop\"`，`upsertState` 按 `url` 去重。",
+        "数量/价格/点赞等字段使用 `transforms: [\"toInt\"]` 或 `[\"toNumber\"]` 可在抓取时直接转成数值。"
+      ],
+      "inputs": [],
+      "stateSchema": [
+        {
+          "name": "items",
+          "type": "array",
+          "initialValue": []
+        }
+      ],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "流程入口与静态资源屏蔽",
+          "config": {
+            "browserMode": "lazy",
+            "blockResources": [
+              "media",
+              "font"
+            ]
+          }
+        },
+        {
+          "id": "open_list",
+          "type": "page.navigate",
+          "label": "打开多页列表首页",
+          "connectFromId": "start",
+          "config": {
+            "action": "goto",
+            "url": "https://example.com/list",
+            "waitUntil": "domcontentloaded"
+          },
+          "policy": {
+            "timeoutMs": 30000,
+            "retryCount": 2,
+            "retryBackoffMs": 1500
+          }
+        },
+        {
+          "id": "dismiss_overlay",
+          "type": "interact.dom_patch",
+          "label": "清理首屏遮挡弹窗（无则忽略）",
+          "connectFromId": "open_list",
+          "config": {
+            "action": "removeElements",
+            "locator": {
+              "strategy": "css",
+              "selector": "#cookie-modal, .modal-backdrop",
+              "nth": "all"
+            }
+          },
+          "policy": {
+            "timeoutMs": 3000,
+            "onError": "continue_with_null"
+          }
+        },
+        {
+          "id": "pager_loop",
+          "type": "control.loop",
+          "label": "自动翻页循环",
+          "connectFromId": "dismiss_overlay",
+          "config": {
+            "loopMode": "pagination",
+            "nextPageLocator": {
+              "strategy": "css",
+              "selector": "a.next, a[rel='next']",
+              "nth": "first"
+            },
+            "pageWaitMs": 1200,
+            "maxIterations": 5
+          }
+        },
+        {
+          "id": "wait_cards",
+          "type": "wait.until",
+          "label": "等待列表卡片出现",
+          "parentId": "pager_loop",
+          "config": {
+            "waitMode": "selectorState",
+            "locator": {
+              "strategy": "css",
+              "selector": "article.post-card",
+              "nth": "first"
+            },
+            "elementState": "visible"
+          }
+        },
+        {
+          "id": "extract_list",
+          "type": "extract.structured",
+          "label": "结构化提取卡片字段",
+          "parentId": "pager_loop",
+          "connectFromId": "wait_cards",
+          "config": {
+            "mode": "list",
+            "containerLocator": {
+              "strategy": "css",
+              "selector": "article.post-card",
+              "nth": "all"
+            },
+            "skipEmptyRows": true,
+            "fields": [
+              {
+                "name": "title",
+                "selector": "h2 a",
+                "strategy": "css",
+                "source": "innerText",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "url",
+                "selector": "h2 a",
+                "strategy": "css",
+                "source": "resolvedUrl",
+                "attribute": "href"
+              },
+              {
+                "name": "metric",
+                "selector": ".views, .count",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": 0,
+                "transforms": [
+                  "toInt"
+                ]
+              },
+              {
+                "name": "publishedAt",
+                "selector": "time, .date",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "summary",
+                "selector": "p.summary",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "collapseWhitespace"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "collect_items",
+          "type": "data.transform",
+          "label": "按 URL 去重汇总进状态",
+          "parentId": "pager_loop",
+          "connectFromId": "extract_list",
+          "config": {
+            "operation": "upsertState",
+            "stateKey": "items",
+            "dedupeKey": "url",
+            "inputValue": {
+              "$kind": "ref",
+              "path": "extract_list.items"
+            }
+          }
+        },
+        {
+          "id": "emit",
+          "type": "output.emit",
+          "label": "输出采集结果集",
+          "parentId": "",
+          "connectFromId": "pager_loop",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "$state.items"
+            },
+            "datasetName": "items"
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "api_tap_list",
+      "shortLabel": "异步 JSON 接口嗅探",
+      "badge": "接口嗅探",
+      "title": "SPA 异步 JSON 接口多页嗅探 + JMESPath 投影",
+      "whenToUse": "页面核心数据由 XHR/Fetch JSON 接口加载（或 DOM 样式混淆难解析），优先直截接口。",
+      "realWorldScenarios": [
+        "React/Vue 单页应用动态分页接口数据截取",
+        "瀑布流触发多次 API 请求后的统一展平、投影与按主键去重"
+      ],
+      "adaptationChecklist": [
+        "先调 `actuator_inspect_api` 获取真实接口 URL 模式与 `detectedListPaths`，更新 `tap_api.urlPattern` 与 `read_api.jmespath`。",
+        "若无需滚动即可在首屏拿到接口，`scroll_trigger` 可保留或简化；`dedupeKey` 请改成数据真实唯一字段（如 `id` 或 `url`）。"
+      ],
+      "pitfalls": [
+        "`page.network_tap` 必须在 `page.navigate` 之前放置才能无竞态缓冲首屏请求。",
+        "`consumeMode=\"all\"` 返回多页响应数组，JMESPath 需以 `[].` 开头并展平投影（如 `[].data.items[][].{id: id, title: title}`）。"
+      ],
+      "inputs": [],
+      "stateSchema": [
+        {
+          "name": "items",
+          "type": "array",
+          "initialValue": []
+        }
+      ],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "流程入口与资源屏蔽",
+          "config": {
+            "browserMode": "lazy",
+            "blockResources": [
+              "image",
+              "media",
+              "font"
+            ]
+          }
+        },
+        {
+          "id": "tap_api",
+          "type": "page.network_tap",
+          "label": "提前挂载 JSON 接口监听",
+          "connectFromId": "start",
+          "config": {
+            "mode": "bufferResponses",
+            "tapName": "api_feed",
+            "urlPattern": "**/api/**"
+          }
+        },
+        {
+          "id": "open_spa",
+          "type": "page.navigate",
+          "label": "打开目标 SPA 页面",
+          "connectFromId": "tap_api",
+          "config": {
+            "action": "goto",
+            "url": "https://example.com",
+            "waitUntil": "networkidle"
+          },
+          "policy": {
+            "timeoutMs": 30000,
+            "retryCount": 2,
+            "retryBackoffMs": 1500
+          }
+        },
+        {
+          "id": "scroll_trigger",
+          "type": "interact.scroll_mouse",
+          "label": "触底滚动触发后续页接口",
+          "connectFromId": "open_spa",
+          "config": {
+            "action": "scrollToBottomUntilIdle",
+            "maxScrolls": 4,
+            "scrollPauseMs": 900
+          }
+        },
+        {
+          "id": "read_api",
+          "type": "extract.api_tap",
+          "label": "JMESPath 展平投影接口数据",
+          "connectFromId": "scroll_trigger",
+          "config": {
+            "tapName": "api_feed",
+            "consumeMode": "all",
+            "waitTimeoutMs": 5000,
+            "jmespath": "[].data.items[][].{id: id, title: title, url: url}"
+          }
+        },
+        {
+          "id": "dedupe_items",
+          "type": "data.transform",
+          "label": "按主键去重写入共享状态",
+          "connectFromId": "read_api",
+          "config": {
+            "operation": "upsertState",
+            "stateKey": "items",
+            "dedupeKey": "id",
+            "inputValue": {
+              "$kind": "ref",
+              "path": "read_api"
+            }
+          }
+        },
+        {
+          "id": "emit",
+          "type": "output.emit",
+          "label": "输出去重后接口数据集",
+          "connectFromId": "dedupe_items",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "$state.items"
+            },
+            "datasetName": "items"
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "http_api_pagination",
+      "shortLabel": "HTTP 分页接口采集",
+      "badge": "纯 HTTP",
+      "title": "纯 HTTP JSON 分页接口采集 + 空页自动跳出（无浏览器）",
+      "whenToUse": "通过 `actuator_inspect_api` 确认公开 GET/POST 分页接口无需复杂签名时，全程无浏览器高速循环抓取。",
+      "realWorldScenarios": [
+        "按 `page={{ $loop.page }}` 自增请求开放 REST JSON API",
+        "接口返回空数组时自动触发 `control.loop_exit` 提前结束翻页"
+      ],
+      "adaptationChecklist": [
+        "用 `actuator_inspect_api` 查到的真实参数名替换 `queryParams`（如 `pageNum`/`limit`/`cursor`）与 `jmespath` 列表路径。",
+        "如接口需要当前浏览器登录态 Cookie，可设 `browserMode=\"lazy\"` 先登录并开启 `inheritBrowserSession=True`。"
+      ],
+      "pitfalls": [
+        "循环计数 `$loop.page` 从 `1` 开始、`0` 基索引请用 `$loop.index`。",
+        "`control.branch` 两个出口 `if_true`/`else` 目标节点的 `parentId` 必须与分支同在 `api_loop` 内。"
+      ],
+      "inputs": [],
+      "stateSchema": [
+        {
+          "name": "items",
+          "type": "array",
+          "initialValue": []
+        }
+      ],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "纯 HTTP 无浏览器入口",
+          "config": {
+            "browserMode": "none"
+          }
+        },
+        {
+          "id": "api_loop",
+          "type": "control.loop",
+          "label": "分页请求循环（按页码递增）",
+          "connectFromId": "start",
+          "config": {
+            "loopMode": "count",
+            "maxIterations": 10
+          }
+        },
+        {
+          "id": "fetch_page",
+          "type": "net.http_request",
+          "label": "请求第 N 页 JSON 接口",
+          "parentId": "api_loop",
+          "config": {
+            "method": "GET",
+            "url": "https://example.com/api/items",
+            "queryParams": [
+              {
+                "key": "page",
+                "value": "{{ $loop.page }}"
+              },
+              {
+                "key": "pageSize",
+                "value": "20"
+              }
+            ],
+            "responseType": "json",
+            "jmespath": "data.items"
+          },
+          "policy": {
+            "timeoutMs": 15000,
+            "retryCount": 2,
+            "retryBackoffMs": 1000,
+            "jitterDelayMs": [
+              300,
+              800
+            ]
+          }
+        },
+        {
+          "id": "has_rows",
+          "type": "control.branch",
+          "label": "判断本页是否仍有数据",
+          "parentId": "api_loop",
+          "connectFromId": "fetch_page",
+          "config": {
+            "mode": "structured",
+            "left": {
+              "$kind": "ref",
+              "path": "fetch_page.data"
+            },
+            "operator": "notEmpty"
+          }
+        },
+        {
+          "id": "save_page",
+          "type": "data.transform",
+          "label": "去重合并本页记录",
+          "parentId": "api_loop",
+          "connectFromId": "has_rows",
+          "connectFromHandle": "if_true",
+          "config": {
+            "operation": "upsertState",
+            "stateKey": "items",
+            "dedupeKey": "id",
+            "inputValue": {
+              "$kind": "ref",
+              "path": "fetch_page.data"
+            }
+          }
+        },
+        {
+          "id": "stop_loop",
+          "type": "control.loop_exit",
+          "label": "空页提前终止分页",
+          "parentId": "api_loop",
+          "connectFromId": "has_rows",
+          "connectFromHandle": "else",
+          "config": {
+            "exitMode": "break",
+            "reason": "接口返回空列表，提前结束分页"
+          }
+        },
+        {
+          "id": "emit",
+          "type": "output.emit",
+          "label": "输出全量分页接口数据",
+          "parentId": "",
+          "connectFromId": "api_loop",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "$state.items"
+            },
+            "datasetName": "items"
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "table_pagination",
+      "shortLabel": "HTML 表格翻页采集",
+      "badge": "表格翻页",
+      "title": "HTML 表格翻页采集（支持跨行/跨列合并单元格）",
+      "whenToUse": "页面主体是规范 `<table>`（政务公告、企业名录、行情/排期榜单），直接解析表头与行列。",
+      "realWorldScenarios": [
+        "政务公开/招投标公示分页表格批量抓取",
+        "金融行情、数据报表多页 `<table>`（含 `rowspan`/`colspan`）结构化提取"
+      ],
+      "adaptationChecklist": [
+        "用 `actuator_test_locator` 确认目标 `<table>` 与翻页按钮选择器。",
+        "若表头不是 `<thead>` 可把 `read_table.config.header` 设为 `firstRow` 或 `none`。"
+      ],
+      "pitfalls": [
+        "`extract.table` 定位器必须指向 `<table>` 本身而非 `<tbody>` 或 `<tr>`。",
+        "输出结构含 `{columns, items, count}`，汇总时需引用 `read_table.items`。"
+      ],
+      "inputs": [],
+      "stateSchema": [
+        {
+          "name": "items",
+          "type": "array",
+          "initialValue": []
+        }
+      ],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "流程入口与资源屏蔽",
+          "config": {
+            "browserMode": "lazy",
+            "blockResources": [
+              "image",
+              "media",
+              "font"
+            ]
+          }
+        },
+        {
+          "id": "open_table",
+          "type": "page.navigate",
+          "label": "打开表格页面",
+          "connectFromId": "start",
+          "config": {
+            "action": "goto",
+            "url": "https://example.com/table",
+            "waitUntil": "domcontentloaded"
+          },
+          "policy": {
+            "timeoutMs": 30000,
+            "retryCount": 2,
+            "retryBackoffMs": 1500
+          }
+        },
+        {
+          "id": "pager_loop",
+          "type": "control.loop",
+          "label": "表格自动翻页循环",
+          "connectFromId": "open_table",
+          "config": {
+            "loopMode": "pagination",
+            "nextPageLocator": {
+              "strategy": "css",
+              "selector": "a.next, a[rel='next']",
+              "nth": "first"
+            },
+            "pageWaitMs": 1000,
+            "maxIterations": 5
+          }
+        },
+        {
+          "id": "wait_table",
+          "type": "wait.until",
+          "label": "等待表格行渲染完成",
+          "parentId": "pager_loop",
+          "config": {
+            "waitMode": "selectorState",
+            "locator": {
+              "strategy": "css",
+              "selector": "table tbody tr",
+              "nth": "first"
+            },
+            "elementState": "visible"
+          }
+        },
+        {
+          "id": "read_table",
+          "type": "extract.table",
+          "label": "提取当页表格行",
+          "parentId": "pager_loop",
+          "connectFromId": "wait_table",
+          "config": {
+            "locator": {
+              "strategy": "css",
+              "selector": "table",
+              "nth": "first"
+            },
+            "header": "auto",
+            "limit": 500
+          }
+        },
+        {
+          "id": "collect_rows",
+          "type": "data.transform",
+          "label": "追加表格行进 $state.items",
+          "parentId": "pager_loop",
+          "connectFromId": "read_table",
+          "config": {
+            "operation": "appendState",
+            "stateKey": "items",
+            "inputValue": {
+              "$kind": "ref",
+              "path": "read_table.items"
+            }
+          }
+        },
+        {
+          "id": "emit",
+          "type": "output.emit",
+          "label": "输出全部表格数据",
+          "parentId": "",
+          "connectFromId": "pager_loop",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "$state.items"
+            },
+            "datasetName": "table_rows"
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "infinite_scroll",
+      "shortLabel": "瀑布流无限滚动采集",
+      "badge": "无限滚动",
+      "title": "瀑布流/无限滚动加载采集（等待 + 懒加载字段清洗 + 去重）",
+      "whenToUse": "页面无传统翻页按钮，下拉触底持续追加 DOM 卡片（社区动态/瀑布流/短视频流）。",
+      "realWorldScenarios": [
+        "社交动态流/瀑布流卡片下拉加载多屏并提取标题、链接、封面图与点赞数"
+      ],
+      "adaptationChecklist": [
+        "根据期望抓取条目数调节 `scroll_feed.config.maxScrolls` 与 `scrollPauseMs`（图片/接口较慢时适当加长）。",
+        "懒加载图片优先用 `actuator_inspect_dom` 查看真实属性是 `src` 还是 `data-src`。"
+      ],
+      "pitfalls": [
+        "部分站点滚到底后旧卡片可能重复或发生微调，建议经过 `upsertState(dedupeKey=\"url\")` 去重后再输出。"
+      ],
+      "inputs": [],
+      "stateSchema": [
+        {
+          "name": "items",
+          "type": "array",
+          "initialValue": []
+        }
+      ],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "流程入口与媒体屏蔽",
+          "config": {
+            "browserMode": "lazy",
+            "blockResources": [
+              "media",
+              "font"
+            ]
+          }
+        },
+        {
+          "id": "open_feed",
+          "type": "page.navigate",
+          "label": "打开瀑布流页面",
+          "connectFromId": "start",
+          "config": {
+            "action": "goto",
+            "url": "https://example.com/feed",
+            "waitUntil": "domcontentloaded"
+          },
+          "policy": {
+            "timeoutMs": 30000,
+            "retryCount": 2,
+            "retryBackoffMs": 1500
+          }
+        },
+        {
+          "id": "wait_initial",
+          "type": "wait.until",
+          "label": "等待首屏卡片渲染",
+          "connectFromId": "open_feed",
+          "config": {
+            "waitMode": "selectorState",
+            "locator": {
+              "strategy": "css",
+              "selector": ".feed-item",
+              "nth": "first"
+            },
+            "elementState": "visible"
+          }
+        },
+        {
+          "id": "scroll_feed",
+          "type": "interact.scroll_mouse",
+          "label": "持续触底滚动至加载稳定",
+          "connectFromId": "wait_initial",
+          "config": {
+            "action": "scrollToBottomUntilIdle",
+            "maxScrolls": 8,
+            "scrollPauseMs": 1000
+          }
+        },
+        {
+          "id": "extract_cards",
+          "type": "extract.structured",
+          "label": "提取全部已加载卡片字段",
+          "connectFromId": "scroll_feed",
+          "config": {
+            "mode": "list",
+            "containerLocator": {
+              "strategy": "css",
+              "selector": ".feed-item",
+              "nth": "all"
+            },
+            "skipEmptyRows": true,
+            "fields": [
+              {
+                "name": "title",
+                "selector": "h2, a",
+                "strategy": "css",
+                "source": "innerText",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "url",
+                "selector": "a",
+                "strategy": "css",
+                "source": "resolvedUrl",
+                "attribute": "href"
+              },
+              {
+                "name": "cover",
+                "selector": "img",
+                "strategy": "css",
+                "source": "resolvedUrl",
+                "attribute": "data-src",
+                "defaultValue": ""
+              },
+              {
+                "name": "likes",
+                "selector": ".likes, .count",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": 0,
+                "transforms": [
+                  "toInt"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "dedupe_items",
+          "type": "data.transform",
+          "label": "按 URL 去重汇总",
+          "connectFromId": "extract_cards",
+          "config": {
+            "operation": "upsertState",
+            "stateKey": "items",
+            "dedupeKey": "url",
+            "inputValue": {
+              "$kind": "ref",
+              "path": "extract_cards.items"
+            }
+          }
+        },
+        {
+          "id": "emit",
+          "type": "output.emit",
+          "label": "输出结果集",
+          "connectFromId": "dedupe_items",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "$state.items"
+            },
+            "datasetName": "items"
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "search_and_extract",
+      "shortLabel": "搜索表单检索采集",
+      "badge": "表单搜索",
+      "title": "关键词搜索/筛选表单后等待结果抽取",
+      "whenToUse": "列表无法靠 URL 直达，需先在页面输入关键词提交搜索、等待结果刷新后再抓取。",
+      "realWorldScenarios": [
+        "电商/站内搜索引擎按指定关键词查询前 N 条结果",
+        "需要输入查询条件后再进行筛选提取的企业名录/数据库检索页"
+      ],
+      "adaptationChecklist": [
+        "先用 `actuator_interact_and_recon(actionType=\"fill\", pressEnter=True, ...)` 实测提交搜索后的真实结果 DOM 选择器。",
+        "若站点必须点搜索按钮而非回车提交，在 `fill_query` 后接一个 `interact.click` 并把 `pressEnterAfter` 设为 `false`。"
+      ],
+      "pitfalls": [
+        "`wait_results` 一定要等待真实结果卡片出现（`selectorState` + `visible`），切勿省略等待直接抽取以免抓到搜索前旧页内容。"
+      ],
+      "inputs": [],
+      "stateSchema": [],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "流程入口与静态资源屏蔽",
+          "config": {
+            "browserMode": "lazy",
+            "blockResources": [
+              "media",
+              "font"
+            ]
+          }
+        },
+        {
+          "id": "open_search",
+          "type": "page.navigate",
+          "label": "打开搜索首页",
+          "connectFromId": "start",
+          "config": {
+            "action": "goto",
+            "url": "https://example.com",
+            "waitUntil": "domcontentloaded"
+          },
+          "policy": {
+            "timeoutMs": 30000,
+            "retryCount": 2,
+            "retryBackoffMs": 1500
+          }
+        },
+        {
+          "id": "wait_input",
+          "type": "wait.until",
+          "label": "等待搜索输入框可用",
+          "connectFromId": "open_search",
+          "config": {
+            "waitMode": "selectorState",
+            "locator": {
+              "strategy": "css",
+              "selector": "input[type='search'], input[name='q']",
+              "nth": "first"
+            },
+            "elementState": "visible"
+          }
+        },
+        {
+          "id": "fill_query",
+          "type": "interact.input",
+          "label": "输入搜索关键词并回车",
+          "connectFromId": "wait_input",
+          "config": {
+            "locator": {
+              "strategy": "css",
+              "selector": "input[type='search'], input[name='q']",
+              "nth": "first"
+            },
+            "mode": "fill",
+            "text": "关键词",
+            "clearFirst": true,
+            "pressEnterAfter": true
+          }
+        },
+        {
+          "id": "wait_results",
+          "type": "wait.until",
+          "label": "等待新搜索结果加载可见",
+          "connectFromId": "fill_query",
+          "config": {
+            "waitMode": "selectorState",
+            "locator": {
+              "strategy": "css",
+              "selector": ".search-result",
+              "nth": "first"
+            },
+            "elementState": "visible"
+          }
+        },
+        {
+          "id": "extract_results",
+          "type": "extract.structured",
+          "label": "提取搜索结果多字段",
+          "connectFromId": "wait_results",
+          "config": {
+            "mode": "list",
+            "containerLocator": {
+              "strategy": "css",
+              "selector": ".search-result",
+              "nth": "all"
+            },
+            "skipEmptyRows": true,
+            "fields": [
+              {
+                "name": "title",
+                "selector": "h3, a",
+                "strategy": "css",
+                "source": "innerText",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "url",
+                "selector": "a",
+                "strategy": "css",
+                "source": "resolvedUrl",
+                "attribute": "href"
+              },
+              {
+                "name": "price",
+                "selector": ".price",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": 0,
+                "transforms": [
+                  "toNumber"
+                ]
+              },
+              {
+                "name": "meta",
+                "selector": ".meta, p",
+                "strategy": "css",
+                "source": "innerText",
+                "defaultValue": "",
+                "transforms": [
+                  "collapseWhitespace"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "emit",
+          "type": "output.emit",
+          "label": "输出搜索结果集",
+          "connectFromId": "extract_results",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "extract_results.items"
+            },
+            "datasetName": "results"
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "login_checkpoint",
+      "shortLabel": "人工登录验证采集",
+      "badge": "人工登录",
+      "title": "人工登录/风控验证检查点后等待数据就绪并采集",
+      "whenToUse": "站点触发登录墙、扫码登录或人机滑块（`diagnostics` 给出告警），需人工接管通过后再继续抓取。",
+      "realWorldScenarios": [
+        "需要微信扫码/手机短信登录后的后台或会员数据采集",
+        "首次访问触发 Cloudflare/滑块，人工过检后沿用同会话 Cookie 自动抓取"
+      ],
+      "adaptationChecklist": [
+        "人工点击继续后页内可能还在跳转，`wait_logged_in` 应填写登录后目标列表才出现的元素选择器。"
+      ],
+      "pitfalls": [
+        "`control.human_checkpoint` 会暂停流程并唤醒实时浏览器视图，用户点「已完成操作，继续执行」后同页会话 Cookie 完整保留。"
+      ],
+      "inputs": [],
+      "stateSchema": [],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "流程入口",
+          "config": {
+            "browserMode": "lazy"
+          }
+        },
+        {
+          "id": "open_target",
+          "type": "page.navigate",
+          "label": "打开需要登录的目标页",
+          "connectFromId": "start",
+          "config": {
+            "action": "goto",
+            "url": "https://example.com/login",
+            "waitUntil": "domcontentloaded"
+          }
+        },
+        {
+          "id": "wait_human_login",
+          "type": "control.human_checkpoint",
+          "label": "暂停等待人工完成登录验证",
+          "connectFromId": "open_target",
+          "config": {
+            "title": "请在实时浏览器中完成登录或人机验证",
+            "instructions": "登录成功并看到目标列表页内容后，点击「已完成操作，继续执行」。",
+            "openBrowserView": true,
+            "timeoutSeconds": 300
+          }
+        },
+        {
+          "id": "wait_logged_in",
+          "type": "wait.until",
+          "label": "确认登录后列表元素就绪",
+          "connectFromId": "wait_human_login",
+          "config": {
+            "waitMode": "selectorState",
+            "locator": {
+              "strategy": "css",
+              "selector": ".item",
+              "nth": "first"
+            },
+            "elementState": "visible"
+          }
+        },
+        {
+          "id": "extract_after_login",
+          "type": "extract.structured",
+          "label": "提取登录后列表数据",
+          "connectFromId": "wait_logged_in",
+          "config": {
+            "mode": "list",
+            "containerLocator": {
+              "strategy": "css",
+              "selector": ".item",
+              "nth": "all"
+            },
+            "skipEmptyRows": true,
+            "fields": [
+              {
+                "name": "title",
+                "selector": "a",
+                "strategy": "css",
+                "source": "innerText",
+                "transforms": [
+                  "trim"
+                ]
+              },
+              {
+                "name": "url",
+                "selector": "a",
+                "strategy": "css",
+                "source": "resolvedUrl",
+                "attribute": "href"
+              }
+            ]
+          }
+        },
+        {
+          "id": "emit",
+          "type": "output.emit",
+          "label": "输出采集结果集",
+          "connectFromId": "extract_after_login",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "extract_after_login.items"
+            },
+            "datasetName": "items"
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "http_doc_pipeline",
+      "shortLabel": "HTTP 文档与 RSS 解析",
+      "badge": "文档解析",
+      "title": "纯 HTTP 抓取 RSS/XML/HTML/CSV/PDF + 文档解析（无浏览器）",
+      "whenToUse": "数据源为 RSS/Atom、Sitemap XML、静态 HTML 或 CSV/Excel/PDF 文档链接，免启动 Chromium 极速解析。",
+      "realWorldScenarios": [
+        "安全情报/博客 RSS/Atom Feed 定时订阅与结构化入库",
+        "公开 Sitemap XML / 静态 HTML 公告页 / CSV 报表高速抓取解析"
+      ],
+      "adaptationChecklist": [
+        "解析 PDF/Excel/CSV 等二进制文档时，请将 `fetch_doc.config.responseType` 改为 `artifact`，并在 `parse_doc` 中改用 `sourceType=\"artifact\"` 与 `artifactId={\"$kind\": \"ref\", \"path\": \"fetch_doc.artifact.artifactId\"}`。"
+      ],
+      "pitfalls": [
+        "`flow.start` 显式设 `browserMode=\"none\"` 可避免启动浏览器节省内存；`net.http_request` 正文输出在 `fetch_doc.text`。"
+      ],
+      "inputs": [],
+      "stateSchema": [],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "无浏览器高速入口",
+          "config": {
+            "browserMode": "none"
+          }
+        },
+        {
+          "id": "fetch_doc",
+          "type": "net.http_request",
+          "label": "HTTP 获取文档/RSS 内容",
+          "connectFromId": "start",
+          "config": {
+            "method": "GET",
+            "url": "https://example.com/feed.xml",
+            "responseType": "text"
+          },
+          "policy": {
+            "timeoutMs": 20000,
+            "retryCount": 2,
+            "retryBackoffMs": 1000
+          }
+        },
+        {
+          "id": "parse_doc",
+          "type": "doc.parse",
+          "label": "自动识别格式并结构化解析",
+          "connectFromId": "fetch_doc",
+          "config": {
+            "sourceType": "text",
+            "content": {
+              "$kind": "ref",
+              "path": "fetch_doc.text"
+            },
+            "format": "auto",
+            "maxRows": 500
+          }
+        },
+        {
+          "id": "emit",
+          "type": "output.emit",
+          "label": "输出解析结果集",
+          "connectFromId": "parse_doc",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "parse_doc.items"
+            },
+            "datasetName": "items"
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "api_full_sync",
+      "shortLabel": "API 全量采集入库",
+      "badge": "无浏览器",
+      "title": "通用 REST/JSON API 全量采集（无浏览器 + 结构化入库）",
+      "whenToUse": "数据源提供公开或鉴权 HTTP/JSON/CSV 接口，需要一次性全量拉取并清洗标准化后写入数据中心。",
+      "realWorldScenarios": [
+        "金融/行情历史日线或指标全量初始化采集",
+        "REST API 商品/工单/公告全量同步与结构化归档"
+      ],
+      "adaptationChecklist": [
+        "先调用 `probe_http_api` 探测目标接口的返回结构与数组路径。",
+        "根据实测响应修改 `fetch_api.config.url` / `queryParams` 以及 `parse_records.config.code` 中的字段映射。",
+        "保持 `emit_data.config.dedupeKey` 对齐唯一业务主键（如 `record_key`），确保重复全量运行在数据中心严格幂等、零重复行。"
+      ],
+      "pitfalls": [
+        "`flow.start` 必须设置 `browserMode=\"none\"`，确保无 Chrome/Edge 的无头 Linux 环境可直接运行。",
+        "`code.script` 必须设置 `runtime=\"purePython\"` 并定义 `def run(ctx):`，避免触发浏览器上下文。"
+      ],
+      "inputs": [
+        {
+          "name": "symbol",
+          "type": "string",
+          "description": "目标标识或查询键",
+          "required": false,
+          "default": "default"
+        },
+        {
+          "name": "limit",
+          "type": "number",
+          "description": "最大获取条数",
+          "required": false,
+          "default": 100
+        }
+      ],
+      "stateSchema": [],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "无浏览器入口",
+          "config": {
+            "browserMode": "none"
+          }
+        },
+        {
+          "id": "fetch_api",
+          "type": "net.http_request",
+          "label": "请求数据接口",
+          "connectFromId": "start",
+          "config": {
+            "method": "GET",
+            "url": "https://api.example.com/v1/records",
+            "queryParams": [
+              {
+                "key": "symbol",
+                "value": "{{ $input.symbol }}"
+              },
+              {
+                "key": "limit",
+                "value": "{{ $input.limit }}"
+              }
+            ],
+            "responseType": "json"
+          },
+          "policy": {
+            "timeoutMs": 20000,
+            "retryCount": 2,
+            "retryBackoffMs": 1000
+          }
+        },
+        {
+          "id": "parse_records",
+          "type": "code.script",
+          "label": "标准化清洗记录",
+          "connectFromId": "fetch_api",
+          "config": {
+            "runtime": "purePython",
+            "args": [
+              {
+                "key": "payload",
+                "value": {
+                  "$kind": "ref",
+                  "path": "fetch_api.data"
+                }
+              },
+              {
+                "key": "symbol",
+                "value": "{{ $input.symbol }}"
+              }
+            ],
+            "code": "def run(ctx):\n    payload = ctx.args.get('payload') or {}\n    symbol = str(ctx.args.get('symbol') or '')\n    raw_items = payload.get('items') if isinstance(payload, dict) else payload\n    if not isinstance(raw_items, list):\n        raw_items = []\n    rows = []\n    for idx, item in enumerate(raw_items):\n        if isinstance(item, dict):\n            rec = dict(item)\n            rec.setdefault('record_key', str(rec.get('id') or f'{symbol}:{idx}'))\n            rows.append(rec)\n    return {'items': rows, 'count': len(rows)}"
+          }
+        },
+        {
+          "id": "emit_data",
+          "type": "output.emit",
+          "label": "写入数据中心",
+          "connectFromId": "parse_records",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "parse_records.items"
+            },
+            "datasetName": "api_records",
+            "dedupeKey": "record_key",
+            "outputTargets": [
+              "local_db"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "pattern": "api_incremental_sync",
+      "shortLabel": "API 全量/增量双模式同步",
+      "badge": "增量去重",
+      "title": "通用 API 全量与增量双模式采集（内置 SQLite 缓存去重 + 水位线）",
+      "whenToUse": "需要支持首次全量初始化（syncMode=full）及后续定时增量拉取（syncMode=incremental），通过内置 SQLite 缓存实现水位线过滤与键级防重。",
+      "realWorldScenarios": [
+        "股票/基金/汇率日线行情首次全量拉取 + 每日定时增量追加",
+        "外部 REST API 订单/日志/新闻流周期性增量同步且零重复入库"
+      ],
+      "adaptationChecklist": [
+        "在 `inputs` 保留 `syncMode`（`full` | `incremental`）以及业务参数（如 `symbol`、`limit`、`startDate`）。",
+        "将 `check_incremental.config.itemKeyExpr`、`commit_*_cache.config.itemKeyExpr` 与 `emit_*.config.dedupeKey` 统一对齐到唯一业务主键（如 `record_key`）。",
+        "增量分支采用「先只读探测 (`checkNew`) → 幂等入库 (`output.emit`) → 成功后提交去重键 (`commitKeys`) → 单调推进水位线 (`advanceWatermark`)」，入库失败时绝不提前污染缓存。"
+      ],
+      "pitfalls": [
+        "严禁在 `output.emit` 入库成功前提前写入去重键或水位线，否则数据库写入失败会导致后续重试静默丢数。",
+        "全量与增量均使用带 `dedupeKey=\"record_key\"` 的幂等入库路径；重复全量同步会在数据中心原位更新，不产生重复行。",
+        "增量模式下若无新增数据（`freshCount == 0`），`output.emit` 收到空数组会安全输出 0 条且不报错，`advanceWatermark` 仅在新水位线严格大于旧值时推进。"
+      ],
+      "inputs": [
+        {
+          "name": "syncMode",
+          "type": "string",
+          "description": "同步模式：full（全量）或 incremental（增量）",
+          "required": false,
+          "default": "incremental"
+        },
+        {
+          "name": "symbol",
+          "type": "string",
+          "description": "目标标识（如股票代码）",
+          "required": false,
+          "default": "default"
+        },
+        {
+          "name": "limit",
+          "type": "number",
+          "description": "单次最大拉取条数",
+          "required": false,
+          "default": 60
+        },
+        {
+          "name": "startDate",
+          "type": "string",
+          "description": "可选起始日期（YYYY-MM-DD）",
+          "required": false,
+          "default": ""
+        }
+      ],
+      "stateSchema": [],
+      "nodes": [
+        {
+          "id": "start",
+          "type": "flow.start",
+          "label": "无浏览器入口",
+          "config": {
+            "browserMode": "none"
+          }
+        },
+        {
+          "id": "read_watermark",
+          "type": "io.cache",
+          "label": "读取增量水位线",
+          "connectFromId": "start",
+          "config": {
+            "operation": "get",
+            "namespace": "watermark_{{ $workflow.id }}",
+            "key": "{{ $input.symbol }}",
+            "hashKey": false,
+            "defaultValue": ""
+          }
+        },
+        {
+          "id": "fetch_api",
+          "type": "net.http_request",
+          "label": "拉取上游接口数据",
+          "connectFromId": "read_watermark",
+          "config": {
+            "method": "GET",
+            "url": "https://api.example.com/v1/series",
+            "queryParams": [
+              {
+                "key": "symbol",
+                "value": "{{ $input.symbol }}"
+              },
+              {
+                "key": "limit",
+                "value": "{{ $input.limit }}"
+              }
+            ],
+            "responseType": "json"
+          },
+          "policy": {
+            "timeoutMs": 20000,
+            "retryCount": 2,
+            "retryBackoffMs": 1000
+          }
+        },
+        {
+          "id": "normalize_and_filter",
+          "type": "code.script",
+          "label": "解析字段与水位线筛选",
+          "connectFromId": "fetch_api",
+          "config": {
+            "runtime": "purePython",
+            "args": [
+              {
+                "key": "payload",
+                "value": {
+                  "$kind": "ref",
+                  "path": "fetch_api.data"
+                }
+              },
+              {
+                "key": "syncMode",
+                "value": "{{ $input.syncMode }}"
+              },
+              {
+                "key": "watermark",
+                "value": {
+                  "$kind": "ref",
+                  "path": "read_watermark.value"
+                }
+              },
+              {
+                "key": "startDate",
+                "value": "{{ $input.startDate }}"
+              },
+              {
+                "key": "symbol",
+                "value": "{{ $input.symbol }}"
+              }
+            ],
+            "code": "def run(ctx):\n    payload = ctx.args.get('payload') or {}\n    mode = str(ctx.args.get('syncMode') or 'incremental').strip().lower()\n    watermark = str(ctx.args.get('watermark') or '').strip()\n    start_date = str(ctx.args.get('startDate') or '').strip()\n    symbol = str(ctx.args.get('symbol') or '').strip()\n    raw_items = payload.get('items') if isinstance(payload, dict) else payload\n    if not isinstance(raw_items, list):\n        raw_items = []\n    rows = []\n    for item in raw_items:\n        if not isinstance(item, dict):\n            continue\n        rec = dict(item)\n        dt = str(rec.get('date') or rec.get('updated_at') or '')\n        rec['record_key'] = f'{symbol}:{dt}' if dt else str(rec.get('id') or '')\n        if start_date and dt and dt < start_date:\n            continue\n        if mode == 'incremental' and watermark and dt and dt <= watermark:\n            continue\n        rows.append(rec)\n    latest = max((str(r.get('date') or '') for r in rows), default=watermark)\n    return {'items': rows, 'count': len(rows), 'latestWatermark': latest, 'syncMode': mode}"
+          }
+        },
+        {
+          "id": "mode_branch",
+          "type": "control.branch",
+          "label": "判断全量/增量模式",
+          "connectFromId": "normalize_and_filter",
+          "config": {
+            "mode": "structured",
+            "left": "{{ $input.syncMode }}",
+            "operator": "eq",
+            "right": "full"
+          }
+        },
+        {
+          "id": "emit_full",
+          "type": "output.emit",
+          "label": "全量幂等写入数据中心",
+          "connectFromId": "mode_branch",
+          "connectFromHandle": "if_true",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "normalize_and_filter.items"
+            },
+            "datasetName": "synced_records",
+            "dedupeKey": "record_key",
+            "outputTargets": [
+              "local_db"
+            ]
+          }
+        },
+        {
+          "id": "commit_full_cache",
+          "type": "io.cache",
+          "label": "全量入库后提交去重键",
+          "connectFromId": "emit_full",
+          "config": {
+            "operation": "commitKeys",
+            "namespace": "dedup_{{ $workflow.id }}",
+            "items": {
+              "$kind": "ref",
+              "path": "normalize_and_filter.items"
+            },
+            "itemKeyExpr": "record_key",
+            "ttlSeconds": "0"
+          }
+        },
+        {
+          "id": "save_watermark_full",
+          "type": "io.cache",
+          "label": "单调推进全量水位线",
+          "connectFromId": "commit_full_cache",
+          "config": {
+            "operation": "advanceWatermark",
+            "namespace": "watermark_{{ $workflow.id }}",
+            "key": "{{ $input.symbol }}",
+            "hashKey": false,
+            "value": {
+              "$kind": "ref",
+              "path": "normalize_and_filter.latestWatermark"
+            },
+            "ttlSeconds": "0"
+          }
+        },
+        {
+          "id": "check_incremental",
+          "type": "io.cache",
+          "label": "只读检测未入库增量项",
+          "connectFromId": "mode_branch",
+          "connectFromHandle": "else",
+          "config": {
+            "operation": "checkNew",
+            "namespace": "dedup_{{ $workflow.id }}",
+            "items": {
+              "$kind": "ref",
+              "path": "normalize_and_filter.items"
+            },
+            "itemKeyExpr": "record_key"
+          }
+        },
+        {
+          "id": "emit_incremental",
+          "type": "output.emit",
+          "label": "增量幂等写入数据中心",
+          "connectFromId": "check_incremental",
+          "config": {
+            "source": {
+              "$kind": "ref",
+              "path": "check_incremental.freshItems"
+            },
+            "datasetName": "synced_records",
+            "dedupeKey": "record_key",
+            "outputTargets": [
+              "local_db"
+            ]
+          }
+        },
+        {
+          "id": "commit_incremental_cache",
+          "type": "io.cache",
+          "label": "增量入库后提交去重键",
+          "connectFromId": "emit_incremental",
+          "config": {
+            "operation": "commitKeys",
+            "namespace": "dedup_{{ $workflow.id }}",
+            "items": {
+              "$kind": "ref",
+              "path": "check_incremental.freshItems"
+            },
+            "itemKeyExpr": "record_key",
+            "ttlSeconds": "0"
+          }
+        },
+        {
+          "id": "save_watermark_inc",
+          "type": "io.cache",
+          "label": "单调推进增量水位线",
+          "connectFromId": "commit_incremental_cache",
+          "config": {
+            "operation": "advanceWatermark",
+            "namespace": "watermark_{{ $workflow.id }}",
+            "key": "{{ $input.symbol }}",
+            "hashKey": false,
+            "value": {
+              "$kind": "ref",
+              "path": "normalize_and_filter.latestWatermark"
+            },
+            "ttlSeconds": "0"
+          }
+        }
+      ]
+    }
+  ]
+}

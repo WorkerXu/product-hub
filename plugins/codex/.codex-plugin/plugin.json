@@ -1,0 +1,42 @@
+{
+  "name": "product-hub",
+  "version": "0.2.4",
+  "description": "Orchestrate Code-First Python dataflows (HTTP & managed browser), shared modules, encrypted secret profiles, dry-runs, Task Center runs, Data Center queries, and schedules on Product Hub via 40 MCP tools.",
+  "author": {
+    "name": "Product Hub"
+  },
+  "homepage": "https://product-hub.xtmzb127896.space",
+  "repository": "https://github.com/WorkerXu/product-hub",
+  "license": "GeeFox Non-Commercial Source License v1.0",
+  "keywords": [
+    "dataflow",
+    "etl",
+    "api-sync",
+    "incremental-sync",
+    "scheduler",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Product Hub",
+    "shortDescription": "Code-First dataflow & API sync",
+    "longDescription": "Orchestrate general-purpose Code-First Python dataflows on Product Hub: probe HTTP endpoints, discover platform capabilities, manage shared modules & encrypted secret profiles, dry-run with stage timelines & quality checks, run tasks in Task Center, query Data Center, and manage recurring schedules.",
+    "developerName": "Product Hub",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Probe a public REST API and build a reusable full + incremental dataflow in Product Hub.",
+      "Dry-run my Product Hub workflow, verify output quality, run it in Task Center, and inspect Data Center records.",
+      "Create a daily incremental schedule for an existing Product Hub workflow."
+    ],
+    "logo": "./assets/icon.png",
+    "composerIcon": "./assets/icon.png",
+    "screenshots": [],
+    "brandColor": "#2563EB"
+  }
+}

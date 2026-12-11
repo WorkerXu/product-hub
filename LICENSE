@@ -1,0 +1,219 @@
+GeeFox Dual License
+(Non-Commercial Source License + Commercial License)
+
+Version 1.0
+Copyright (c) 2026 Yansong Zhu (朱岩松). All rights reserved.
+Website: https://geefox.org
+Contact: feedback@geefox.org
+
+Chinese version: see LICENSE.zh-CN.md
+
+--------------------------------------------------------------------------------
+1. DEFINITIONS
+--------------------------------------------------------------------------------
+
+"Licensor" means Yansong Zhu (朱岩松), the rights holder for GeeFox.
+Third-party components remain subject to Section 6.
+
+"Software" means the GeeFox source code, desktop application, backend services,
+workflow schemas, scripts, installers, documentation, and related assets made
+available by the Licensor, together with any modifications or derivative works
+created therefrom.
+
+"You" (or "Your") means an individual or legal entity exercising permissions
+granted by this Agreement.
+
+"Non-Commercial Use" means use solely for:
+  (a) personal learning, experimentation, or non-profit hobby projects;
+  (b) academic research or classroom education by accredited educational
+      institutions, provided no commercial product or paid service is offered;
+  (c) registered non-profit public-interest activities without commercial gain; or
+  (d) private internal technical evaluation and testing for a period of no more
+      than thirty (30) days, without deployment into any production workflow.
+
+"Commercial Use" means any use other than Non-Commercial Use, including without
+limitation:
+  (a) use by any for-profit company, commercial organization, or individual in
+      production environments or routine business/data-collection operations;
+  (b) offering the Software, any modified version, or any data/capabilities
+      generated through the Software as a hosted, SaaS, PaaS, API, managed, or
+      cloud scraping service to third parties;
+  (c) selling, licensing, sublicensing, bundling, OEM embedding, or otherwise
+      distributing the Software or derivative works for direct or indirect
+      commercial consideration or competitive advantage; or
+  (d) providing paid consulting, customization, training, or commercial support
+      services centered on the Software unless authorized in writing.
+
+--------------------------------------------------------------------------------
+2. DUAL-LICENSING MODEL
+--------------------------------------------------------------------------------
+
+The Software is offered under a Dual-Licensing Model:
+
+  (A) Part I — Non-Commercial Source License: governs source access and free
+      use strictly for Non-Commercial Use.
+  (B) Part II — Commercial License: required for Commercial Use outside the
+      permissions for official direct installers in Section 10.
+
+For uses outside the permissions in Part I and Section 10, You must enter into
+a separate written Commercial License Agreement with the Licensor before use.
+
+--------------------------------------------------------------------------------
+3. PART I — NON-COMMERCIAL SOURCE LICENSE
+--------------------------------------------------------------------------------
+
+3.1 Grant of Non-Commercial Rights
+Subject to Your full compliance with the conditions in Section 3.2 and the
+restrictions in Section 3.3, the Licensor grants You a revocable, worldwide,
+non-exclusive, non-transferable, royalty-free, non-sublicensable license to:
+  (a) inspect, download, compile, install, and execute the Software strictly
+      for Non-Commercial Use;
+  (b) modify the source code and create derivative works strictly for
+      Non-Commercial Use; and
+  (c) redistribute verbatim or modified source/binary copies strictly for
+      Non-Commercial Use, free of any fee or commercial consideration.
+
+3.2 Mandatory Conditions
+Any exercise of rights under Section 3.1 is conditioned upon all of the
+following:
+  (a) You must retain intact all copyright, attribution, and license notices
+      (including this LICENSE file and LICENSE.zh-CN.md) in all copies and
+      substantial portions of the Software;
+  (b) if You modify the Software, You must include prominent notices stating
+      that You modified the files and the date of modification; and
+  (c) if You redistribute the Software or derivative works for Non-Commercial
+      Use, You must distribute them under this exact GeeFox Dual License and may
+      not impose additional commercial restrictions or re-license them under
+      permissive or different open-source licenses (such as MIT/Apache/BSD).
+
+3.3 Restrictions
+You may NOT, under Part I:
+  (a) use the Software or any derivative work for any Commercial Use;
+  (b) bypass, obscure, or remove copyright notices, license files, or GeeFox
+      brand attribution;
+  (c) deploy the Software to scrape, probe, or automate third-party systems in
+      violation of applicable laws, regulations, or binding contractual duties;
+      or
+  (d) claim endorsement, sponsorship, or partnership by the Licensor or GeeFox
+      without prior written consent.
+
+--------------------------------------------------------------------------------
+4. PART II — COMMERCIAL LICENSE
+--------------------------------------------------------------------------------
+
+4.1 Commercial Authorization Requirement
+Except for use expressly permitted under Section 10, any enterprise,
+organization, team, or individual engaging in Commercial Use must obtain a
+written Commercial License from the Licensor before putting the Software into
+commercial or production use.
+
+4.2 Scope of Commercial License
+A signed Commercial License Agreement may grant expanded rights as agreed in
+writing, including:
+  (a) enterprise production deployment across servers, desktops, and teams;
+  (b) SaaS, managed hosting, API integration, and commercial data services;
+  (c) white-labeling, OEM bundling, and proprietary derivative distribution
+      without public disclosure obligations; and
+  (d) dedicated technical support, SLA commitments, and custom engineering.
+
+4.3 Obtaining a Commercial License
+To request pricing or negotiate a Commercial License, contact:
+  - Rights holder: Yansong Zhu (朱岩松)
+  - Email: feedback@geefox.org
+  - Website: https://geefox.org
+
+In the event of any conflict between this file and a duly executed Commercial
+License Agreement signed by the Licensor, the Commercial License Agreement shall
+govern with respect to the licensed scope.
+
+--------------------------------------------------------------------------------
+5. TRADEMARKS AND BRANDING
+--------------------------------------------------------------------------------
+
+Nothing in this Agreement grants You any right, title, or license to use the
+names "GeeFox", "GeeFox Desktop", "GeeFox Core", "geefox.org", or any
+associated logos, icons, or trademarks, except as strictly required to retain
+required copyright and origin notices.
+
+--------------------------------------------------------------------------------
+6. THIRD-PARTY COMPONENTS
+--------------------------------------------------------------------------------
+
+The Software incorporates or distributes third-party open-source packages and
+runtimes (including Electron, Playwright, Chromium components, Python runtime
+and packages, Arco Design, FlowGram.AI, and others). Each third-party component
+remains governed by its own respective license notices and terms.
+
+--------------------------------------------------------------------------------
+7. DISCLAIMER OF WARRANTY
+--------------------------------------------------------------------------------
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE SOFTWARE UNDER PART I IS
+PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR
+A PARTICULAR PURPOSE, TITLE, ACCURACY, QUIET ENJOYMENT, OR NON-INFRINGEMENT.
+YOU BEAR THE SOLE RISK AS TO THE QUALITY, PERFORMANCE, COMPLIANCE, AND RESULTS
+OF USING THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+8. LIMITATION OF LIABILITY
+--------------------------------------------------------------------------------
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL THE
+LICENSOR OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, PUNITIVE, OR CONSEQUENTIAL DAMAGES (INCLUDING PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES, LOSS OF USE, DATA, OR PROFITS, OR BUSINESS
+INTERRUPTION) ARISING IN ANY WAY OUT OF THE USE OF OR INABILITY TO USE THE
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+--------------------------------------------------------------------------------
+9. TERMINATION AND GENERAL TERMS
+--------------------------------------------------------------------------------
+
+9.1 Termination
+Any breach of Section 3 automatically terminates Your rights under Part I without
+prior notice. Upon termination, You must immediately cease all use and
+distribution of the Software and destroy all copies under Your control, unless
+You obtain a valid Commercial License or cure within a written grace period
+granted by the Licensor.
+
+9.2 Severability
+If any provision of this Agreement is held invalid or unenforceable, the
+remaining provisions shall remain in full force and effect.
+
+9.3 Language
+This English text (LICENSE) and its Chinese translation (LICENSE.zh-CN.md) are
+both provided for clarity. In the event of ambiguity regarding commercial
+agreements executed with the Licensor, the signed Commercial License Agreement
+shall govern.
+
+--------------------------------------------------------------------------------
+10. OFFICIAL PREBUILT INSTALLERS
+--------------------------------------------------------------------------------
+
+This section applies to GeeFox Desktop installers made available for direct
+download through official GeeFox release channels by the Licensor or with the
+Licensor's authorization. Subject to Section 6, this section governs those
+installers if another provision of this public license conflicts with it.
+
+10.1 Free Desktop Use
+Individuals and company employees may download and run unmodified official
+direct installers on desktop computers and use the unmodified GeeFox Desktop
+application for everyday personal or internal workplace use.
+Standard features used within this scope require no separate Commercial License
+or per-seat license fee.
+
+10.2 Package Manager Indexing
+Reputable package managers and catalogs, including winget and Scoop, may list
+the original official download URLs and their SHA-256 checksums. This permission
+is limited to indexing and linking and does not authorize bundling, mirroring,
+or changing the installer payload.
+
+10.3 Prohibited Actions
+You may not repackage or modify an official installer, wrap or bundle it with
+third-party downloaders, adware, or installers, or mirror a modified installer
+and present it as an official GeeFox package. Without the Licensor's written
+authorization, You may not resell an official installer, whether unmodified or
+repackaged, for profit through third-party marketplaces, auction platforms,
+or paid download portals such as Xianyu, Taobao, or commercial download
+aggregators.
