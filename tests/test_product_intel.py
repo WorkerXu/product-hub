@@ -2930,6 +2930,11 @@ async def test_v2_vlm_open_exit_consistency_gate_pair_audit_and_multivalue_delim
        `pairVerifyThinking='always'` gracefully falls back to Instruct on `ModelTruncationError`.
     """
     from product_intel.model_client import extract_json_from_text
+    from product_intel.tree_runner import _is_bilingual_slash_component
+
+    assert _is_bilingual_slash_component("ACME/星辰", "星辰") is True
+    assert _is_bilingual_slash_component("玫瑰金/精钢", "精钢") is False
+    assert _is_bilingual_slash_component("碳/树脂", "树脂") is False
 
     assert extract_json_from_text('{"reason": "ok", "consistent": true}}') == {"reason": "ok", "consistent": True}
     assert extract_json_from_text('{"reason": "二者均归入"精钢"类目", "same": true}') == {

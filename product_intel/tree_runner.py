@@ -88,16 +88,26 @@ def _is_cross_script_pair(a: str, b: str) -> bool:
 
 
 def _is_bilingual_slash_component(raw_term: str, target_term: str) -> bool:
-    """Return True when `raw_term` is a slash-delimited bilingual/alias wrapper containing `target_term`
-    (e.g. 'ACME/星辰' -> '星辰'), which is a purely structural extraction rather than a semantic rewrite.
+    """Return True ONLY when `raw_term` is a cross-script bilingual slash wrapper containing
+    `target_term` (e.g. 'ACME/星辰' -> '星辰'), never for same-script composite slash terms
+    (e.g. 'A金属/B金属' or '碳/树脂') which represent distinct composite materials.
     """
     if "/" not in raw_term and "／" not in raw_term:
         return False
     target_k = normalize_alias_key(target_term)
     if not target_k:
         return False
-    parts = [normalize_alias_key(p) for p in re.split(r"[/／]", raw_term) if p.strip()]
-    return target_k in parts
+    raw_parts = [p.strip() for p in re.split(r"[/／]", raw_term) if p.strip()]
+    if len(raw_parts) < 2:
+        return False
+    matched_idx = [i for i, p in enumerate(raw_parts) if normalize_alias_key(p) == target_k]
+    if not matched_idx:
+        return False
+    return any(
+        _is_cross_script_pair(raw_parts[j], target_term)
+        for j in range(len(raw_parts))
+        if j not in matched_idx
+    )
 
 
 def _terms_share_root(a: str, b: str) -> bool:
