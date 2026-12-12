@@ -1,0 +1,276 @@
+{
+  "name": "首饰/饰品",
+  "routeAttrCode": "category",
+  "routeCanonicalName": "首饰/饰品",
+  "sortOrder": 30,
+  "terminal": false,
+  "disabledAttrCodes": [],
+  "attributes": [
+    {
+      "code": "jewelry_style",
+      "label": "首饰款式",
+      "description": "首饰款式（项链/耳环/戒指/手镯/手链/吊坠/胸针等）",
+      "extractionHint": "提取首饰款式（如项链、耳环、耳钉、耳夹、戒指、手镯、手链、手环、吊坠、胸针、脚链；无文本依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 100,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "whole_jewelry",
+        "regionDescription": "entire jewelry piece",
+        "valueField": "jewelryStyle",
+        "visualSchema": {
+          "jewelryStyle": ["项链", "耳环", "戒指", "手镯", "手链", "吊坠", "胸针", "不确定"]
+        },
+        "observationValueRules": [
+          {"when": {"jewelryStyle": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "styles.json"
+      },
+      "parseConfig": {
+        "structuredMode": "none",
+        "nestedKeyAliases": ["款式", "首饰款式", "品类"],
+        "rejectDigits": true
+      }
+    },
+    {
+      "code": "metal",
+      "label": "贵金属材质",
+      "description": "首饰带成色的贵金属写法（仅文本/结构化抽取；非贵金属留空）",
+      "extractionHint": "仅在原文明确写出贵金属（金/铂金/钯金/银及其成色，如 18K白金、18K玫瑰金、18K黄金、18K金、Au750、铂金、950铂金、Pt950、925银、纯银、足金、K金、玫瑰金、黄金、白金）时提取最具体的带成色写法；若商品为非贵金属材质（如合金、黄铜、金属、精钢、皮革、珐琅、树脂、织物、人造水晶），metal 必须留空（null）！若结构化字段只写了粗泛的「K金/金/银」而正文有更具体成色与色泽（如 18K玫瑰金、925银），务必取更具体写法。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 110,
+      "valueType": "composite",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["material_name", "metal"],
+      "groupingConfig": {
+        "archetype": "composite",
+        "granularity": "specific",
+        "vocabFile": "materials.json"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "textOnly": true,
+        "nestedKeyAliases": ["贵金属", "贵金属材质", "金属材质", "材质"],
+        "coarseValues": ["金", "K金", "18K", "18K金", "银", "铂金", "白金", "黄金", "玫瑰金"],
+        "refinementFamilies": {
+          "金": ["18K金", "18K黄金", "18K白金", "18K玫瑰金", "18K红金", "14K金", "24K金", "足金", "Au750", "黄金", "白金", "玫瑰金"],
+          "K金": ["18K金", "18K黄金", "18K白金", "18K玫瑰金", "18K红金", "14K金", "14K黄金", "14K白金", "14K玫瑰金", "10K金", "Au750"],
+          "18K": ["18K金", "18K黄金", "18K白金", "18K玫瑰金", "18K红金"],
+          "18K金": ["18K黄金", "18K白金", "18K玫瑰金", "18K红金"],
+          "铂金": ["950铂金", "Pt950", "Pt950铂金", "900铂金", "Pt900"],
+          "银": ["925银", "925纯银", "S925", "S925银", "纯银", "足银", "999纯银"]
+        },
+        "includePatterns": [
+          "(?:24|22|18|14|10|9)\\s*[kK]",
+          "[kK]金",
+          "(?:Au|AU|au)\\s*(?:750|585|999|990|916)",
+          "750金",
+          "足金",
+          "千足金",
+          "黄金",
+          "白金",
+          "玫瑰金",
+          "红金",
+          "铂金",
+          "(?:Pt|PT|pt)\\s*(?:950|900|990|999)",
+          "950铂",
+          "钯金",
+          "(?:925|S925|s925|999|990|纯|足|泰|苗|白)?银"
+        ],
+        "excludePatterns": [
+          "镀金", "包金", "镀银", "仿金", "金色", "银色", "玫瑰金色", "人造", "合金", "黄铜", "精钢", "不锈钢", "皮革", "珐琅", "树脂", "织物", "塑料", "亚克力"
+        ],
+        "excludeSpanPatterns": [
+          "金色", "银色", "玫瑰金色", "红金色", "白金色", "镀金", "包金", "镀银"
+        ]
+      }
+    },
+    {
+      "code": "material",
+      "label": "主材质",
+      "description": "首饰主材质大类（贵金属/银/合金/皮革等，由成色词典确定性推导）",
+      "extractionHint": "提取首饰主材质大类（贵金属、银、合金、皮革、珐琅、树脂、织物、精钢、陶瓷、珍珠、水晶等；贵金属含18K/750/铂金/黄金/玫瑰金/白金/K金等归「贵金属」，925银/纯银/足银归「银」，黄铜/铜/金属/镀金归「合金」；标题中若明确写出非贵金属物理材质如珐琅、金属、合金、皮革、树脂、织物、水晶务必提取；注意「金色/银色/玫瑰金色」仅表示颜色而非材质，切勿当成材质）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 115,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["material_name", "material"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "materials.json"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["材质", "主材质"],
+        "deriveFromAttr": "metal",
+        "excludePatterns": ["^(?:玫瑰|红|白|黄|香槟|浅|淡)?金色$", "^银色$"],
+        "excludeSpanPatterns": ["^(?:玫瑰|红|白|黄|香槟|浅|淡)?金色$", "^银色$"],
+        "coarseCategoryRules": [
+          {
+            "category": "贵金属",
+            "exact": [
+              "贵金属", "18K", "18k", "18K金", "18k金", "18K黄金", "18k黄金", "18K白金", "18k白金",
+              "18K玫瑰金", "18k玫瑰金", "18K红金", "18k红金", "14K", "14K金", "14K黄金", "14K白金", "14K玫瑰金",
+              "24K", "24K金", "22K", "22K金", "10K", "10K金", "K金", "k金",
+              "750", "Au750", "AU750", "G750", "足金", "千足金", "黄金", "白金", "玫瑰金", "红金",
+              "铂金", "950铂金", "Pt950", "PT950", "Pt950铂金", "900铂金", "Pt900", "PT900", "Pt990", "钯金", "金饰"
+            ],
+            "patterns": [
+              "(?:24|22|18|14|10|9)\\s*[kK]",
+              "[kK]金",
+              "(?:Au|AU|G)\\s*(?:750|585|999|990)",
+              "(?:Pt|PT)\\s*(?:950|900|990|999)",
+              "铂金", "钯金", "足金", "黄金(?!色)", "白金(?!色)", "玫瑰金(?!色)", "红金(?!色)"
+            ]
+          },
+          {
+            "category": "银",
+            "exact": ["银", "纯银", "足银", "925银", "925纯银", "S925", "S925银", "s925", "999银", "999纯银", "990银", "泰银", "银饰"],
+            "patterns": ["(?:925|S925|999|990|纯|足|泰)?银(?!色)"]
+          },
+          {
+            "category": "合金",
+            "exact": ["合金", "金属", "黄铜", "铜", "铜合金", "锌合金", "钛钢", "镀金", "镀银", "镀钯", "精钢", "不锈钢", "316L精钢", "金属/黄铜"],
+            "patterns": ["合金", "黄铜", "铜", "镀金", "镀银", "精钢", "不锈钢", "钛钢", "^金属$"]
+          },
+          {
+            "category": "皮革",
+            "exact": ["皮革", "牛皮", "小牛皮", "羊皮", "小羊皮", "鳄鱼皮", "真皮", "皮质"],
+            "patterns": ["皮", "革"]
+          },
+          {
+            "category": "珐琅",
+            "exact": ["珐琅", "景泰蓝", "漆艺"],
+            "patterns": ["珐琅"]
+          },
+          {
+            "category": "树脂",
+            "exact": ["树脂", "亚克力", "塑料", "有机玻璃", "醋酸纤维"],
+            "patterns": ["树脂", "亚克力", "塑料"]
+          },
+          {
+            "category": "织物",
+            "exact": ["织物", "丝绸", "真丝", "棉", "绳", "编织绳", "尼龙", "绸缎"],
+            "patterns": ["织物", "丝", "棉", "绳", "布"]
+          },
+          {
+            "category": "陶瓷",
+            "exact": ["陶瓷", "精密陶瓷"],
+            "patterns": ["陶瓷"]
+          },
+          {
+            "category": "水晶",
+            "exact": ["水晶", "人造水晶", "仿水晶", "玻璃", "琉璃"],
+            "patterns": ["水晶", "玻璃", "琉璃"]
+          }
+        ]
+      }
+    },
+    {
+      "code": "gemstone",
+      "label": "宝石镶嵌",
+      "description": "首饰宝石镶嵌种类或无镶嵌（钻石/珍珠/蓝宝石/红宝石/祖母绿/玛瑙/贝母/水晶/无等）",
+      "extractionHint": "提取原文明确提及的宝石或镶嵌材质（如钻石、珍珠、红宝石、蓝宝石、祖母绿、绿松石、孔雀石、红玉髓、黑玛瑙、虎眼石、珍珠母贝、人造水晶、锆石）；仅当原文有明确无镶嵌证据（如「无镶嵌」「素金」「素圈」「无钻」「素面」）时输出「无」；原文未提镶嵌与否时留空（null）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 120,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "whole_jewelry",
+        "regionDescription": "jewelry surface and gemstone setting area",
+        "visualScope": "presence_only",
+        "valueField": "gemPresence",
+        "visualSchema": {
+          "gemPresence": ["有镶嵌", "无", "不确定"]
+        },
+        "observationValueRules": [
+          {"when": {"gemPresence": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "specific",
+        "vocabFile": "materials.json"
+      },
+      "parseConfig": {
+        "structuredMode": "none",
+        "nestedKeyAliases": ["宝石", "宝石镶嵌", "镶嵌", "主石", "配石"],
+        "allowNegativeValues": ["无"],
+        "negativeEvidenceTokens": ["无镶嵌", "未镶嵌", "不镶嵌", "无钻", "不带钻", "无宝石", "素金", "素圈", "素面", "光面无钻"],
+        "valueMap": {
+          "镶钻": "钻石",
+          "满钻": "钻石",
+          "带钻": "钻石",
+          "碎钻": "钻石",
+          "单钻": "钻石",
+          "排钻": "钻石",
+          "钻": "钻石",
+          "无镶嵌": "无",
+          "未镶嵌": "无",
+          "无钻": "无",
+          "素金": "无",
+          "素圈": "无"
+        }
+      }
+    },
+    {
+      "code": "ring_or_size",
+      "label": "圈号/尺寸",
+      "description": "首饰圈号、手围或尺码（仅文本/结构化抽取）",
+      "extractionHint": "提取首饰明确的圈号、手围或尺码（如 52、58、12号、16cm、70、均码、F；必须有原文依据，绝不把金属成色 18K/750/925 或型号编号误当圈号）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 130,
+      "valueType": "text",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "none",
+      "extractionStrategy": "raw_only",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "measure",
+        "granularity": "measure"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "textOnly": true,
+        "nestedKeyAliases": ["圈号", "手围", "尺码", "大小", "尺寸", "链长"],
+        "measureKind": "pattern",
+        "validPatterns": [
+          "^\\d+(?:\\.\\d+)?\\s*(?:号|cm|厘米|mm|毫米|寸|英寸|码)?$",
+          "^均码$",
+          "^[Ff]$"
+        ],
+        "rejectExactValues": ["18", "750", "925", "950", "999", "990", "24", "14"],
+        "uppercase": true
+      }
+    }
+  ]
+}

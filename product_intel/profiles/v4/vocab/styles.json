@@ -1,0 +1,105 @@
+{
+  "groups": [
+    {
+      "attrCodes": ["bag_style"],
+      "scopeKey": "",
+      "items": [
+        {"groupCode": "bag_handbag", "canonicalName": "手提包", "aliases": ["手提", "提包", "手袋", "手拎包", "铂金包", "凯莉包", "波士顿包", "保龄球包", "贝壳包", "菜篮子"]},
+        {"groupCode": "bag_shoulder", "canonicalName": "单肩包", "aliases": ["单肩", "腋下包", "单肩腋下包", "腋下包单肩包", "法棍包", "链条包", "流浪包", "嬉皮包", "麻将包"]},
+        {"groupCode": "bag_crossbody", "canonicalName": "斜挎包", "aliases": ["斜挎", "斜背包", "斜跨包", "邮差包", "马鞍包", "相机包", "盒子包", "箱子包", "单肩斜挎包", "手提斜挎包", "单肩斜挎手提包"]},
+        {"groupCode": "bag_backpack", "canonicalName": "双肩包", "aliases": ["双肩", "双肩背包", "背包", "书包"]},
+        {"groupCode": "bag_wallet", "canonicalName": "钱包", "aliases": ["钱夹", "长款钱包", "短款钱包", "对折钱包", "三折钱包", "拉链钱包", "零钱包", "手拿钱包", "WOC", "链条钱包"]},
+        {"groupCode": "bag_cardholder", "canonicalName": "卡包", "aliases": ["卡夹", "卡片夹", "名片夹", "证件夹", "护照夹", "钥匙包"]},
+        {"groupCode": "bag_tote", "canonicalName": "托特包", "aliases": ["托特", "购物袋", "妈咪包", "大托特"]},
+        {"groupCode": "bag_bucket", "canonicalName": "水桶包", "aliases": ["水桶", "抽绳水桶包"]},
+        {"groupCode": "bag_clutch", "canonicalName": "手拿包", "aliases": ["手拿", "手包", "晚宴包", "信封包", "夹包"]},
+        {"groupCode": "bag_briefcase", "canonicalName": "公文包", "aliases": ["商务包", "电脑包", "文件包"]},
+        {"groupCode": "bag_waist", "canonicalName": "腰包", "aliases": ["胸包", "斜挎腰包", "运动腰包"]},
+        {"groupCode": "bag_cosmetic", "canonicalName": "化妆包", "aliases": ["洗漱包", "收纳包", "化妆箱", "高雅德收纳盒"]},
+        {"groupCode": "bag_travel", "canonicalName": "旅行包", "aliases": ["旅行袋", "行李袋", "健身包", "圆筒旅行包"]},
+        {"groupCode": "bag_luggage", "canonicalName": "拉杆箱", "aliases": ["行李箱", "登机箱", "旅行箱", "托运箱", "鞋盒式旅行箱", "硬箱"]}
+      ]
+    },
+    {
+      "attrCodes": ["size_class"],
+      "scopeKey": "",
+      "items": [
+        {"groupCode": "size_mini", "canonicalName": "迷你", "aliases": ["超迷你", "迷你号", "Mini", "Nano", "Micro", "XS"]},
+        {"groupCode": "size_small", "canonicalName": "小号", "aliases": ["小", "Small", "PM", "BB", "S"]},
+        {"groupCode": "size_medium", "canonicalName": "中号", "aliases": ["中", "Medium", "MM", "M"]},
+        {"groupCode": "size_large", "canonicalName": "大号", "aliases": ["大", "超大", "超大号", "Large", "GM", "L", "XL"]}
+      ]
+    },
+    {
+      "attrCodes": ["jewelry_style"],
+      "scopeKey": "",
+      "items": [
+        {"groupCode": "jwl_necklace", "canonicalName": "项链", "aliases": ["锁骨链", "毛衣链", "颈链", "项圈", "长项链", "吊坠项链"]},
+        {"groupCode": "jwl_earring", "canonicalName": "耳环", "aliases": ["耳钉", "耳夹", "耳坠", "耳线", "耳扣", "耳骨夹", "耳饰"]},
+        {"groupCode": "jwl_ring", "canonicalName": "戒指", "aliases": ["指环", "对戒", "尾戒", "婚戒", "求婚戒指", "结婚戒指"]},
+        {"groupCode": "jwl_bangle", "canonicalName": "手镯", "aliases": ["手环", "开口手镯", "硬手镯"]},
+        {"groupCode": "jwl_bracelet", "canonicalName": "手链", "aliases": ["链式手链", "手绳"]},
+        {"groupCode": "jwl_pendant", "canonicalName": "吊坠", "aliases": ["挂坠", "项坠"]},
+        {"groupCode": "jwl_brooch", "canonicalName": "胸针", "aliases": ["领针", "别针"]},
+        {"groupCode": "jwl_anklet", "canonicalName": "脚链", "aliases": ["脚镯"]}
+      ]
+    },
+    {
+      "attrCodes": ["apparel_style"],
+      "scopeKey": "",
+      "items": [
+        {"groupCode": "app_tshirt", "canonicalName": "T恤", "aliases": ["短袖T恤", "长袖T恤", "圆领T恤", "印花T恤", "t恤", "Polo衫", "短袖Polo衫", "POLO衫"]},
+        {"groupCode": "app_shirt", "canonicalName": "衬衫", "aliases": ["衬衣", "长袖衬衫", "短袖衬衫", "牛仔衬衫", "雪纺衬衫"]},
+        {"groupCode": "app_hoodie", "canonicalName": "卫衣", "aliases": ["连帽卫衣", "圆领卫衣", "套头卫衣", "拉链卫衣"]},
+        {"groupCode": "app_sweater", "canonicalName": "毛衣", "aliases": ["针织衫", "羊毛衫", "羊绒衫", "羊毛衫毛衣", "针织毛衣", "高领毛衣", "套头毛衣", "开衫", "针织开衫"]},
+        {"groupCode": "app_down_jacket", "canonicalName": "羽绒服", "aliases": ["派克羽绒服", "长款羽绒服", "短款羽绒服", "羽绒马甲", "羽绒外套"]},
+        {"groupCode": "app_padded_jacket", "canonicalName": "棉服", "aliases": ["棉衣", "棉袄", "绗缝棉服"]},
+        {"groupCode": "app_trench", "canonicalName": "风衣", "aliases": ["中长款风衣", "长款风衣", "短款风衣"]},
+        {"groupCode": "app_coat", "canonicalName": "大衣", "aliases": ["毛呢大衣", "羊绒大衣", "羊毛大衣", "派克大衣", "皮草大衣", "呢子大衣"]},
+        {"groupCode": "app_jacket", "canonicalName": "夹克", "aliases": ["夹克外套", "外套", "连帽夹克", "连帽夹克外套", "牛仔夹克", "飞行员夹克", "棒球服", "皮衣", "皮夹克", "冲锋衣", "防晒衣"]},
+        {"groupCode": "app_blazer", "canonicalName": "西装", "aliases": ["西服", "西装外套", "西服外套", "西服套装", "小西装"]},
+        {"groupCode": "app_vest", "canonicalName": "马甲", "aliases": ["背心", "针织背心", "吊带背心"]},
+        {"groupCode": "app_dress", "canonicalName": "连衣裙", "aliases": ["短袖连衣裙", "长袖连衣裙", "吊带连衣裙", "针织连衣裙", "礼服裙", "长裙"]},
+        {"groupCode": "app_skirt", "canonicalName": "半身裙", "aliases": ["半身长裙", "百褶裙", "包臀裙", "短裙", "A字裙", "伞裙"]},
+        {"groupCode": "app_jeans", "canonicalName": "牛仔裤", "aliases": ["直筒牛仔裤", "修身牛仔裤", "阔腿牛仔裤", "休闲牛仔裤"]},
+        {"groupCode": "app_trousers", "canonicalName": "休闲裤", "aliases": ["长裤", "西裤", "西装裤", "运动裤", "慢跑裤", "阔腿裤", "直筒裤", "工装裤", "束脚裤", "长款休闲裤", "修身休闲裤", "打底裤"]},
+        {"groupCode": "app_shorts", "canonicalName": "短裤", "aliases": ["牛仔短裤", "运动短裤", "休闲短裤", "五分裤", "沙滩裤"]},
+        {"groupCode": "app_cape", "canonicalName": "斗篷", "aliases": ["无袖斗篷", "披风", "斗篷外套"]},
+        {"groupCode": "app_socks", "canonicalName": "袜子", "aliases": ["连裤袜", "丝袜", "长筒袜", "中筒袜", "短袜", "船袜", "棉袜"]}
+      ]
+    },
+    {
+      "attrCodes": ["shoe_style"],
+      "scopeKey": "",
+      "items": [
+        {"groupCode": "shoe_sneaker", "canonicalName": "运动鞋", "aliases": ["跑步鞋", "慢跑鞋", "老爹鞋", "篮球鞋", "网球鞋", "训练鞋", "户外鞋", "德训鞋"]},
+        {"groupCode": "shoe_skate", "canonicalName": "板鞋", "aliases": ["时尚板鞋", "小白鞋", "脏脏鞋", "帆布鞋", "低帮板鞋", "高帮板鞋"]},
+        {"groupCode": "shoe_boot", "canonicalName": "靴子", "aliases": ["短靴", "长靴", "高筒靴", "中筒靴", "过膝靴", "马丁靴", "切尔西靴", "雪地靴", "雨靴", "袜靴", "骑士靴", "裸靴", "靴"]},
+        {"groupCode": "shoe_slipper", "canonicalName": "拖鞋", "aliases": ["凉拖", "人字拖", "勃肯鞋", "毛毛拖鞋", "H型拖鞋"]},
+        {"groupCode": "shoe_sandal", "canonicalName": "凉鞋", "aliases": ["高跟凉鞋", "高跟时尚凉鞋", "平底凉鞋", "罗马凉鞋", "一字带凉鞋"]},
+        {"groupCode": "shoe_flat_dress", "canonicalName": "单鞋", "aliases": ["平底鞋", "乐福鞋", "牛津鞋", "德比鞋", "布洛克鞋", "玛丽珍鞋", "穆勒鞋", "芭蕾舞鞋", "豆豆鞋", "渔夫鞋", "船鞋", "高跟鞋", "细跟鞋", "粗跟鞋", "坡跟鞋", "皮鞋"]}
+      ]
+    },
+    {
+      "attrCodes": ["accessory_style"],
+      "scopeKey": "",
+      "items": [
+        {"groupCode": "acc_scarf", "canonicalName": "围巾", "aliases": ["羊绒围巾", "羊毛围巾", "围脖"]},
+        {"groupCode": "acc_silk_scarf", "canonicalName": "丝巾", "aliases": ["真丝丝巾", "方巾", "窄丝巾", "领巾", "丝带"]},
+        {"groupCode": "acc_shawl", "canonicalName": "披肩", "aliases": ["大披肩", "围巾披肩"]},
+        {"groupCode": "acc_eyewear", "canonicalName": "眼镜", "aliases": ["太阳镜", "太阳眼镜", "墨镜", "光学镜", "光学眼镜", "平光镜", "眼镜架", "眼镜框"]},
+        {"groupCode": "acc_belt", "canonicalName": "腰带", "aliases": ["皮带", "裤带"]},
+        {"groupCode": "acc_hat", "canonicalName": "帽子", "aliases": ["棒球帽", "鸭舌帽", "渔夫帽", "贝雷帽", "毛线帽", "针织帽", "遮阳帽", "草帽", "礼帽", "冷帽"]},
+        {"groupCode": "acc_tie", "canonicalName": "领带", "aliases": ["领结", "真丝领带"]},
+        {"groupCode": "acc_pen", "canonicalName": "笔", "aliases": ["钢笔", "墨水笔", "圆珠笔", "宝珠笔", "签字笔", "中性笔", "走珠笔"]},
+        {"groupCode": "acc_bag_charm", "canonicalName": "包挂件", "aliases": ["包挂饰", "包包挂件", "手袋挂件", "包袋挂件", "挂饰"]},
+        {"groupCode": "acc_keychain", "canonicalName": "钥匙扣", "aliases": ["钥匙链", "钥匙环"]},
+        {"groupCode": "acc_bag_strap", "canonicalName": "包肩带", "aliases": ["包带", "包包肩带", "替换肩带", "宽肩带"]},
+        {"groupCode": "acc_phone_lanyard", "canonicalName": "手机挂绳", "aliases": ["挂绳", "手机链"]},
+        {"groupCode": "acc_gloves", "canonicalName": "手套", "aliases": ["皮手套", "羊绒手套", "针织手套"]},
+        {"groupCode": "acc_cufflinks", "canonicalName": "袖扣", "aliases": ["领带夹"]},
+        {"groupCode": "acc_hair", "canonicalName": "发饰", "aliases": ["发箍", "发夹", "发圈", "发抓"]}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,125 @@
+{
+  "name": "服装",
+  "routeAttrCode": "category",
+  "routeCanonicalName": "服装",
+  "sortOrder": 40,
+  "terminal": false,
+  "disabledAttrCodes": [],
+  "attributes": [
+    {
+      "code": "apparel_style",
+      "label": "服装款式",
+      "description": "服装款式类型（含袜子、连裤袜、无袖斗篷）",
+      "extractionHint": "提取服装款式（如T恤、Polo衫、衬衫、卫衣、毛衣、针织衫、开衫、羽绒服、棉服、风衣、大衣、夹克、外套、西装、皮衣、马甲、连衣裙、半身裙、牛仔裤、休闲裤、西裤、运动裤、短裤、背心、无袖斗篷、斗篷、袜子、连裤袜等；无文本依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 100,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "garment",
+        "regionDescription": "primary garment item excluding model and background",
+        "valueField": "apparelStyle",
+        "visualSchema": {
+          "apparelStyle": [
+            "T恤", "衬衫", "卫衣", "毛衣", "针织衫", "羽绒服", "棉服", "风衣",
+            "大衣", "夹克", "外套", "西装", "连衣裙", "半身裙", "牛仔裤", "休闲裤",
+            "短裤", "斗篷", "袜子", "不确定"
+          ]
+        },
+        "observationValueRules": [
+          {"when": {"apparelStyle": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "styles.json"
+      },
+      "parseConfig": {
+        "structuredMode": "none",
+        "nestedKeyAliases": ["款式", "服装款式", "品类"],
+        "rejectDigits": true
+      }
+    },
+    {
+      "code": "sex",
+      "label": "适用性别",
+      "description": "服装适用性别（男/女/中性）",
+      "extractionHint": "提取服装适用性别（男款/男士、女款/女士、中性/男女同款；无明确表述留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 110,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["sex"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "styles.json"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "nestedKeyAliases": ["适用性别", "性别", "适用人群"],
+        "rejectDigits": true,
+        "valueMap": {
+          "男": "男款",
+          "男士": "男款",
+          "男性": "男款",
+          "男装": "男款",
+          "男款": "男款",
+          "女": "女款",
+          "女士": "女款",
+          "女性": "女款",
+          "女装": "女款",
+          "女款": "女款",
+          "中性": "中性",
+          "中性款": "中性",
+          "男女同款": "中性",
+          "男女通用": "中性",
+          "情侣款": "中性"
+        }
+      }
+    },
+    {
+      "code": "season",
+      "label": "季别",
+      "description": "服装发布季别或季节（如 FW21、SS22、冬季，仅文本/结构化抽取）",
+      "extractionHint": "提取原文明确提及的季别或季节（如 SS22、FW22、SS23、秋冬22、春季、夏季、秋季、冬季；无依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 120,
+      "valueType": "text",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "exact_dict",
+      "extractionStrategy": "exact_code",
+      "sourceFieldHints": ["season"],
+      "groupingConfig": {
+        "archetype": "measure",
+        "granularity": "measure"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "textOnly": true,
+        "nestedKeyAliases": ["季别", "季节", "适用季节", "年份季节"],
+        "measureKind": "pattern",
+        "uppercase": true,
+        "validPatterns": [
+          "^(?:SS|FW|春夏|秋冬)\\d{0,2}$",
+          "^\\d{2}(?:SS|FW)$",
+          "^[春夏秋冬]季?$"
+        ]
+      }
+    }
+  ]
+}

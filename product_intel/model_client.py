@@ -38,13 +38,52 @@ from product_intel.schemas import (
 class ModelClientError(RuntimeError):
     """Base error raised on LLM/Embedding transport or protocol failures."""
 
+    def __init__(self, message: str, *, error_type: str = "client_error") -> None:
+        super().__init__(message)
+        self.error_type = error_type
+
+
+class ModelTimeoutError(ModelClientError):
+    """Raised when an upstream model HTTP call times out."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, error_type="timeout")
+
+
+class ModelHttpError(ModelClientError):
+    """Raised when an upstream model endpoint returns a non-2xx HTTP status."""
+
+    def __init__(self, message: str, *, status_code: int) -> None:
+        super().__init__(message, error_type="http_error")
+        self.status_code = int(status_code)
+
+
+class ModelJsonParseError(ModelClientError):
+    """Raised when model output cannot be parsed strictly as JSON."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, error_type="json_parse_error")
+
+
+class ModelSchemaError(ModelClientError):
+    """Raised when parsed model JSON violates required keys or strict schema rules."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, error_type="schema_error")
+
 
 class ModelTruncationError(ModelClientError):
     """Raised when generation stops with finish_reason='length' or empty/unclosed answer."""
 
+    def __init__(self, message: str) -> None:
+        super().__init__(message, error_type="truncation")
+
 
 class ModelReplayMissError(ModelClientError):
     """Raised in replay mode when a canonicalized chat request is not found in the cassette."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, error_type="replay_miss")
 
 
 @dataclass(slots=True)
@@ -139,6 +178,97 @@ def _repair_unescaped_inner_quotes(candidate: str) -> str:
         else:
             out.append(ch)
     return "".join(out)
+
+
+def _matches_json_type(val: Any, expected_type: str) -> bool:
+    if expected_type == "object":
+        return isinstance(val, dict)
+    if expected_type == "array":
+        return isinstance(val, list)
+    if expected_type == "string":
+        return isinstance(val, str)
+    if expected_type == "boolean":
+        return isinstance(val, bool)
+    if expected_type == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if expected_type == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if expected_type == "null":
+        return val is None
+    return True
+
+
+def _validate_value_against_schema(val: Any, schema: dict[str, Any], path: str = "$") -> None:
+    if not isinstance(schema, dict):
+        return
+    if "anyOf" in schema and isinstance(schema["anyOf"], list) and schema["anyOf"]:
+        last_err: Exception | None = None
+        for branch in schema["anyOf"]:
+            try:
+                _validate_value_against_schema(val, branch, path)
+                return
+            except ModelSchemaError as exc:
+                last_err = exc
+        raise ModelSchemaError(f"Schema mismatch at {path}: value did not match anyOf branches ({last_err}).")
+
+    if "enum" in schema and isinstance(schema["enum"], list):
+        if val not in schema["enum"]:
+            raise ModelSchemaError(f"Schema mismatch at {path}: {val!r} not in enum {schema['enum']!r}.")
+
+    expected_type = schema.get("type")
+    if isinstance(expected_type, str) and not _matches_json_type(val, expected_type):
+        raise ModelSchemaError(
+            f"Schema mismatch at {path}: expected type '{expected_type}', got '{type(val).__name__}'."
+        )
+
+    if expected_type == "object" and isinstance(val, dict):
+        req = schema.get("required") or []
+        for rk in req:
+            if rk not in val:
+                raise ModelSchemaError(f"Missing required key '{rk}' at {path}.")
+        props = schema.get("properties") or {}
+        if schema.get("additionalProperties") is False:
+            extra = [k for k in val.keys() if k not in props]
+            if extra:
+                raise ModelSchemaError(f"Unexpected additional key(s) {extra!r} at {path}.")
+        for k, sub_schema in props.items():
+            if k in val and isinstance(sub_schema, dict):
+                _validate_value_against_schema(val[k], sub_schema, f"{path}.{k}")
+    elif expected_type == "array" and isinstance(val, list):
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(val):
+                _validate_value_against_schema(item, item_schema, f"{path}[{idx}]")
+
+
+def parse_json_strict(
+    text: str,
+    *,
+    response_format: dict[str, Any] | None = None,
+    required_keys: list[str] | None = None,
+) -> Any:
+    """Strictly parse raw JSON with zero auto-repair and validate required keys/schema."""
+    if not isinstance(text, str) or not text.strip():
+        raise ModelJsonParseError("Empty model output; strict JSON parse failed.")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ModelJsonParseError(f"Strict JSON parse failed: {exc}") from exc
+
+    if required_keys:
+        if not isinstance(parsed, dict):
+            raise ModelSchemaError(f"Expected JSON object with keys {required_keys!r}, got {type(parsed).__name__}.")
+        for rk in required_keys:
+            if rk not in parsed:
+                raise ModelSchemaError(f"Missing required key '{rk}' in model JSON output.")
+
+    if isinstance(response_format, dict):
+        js = response_format.get("json_schema")
+        schema = js.get("schema") if isinstance(js, dict) else None
+        if isinstance(schema, dict):
+            _validate_value_against_schema(parsed, schema, "$")
+
+    return parsed
 
 
 def extract_json_from_text(text: str) -> Any:
@@ -419,6 +549,8 @@ class ModelClient:
         logprobs: bool = False,
         top_logprobs: int = 0,
         temperature_override: float | None = None,
+        strict_mode: bool = False,
+        required_json_keys: list[str] | None = None,
     ) -> ChatCompletionResult:
         cfg, resolved_tier = self._resolve_chat_endpoint(tier, override=endpoint_override)
         model = str(cfg.get("model") or "").strip()
@@ -436,9 +568,13 @@ class ModelClient:
             or (8192 if resolved_tier == "advanced" else 4096)
         )
         use_thinking = (
-            bool(thinking)
-            if thinking is not None
-            else (bool(cfg.get("enableThinking", True)) if resolved_tier == "advanced" else False)
+            False
+            if strict_mode and thinking is None
+            else (
+                bool(thinking)
+                if thinking is not None
+                else (bool(cfg.get("enableThinking", True)) if resolved_tier == "advanced" else False)
+            )
         )
         sampling_override = cfg.get("samplingOverride") if isinstance(cfg.get("samplingOverride"), dict) else None
         messages = self.build_prefix_cached_messages(
@@ -459,7 +595,7 @@ class ModelClient:
         active_response_format = response_format
         last_error: Exception | None = None
 
-        max_attempts = 2 if retry_on_truncation else 1
+        max_attempts = 1 if (strict_mode or not retry_on_truncation) else 2
         client: httpx.AsyncClient | None = None
         should_close = False
         if self._replay_mode != "replay":
@@ -496,11 +632,16 @@ class ModelClient:
                     assert client is not None
                     try:
                         resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
+                    except httpx.TimeoutException as exc:
+                        raise ModelTimeoutError(f"Timeout calling model endpoint {url}: {exc}") from exc
                     except httpx.HTTPError as exc:
-                        raise ModelClientError(f"Failed to call model endpoint {url}: {exc}") from exc
+                        raise ModelClientError(
+                            f"Failed to call model endpoint {url}: {exc}",
+                            error_type="transport_error",
+                        ) from exc
 
-                    # Graceful fallback if backend rejects json_schema response_format
-                    if resp.status_code == 400 and active_response_format is not None:
+                    # Graceful fallback if backend rejects json_schema response_format (DISABLED in strict_mode!)
+                    if not strict_mode and resp.status_code == 400 and active_response_format is not None:
                         active_response_format = None
                         payload = self.build_chat_request_body(
                             messages=messages,
@@ -515,15 +656,23 @@ class ModelClient:
                         )
                         try:
                             resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
+                        except httpx.TimeoutException as exc:
+                            raise ModelTimeoutError(f"Timeout calling model endpoint {url}: {exc}") from exc
                         except httpx.HTTPError as exc:
-                            raise ModelClientError(f"Failed to call model endpoint {url}: {exc}") from exc
+                            raise ModelClientError(
+                                f"Failed to call model endpoint {url}: {exc}",
+                                error_type="transport_error",
+                            ) from exc
 
-                    if resp.status_code >= 400:
-                        raise ModelClientError(f"Model endpoint returned HTTP {resp.status_code}: {resp.text[:500]}")
+                    if resp.status_code < 200 or resp.status_code >= 300:
+                        raise ModelHttpError(
+                            f"Model endpoint returned HTTP {resp.status_code}: {resp.text[:500]}",
+                            status_code=resp.status_code,
+                        )
                     try:
                         data = resp.json()
                     except Exception as exc:
-                        raise ModelClientError(f"Invalid JSON response from model endpoint: {exc}") from exc
+                        raise ModelJsonParseError(f"Invalid JSON response from model endpoint: {exc}") from exc
 
                     if self._replay_mode == "record" and self._replay_store is not None and isinstance(data, dict):
                         self._replay_store.record_first(
@@ -535,12 +684,18 @@ class ModelClient:
                             http_status=resp.status_code,
                         )
 
+                if not isinstance(data, dict):
+                    raise ModelJsonParseError("Model response payload is not a JSON object.")
                 choices = data.get("choices") or []
-                if not choices:
-                    raise ModelClientError("Model response contained no choices.")
+                if not isinstance(choices, list) or not choices:
+                    raise ModelClientError("Model response contained no choices.", error_type="schema_error")
                 choice = choices[0]
+                if not isinstance(choice, dict):
+                    raise ModelSchemaError("Model response choice[0] is not a JSON object.")
                 finish_reason = str(choice.get("finish_reason") or "")
                 message = choice.get("message") or {}
+                if not isinstance(message, dict):
+                    raise ModelSchemaError("Model response choice[0].message is not a JSON object.")
                 parsed_reasoning = message.get("reasoning") or message.get("reasoning_content")
                 raw_content = message.get("content")
                 raw_logprobs = (choice.get("logprobs") or {}).get("content") if isinstance(choice.get("logprobs"), dict) else None
@@ -550,12 +705,33 @@ class ModelClient:
                         raise ModelTruncationError(
                             f"Generation truncated (finish_reason='length') at max_completion_tokens={attempt_tokens}."
                         )
-                    reasoning, final_content = split_reasoning_and_content(
-                        raw_content,
-                        parsed_reasoning=parsed_reasoning,
-                        thinking_expected=use_thinking,
-                    )
-                    parsed_json = extract_json_from_text(final_content) if expect_json else None
+                    if strict_mode and finish_reason and finish_reason not in ("stop",):
+                        raise ModelTruncationError(
+                            f"Unexpected finish_reason='{finish_reason}' in strict mode."
+                        )
+                    if strict_mode:
+                        if not isinstance(raw_content, str) or not raw_content.strip():
+                            raise ModelTruncationError("Model returned empty content in strict mode.")
+                        if "<think>" in raw_content or "</think>" in raw_content:
+                            raise ModelTruncationError("Unexpected think tags in strict non-thinking mode.")
+                        reasoning = ""
+                        final_content = raw_content.strip()
+                        parsed_json = (
+                            parse_json_strict(
+                                final_content,
+                                response_format=active_response_format,
+                                required_keys=required_json_keys,
+                            )
+                            if expect_json
+                            else None
+                        )
+                    else:
+                        reasoning, final_content = split_reasoning_and_content(
+                            raw_content,
+                            parsed_reasoning=parsed_reasoning,
+                            thinking_expected=use_thinking,
+                        )
+                        parsed_json = extract_json_from_text(final_content) if expect_json else None
                     latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
                     return ChatCompletionResult(
                         content=final_content,
@@ -573,7 +749,7 @@ class ModelClient:
                     )
                 except ModelTruncationError as exc:
                     last_error = exc
-                    if attempt == 0:
+                    if not strict_mode and attempt == 0 and max_attempts > 1:
                         retried = True
                         attempt_tokens = min(max(attempt_tokens * 2, attempt_tokens + 2048), 32768)
                         continue

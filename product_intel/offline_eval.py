@@ -45,8 +45,15 @@ from product_intel.schemas import DEFAULT_MODEL_SETTINGS
 from product_intel.service import ProductIntelService, extract_text_and_images_from_record
 from product_intel.store import ProductIntelStore
 from product_intel.v3_engine import run_batch_v3
+from product_intel.v4_engine import run_batch_v4
+from product_intel.v4_export import export_v4_predictions_jsonl
+from product_intel.v4_profile import (
+    DEFAULT_V4_PROFILE_DIR,
+    import_v4_bundle_to_store,
+    load_v4_bundle_from_dir,
+)
 
-EvalMode = Literal["replay", "mock"]
+EvalMode = Literal["replay", "mock", "record"]
 
 _FORBIDDEN_PROD_DIRS = frozenset({
     "/opt/product-hub/data",
@@ -909,6 +916,234 @@ def _collect_store_totals(store: ProductIntelStore, profile_id: str) -> dict[str
     }
 
 
+async def run_offline_eval_v4(
+    *,
+    records: list[dict[str, Any]],
+    mode: EvalMode,
+    v4_profile_dir: str | Path | None = None,
+    profile_bundle: dict[str, Any] | None = None,
+    replay_db_path: str | Path | None = None,
+    record_db_path: str | Path | None = None,
+    work_dir: str | Path | None = None,
+    keep_work_dir: bool = False,
+    allow_existing_work_dir: bool = False,
+    chunk_size: int = 32,
+    concurrency: int = 8,
+    use_secondary: bool = True,
+    include_images: bool | None = None,
+    default_model_name: str = "tencent/WeMM-Ecom-9B-FP8",
+    advanced_model_name: str = "Qwen/Qwen3-VL-4B-Instruct-FP8",
+    primary_url: str = "http://127.0.0.1:18100/v1",
+    secondary_url: str = "http://127.0.0.1:18101/v1",
+    export_predictions_path: str | Path | None = None,
+    persist_result: bool = True,
+    multi_group_format: str = "list",
+) -> dict[str, Any]:
+    """Run V4 M1 offline evaluation (mock, record, or strict replay) into an isolated temp SQLite dir."""
+    if mode not in ("replay", "mock", "record"):
+        raise ValueError(f"Unsupported V4 eval mode: {mode!r}. Expected 'replay', 'mock', or 'record'.")
+
+    resolved_replay_db: Path | None = None
+    if mode == "replay":
+        resolved_replay_db = (
+            Path(replay_db_path).expanduser().resolve()
+            if replay_db_path is not None
+            else (
+                Path(os.environ[ENV_LLM_REPLAY_DB]).expanduser().resolve()
+                if os.environ.get(ENV_LLM_REPLAY_DB, "").strip()
+                else None
+            )
+        )
+        if resolved_replay_db is None:
+            raise ValueError("Replay mode requires --replay-db or PRODUCT_INTEL_LLM_REPLAY_DB.")
+    elif mode == "record":
+        target_rec = record_db_path or replay_db_path or os.environ.get(ENV_LLM_REPLAY_DB, "").strip() or None
+        if target_rec is None:
+            raise ValueError("Record mode requires --record-db, --replay-db, or PRODUCT_INTEL_LLM_REPLAY_DB.")
+        resolved_replay_db = Path(target_rec).expanduser().resolve()
+
+    auto_temp = work_dir is None
+    target_dir = (
+        Path(tempfile.mkdtemp(prefix="pi_v4_eval_"))
+        if auto_temp
+        else Path(work_dir).expanduser().resolve()
+    )
+    if not auto_temp:
+        _guard_temp_work_dir(target_dir, allow_existing=allow_existing_work_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+    use_images = (mode != "mock") if include_images is None else bool(include_images)
+    chunk_sz = max(1, int(chunk_size))
+
+    try:
+        store = ProductIntelStore(target_dir)
+        settings = {
+            **DEFAULT_MODEL_SETTINGS,
+            "engineMode": "v4",
+            "defaultModel": {
+                **DEFAULT_MODEL_SETTINGS["defaultModel"],
+                "baseUrl": "http://mock.offline.local/v1" if mode == "mock" else primary_url,
+                "model": default_model_name,
+            },
+            "advancedModel": {
+                **DEFAULT_MODEL_SETTINGS["advancedModel"],
+                "enabled": bool(use_secondary),
+                "baseUrl": ("http://mock.offline.local/v1" if mode == "mock" else secondary_url) if use_secondary else "",
+                "model": advanced_model_name if use_secondary else "",
+                "enableThinking": False,
+            },
+        }
+        store.update_settings(settings)
+
+        bundle = profile_bundle if profile_bundle is not None else load_v4_bundle_from_dir(v4_profile_dir or DEFAULT_V4_PROFILE_DIR)
+        profile, compiled = import_v4_bundle_to_store(store, bundle)
+
+        if mode == "mock":
+            mock_transport = MockModelTransport()
+            mc_mode = "record" if record_db_path else "off"
+            model_client = ModelClient(
+                settings=settings,
+                transport=mock_transport,
+                replay_mode=mc_mode,
+                replay_db_path=record_db_path,
+                pool_transport=True,
+            )
+        elif mode == "record":
+            model_client = ModelClient(
+                settings=settings,
+                replay_mode="record",
+                replay_db_path=resolved_replay_db,
+            )
+        else:
+            model_client = ModelClient(
+                settings=settings,
+                replay_mode="replay",
+                replay_db_path=resolved_replay_db,
+            )
+
+        all_results: list[dict[str, Any]] = []
+        expected_ids: list[str] = []
+        t_wall0 = time.perf_counter()
+        t_cpu0 = time.process_time()
+
+        try:
+            for offset in range(0, len(records), chunk_sz):
+                raw_chunk = records[offset : offset + chunk_sz]
+                v4_inputs: list[dict[str, Any]] = []
+                for idx_in_chunk, rec in enumerate(raw_chunk):
+                    norm = _normalize_record_entry(rec, offset + idx_in_chunk)
+                    ds = norm["datasetName"]
+                    payload = norm["payload"]
+                    binding = compiled.bindings_by_dataset.get(ds) or {}
+                    txt, imgs = extract_text_and_images_from_record(
+                        payload,
+                        text_fields=binding.get("textFields") or None,
+                        image_fields=binding.get("imageFields") or None,
+                    )
+                    expected_ids.append(norm["id"])
+                    v4_inputs.append(
+                        {
+                            "recordId": norm["id"],
+                            "sourceDataset": ds or "offline",
+                            "text": txt,
+                            "item": payload if isinstance(payload, dict) else None,
+                            "images": imgs if use_images else [],
+                        }
+                    )
+
+                batch_out = await run_batch_v4(
+                    compiled=compiled,
+                    records=v4_inputs,
+                    model_client=model_client,
+                    concurrency=concurrency,
+                    allow_visual_routing=use_images,
+                    store=store if persist_result else None,
+                    persist_result=persist_result,
+                )
+                all_results.extend(batch_out["items"])
+        finally:
+            await model_client.aclose()
+
+        wall_sec = round(time.perf_counter() - t_wall0, 3)
+        cpu_sec = round(time.process_time() - t_cpu0, 3)
+
+        if export_predictions_path:
+            export_v4_predictions_jsonl(
+                all_results,
+                export_predictions_path,
+                expected_record_ids=expected_ids,
+                multi_group_format=multi_group_format,
+            )
+
+        total = len(all_results)
+        succeeded = sum(1 for r in all_results if r["status"] == "ok")
+        failed = total - succeeded
+        calls_9b_text = sum(int((r.get("calls") or {}).get("calls9bText") or 0) for r in all_results)
+        calls_9b_visual = sum(int((r.get("calls") or {}).get("calls9bVisual") or 0) for r in all_results)
+        calls_4b = sum(int((r.get("calls") or {}).get("calls4b") or 0) for r in all_results)
+        calls_4b_text = sum(int((r.get("calls") or {}).get("calls4bText") or 0) for r in all_results)
+        calls_4b_image = sum(int((r.get("calls") or {}).get("calls4bImage") or 0) for r in all_results)
+        cpu_routed = sum(
+            1 for r in all_results
+            if r["status"] == "ok" and ((r.get("trace") or {}).get("route") or {}).get("method") == "cpu"
+        )
+        span_checked = sum(int((r.get("spanStats") or {}).get("checked") or 0) for r in all_results)
+        span_direct = sum(int((r.get("spanStats") or {}).get("directHit") or 0) for r in all_results)
+        span_fallback = sum(int((r.get("spanStats") or {}).get("fallbackHit") or 0) for r in all_results)
+        span_rejected = sum(int((r.get("spanStats") or {}).get("rejected") or 0) for r in all_results)
+        denom = max(1, total)
+
+        return {
+            "meta": {
+                "timestampUtc": _utc_now_iso(),
+                "engine": "v4",
+                "mode": mode,
+                "profileName": profile["name"],
+                "profileId": profile["id"],
+                "profileDigests": compiled.digests,
+                "chunkSize": chunk_sz,
+                "concurrency": int(concurrency),
+                "useSecondary": bool(use_secondary),
+                "includeImages": bool(use_images),
+                "defaultModel": default_model_name,
+                "advancedModel": advanced_model_name if use_secondary else None,
+                "replayDb": str(resolved_replay_db) if resolved_replay_db else None,
+                "exportPredictionsPath": str(Path(export_predictions_path).resolve()) if export_predictions_path else None,
+                "workDir": str(target_dir),
+                "workDirRetained": bool(keep_work_dir or not auto_temp),
+            },
+            "summary": {
+                "totalRecords": total,
+                "succeededRecords": succeeded,
+                "failedRecords": failed,
+                "wallSec": wall_sec,
+                "cpuSec": cpu_sec,
+            },
+            "callStats": {
+                "calls9bText": calls_9b_text,
+                "calls9bVisual": calls_9b_visual,
+                "calls9bTotal": calls_9b_text + calls_9b_visual,
+                "avg9bPerItem": round((calls_9b_text + calls_9b_visual) / denom, 4),
+                "calls4bTotal": calls_4b,
+                "calls4bText": calls_4b_text,
+                "calls4bImage": calls_4b_image,
+                "avg4bPerItem": round(calls_4b / denom, 4),
+                "cpuRoutedCount": cpu_routed,
+                "cpuRoutedRate": round(cpu_routed / denom, 4),
+            },
+            "spanStats": {
+                "checked": span_checked,
+                "directHit": span_direct,
+                "fallbackHit": span_fallback,
+                "rejected": span_rejected,
+                "rejectedRate": round(span_rejected / max(1, span_checked), 4) if span_checked else 0.0,
+            },
+        }
+    finally:
+        if auto_temp and not keep_work_dir:
+            shutil.rmtree(target_dir, ignore_errors=True)
+
+
 async def run_offline_eval(
     *,
     records: list[dict[str, Any]],
@@ -1221,9 +1456,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--export-profile-json", help="Optionally save cloned profile schema to a JSON file.")
 
     # Execution mode
-    p.add_argument("--mode", choices=["replay", "mock"], default="mock", help="Model mode: replay or mock.")
-    p.add_argument("--replay-db", help="SQLite cassette path for replay mode (defaults to PRODUCT_INTEL_LLM_REPLAY_DB).")
-    p.add_argument("--record-db", help="Optional SQLite cassette path to record mock responses.")
+    p.add_argument("--engine", choices=["v3", "v4"], default="v3", help="Engine version to run (default: v3).")
+    p.add_argument("--v4-profile-dir", help="V4 profile config directory (default: product_intel/profiles/v4).")
+    p.add_argument("--export-predictions", help="Optional output path for attr-eval v2 prediction JSONL (v4).")
+    p.add_argument("--mode", choices=["replay", "mock", "record"], default="mock", help="Model mode: replay, mock, or record.")
+    p.add_argument("--replay-db", help="SQLite cassette path for replay/record mode (defaults to PRODUCT_INTEL_LLM_REPLAY_DB).")
+    p.add_argument("--record-db", help="Optional SQLite cassette path to record model responses.")
+    p.add_argument("--primary-url", default="http://127.0.0.1:18100/v1", help="Primary 9B endpoint base URL (record mode).")
+    p.add_argument("--secondary-url", default="http://127.0.0.1:18101/v1", help="Secondary 4B endpoint base URL (record mode).")
     p.add_argument("--default-model", default="WeMM-Ecom-9B-FP8", help="Primary model name in request payloads.")
     p.add_argument("--advanced-model", default="Qwen3-VL-4B-Instruct-FP8", help="Secondary model name in request payloads.")
     p.add_argument("--use-secondary", action="store_true", help="Enable secondary model calls (4B).")
@@ -1330,29 +1570,53 @@ def main(argv: list[str] | None = None) -> int:
         ep.parent.mkdir(parents=True, exist_ok=True)
         ep.write_text(json.dumps(profile_snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    report = asyncio.run(
-        run_offline_eval(
-            records=records,
-            mode=args.mode,
-            replay_db_path=args.replay_db,
-            record_db_path=args.record_db,
-            profile_snapshot=profile_snapshot,
-            work_dir=args.work_dir,
-            keep_work_dir=args.keep_work_dir,
-            allow_existing_work_dir=args.allow_existing_work_dir,
-            chunk_size=args.chunk_size,
-            concurrency=args.concurrency,
-            use_secondary=args.use_secondary,
-            include_images=args.include_images,
-            default_model_name=args.default_model,
-            advanced_model_name=args.advanced_model,
-            max_duration_sec=args.max_duration_sec,
-            s5_page_size=args.s5_page_size,
-            s5_trials=args.s5_trials,
-            progress_interval_chunks=args.progress_interval,
-            include_chunk_series=args.include_chunks,
+    if args.engine == "v4":
+        report = asyncio.run(
+            run_offline_eval_v4(
+                records=records,
+                mode=args.mode,
+                v4_profile_dir=args.v4_profile_dir,
+                profile_bundle=profile_snapshot,
+                replay_db_path=args.replay_db,
+                record_db_path=args.record_db,
+                work_dir=args.work_dir,
+                keep_work_dir=args.keep_work_dir,
+                allow_existing_work_dir=args.allow_existing_work_dir,
+                chunk_size=args.chunk_size,
+                concurrency=args.concurrency,
+                use_secondary=True if args.use_secondary or args.mode in ("record", "replay") else False,
+                include_images=args.include_images,
+                default_model_name=args.default_model,
+                advanced_model_name=args.advanced_model,
+                primary_url=args.primary_url,
+                secondary_url=args.secondary_url,
+                export_predictions_path=args.export_predictions,
+            )
         )
-    )
+    else:
+        report = asyncio.run(
+            run_offline_eval(
+                records=records,
+                mode=args.mode,
+                replay_db_path=args.replay_db,
+                record_db_path=args.record_db,
+                profile_snapshot=profile_snapshot,
+                work_dir=args.work_dir,
+                keep_work_dir=args.keep_work_dir,
+                allow_existing_work_dir=args.allow_existing_work_dir,
+                chunk_size=args.chunk_size,
+                concurrency=args.concurrency,
+                use_secondary=args.use_secondary,
+                include_images=args.include_images,
+                default_model_name=args.default_model,
+                advanced_model_name=args.advanced_model,
+                max_duration_sec=args.max_duration_sec,
+                s5_page_size=args.s5_page_size,
+                s5_trials=args.s5_trials,
+                progress_interval_chunks=args.progress_interval,
+                include_chunk_series=args.include_chunks,
+            )
+        )
 
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
     if args.output:

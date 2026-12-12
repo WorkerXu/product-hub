@@ -1,0 +1,89 @@
+{
+  "name": "鞋靴",
+  "routeAttrCode": "category",
+  "routeCanonicalName": "鞋靴",
+  "sortOrder": 50,
+  "terminal": false,
+  "disabledAttrCodes": [],
+  "attributes": [
+    {
+      "code": "shoe_style",
+      "label": "鞋靴款式",
+      "description": "鞋靴款式类型（运动鞋/板鞋/靴子/拖鞋/凉鞋/单鞋等）",
+      "extractionHint": "提取鞋靴款式（如运动鞋、板鞋、老爹鞋、跑步鞋、靴子、短靴、长靴、高筒靴、马丁靴、切尔西靴、拖鞋、凉鞋、单鞋、乐福鞋、玛丽珍鞋、穆勒鞋、高跟鞋、平底鞋、帆布鞋；若有具体款式名如「玛丽珍鞋/板鞋/高筒靴」优先取具体款式而非泛称「休闲鞋」；无文本依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 100,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "whole_shoe",
+        "regionDescription": "entire shoe silhouette",
+        "valueField": "shoeStyle",
+        "visualSchema": {
+          "shoeStyle": ["运动鞋", "板鞋", "靴子", "拖鞋", "凉鞋", "单鞋", "高跟鞋", "乐福鞋", "不确定"]
+        },
+        "observationValueRules": [
+          {"when": {"shoeStyle": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "styles.json"
+      },
+      "parseConfig": {
+        "structuredMode": "none",
+        "nestedKeyAliases": ["款式", "鞋款", "鞋靴款式"],
+        "rejectDigits": true
+      }
+    },
+    {
+      "code": "sex",
+      "label": "适用性别",
+      "description": "鞋靴适用性别（男/女/中性）",
+      "extractionHint": "提取鞋靴适用性别（男款/男士、女款/女士、中性/男女同款；无明确表述留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 110,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["sex"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "styles.json"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "nestedKeyAliases": ["适用性别", "性别", "适用人群"],
+        "rejectDigits": true,
+        "valueMap": {
+          "男": "男款",
+          "男士": "男款",
+          "男性": "男款",
+          "男鞋": "男款",
+          "男款": "男款",
+          "女": "女款",
+          "女士": "女款",
+          "女性": "女款",
+          "女鞋": "女款",
+          "女款": "女款",
+          "中性": "中性",
+          "中性款": "中性",
+          "男女同款": "中性",
+          "男女通用": "中性",
+          "情侣款": "中性"
+        }
+      }
+    }
+  ]
+}

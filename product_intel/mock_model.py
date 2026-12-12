@@ -555,6 +555,186 @@ def _synthesize_from_schema(schema: dict[str, Any], seed: str) -> Any:
     return ""
 
 
+def _mock_v4_route_classification(schema: dict[str, Any], sys_txt: str, user_txt: str) -> dict[str, Any]:
+    props = schema.get("properties") or {}
+    cat_spec = props.get("category") or {}
+    cat_enum = [str(x) for x in (cat_spec.get("enum") or []) if str(x).strip()]
+    non_missing = [c for c in cat_enum if c != "MISSING"]
+    terminal_cat = non_missing[-1] if len(non_missing) >= 2 else (non_missing[0] if non_missing else "MISSING")
+    target_cats = non_missing[:-1] if len(non_missing) >= 2 else non_missing
+
+    top_kv, nested_kv, full_text = _parse_listing_fields(user_txt)
+
+    def _matches(cat: str, hay: str) -> bool:
+        nh = _norm_key(hay)
+        if not nh:
+            return False
+        for part in [p.strip() for p in re.split(r"[/|｜,，]", cat) if p.strip()]:
+            np = _norm_key(part)
+            if np and np in nh:
+                return True
+        return False
+
+    # 1. Explicit category field match against declared categories
+    for key in ("category_name", "parent_category_name"):
+        cv = _clean(top_kv.get(key))
+        if not cv or cv.casefold() in _UNKNOWN_SENTINELS:
+            continue
+        for c in target_cats:
+            if _matches(c, cv) or _matches(cv, c):
+                return {
+                    "saleObject": c,
+                    "evidence": cv,
+                    "relation": "whole_product",
+                    "category": c,
+                    "textImageConflict": False,
+                    "confidence": "high",
+                }
+
+    # 2. Direct declared category name appearing in text
+    for c in target_cats:
+        if _matches(c, full_text):
+            return {
+                "saleObject": c,
+                "evidence": c,
+                "relation": "whole_product",
+                "category": c,
+                "textImageConflict": False,
+                "confidence": "high",
+            }
+
+    # 3. Deterministic fallback to terminal category when unrecognized
+    return {
+        "saleObject": terminal_cat,
+        "evidence": full_text[:32],
+        "relation": "out_of_scope",
+        "category": terminal_cat,
+        "textImageConflict": False,
+        "confidence": "medium",
+    }
+
+
+def _mock_v4_text_joint_extraction(schema: dict[str, Any], sys_txt: str, user_txt: str) -> dict[str, Any]:
+    props = schema.get("properties") or {}
+    specs = _parse_slot_specs(sys_txt)
+    top_kv, nested_kv, full_text = _parse_listing_fields(user_txt)
+
+    nested_with_field: list[tuple[str, str, str, str]] = []
+    for fk, fv in top_kv.items():
+        if "." in fk:
+            leaf = fk.rsplit(".", 1)[-1]
+            nested_with_field.append((_norm_key(leaf), fk, leaf, fv))
+    for nk, nv in nested_kv.items():
+        nested_with_field.append((_norm_key(nk), nk, nk, nv))
+
+    title_field = "title" if "title" in top_kv else (next(iter(top_kv.keys()), "text"))
+    title_val = top_kv.get(title_field, full_text)
+
+    # Sparse-array schema: {"attributes": [{"attr": enum, "source_field": ..., "span": ..., "value": ...}]}
+    attrs_prop = props.get("attributes")
+    if isinstance(attrs_prop, dict) and attrs_prop.get("type") == "array":
+        item_props = ((attrs_prop.get("items") or {}).get("properties") or {})
+        allowed_codes = list((item_props.get("attr") or {}).get("enum") or specs.keys())
+        items_out: list[dict[str, Any]] = []
+        for code in allowed_codes:
+            spec = specs.get(code) or {"code": code, "label": code, "prefer_fields": []}
+            label = spec.get("label") or code
+            prefer_fields = list(spec.get("prefer_fields") or [])
+            matched_field = ""
+            matched_val: str | None = None
+
+            for pf in prefer_fields:
+                cand = _clean(top_kv.get(pf))
+                if cand and cand.casefold() not in _UNKNOWN_SENTINELS and cand.casefold() not in _EXPLICIT_OTHER:
+                    matched_field = pf
+                    matched_val = cand
+                    break
+            if matched_val is None and code in top_kv:
+                cand = _clean(top_kv.get(code))
+                if cand and cand.casefold() not in _UNKNOWN_SENTINELS and cand.casefold() not in _EXPLICIT_OTHER:
+                    matched_field = code
+                    matched_val = cand
+            if matched_val is None:
+                n_label = _norm_key(label)
+                n_code = _norm_key(code)
+                for nk_norm, fk, _leaf, nv in nested_with_field:
+                    if nk_norm and (nk_norm == n_label or nk_norm == n_code):
+                        if nv.casefold() not in _UNKNOWN_SENTINELS and nv.casefold() not in _EXPLICIT_OTHER:
+                            matched_field = fk
+                            matched_val = nv
+                            break
+            if matched_val is None:
+                if f"`{code}`" in sys_txt and "valueType=identifier" in sys_txt.split(f"`{code}`", 1)[1].splitlines()[0]:
+                    cand_code = _find_code_in_text(title_val)
+                    if cand_code:
+                        matched_field = title_field
+                        matched_val = cand_code
+            if matched_val is not None:
+                items_out.append(
+                    {
+                        "attr": code,
+                        "source_field": matched_field,
+                        "span": matched_val,
+                        "value": matched_val,
+                    }
+                )
+        return {"attributes": items_out}
+
+    out: dict[str, Any] = {}
+    for code, slot_schema in props.items():
+        slot_props = (slot_schema.get("properties") or {}) if isinstance(slot_schema, dict) else {}
+        is_multi = "values" in slot_props
+        spec = specs.get(code) or {"code": code, "label": code, "prefer_fields": []}
+        label = spec.get("label") or code
+        prefer_fields = list(spec.get("prefer_fields") or [])
+
+        matched_field = ""
+        matched_val = None
+
+        for pf in prefer_fields:
+            cand = _clean(top_kv.get(pf))
+            if cand and cand.casefold() not in _UNKNOWN_SENTINELS and cand.casefold() not in _EXPLICIT_OTHER:
+                matched_field = pf
+                matched_val = cand
+                break
+
+        if matched_val is None and code in top_kv:
+            cand = _clean(top_kv.get(code))
+            if cand and cand.casefold() not in _UNKNOWN_SENTINELS and cand.casefold() not in _EXPLICIT_OTHER:
+                matched_field = code
+                matched_val = cand
+
+        if matched_val is None:
+            n_label = _norm_key(label)
+            n_code = _norm_key(code)
+            for nk_norm, fk, _leaf, nv in nested_with_field:
+                if nk_norm and (nk_norm == n_label or nk_norm == n_code):
+                    if nv.casefold() not in _UNKNOWN_SENTINELS and nv.casefold() not in _EXPLICIT_OTHER:
+                        matched_field = fk
+                        matched_val = nv
+                        break
+
+        if matched_val is None:
+            if f"`{code}`" in sys_txt and "valueType=identifier" in sys_txt.split(f"`{code}`", 1)[1].splitlines()[0]:
+                cand_code = _find_code_in_text(title_val)
+                if cand_code:
+                    matched_field = title_field
+                    matched_val = cand_code
+
+        if matched_val is None:
+            if is_multi:
+                out[code] = {"source_field": "", "span": "", "values": []}
+            else:
+                out[code] = {"source_field": "", "span": "", "value": None}
+        elif is_multi:
+            vals = _parse_list_like(matched_val)
+            out[code] = {"source_field": matched_field, "span": matched_val, "values": vals}
+        else:
+            out[code] = {"source_field": matched_field, "span": matched_val, "value": matched_val}
+
+    return out
+
+
 def generate_mock_chat_response(payload: dict[str, Any]) -> dict[str, Any]:
     """Deterministically synthesize an OpenAI `/chat/completions` JSON response for `payload`."""
     model = str(payload.get("model") or "mock-model")
@@ -565,8 +745,12 @@ def generate_mock_chat_response(payload: dict[str, Any]) -> dict[str, Any]:
     schema_name = str((js or {}).get("name") or "")
     schema = (js or {}).get("schema") if isinstance(js, dict) else None
 
-    if schema_name == "route_classification" and isinstance(schema, dict):
-        answer_obj: Any = _mock_route_classification(schema, sys_txt, user_txt)
+    if schema_name == "v4_route_classification" and isinstance(schema, dict):
+        answer_obj: Any = _mock_v4_route_classification(schema, sys_txt, user_txt)
+    elif schema_name == "v4_text_joint_extraction" and isinstance(schema, dict):
+        answer_obj = _mock_v4_text_joint_extraction(schema, sys_txt, user_txt)
+    elif schema_name == "route_classification" and isinstance(schema, dict):
+        answer_obj = _mock_route_classification(schema, sys_txt, user_txt)
     elif schema_name == "joint_attribute_extraction" and isinstance(schema, dict):
         answer_obj = _mock_joint_extraction(schema, sys_txt, user_txt)
     elif schema_name in ("facet_frame_cn", "facet_frame_en"):
@@ -628,8 +812,10 @@ def generate_mock_chat_response(payload: dict[str, Any]) -> dict[str, Any]:
 class MockModelTransport(httpx.AsyncBaseTransport):
     """In-process deterministic httpx AsyncBaseTransport backed by `generate_mock_chat_response`."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, fault_injector: Any = None) -> None:
         self.call_count: int = 0
+        self.requests: list[dict[str, Any]] = []
+        self._fault_injector = fault_injector
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.rstrip("/")
@@ -641,6 +827,13 @@ class MockModelTransport(httpx.AsyncBaseTransport):
         if request.method.upper() == "POST" and path.endswith("/chat/completions"):
             self.call_count += 1
             body = json.loads(request.content.decode("utf-8"))
+            self.requests.append(body)
+            if self._fault_injector is not None:
+                injected = self._fault_injector(body, self.call_count)
+                if isinstance(injected, Exception):
+                    raise injected
+                if isinstance(injected, httpx.Response):
+                    return injected
             resp_data = generate_mock_chat_response(body)
             return httpx.Response(200, json=resp_data)
         return httpx.Response(404, json={"error": f"Unsupported mock route: {request.method} {path}"})

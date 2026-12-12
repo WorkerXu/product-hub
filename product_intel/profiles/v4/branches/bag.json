@@ -1,0 +1,248 @@
+{
+  "name": "箱包",
+  "routeAttrCode": "category",
+  "routeCanonicalName": "箱包",
+  "sortOrder": 20,
+  "terminal": false,
+  "disabledAttrCodes": [],
+  "attributes": [
+    {
+      "code": "bag_style",
+      "label": "箱包款式",
+      "description": "箱包款式类型（含拉杆箱作为款式之一）",
+      "extractionHint": "提取箱包款式（如手提包、单肩包、斜挎包、双肩包、钱包、零钱包、卡包、手拿包、托特包、水桶包、公文包、旅行包、拉杆箱、化妆包、腰包、胸包、腋下包、相机包、马鞍包等；无文本依据则留空，绝不猜）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 100,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "whole_bag",
+        "regionDescription": "entire bag silhouette including handles, straps, or suitcase wheels",
+        "valueField": "bagStyle",
+        "visualSchema": {
+          "bagStyle": [
+            "手提包", "单肩包", "斜挎包", "双肩包", "钱包", "卡包",
+            "手拿包", "托特包", "水桶包", "旅行包", "拉杆箱", "腰包", "不确定"
+          ]
+        },
+        "observationValueRules": [
+          {"when": {"bagStyle": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "styles.json"
+      },
+      "parseConfig": {
+        "structuredMode": "none",
+        "nestedKeyAliases": ["款式", "包型", "包袋款式", "箱包款式"],
+        "rejectDigits": true
+      }
+    },
+    {
+      "code": "size_class",
+      "label": "尺寸档",
+      "description": "箱包尺寸档位（迷你/小/中/大等）",
+      "extractionHint": "提取箱包尺寸档位（如迷你、超迷你、小号、中号、大号、超大号、PM、MM、GM、BB、Nano、Mini；无明确尺寸档位则留空，不要填具体厘米数）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 110,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["size_class_name", "size_name"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "styles.json"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "nestedKeyAliases": ["尺寸档", "规格档", "大小", "尺码"],
+        "rejectExactValues": ["默认尺寸", "常规", "均码", "default", "F", "其他"],
+        "rejectPatterns": ["^\\d+(?:\\.\\d+)?\\s*(?:[*×x]|cm|厘米|mm|毫米|寸|英寸)", "^底长\\d+"],
+        "valueMap": {
+          "超迷你": "迷你",
+          "迷你": "迷你",
+          "迷你号": "迷你",
+          "mini": "迷你",
+          "nano": "迷你",
+          "micro": "迷你",
+          "xs": "迷你",
+          "小": "小号",
+          "小号": "小号",
+          "small": "小号",
+          "pm": "小号",
+          "bb": "小号",
+          "s": "小号",
+          "中": "中号",
+          "中号": "中号",
+          "medium": "中号",
+          "mm": "中号",
+          "m": "中号",
+          "大": "大号",
+          "大号": "大号",
+          "超大": "大号",
+          "超大号": "大号",
+          "large": "大号",
+          "gm": "大号",
+          "l": "大号",
+          "xl": "大号"
+        }
+      }
+    },
+    {
+      "code": "dimensions_cm",
+      "label": "尺寸",
+      "description": "箱包长×宽×高（仅文本/结构化抽取，必须有明确单位或字段单位契约）",
+      "extractionHint": "提取箱包明确带单位的实际尺寸（长×宽×高，如 26×12×20cm、29×26.5×9.5cm、30寸；若原文只有无单位数字如「30*23」「底长20」「19」而没有 cm/厘米/mm/毫米/英寸/寸 单位且无结构化长宽高列，必须留空绝不猜单位）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 120,
+      "valueType": "composite",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "none",
+      "extractionStrategy": "raw_only",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "measure",
+        "granularity": "measure"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "textOnly": true,
+        "nestedKeyAliases": ["尺寸", "包身尺寸", "规格尺寸", "长宽高"],
+        "measureKind": "multi_axis",
+        "minAxes": 1,
+        "maxAxes": 3,
+        "axisOrder": ["length", "width", "height"],
+        "axisLabels": {
+          "length": ["长", "长度", "底长", "包长", "L", "l"],
+          "width": ["宽", "宽度", "厚", "厚度", "深", "深度", "底宽", "侧宽", "W", "w", "D", "d"],
+          "height": ["高", "高度", "包高", "H", "h"]
+        },
+        "preserveUnlabeledOrder": true,
+        "axisJoiner": "×",
+        "targetUnit": "cm",
+        "requireUnit": true,
+        "unitConversions": {
+          "cm": "1",
+          "厘米": "1",
+          "mm": "0.1",
+          "毫米": "0.1"
+        },
+        "preserveUnits": ["寸", "英寸"],
+        "minValue": 1,
+        "maxValue": 250,
+        "maxDecimals": 2
+      }
+    },
+    {
+      "code": "hardware_color",
+      "label": "五金颜色",
+      "description": "箱包五金件（锁扣、拉链、链条、连接件）颜色",
+      "extractionHint": "仅在原文明确写到五金/扣件颜色（如金扣、银扣、金色五金、银色五金、枪灰五金、玫瑰金扣、黑金扣、做旧金扣、金色金属）时提取，统一为颜色表述如金色、银色、玫瑰金色、枪灰色、黑色；无五金颜色描述则留空。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 130,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "hardware",
+        "regionDescription": "bag metal clasps, buckles, zipper pulls, or chain hardware connectors",
+        "valueField": "hardwareColor",
+        "visualSchema": {
+          "hardwareColor": ["金色", "银色", "玫瑰金色", "黑色", "枪灰色", "不确定"]
+        },
+        "observationValueRules": [
+          {"when": {"hardwareColor": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "colors.json"
+      },
+      "parseConfig": {
+        "structuredMode": "none",
+        "nestedKeyAliases": ["五金颜色", "五金", "金属件颜色"],
+        "rejectDigits": true,
+        "requireSpanPatterns": ["扣", "五金", "金属", "链", "拉链", "锁", "扣件", "hardware"],
+        "valueMap": {
+          "金扣": "金色",
+          "金色扣": "金色",
+          "金色五金": "金色",
+          "金五金": "金色",
+          "浅金扣": "金色",
+          "淡金扣": "金色",
+          "香槟金扣": "金色",
+          "做旧金扣": "金色",
+          "复古金扣": "金色",
+          "金色金属": "金色",
+          "银扣": "银色",
+          "银色扣": "银色",
+          "银色五金": "银色",
+          "银五金": "银色",
+          "钯金扣": "银色",
+          "银色金属": "银色",
+          "玫瑰金扣": "玫瑰金色",
+          "玫瑰金五金": "玫瑰金色",
+          "黑扣": "黑色",
+          "黑五金": "黑色",
+          "黑色五金": "黑色",
+          "哑光黑扣": "黑色",
+          "枪灰扣": "枪灰色",
+          "枪灰五金": "枪灰色",
+          "枪灰色五金": "枪灰色",
+          "黑银扣": "枪灰色"
+        }
+      }
+    },
+    {
+      "code": "season_year",
+      "label": "年份/季",
+      "description": "箱包发布年份或季别（如 2023、2022年、SS23、FW22，仅文本/结构化抽取）",
+      "extractionHint": "仅在原文明确写出四位年份（如 2022、2023年）或标准季别代码（如 SS22、FW23）时提取；不要把品牌内部短码（如 25C/25B/PF26）或型号数字误当年份/季。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 140,
+      "valueType": "text",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "exact_dict",
+      "extractionStrategy": "exact_code",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "measure",
+        "granularity": "measure"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "textOnly": true,
+        "nestedKeyAliases": ["年份", "上市年份", "年份/季", "季节", "发售年份"],
+        "measureKind": "pattern",
+        "uppercase": true,
+        "validPatterns": [
+          "^(?:19|20)\\d{2}年?$",
+          "^(?:SS|FW)\\d{2}$"
+        ]
+      }
+    }
+  ]
+}

@@ -107,7 +107,7 @@ class ModelSettingsUpdateRequest(BaseModel):
     advancedModel: ModelEndpointPatch | None = None
     embeddingModel: ModelEndpointPatch | None = None
     imageBudget: ImageBudgetPatch | None = None
-    engineMode: Literal["v2", "v3"] | None = None
+    engineMode: Literal["v2", "v3", "v4"] | None = None
 
 
 class ModelSettingsTestRequest(BaseModel):
@@ -282,7 +282,7 @@ class RunSingleRequest(BaseModel):
     bypassCache: bool = False
     sourceDataset: str | None = None
     sourceRecordId: str | None = None
-    engine: Literal["auto", "v2", "v3"] = "auto"
+    engine: Literal["auto", "v2", "v3", "v4"] = "auto"
 
 
 class DatasetBindingUpsertRequest(BaseModel):

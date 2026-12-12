@@ -1,0 +1,592 @@
+{
+  "schemaVersion": "v4.1",
+  "profile": {
+    "name": "V4 全品类属性抽取与分组配置",
+    "description": "面向四源商品库（腕表之家/线上标准库/雷小安/爱回收）的 V4 全品类属性配置：根层共用属性 + 六主品类分支 + 非主品类终止分支，全部领域知识声明在配置中。",
+    "discoverUndiscovered": false
+  },
+  "globalConfig": {
+    "unknownSentinels": [
+      "",
+      "null",
+      "none",
+      "n/a",
+      "na",
+      "unknown",
+      "uncertain",
+      "occluded",
+      "unreadable",
+      "未知",
+      "不确定",
+      "无法判断",
+      "无法判定",
+      "看不清",
+      "遮挡",
+      "暂无",
+      "未知系列",
+      "默认尺寸",
+      "default",
+      "无数据",
+      "字段待删",
+      "-",
+      "--",
+      "—",
+      "?",
+      "/"
+    ],
+    "defaultNegativeSentinels": [
+      "无",
+      "没有",
+      "none"
+    ],
+    "explicitOtherTokens": [
+      "other",
+      "其他",
+      "其它",
+      "其他材质",
+      "其它材质",
+      "其他颜色",
+      "其它颜色",
+      "其他形状",
+      "其它形状",
+      "其他款式",
+      "其它款式",
+      "其他系列",
+      "其它系列"
+    ],
+    "pixelParams": {
+      "minOriginalShortEdgePx": 100,
+      "sharpnessThumbPx": 256,
+      "minSharpnessEdgeVar": 10,
+      "minTargetBoxShortEdgePx": 96,
+      "maxModelPixels": 200704
+    }
+  },
+  "bindings": [
+    {
+      "datasetName": "xbiao_watch_products",
+      "ruleId": null,
+      "textFields": [
+        "title",
+        "brand_name",
+        "series_name",
+        "model",
+        "alias_name",
+        "sex",
+        "movement_type",
+        "movement_model",
+        "case_diameter_raw",
+        "case_thickness_raw",
+        "case_material",
+        "bezel_material",
+        "crystal_material",
+        "dial_color",
+        "dial_shape",
+        "bracelet_material",
+        "buckle_type",
+        "water_resistance",
+        "power_reserve",
+        "functions",
+        "raw_specs",
+        "list_style"
+      ],
+      "imageFields": [
+        "image_url"
+      ],
+      "fieldContracts": {
+        "nestedMapFields": ["raw_specs"],
+        "labeledTextFields": [],
+        "descriptiveTextFields": ["title", "alias_name", "list_style"],
+        "structuredPriority": "high",
+        "datasetDefaultCategoryHint": "腕表",
+        "sourceCategoryTrust": "structural_only",
+        "brandFields": ["brand_name"],
+        "seriesFields": ["series_name"],
+        "modelFields": ["model"],
+        "ignoreFields": [
+          "record_key", "product_id", "brand_slug", "price_cny", "price_hkd",
+          "price_eur", "price_chf", "price_dates", "detail_url", "param_url",
+          "loves", "comment_count", "pic_count", "fetched_at", "content_hash",
+          "identity_epoch", "plan_id", "shard_no", "case_diameter_mm", "case_thickness_mm"
+        ]
+      }
+    },
+    {
+      "datasetName": "std_sku_products",
+      "ruleId": null,
+      "textFields": [
+        "title",
+        "sku_name",
+        "category_name",
+        "parent_category_name",
+        "brand_name",
+        "brand_name_cn",
+        "brand_name_en",
+        "series_name",
+        "model",
+        "alias_name",
+        "properties_map",
+        "properties_text",
+        "arguments_map",
+        "arguments_text"
+      ],
+      "imageFields": [
+        "image_url",
+        "image_urls"
+      ],
+      "fieldContracts": {
+        "nestedMapFields": ["properties_map", "arguments_map"],
+        "labeledTextFields": ["properties_text", "arguments_text"],
+        "descriptiveTextFields": ["title", "sku_name", "alias_name"],
+        "structuredPriority": "medium",
+        "sourceCategoryTrust": "clue_only",
+        "mixedSourceCategories": ["首饰", "饰品", "配件", "其他", "其它"],
+        "brandFields": ["brand_name", "brand_name_cn", "brand_name_en"],
+        "seriesFields": ["series_name"],
+        "modelFields": ["model"],
+        "ignoreFields": [
+          "record_key", "std_sku_id", "ahs_sku_id", "spu_id", "category_id",
+          "brand_id", "series_id", "sale_price", "market_price", "cost_fee",
+          "db_source", "enable_quote", "is_hot", "source", "thumbnail_raw",
+          "dt_created", "dt_updated", "synced_at"
+        ]
+      }
+    },
+    {
+      "datasetName": "lxa_market_products",
+      "ruleId": null,
+      "textFields": [
+        "title",
+        "category_name",
+        "brand_name",
+        "series_name",
+        "series_other_name",
+        "material_name",
+        "size_class_name",
+        "size_name",
+        "size_length",
+        "size_width",
+        "size_height"
+      ],
+      "imageFields": [
+        "image_url"
+      ],
+      "fieldContracts": {
+        "nestedMapFields": [],
+        "labeledTextFields": [],
+        "descriptiveTextFields": ["title"],
+        "structuredPriority": "medium",
+        "sourceCategoryTrust": "clue_only",
+        "mixedSourceCategories": ["首饰", "饰品", "配饰"],
+        "brandFields": ["brand_name"],
+        "seriesFields": ["series_name", "series_other_name"],
+        "modelFields": [],
+        "compositeAxisContracts": {
+          "dimensions_cm": {
+            "branchCategories": ["箱包"],
+            "fields": ["size_length", "size_width", "size_height"],
+            "axisNames": ["length", "width", "height"],
+            "impliedUnit": "cm",
+            "minAxisValue": 1.0,
+            "maxAxisValue": 250.0,
+            "requirePositiveAll": true
+          }
+        },
+        "ignoreFields": [
+          "record_key", "product_id", "category_id", "brand_id", "series_id",
+          "hot_tag", "new_tag", "market_price_cent", "market_price_yuan",
+          "month_change_rate", "recycle_min_price_cent", "recycle_min_price_yuan",
+          "recycle_max_price_cent", "recycle_max_price_yuan", "official_price_cent",
+          "official_price_yuan", "cache_key", "record_hash", "raw_payload",
+          "source", "sync_mode", "fetched_at", "first_seen_at", "last_seen_at",
+          "last_full_at", "size_name_en"
+        ]
+      }
+    },
+    {
+      "datasetName": "ahs_unmapped_sku_products",
+      "ruleId": null,
+      "textFields": [
+        "title",
+        "sku_name",
+        "category_name",
+        "parent_category_name",
+        "brand_name",
+        "brand_name_cn",
+        "brand_name_en",
+        "series_name",
+        "model",
+        "sub_name",
+        "alias_name",
+        "properties_map",
+        "properties_text",
+        "arguments_map",
+        "arguments_text"
+      ],
+      "imageFields": [
+        "image_url",
+        "image_urls"
+      ],
+      "fieldContracts": {
+        "nestedMapFields": ["properties_map", "arguments_map"],
+        "labeledTextFields": ["properties_text", "arguments_text"],
+        "descriptiveTextFields": ["title", "sku_name", "sub_name", "alias_name"],
+        "structuredPriority": "medium",
+        "sourceCategoryTrust": "clue_only",
+        "mixedSourceCategories": ["首饰", "饰品", "配件"],
+        "brandFields": ["brand_name", "brand_name_cn", "brand_name_en"],
+        "seriesFields": ["series_name"],
+        "modelFields": ["model"],
+        "ignoreFields": [
+          "record_key", "sku_id", "spu_id", "ahs_sku_id", "category_id",
+          "brand_id", "series_id", "sale_price", "market_price", "cost_fee",
+          "status", "verify_status", "standard_status", "standard_sku_id",
+          "enable_quote", "db_source", "channel", "sync_status",
+          "mapped_standard_sku_id", "thumbnail_raw", "dt_created", "dt_updated", "synced_at"
+        ]
+      }
+    }
+  ],
+  "rootAttributes": [
+    {
+      "code": "category",
+      "label": "品类",
+      "description": "商品所属一级品类（六大主品类之一，或非主品类）",
+      "extractionHint": "按实际出售的主体商品归类，不按数据源类目盲判。围巾/丝巾/披肩/眼镜/太阳镜/腰带/帽子/领带/笔/包挂件/钥匙扣/包肩带/手机挂绳一律归配饰；袜子/连裤袜/无袖斗篷归服装；怀表归腕表；拉杆箱、高雅德收纳盒、LV鞋盒式旅行箱归箱包；座钟/空气钟/音箱/茶杯及单独出售的表盒/首饰盒/替换表带/摇表器/鞋撑/防尘袋归非主品类。",
+      "required": true,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 0,
+      "valueType": "enum",
+      "imagePolicy": "on_ambiguous",
+      "imageConfig": {
+        "visualHint": "仅在文本只有品牌型号、宽泛类目或出售主体不清时，结合主图判断实际出售商品所属的一级品类或非主品类，不回填其他商品属性。",
+        "requiresOcr": false
+      },
+      "groupingMode": "exact_dict",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["category_name", "parent_category_name"],
+      "groupingConfig": {
+        "archetype": "route",
+        "granularity": "route"
+      },
+      "parseConfig": {
+        "routeConfig": {
+          "terminalCategory": "非主品类",
+          "targetCategories": ["腕表", "箱包", "首饰/饰品", "服装", "鞋靴", "配饰"],
+          "categoryDescriptions": {
+            "腕表": "完整腕表整机及怀表（含机械表、石英表、智能腕表、怀表；标题末尾或括号内附带表带/表链材质说明且具备完整表款信息的仍为完整腕表）",
+            "箱包": "各类箱包与旅行箱（手提包、单肩包、斜挎包、双肩包、钱包、卡包、零钱包、手拿包、托特包、水桶包、公文包、化妆包、旅行包、拉杆箱、登机箱、高雅德收纳盒、LV鞋盒式旅行箱）",
+            "首饰/饰品": "佩戴在身上的珠宝首饰（项链、耳环、耳钉、耳夹、戒指、手镯、手链、手环、吊坠、胸针、脚链等；不含围巾、眼镜、腰带、帽子、领带、笔、包挂件、钥匙扣、包肩带、手机挂绳、发饰）",
+            "服装": "各类成衣与袜类（T恤、衬衫、Polo衫、卫衣、毛衣、针织衫、开衫、羽绒服、棉服、风衣、大衣、夹克、外套、西装、皮衣、马甲、连衣裙、半身裙、牛仔裤、休闲裤、西裤、短裤、背心、无袖斗篷、斗篷、袜子、连裤袜、丝袜等）",
+            "鞋靴": "各类鞋靴（运动鞋、板鞋、老爹鞋、跑步鞋、靴子、短靴、长靴、高筒靴、马丁靴、拖鞋、凉鞋、单鞋、乐福鞋、牛津鞋、玛丽珍鞋、穆勒鞋、高跟鞋、平底鞋、休闲鞋等）",
+            "配饰": "时尚与生活配饰（围巾、丝巾、披肩、眼镜、太阳镜、墨镜、光学镜、腰带、皮带、帽子、棒球帽、渔夫帽、贝雷帽、领带、领结、钢笔、圆珠笔、签字笔、墨水笔、包挂件、包挂饰、钥匙扣、包肩带、替换肩带、手机挂绳、手套、袖扣等；无论数据源标注为何类目，上述商品一律归配饰）",
+            "非主品类": "不在上述六大主品类内的商品，或单独售卖的配件/空盒/工具（座钟、空气钟、台钟、挂钟、音箱、茶杯、杯具、摆件、香薰、香水、单独出售的表盒/腕表收纳盒/首饰盒/包装盒/防尘袋/鞋撑/摇表器/上链盒/单独替换表带/表扣/修表工具等）"
+          },
+          "sourceCategoryAliases": {
+            "腕表": ["腕表", "手表", "钟表", "名表"],
+            "箱包": ["箱包", "包", "包袋", "拉杆箱", "旅行箱"],
+            "首饰/饰品": ["首饰", "饰品", "珠宝", "珠宝首饰"],
+            "服装": ["服装", "服饰", "成衣", "女装", "男装"],
+            "鞋靴": ["鞋靴", "鞋", "鞋履", "女鞋", "男鞋"],
+            "配饰": ["配饰", "时尚配饰", "配件"]
+          },
+          "saleObjectTerms": {
+            "配饰": [
+              "太阳眼镜", "太阳镜", "光学眼镜", "光学镜", "偏光墨镜", "墨镜", "平光镜", "眼镜架", "眼镜框", "眼镜",
+              "包挂件", "包挂饰", "包包挂件", "手袋挂件", "包袋挂件", "手机挂绳", "挂绳", "钥匙扣", "钥匙链", "钥匙环",
+              "包肩带", "包带", "包包肩带", "替换肩带", "宽肩带",
+              "羊绒围巾", "羊毛围巾", "围巾", "真丝丝巾", "丝巾", "方巾", "窄丝巾", "领巾", "披肩", "围脖",
+              "腰带", "皮带", "裤带",
+              "棒球帽", "鸭舌帽", "渔夫帽", "贝雷帽", "毛线帽", "针织帽", "遮阳帽", "草帽", "礼帽", "冷帽", "帽子",
+              "领带", "领结", "袖扣", "领带夹",
+              "钢笔", "墨水笔", "圆珠笔", "宝珠笔", "签字笔", "中性笔", "走珠笔",
+              "手套", "皮手套", "发箍", "发夹", "丝带"
+            ],
+            "腕表": [
+              "怀表", "陀飞轮腕表", "机械腕表", "石英腕表", "智能腕表", "潜水腕表", "计时腕表",
+              "腕表", "机械表", "石英表", "电子表", "智能表", "潜水表", "计时表", "手表", "男表", "女表", "对表"
+            ],
+            "箱包": [
+              "鞋盒式旅行箱", "拉杆箱", "登机箱", "旅行箱", "行李箱", "高雅德收纳盒",
+              "单肩斜挎手提包", "手提斜挎包", "单肩斜挎包", "腋下包单肩包",
+              "手提包", "单肩包", "斜挎包", "双肩包", "双肩背包", "背包", "公文包", "商务包", "电脑包",
+              "旅行包", "行李袋", "手拿包", "手包", "晚宴包", "信封包", "腋下包", "托特包", "购物袋", "妈咪包",
+              "水桶包", "邮差包", "马鞍包", "法棍包", "波士顿包", "贝壳包", "相机包", "链条包", "盒子包", "箱子包",
+              "菜篮子", "腰包", "胸包", "挎包", "提包", "手袋", "女包", "男包", "化妆包", "洗漱包", "收纳包",
+              "零钱包", "长款钱包", "短款钱包", "对折钱包", "三折钱包", "拉链钱包", "钱夹", "钱包", "卡包", "卡夹", "护照夹", "钥匙包", "名片夹"
+            ],
+            "首饰/饰品": [
+              "锁骨链", "毛衣链", "吊坠项链", "项链", "颈链", "项圈", "吊坠", "挂坠",
+              "耳环", "耳钉", "耳夹", "耳坠", "耳线", "耳扣", "耳骨夹",
+              "求婚戒指", "结婚戒指", "对戒", "尾戒", "指环", "戒指",
+              "手镯", "手链", "手环", "脚链", "胸针", "领针"
+            ],
+            "服装": [
+              "无袖斗篷", "斗篷", "披风", "连裤袜", "长筒袜", "中筒袜", "短袜", "丝袜", "船袜", "袜子",
+              "羽绒服", "羽绒马甲", "棉服", "棉衣", "派克大衣", "派克羽绒服", "风衣", "大衣", "毛呢大衣", "羊绒大衣", "皮草大衣",
+              "夹克外套", "牛仔夹克", "飞行员夹克", "棒球服", "夹克", "皮衣", "皮夹克", "冲锋衣", "防晒衣", "外套", "上衣",
+              "西装外套", "西服套装", "西装", "西服", "马甲", "背心",
+              "连帽卫衣", "圆领卫衣", "套头卫衣", "卫衣", "羊毛衫", "羊绒衫", "针织衫", "毛衣", "针织开衫", "开衫", "打底衫",
+              "短袖T恤", "长袖T恤", "圆领T恤", "T恤", "t恤", "Polo衫", "POLO衫", "polo衫", "长袖衬衫", "短袖衬衫", "牛仔衬衫", "衬衫", "衬衣",
+              "连衣裙", "半身长裙", "半身裙", "百褶裙", "包臀裙", "长裙", "短裙", "吊带裙", "针织裙", "裙子",
+              "牛仔裤", "休闲裤", "慢跑裤", "运动裤", "西裤", "西装裤", "阔腿裤", "直筒裤", "工装裤", "背带裤", "打底裤", "短裤", "五分裤", "七分裤", "长裤", "裤子",
+              "泳衣", "泳裤", "睡衣", "家居服"
+            ],
+            "鞋靴": [
+              "高筒靴", "过膝靴", "中筒靴", "短靴", "马丁靴", "切尔西靴", "雪地靴", "雨靴", "袜靴", "骑士靴", "长靴", "裸靴", "靴子",
+              "老爹鞋", "运动鞋", "跑步鞋", "慢跑鞋", "篮球鞋", "网球鞋", "训练鞋", "户外鞋", "德训鞋", "板鞋", "帆布鞋", "小白鞋", "脏脏鞋",
+              "玛丽珍鞋", "穆勒鞋", "乐福鞋", "牛津鞋", "德比鞋", "布洛克鞋", "芭蕾舞鞋", "豆豆鞋", "渔夫鞋", "船鞋", "一脚蹬",
+              "高跟凉鞋", "平底凉鞋", "凉鞋", "凉拖", "人字拖", "拖鞋", "勃肯鞋",
+              "高跟鞋", "细跟鞋", "粗跟鞋", "平底鞋", "坡跟鞋", "单鞋", "皮鞋", "休闲鞋", "正装鞋"
+            ],
+            "非主品类": [
+              "空气钟", "座钟", "台钟", "挂钟", "闹钟", "落地钟", "摆钟", "桌钟",
+              "摇表器", "上链盒", "转表器", "腕表收纳盒", "手表盒", "表盒", "首饰盒", "珠宝盒", "包装盒", "空盒", "礼品盒",
+              "防尘袋", "鞋撑", "鞋拔", "拆表器", "调表器",
+              "替换表带", "原装表带", "音箱", "蓝牙音箱", "音响", "耳机",
+              "茶杯", "咖啡杯", "马克杯", "水杯", "保温杯", "酒杯", "餐盘", "碗碟", "花瓶", "摆件", "雕塑",
+              "香薰", "香氛", "香水", "香薰蜡烛", "蜡烛", "口红", "面霜", "护手霜",
+              "打火机", "烟灰缸", "雪茄剪", "雨伞", "太阳伞", "笔记本", "记事本", "抱枕", "毛毯", "浴巾", "地毯", "玩偶", "公仔"
+            ]
+          },
+          "standalonePartCues": [
+            "适配", "适用于", "适用", "替换", "更换用", "配件", "单卖", "单独出售", "仅售", "不含表", "不含包",
+            "空盒", "表盒", "腕表盒", "腕表收纳盒", "腕表箱", "Watch Case", "watch case",
+            "首饰盒", "珠宝盒", "摇表器", "上链盒", "转表器", "防尘袋", "鞋撑", "表带", "表链", "表扣", "可拆卸肩带", "可拆卸表带"
+          ],
+          "branchStructuralSignatures": {
+            "腕表": {
+              "fields": [
+                "movement_type", "movement_model", "case_diameter_raw", "case_thickness_raw",
+                "case_material", "bezel_material", "crystal_material", "dial_color",
+                "dial_shape", "bracelet_material", "buckle_type", "water_resistance",
+                "power_reserve", "functions"
+              ],
+              "nestedSpecKeys": [
+                "机芯类型", "机芯型号", "表径", "表壳厚度", "表壳材质", "表圈材质",
+                "表镜材质", "表盘颜色", "表盘形状", "表带材质", "表扣类型", "防水深度", "防水性能", "动力储备"
+              ],
+              "minFieldHits": 2,
+              "wholeProductCues": [
+                "表径", "表壳", "表盘", "表圈", "表镜", "机芯", "自动机械", "手动机械", "手动上链", "自动上链", "石英", "陀飞轮", "计时码表", "月相"
+              ],
+              "minWholeCueHits": 2
+            }
+          },
+          "seriesContextSuffixes": ["系列", "Collection", "Series"],
+          "alwaysEscalateSubstrings": [
+            "腕表箱", "腕表收纳盒", "watch case", "表盒", "首饰盒", "收纳盒", "鞋盒式", "摇表器", "上链盒", "替换表带", "适配", "防尘袋", "鞋撑"
+          ],
+          "routeGuidance": "规则：1) 仅根据买家实际收到的主商品判断一级品类；2) 围巾、丝巾、披肩、眼镜、太阳镜、腰带、帽子、领带、钢笔/圆珠笔、包挂件、钥匙扣、包肩带、手机挂绳不论数据源写什么类目，一律归「配饰」；3) 袜子、连裤袜、无袖斗篷归「服装」；4) 怀表归「腕表」；5) 拉杆箱、高雅德收纳盒、LV鞋盒式旅行箱归「箱包」；6) 座钟、空气钟、音箱、茶杯及单独出售的表盒/腕表收纳盒/首饰盒/替换表带/表扣/摇表器/防尘袋/鞋撑一律归「非主品类」；7) 若完整腕表/箱包/服装/鞋靴标题中附带提到「表带」「可拆卸肩带」「腕表系列」等细节词，仍归实际主商品品类；8) 数据源类目「首饰/饰品」本就混装了配饰（如眼镜、腰带、围巾、发饰、钥匙扣等），这不属于图文矛盾，直接按图片与文本真实商品归类。仅当标题明确写出商品A而主图清晰拍的是完全无关的商品B时，才设 textImageConflict=true。"
+        }
+      }
+    },
+    {
+      "code": "brand",
+      "label": "品牌",
+      "description": "商品品牌名称",
+      "extractionHint": "提取商品品牌名称（中英并列时优先取规范中文名，如无中文则保留官方英文名；去除末尾「腕表/手表/箱包/珠宝/首饰/服饰/鞋履/Watches/Watch」等品类后缀）。",
+      "required": true,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 10,
+      "valueType": "text",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["brand_name", "brand_name_cn", "brand_name_en"],
+      "groupingConfig": {
+        "archetype": "entity",
+        "granularity": "entity",
+        "vocabFile": "brands.json",
+        "stripSuffixes": ["腕表", "手表", "箱包", "珠宝", "首饰", "服饰", "鞋履", "Watches", "Watch"]
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "stripQuotes": true,
+        "preferBilingualChinese": true,
+        "stripSuffixes": ["腕表", "手表", "箱包", "珠宝", "首饰", "服饰", "鞋履", "Watches", "Watch"]
+      }
+    },
+    {
+      "code": "series",
+      "label": "系列",
+      "description": "商品所属产品系列名称",
+      "extractionHint": "提取品牌下具体产品系列名称（优先从系列字段或标题中提取；不含品牌前缀、不含适用性别、不含纯粹的款式大类词如「板鞋/高跟鞋/领带/腰带/围巾/金饰/银饰」、不含型号编号与榜单广告词；保留代际标识如 II、III、M、X；若无明确系列则留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 20,
+      "valueType": "text",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "scopeAttrCodes": ["brand"],
+      "sourceFieldHints": ["series_other_name", "series_name"],
+      "groupingConfig": {
+        "archetype": "entity",
+        "granularity": "entity",
+        "scopeAttrCode": "brand",
+        "stripSuffixes": ["系列", "腕表", "手表", "时计", "Collection", "Series"]
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "stripQuotes": true,
+        "stripParentAttrPrefix": true,
+        "preferFieldOrder": ["series_name", "series_other_name"],
+        "stripSuffixes": ["系列", "腕表", "手表", "时计", "Collection", "Series"],
+        "rejectExactValues": [
+          "未知系列", "其他", "其它", "暂无", "默认", "常规", "通用",
+          "板鞋", "高跟鞋", "靴子", "短靴", "长靴", "运动鞋", "拖鞋", "凉鞋", "单鞋", "平底鞋", "穆勒鞋", "玛丽珍鞋", "乐福鞋", "老爹鞋", "休闲鞋",
+          "手提包", "单肩包", "斜挎包", "双肩包", "钱包", "卡包", "商务包", "购物袋", "旅行包", "手拿包", "腕表箱",
+          "领带", "腰带", "围巾", "丝巾", "帽子", "眼镜", "太阳镜", "钢笔", "钥匙扣", "包挂件",
+          "金饰", "银饰", "项链", "耳环", "戒指", "手镯", "手链", "吊坠", "胸针"
+        ],
+        "rejectPatterns": [
+          "热销榜", "排行榜", "畅销榜", "人气榜", "推荐榜", "第\\d+名", "^\\d+元以上", "^\\d{4,}(?:\\s+[A-Za-z0-9]+)*$"
+        ]
+      }
+    },
+    {
+      "code": "model_code",
+      "label": "型号",
+      "description": "商品官方型号或货号",
+      "extractionHint": "提取商品官方型号/款号/货号（优先取 model 字段；若无 model 字段，务必从 title 或 sku_name 中提取商品型号/货号编码，包括字母数字编码如 KDI767TFC_S17X、M77244、8E8296AI1UF1H1P 以及末尾独立的数字货号如 8047934、119688、361293；去掉 Ref./Model/型号/款号/货号 前缀及括号备注，保留原始字母、数字、前导零与有效连字符/点号/下划线；绝不把系列名加尺寸数字、公价价格数字、尺寸数字、机芯型号或季别如 SS22/FW22 当作型号）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 30,
+      "valueType": "identifier",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "exact_dict",
+      "extractionStrategy": "exact_code",
+      "sourceFieldHints": ["model"],
+      "groupingConfig": {
+        "archetype": "code",
+        "granularity": "identifier"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "stripPrefixes": ["Ref.", "REF.", "Ref", "Model", "MODEL", "型号", "款号", "货号", "编码"],
+        "minLen": 3,
+        "maxLen": 48,
+        "uppercase": true,
+        "stripSpaces": false,
+        "rejectMultiWordLowercasePhrase": true,
+        "rejectCjk": true,
+        "requireDigit": true,
+        "rejectPatterns": [
+          "^(?:SS|FW|PF|AW)\\d{2}$",
+          "^\\d{2}(?:SS|FW|C|B|P|A|K|S)$",
+          "^(?:19|20)\\d{2}$",
+          "^\\d+(?:\\.\\d+)?(?:MM|CM|M|ATM|BAR|H|HR|HRS)$"
+        ]
+      }
+    },
+    {
+      "code": "color",
+      "label": "主颜色",
+      "description": "商品主体颜色",
+      "extractionHint": "提取商品主体颜色（保留原文具体颜色表述如米白色、深蓝色、玫瑰金色、卡其色、拼色；若仅有装饰色、五金颜色或纯贵金属成色如18K黄金/铂金而非主体颜色则留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 40,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "main_body",
+        "regionDescription": "primary body of the product excluding background, model skin, and small hardware",
+        "valueField": "primaryColor",
+        "visualSchema": {
+          "primaryColor": [
+            "黑色", "白色", "灰色", "银色", "金色", "玫瑰金色", "蓝色", "绿色",
+            "红色", "粉色", "紫色", "黄色", "橙色", "棕色", "米色", "彩色", "不确定"
+          ]
+        },
+        "observationValueRules": [
+          {"when": {"primaryColor": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["color", "main_color"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "colors.json"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["主颜色", "颜色", "色系", "色彩"],
+        "rejectDigits": false,
+        "stripSuffixes": ["系"],
+        "rejectPatterns": [
+          "^(?:24|22|18|14|10|9)\\s*[kK]",
+          "^(?:Pt|PT|Au|AU)\\d+"
+        ]
+      }
+    },
+    {
+      "code": "material",
+      "label": "主材质",
+      "description": "商品主体物理材质（保留原文最具体规格）",
+      "extractionHint": "提取商品主体最具体的物理材质（如小牛皮、Togo小牛皮、粒面牛皮、涂层帆布、尼龙、羊绒、棉、真丝、316L精钢、铝镁合金；复合拼接材质保留全部基础材质成分；若结构化字段只写了粗泛大类如「皮革/牛皮/织物/金属」而标题有更具体材质写法，务必取标题中更具体的材质）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 50,
+      "valueType": "composite",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["material_name", "material"],
+      "groupingConfig": {
+        "archetype": "composite",
+        "granularity": "specific",
+        "vocabFile": "materials.json"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["材质", "主材质", "面料", "面料材质", "外部材质", "箱体材质", "包身材质"],
+        "coarseValues": ["皮革", "皮", "皮质", "皮制", "真皮", "牛皮", "羊皮", "织物", "布料", "帆布", "金属", "钢", "精钢", "不锈钢", "金", "K金", "银", "合金", "塑料", "纤维"],
+        "refinementFamilies": {
+          "皮革": ["牛皮", "小牛皮", "粒面牛皮", "粒面小牛皮", "Togo", "Epsom", "羊皮", "小羊皮", "山羊皮", "绵羊皮", "水牛皮", "鹿皮", "鳄鱼皮", "短吻鳄皮", "鸵鸟皮", "蜥蜴皮", "蟒蛇皮", "蛇皮", "漆皮", "绒面革", "麂皮", "反绒皮", "纳帕皮", "纳帕皮革", "马鞍皮", "植鞣皮", "十字纹牛皮", "荔枝纹牛皮", "皮草"],
+          "牛皮": ["小牛皮", "粒面牛皮", "粒面小牛皮", "Togo", "Epsom", "水牛皮", "漆皮", "十字纹牛皮", "荔枝纹牛皮", "马鞍皮", "头层牛皮", "磨砂牛皮", "压花牛皮", "纳帕牛皮"],
+          "羊皮": ["小羊皮", "山羊皮", "绵羊皮", "纳帕羊皮", "鹿皮", "麂皮"],
+          "帆布": ["涂层帆布", "老花涂层帆布", "Monogram", "Damier", "棋盘格帆布", "Visetos", "棉质帆布"],
+          "织物": ["棉", "纯棉", "有机棉", "羊毛", "美利奴羊毛", "羊绒", "真丝", "丝绸", "桑蚕丝", "丝缎", "天鹅绒", "丝绒", "帆布", "涂层帆布", "牛仔布", "丹宁", "亚麻", "麻", "尼龙", "锦纶", "涤纶", "聚酯纤维", "粘胶纤维", "蕾丝", "针织", "粗花呢", "拉菲草", "毛呢"],
+          "钢": ["精钢", "不锈钢", "316L精钢", "316L不锈钢", "904L精钢", "904L不锈钢", "蚝式钢", "镀金精钢", "精钢镀金"],
+          "不锈钢": ["316L不锈钢", "316L精钢", "904L不锈钢", "904L精钢", "蚝式钢", "精钢镀金"],
+          "精钢": ["316L精钢", "316L不锈钢", "904L精钢", "904L不锈钢", "蚝式钢", "精钢镀金"],
+          "金属": ["精钢", "不锈钢", "316L精钢", "904L精钢", "钛金属", "5级钛", "铝镁合金", "铝合金", "黄铜", "铜", "合金", "黄金", "白金", "玫瑰金", "铂金", "18K", "925银", "纯银"],
+          "金": ["18K金", "18K黄金", "18K白金", "18K玫瑰金", "18K红金", "14K金", "24K金", "足金", "K金", "黄金", "白金", "玫瑰金", "永恒玫瑰金", "铂金"],
+          "K金": ["18K金", "18K黄金", "18K白金", "18K玫瑰金", "18K红金", "14K金", "14K黄金", "14K白金", "14K玫瑰金", "10K金", "永恒玫瑰金"],
+          "银": ["925银", "925纯银", "S925银", "纯银", "足银"],
+          "塑料": ["树脂", "亚克力", "聚碳酸酯", "PC", "PVC", "板材", "醋酸纤维"]
+        }
+      }
+    }
+  ],
+  "branchFiles": [
+    "branches/watch.json",
+    "branches/bag.json",
+    "branches/jewelry.json",
+    "branches/apparel.json",
+    "branches/shoes.json",
+    "branches/accessory.json",
+    "branches/non_target.json"
+  ],
+  "vocabFiles": [
+    "vocab/colors.json",
+    "vocab/styles.json",
+    "vocab/materials.json",
+    "vocab/brands.json",
+    "vocab/watch_vocab.json"
+  ]
+}

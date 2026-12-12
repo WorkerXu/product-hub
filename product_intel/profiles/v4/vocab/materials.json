@@ -1,0 +1,72 @@
+{
+  "groups": [
+    {
+      "attrCodes": ["material", "case_material", "bezel_material", "strap_material"],
+      "scopeKey": "",
+      "items": [
+        {"groupCode": "mat_steel", "canonicalName": "精钢", "aliases": ["不锈钢", "精钢材质", "Stainless Steel"]},
+        {"groupCode": "mat_steel_316l", "canonicalName": "316L精钢", "aliases": ["316L不锈钢", "316L钢", "316L Stainless Steel"]},
+        {"groupCode": "mat_steel_904l", "canonicalName": "904L精钢", "aliases": ["904L不锈钢", "904L钢"]},
+        {"groupCode": "mat_oystersteel", "canonicalName": "蚝式钢", "aliases": ["Oystersteel"]},
+        {"groupCode": "mat_18k_yellow_gold", "canonicalName": "18K黄金", "aliases": ["18k黄金", "750黄金", "Au750黄金"]},
+        {"groupCode": "mat_18k_white_gold", "canonicalName": "18K白金", "aliases": ["18k白金", "750白金", "Au750白金"]},
+        {"groupCode": "mat_18k_rose_gold", "canonicalName": "18K玫瑰金", "aliases": ["18k玫瑰金", "750玫瑰金", "Au750玫瑰金"]},
+        {"groupCode": "mat_18k_everose_gold", "canonicalName": "18K永恒玫瑰金", "aliases": ["永恒玫瑰金", "Everose Gold"]},
+        {"groupCode": "mat_18k_gold", "canonicalName": "18K金", "aliases": ["18k金", "Au750", "750金"]},
+        {"groupCode": "mat_pt950", "canonicalName": "950铂金", "aliases": ["Pt950", "PT950", "Pt950铂金"]},
+        {"groupCode": "mat_platinum", "canonicalName": "铂金", "aliases": ["Platinum"]},
+        {"groupCode": "mat_titanium", "canonicalName": "钛金属", "aliases": ["钛", "钛合金", "Titanium"]},
+        {"groupCode": "mat_grade5_titanium", "canonicalName": "5级钛金属", "aliases": ["五级钛", "5级钛", "Grade 5 Titanium"]},
+        {"groupCode": "mat_ceramic", "canonicalName": "陶瓷", "aliases": ["精密陶瓷", "高科技陶瓷", "Ceramic"]},
+        {"groupCode": "mat_rubber", "canonicalName": "橡胶", "aliases": ["天然橡胶", "氟橡胶", "Rubber"]},
+        {"groupCode": "mat_calfskin", "canonicalName": "小牛皮", "aliases": ["Calfskin", "小牛皮革"]},
+        {"groupCode": "mat_cowhide", "canonicalName": "牛皮", "aliases": ["Cow Leather", "Cowhide"]},
+        {"groupCode": "mat_togo_calfskin", "canonicalName": "Togo小牛皮", "aliases": ["Togo牛皮", "TOGO小牛皮", "Togo皮"]},
+        {"groupCode": "mat_epsom_calfskin", "canonicalName": "Epsom牛皮", "aliases": ["Epsom小牛皮", "EPSOM牛皮", "Epsom皮"]},
+        {"groupCode": "mat_lambskin", "canonicalName": "小羊皮", "aliases": ["Lambskin"]},
+        {"groupCode": "mat_sheepskin", "canonicalName": "羊皮", "aliases": ["绵羊皮"]},
+        {"groupCode": "mat_goatskin", "canonicalName": "山羊皮", "aliases": ["Goatskin"]},
+        {"groupCode": "mat_alligator", "canonicalName": "鳄鱼皮", "aliases": ["短吻鳄皮", "美洲鳄鱼皮", "Alligator"]},
+        {"groupCode": "mat_ostrich", "canonicalName": "鸵鸟皮", "aliases": ["Ostrich"]},
+        {"groupCode": "mat_lizard", "canonicalName": "蜥蜴皮", "aliases": ["Lizard"]},
+        {"groupCode": "mat_python", "canonicalName": "蟒蛇皮", "aliases": ["蛇皮", "Python"]},
+        {"groupCode": "mat_coated_canvas", "canonicalName": "涂层帆布", "aliases": ["老花涂层帆布", "Coated Canvas"]},
+        {"groupCode": "mat_canvas", "canonicalName": "帆布", "aliases": ["Canvas"]},
+        {"groupCode": "mat_nylon", "canonicalName": "尼龙", "aliases": ["锦纶", "Nylon"]},
+        {"groupCode": "mat_cotton", "canonicalName": "棉", "aliases": ["纯棉", "100%棉", "Cotton"]},
+        {"groupCode": "mat_wool", "canonicalName": "羊毛", "aliases": ["纯羊毛", "Wool"]},
+        {"groupCode": "mat_cashmere", "canonicalName": "羊绒", "aliases": ["山羊绒", "Cashmere"]},
+        {"groupCode": "mat_silk", "canonicalName": "真丝", "aliases": ["丝绸", "桑蚕丝", "Silk"]},
+        {"groupCode": "mat_polyester", "canonicalName": "聚酯纤维", "aliases": ["涤纶", "Polyester"]},
+        {"groupCode": "mat_viscose", "canonicalName": "粘胶纤维", "aliases": ["人造丝", "Viscose"]},
+        {"groupCode": "mat_resin", "canonicalName": "树脂", "aliases": ["高级树脂", "Resin"]},
+        {"groupCode": "mat_pvc", "canonicalName": "PVC", "aliases": ["聚氯乙烯"]},
+        {"groupCode": "mat_alu_mag", "canonicalName": "铝镁合金", "aliases": ["Aluminum"]}
+      ]
+    },
+    {
+      "attrCodes": ["metal"],
+      "scopeKey": "",
+      "items": [
+        {"groupCode": "metal_18k_yellow", "canonicalName": "18K黄金", "aliases": ["18k黄金", "Au750黄金"]},
+        {"groupCode": "metal_18k_white", "canonicalName": "18K白金", "aliases": ["18k白金", "Au750白金"]},
+        {"groupCode": "metal_18k_rose", "canonicalName": "18K玫瑰金", "aliases": ["18k玫瑰金", "Au750玫瑰金"]},
+        {"groupCode": "metal_18k_gold", "canonicalName": "18K金", "aliases": ["18k金", "Au750", "750金"]},
+        {"groupCode": "metal_k_gold", "canonicalName": "K金", "aliases": ["k金"]},
+        {"groupCode": "metal_pt950", "canonicalName": "950铂金", "aliases": ["Pt950", "PT950", "Pt950铂金"]},
+        {"groupCode": "metal_platinum", "canonicalName": "铂金", "aliases": ["Platinum"]},
+        {"groupCode": "metal_925_silver", "canonicalName": "925银", "aliases": ["S925", "S925银", "925纯银"]},
+        {"groupCode": "metal_pure_silver", "canonicalName": "纯银", "aliases": ["足银", "999纯银"]}
+      ]
+    },
+    {
+      "attrCodes": ["gemstone"],
+      "scopeKey": "",
+      "items": [
+        {"groupCode": "gem_diamond", "canonicalName": "钻石", "aliases": ["真钻", "天然钻石", "Diamond"]},
+        {"groupCode": "gem_pearl", "canonicalName": "珍珠", "aliases": ["淡水珍珠", "海水珍珠", "南洋珠", "Akoya珍珠", "Pearl"]},
+        {"groupCode": "gem_none", "canonicalName": "无", "aliases": ["无镶嵌", "未镶嵌", "无钻"]}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "name": "配饰",
+  "routeAttrCode": "category",
+  "routeCanonicalName": "配饰",
+  "sortOrder": 60,
+  "terminal": false,
+  "disabledAttrCodes": [],
+  "attributes": [
+    {
+      "code": "accessory_style",
+      "label": "配饰款式",
+      "description": "配饰款式类型（围巾/丝巾/披肩/眼镜/腰带/帽子/领带/笔/包挂件/钥匙扣/包肩带/手机挂绳等）",
+      "extractionHint": "提取配饰款式（如围巾、丝巾、披肩、太阳镜、眼镜、腰带、帽子、领带、领结、钢笔、圆珠笔、包挂件、钥匙扣、包肩带、手机挂绳、手套、袖扣等；无文本依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 100,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "whole_accessory",
+        "regionDescription": "entire accessory item",
+        "valueField": "accessoryStyle",
+        "visualSchema": {
+          "accessoryStyle": [
+            "围巾", "丝巾", "披肩", "眼镜", "腰带", "帽子", "领带",
+            "笔", "包挂件", "钥匙扣", "包肩带", "手机挂绳", "手套", "不确定"
+          ]
+        },
+        "observationValueRules": [
+          {"when": {"accessoryStyle": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse",
+        "vocabFile": "styles.json"
+      },
+      "parseConfig": {
+        "structuredMode": "none",
+        "nestedKeyAliases": ["款式", "配饰款式", "品类"],
+        "rejectDigits": true
+      }
+    }
+  ]
+}

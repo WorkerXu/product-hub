@@ -1,0 +1,687 @@
+"""Domain-agnostic V4 primary sale-object router (CPU rules + at most one 4B call).
+
+All category definitions, sale-object vocabularies, structural signatures,
+standalone-part cues, and routing instructions come strictly from the compiled
+V4 profile configuration. Zero domain words are hardcoded in this module.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from typing import Any
+
+import httpx
+
+from product_intel.image_prep import decode_rgb_image, encode_pil_image, load_image_bytes
+from product_intel.model_client import ModelClient, ModelClientError
+from product_intel.parsers import normalize_alias_key
+from product_intel.v4_parsers import (
+    is_explicit_other,
+    is_unknown_value,
+    nfkc_clean,
+    normalize_loose,
+)
+from product_intel.v4_profile import CompiledV4Profile
+
+
+_NESTED_SEG_SPLIT_RE = re.compile(r"[;；\n]+")
+_NESTED_KV_RE = re.compile(r"^([^:：]{1,32})\s*[:：]\s*(.+)$")
+
+
+def extract_record_fields(
+    record: dict[str, Any],
+    binding: dict[str, Any] | None,
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    """Extract whitelisted flattened text fields, nested KV pairs, and image refs from a record.
+
+    Returns `(field_texts, nested_kv, images)`.
+    Never exposes ignored internal IDs, prices, or timestamps declared in fieldContracts.
+    """
+    raw_item = record.get("item") if isinstance(record.get("item"), dict) else None
+    raw_text = nfkc_clean(record.get("text") or "")
+    raw_images = [str(r).strip() for r in (record.get("images") or []) if str(r or "").strip()]
+
+    contracts = (binding or {}).get("fieldContracts") or {}
+    text_fields = [str(f).strip() for f in ((binding or {}).get("textFields") or []) if str(f).strip()]
+    image_fields = [str(f).strip() for f in ((binding or {}).get("imageFields") or []) if str(f).strip()]
+    ignore_fields = {str(f).strip() for f in (contracts.get("ignoreFields") or []) if str(f).strip()}
+    nested_map_fields = set(contracts.get("nestedMapFields") or [])
+    labeled_text_fields = set(contracts.get("labeledTextFields") or [])
+
+    field_texts: dict[str, str] = {}
+    nested_kv: dict[str, str] = {}
+    images: list[str] = []
+    seen_imgs: set[str] = set()
+
+    for img in raw_images:
+        if img not in seen_imgs:
+            seen_imgs.add(img)
+            images.append(img)
+
+    if isinstance(raw_item, dict):
+        # Collect images from binding imageFields when not already provided
+        if image_fields:
+            for ifk in image_fields:
+                iv = raw_item.get(ifk)
+                if isinstance(iv, str) and iv.strip():
+                    if iv.strip() not in seen_imgs:
+                        seen_imgs.add(iv.strip())
+                        images.append(iv.strip())
+                elif isinstance(iv, list):
+                    for sub in iv:
+                        if isinstance(sub, str) and sub.strip() and sub.strip() not in seen_imgs:
+                            seen_imgs.add(sub.strip())
+                            images.append(sub.strip())
+
+        allowed_keys = text_fields if text_fields else [
+            str(k) for k in raw_item.keys()
+            if str(k) not in ignore_fields and str(k) not in set(image_fields)
+        ]
+
+        def _flatten_dict(prefix: str, obj: dict[str, Any]) -> None:
+            for nk, nv in obj.items():
+                sk = nfkc_clean(nk)
+                if not sk or nv is None:
+                    continue
+                if isinstance(nv, dict):
+                    _flatten_dict(f"{prefix}.{sk}", nv)
+                elif isinstance(nv, list):
+                    joined = "、".join(nfkc_clean(x) for x in nv if nfkc_clean(x))
+                    if joined:
+                        field_texts[f"{prefix}.{sk}"] = joined
+                        nested_kv.setdefault(sk, joined)
+                else:
+                    sv = nfkc_clean(nv)
+                    if sv and not sv.startswith(("http://", "https://", "data:image/")):
+                        field_texts[f"{prefix}.{sk}"] = sv
+                        nested_kv.setdefault(sk, sv)
+
+        for key in allowed_keys:
+            if key in ignore_fields or key not in raw_item:
+                continue
+            val = raw_item.get(key)
+            if val is None:
+                continue
+            if isinstance(val, dict):
+                if key in nested_map_fields or not text_fields:
+                    _flatten_dict(key, val)
+                else:
+                    _flatten_dict(key, val)
+                continue
+            if isinstance(val, list):
+                cleaned_items = [nfkc_clean(x) for x in val if nfkc_clean(x)]
+                if cleaned_items:
+                    field_texts[key] = "、".join(cleaned_items)
+                continue
+            sv = nfkc_clean(val)
+            if not sv or sv.startswith(("http://", "https://", "data:image/")):
+                continue
+            field_texts[key] = sv
+            if key in labeled_text_fields and (":" in sv or "：" in sv):
+                for seg in _NESTED_SEG_SPLIT_RE.split(sv):
+                    m = _NESTED_KV_RE.match(seg.strip())
+                    if m:
+                        nk = nfkc_clean(m.group(1))
+                        nv = nfkc_clean(m.group(2))
+                        if nk and nv:
+                            nested_kv.setdefault(nk, nv)
+                            field_texts.setdefault(f"{key}.{nk}", nv)
+
+    if not field_texts and raw_text:
+        field_texts["text"] = raw_text
+
+    return field_texts, nested_kv, images
+
+
+def format_listing_for_prompt(field_texts: dict[str, str], *, max_field_chars: int = 800) -> str:
+    """Format whitelisted record fields cleanly without truncating away trailing fields."""
+    lines: list[str] = []
+    for fk, fv in field_texts.items():
+        if not fv:
+            continue
+        snippet = fv if len(fv) <= max_field_chars else fv[:max_field_chars]
+        lines.append(f"[{fk}] {snippet}")
+    return "\n".join(lines) if lines else "(empty listing)"
+
+
+def _find_non_overlapping_term_matches(
+    text: str,
+    terms_by_cat: dict[str, list[str]],
+    series_suffixes: list[str],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Longest-first non-overlapping term scan separating primary hits from series-context hits."""
+    clean = nfkc_clean(text)
+    if not clean:
+        return {}, {}
+    low = clean.casefold()
+    candidates: list[tuple[int, str, str, str]] = []
+    for cat, terms in terms_by_cat.items():
+        for t in terms or []:
+            tc = nfkc_clean(t)
+            if tc:
+                candidates.append((len(tc), tc.casefold(), tc, cat))
+    candidates.sort(key=lambda x: (-x[0], x[2]))
+
+    used = [False] * len(low)
+    primary_hits: dict[str, list[str]] = {}
+    series_hits: dict[str, list[str]] = {}
+    suffix_lows = [nfkc_clean(s).casefold() for s in series_suffixes if nfkc_clean(s)]
+
+    for length, t_low, t_orig, cat in candidates:
+        start = 0
+        while True:
+            pos = low.find(t_low, start)
+            if pos == -1:
+                break
+            end = pos + length
+            start = pos + 1
+            if any(used[pos:end]):
+                continue
+            # Check ASCII word boundary when term is pure ASCII letters/digits
+            if t_low.isascii() and t_low.replace(" ", "").isalnum():
+                if pos > 0 and low[pos - 1].isascii() and low[pos - 1].isalnum():
+                    continue
+                if end < len(low) and low[end].isascii() and low[end].isalnum():
+                    continue
+            for i in range(pos, end):
+                used[i] = True
+            after = low[end:].lstrip(" ")
+            is_series_ctx = any(after.startswith(sfx) for sfx in suffix_lows)
+            bucket = series_hits if is_series_ctx else primary_hits
+            bucket.setdefault(cat, [])
+            if t_orig not in bucket[cat]:
+                bucket[cat].append(t_orig)
+
+    return primary_hits, series_hits
+
+
+def _resolve_source_category_clue(
+    compiled: CompiledV4Profile,
+    raw_item: dict[str, Any] | None,
+    binding: dict[str, Any] | None,
+) -> tuple[str | None, str, bool]:
+    """Map raw source category field to canonical category clue and flag mixed/untrusted buckets."""
+    route_cfg = compiled.route_config
+    hints = [str(h) for h in (compiled.route_attr.get("sourceFieldHints") or []) if str(h)]
+    aliases_by_cat = route_cfg.get("sourceCategoryAliases") or {}
+    alias_to_cat: dict[str, str] = {}
+    for cat, vals in aliases_by_cat.items():
+        alias_to_cat[normalize_alias_key(str(cat))] = str(cat)
+        for v in vals or []:
+            nk = normalize_alias_key(str(v))
+            if nk:
+                alias_to_cat[nk] = str(cat)
+
+    contracts = (binding or {}).get("fieldContracts") or {}
+    mixed_set = {normalize_alias_key(str(x)) for x in (contracts.get("mixedSourceCategories") or []) if str(x).strip()}
+
+    raw_vals: list[str] = []
+    if isinstance(raw_item, dict):
+        for h in hints:
+            v = nfkc_clean(raw_item.get(h))
+            if v:
+                raw_vals.append(v)
+
+    is_mixed = any(normalize_alias_key(v) in mixed_set for v in raw_vals)
+    for rv in raw_vals:
+        mapped = alias_to_cat.get(normalize_alias_key(rv))
+        if mapped:
+            return mapped, rv, is_mixed
+    return None, (raw_vals[0] if raw_vals else ""), is_mixed
+
+
+def _evaluate_structural_signatures(
+    compiled: CompiledV4Profile,
+    raw_item: dict[str, Any] | None,
+    nested_kv: dict[str, str],
+    desc_text: str,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Count populated exclusive structured fields and whole-product cues per branch."""
+    sigs = compiled.route_config.get("branchStructuralSignatures") or {}
+    field_hits_by_cat: dict[str, int] = {}
+    cue_hits_by_cat: dict[str, int] = {}
+    desc_low = nfkc_clean(desc_text).casefold()
+
+    norm_nested = {normalize_alias_key(k): v for k, v in nested_kv.items()}
+    for cat, spec in sigs.items():
+        if not isinstance(spec, dict):
+            continue
+        f_hits = 0
+        if isinstance(raw_item, dict):
+            for fk in spec.get("fields") or []:
+                val = raw_item.get(str(fk))
+                if not is_unknown_value(
+                    val,
+                    unknown_sentinels=compiled.unknown_sentinels,
+                    default_negative_sentinels=compiled.default_negative_sentinels,
+                ) and not is_explicit_other(val, compiled.explicit_other_tokens):
+                    f_hits += 1
+        for nk in spec.get("nestedSpecKeys") or []:
+            nv = norm_nested.get(normalize_alias_key(str(nk)))
+            if nv and not is_unknown_value(
+                nv,
+                unknown_sentinels=compiled.unknown_sentinels,
+                default_negative_sentinels=compiled.default_negative_sentinels,
+            ) and not is_explicit_other(nv, compiled.explicit_other_tokens):
+                f_hits += 1
+        if f_hits > 0:
+            field_hits_by_cat[str(cat)] = f_hits
+
+        c_hits = 0
+        for cue in spec.get("wholeProductCues") or []:
+            cc = nfkc_clean(cue).casefold()
+            if cc and cc in desc_low:
+                c_hits += 1
+        if c_hits > 0:
+            cue_hits_by_cat[str(cat)] = c_hits
+
+    return field_hits_by_cat, cue_hits_by_cat
+
+
+def route_cpu(
+    compiled: CompiledV4Profile,
+    record: dict[str, Any],
+    field_texts: dict[str, str],
+    nested_kv: dict[str, str],
+    binding: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Deterministic CPU routing pass. Returns decision dict with `resolved: bool`."""
+    route_cfg = compiled.route_config
+    terminal_cat = compiled.terminal_category
+    target_set = set(compiled.target_categories)
+    raw_item = record.get("item") if isinstance(record.get("item"), dict) else None
+    contracts = (binding or {}).get("fieldContracts") or {}
+
+    desc_fields = [str(f) for f in (contracts.get("descriptiveTextFields") or []) if str(f)]
+    if desc_fields:
+        desc_parts = [field_texts[f] for f in desc_fields if field_texts.get(f)]
+    else:
+        desc_parts = [v for k, v in field_texts.items() if k not in set(compiled.route_attr.get("sourceFieldHints") or [])]
+    desc_text = " ".join(desc_parts)
+    desc_low = desc_text.casefold()
+
+    source_clue, raw_source_cat, source_is_mixed = _resolve_source_category_clue(compiled, raw_item, binding)
+    field_hits_by_cat, cue_hits_by_cat = _evaluate_structural_signatures(compiled, raw_item, nested_kv, desc_text)
+
+    always_escalate = [
+        nfkc_clean(x)
+        for x in (route_cfg.get("alwaysEscalateSubstrings") or [])
+        if nfkc_clean(x) and nfkc_clean(x).casefold() in desc_low
+    ]
+    part_cues = [
+        nfkc_clean(x)
+        for x in (route_cfg.get("standalonePartCues") or [])
+        if nfkc_clean(x) and nfkc_clean(x).casefold() in desc_low
+    ]
+
+    sale_terms = route_cfg.get("saleObjectTerms") or {}
+    series_suffixes = [str(s) for s in (route_cfg.get("seriesContextSuffixes") or [])]
+    primary_hits, series_hits = _find_non_overlapping_term_matches(desc_text, sale_terms, series_suffixes)
+
+    # Check which branches pass their structural signature threshold
+    sigs = route_cfg.get("branchStructuralSignatures") or {}
+    struct_matched_cats = [
+        cat for cat, hits in field_hits_by_cat.items()
+        if hits >= int((sigs.get(cat) or {}).get("minFieldHits", 2))
+    ]
+    whole_cue_matched_cats = [
+        cat for cat, hits in cue_hits_by_cat.items()
+        if hits >= int((sigs.get(cat) or {}).get("minWholeCueHits", 2))
+    ]
+
+    trace: dict[str, Any] = {
+        "sourceClue": source_clue,
+        "rawSourceCategory": raw_source_cat or None,
+        "sourceIsMixed": source_is_mixed,
+        "primaryTermHits": primary_hits,
+        "seriesTermHits": series_hits,
+        "structuralFieldHits": field_hits_by_cat,
+        "wholeProductCueHits": cue_hits_by_cat,
+        "alwaysEscalateHits": always_escalate,
+        "standalonePartCues": part_cues,
+    }
+
+    # 1. Always-escalate boundary substrings (containers/boxes/compatibility parts) -> 4B
+    if always_escalate:
+        return {
+            "resolved": False,
+            "category": None,
+            "reason": "always_escalate_cue",
+            "needImage": True,
+            "trace": trace,
+        }
+
+    primary_cats = list(primary_hits.keys())
+    primary_target_cats = [c for c in primary_cats if c in target_set]
+    has_terminal_hit = terminal_cat in primary_hits
+
+    # 2. If standalone-part cues appear in text:
+    if part_cues:
+        # Complete product backed by strong structural signature OR whole-product cues with no conflicting category
+        if (
+            len(struct_matched_cats) == 1
+            and not has_terminal_hit
+            and all(c == struct_matched_cats[0] for c in primary_target_cats)
+        ):
+            chosen = struct_matched_cats[0]
+            return {
+                "resolved": True,
+                "category": chosen,
+                "reason": "cpu_structural_signature_with_part_mention",
+                "needImage": False,
+                "trace": trace,
+            }
+        if (
+            len(whole_cue_matched_cats) == 1
+            and not has_terminal_hit
+            and all(c == whole_cue_matched_cats[0] for c in primary_target_cats)
+            and (source_clue is None or source_clue == whole_cue_matched_cats[0])
+        ):
+            chosen = whole_cue_matched_cats[0]
+            return {
+                "resolved": True,
+                "category": chosen,
+                "reason": "cpu_whole_product_cues_with_part_mention",
+                "needImage": False,
+                "trace": trace,
+            }
+        # Otherwise escalate: if clear non-part target noun also exists in long text, text-only 4B can decide;
+        # if no clear target noun exists, include image!
+        return {
+            "resolved": False,
+            "category": None,
+            "reason": "standalone_part_or_container_cue",
+            "needImage": not bool(primary_target_cats),
+            "trace": trace,
+        }
+
+    # 3. Terminal category hit -> escalate to 4B to double-check boundary (with image if available)
+    if has_terminal_hit:
+        return {
+            "resolved": False,
+            "category": None,
+            "reason": "terminal_term_hit",
+            "needImage": True,
+            "trace": trace,
+        }
+
+    # 4. Multi-category conflict in primary terms -> escalate to 4B
+    if len(primary_target_cats) >= 2:
+        return {
+            "resolved": False,
+            "category": None,
+            "reason": "multi_category_conflict",
+            "needImage": False,
+            "trace": trace,
+        }
+
+    # 5. Strong exclusive structural signature (e.g. >=2 branch-specific spec fields) with zero conflicts
+    if len(struct_matched_cats) == 1:
+        chosen = struct_matched_cats[0]
+        if not primary_target_cats or primary_target_cats == [chosen]:
+            if source_clue is None or source_clue == chosen or source_is_mixed:
+                return {
+                    "resolved": True,
+                    "category": chosen,
+                    "reason": "cpu_structural_signature",
+                    "needImage": False,
+                    "trace": trace,
+                }
+
+    # 6. Single unambiguous primary sale-object term hit
+    if len(primary_target_cats) == 1:
+        chosen = primary_target_cats[0]
+        # If series-context terms mentioned a DIFFERENT category, escalate to 4B (text-only is enough when primary noun is explicit)
+        other_series_cats = [c for c in series_hits.keys() if c != chosen]
+        if other_series_cats:
+            return {
+                "resolved": False,
+                "category": None,
+                "reason": "series_context_conflict",
+                "needImage": False,
+                "trace": trace,
+            }
+        # If agrees with source category clue, or no source clue, or source category is a known mixed bucket -> CPU resolves!
+        if source_clue is None or source_clue == chosen or source_is_mixed:
+            return {
+                "resolved": True,
+                "category": chosen,
+                "reason": "cpu_unambiguous_sale_object",
+                "needImage": False,
+                "trace": trace,
+            }
+        # Contradicts a non-mixed source category -> escalate to 4B with image
+        return {
+            "resolved": False,
+            "category": None,
+            "reason": "source_category_conflict",
+            "needImage": True,
+            "trace": trace,
+        }
+
+    # 7. Whole-product cues without explicit sale-object noun (e.g. title has spec markers + agreeing source category)
+    if len(whole_cue_matched_cats) == 1 and source_clue == whole_cue_matched_cats[0] and not source_is_mixed:
+        return {
+            "resolved": True,
+            "category": whole_cue_matched_cats[0],
+            "reason": "cpu_whole_product_cues",
+            "needImage": False,
+            "trace": trace,
+        }
+
+    # 8. No sale-object noun in text (e.g., brand + model only, or mixed/broad source category) -> 4B WITH image!
+    return {
+        "resolved": False,
+        "category": None,
+        "reason": "no_sale_object_text",
+        "needImage": True,
+        "trace": trace,
+    }
+
+
+def build_v4_route_prompt_and_schema(compiled: CompiledV4Profile) -> tuple[str, dict[str, Any]]:
+    """Build deterministic, domain-agnostic 4B routing prompt and strict JSON schema from profile config."""
+    route_cfg = compiled.route_config
+    target_cats = list(compiled.target_categories)
+    terminal_cat = compiled.terminal_category
+    descs = route_cfg.get("categoryDescriptions") or {}
+    guidance = nfkc_clean(route_cfg.get("routeGuidance") or compiled.route_attr.get("extractionHint") or "")
+
+    cat_lines = []
+    for cname in [*target_cats, terminal_cat]:
+        d = nfkc_clean(descs.get(cname) or "")
+        cat_lines.append(f'- "{cname}"' + (f": {d}" if d else ""))
+
+    allowed_enum = [*target_cats, terminal_cat, "MISSING"]
+    sys_prompt = (
+        "You are a strict e-commerce primary sale-object router.\n"
+        "Determine the ACTUAL primary physical product being offered for sale and assign it to exactly ONE declared category.\n\n"
+        "Declared Categories:\n"
+        + "\n".join(cat_lines)
+        + (f"\n\nRouting Rules:\n{guidance}" if guidance else "")
+        + "\n\nOUTPUT CONTRACT:\n"
+        "1. `saleObject`: concise generic noun of the actual physical product being sold — NEVER copy the brand name, model code, or full title! When an image is attached and text only has brand/model, identify the physical product directly from the image.\n"
+        "2. `evidence`: brief exact text phrase or visual description of the physical object supporting `saleObject`.\n"
+        "3. `relation`: one of `whole_product`, `standalone_part_or_container`, `out_of_scope`, `unknown`.\n"
+        f"4. `category`: exact category name from {json.dumps(allowed_enum, ensure_ascii=False)}, determined strictly from `saleObject` and the Routing Rules above. "
+        f"Use \"{terminal_cat}\" when `relation` is `standalone_part_or_container` or `out_of_scope`. "
+        "Use \"MISSING\" ONLY when neither text nor image gives enough evidence to recognize the item.\n"
+        "5. `textImageConflict`: true ONLY if explicit text title and main image clearly depict two completely unrelated product types; otherwise false.\n"
+        "6. `confidence`: `high`, `medium`, or `low`.\n"
+        "Return strict JSON matching the schema with no extra text."
+    )
+
+    schema = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "v4_route_classification",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "saleObject": {"type": "string"},
+                    "evidence": {"type": "string"},
+                    "relation": {
+                        "type": "string",
+                        "enum": ["whole_product", "standalone_part_or_container", "out_of_scope", "unknown"],
+                    },
+                    "category": {"type": "string", "enum": allowed_enum},
+                    "textImageConflict": {"type": "boolean"},
+                    "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+                },
+                "required": [
+                    "saleObject",
+                    "evidence",
+                    "relation",
+                    "category",
+                    "textImageConflict",
+                    "confidence",
+                ],
+                "additionalProperties": False,
+            },
+        },
+    }
+    return sys_prompt, schema
+
+
+async def route_record_v4(
+    *,
+    compiled: CompiledV4Profile,
+    record: dict[str, Any],
+    field_texts: dict[str, str],
+    nested_kv: dict[str, str],
+    images: list[str],
+    binding: dict[str, Any] | None,
+    model_client: ModelClient,
+    http_client: httpx.AsyncClient | None = None,
+    sem_secondary: asyncio.Semaphore | None = None,
+    allow_visual_routing: bool = True,
+) -> dict[str, Any]:
+    """Execute V4 primary sale-object routing: CPU first, at most ONE 4B call on ambiguity."""
+    cpu_res = route_cpu(compiled, record, field_texts, nested_kv, binding)
+    if cpu_res["resolved"]:
+        return {
+            "status": "ok",
+            "category": cpu_res["category"],
+            "method": "cpu",
+            "reason": cpu_res["reason"],
+            "calls4b": 0,
+            "calls4bText": 0,
+            "calls4bImage": 0,
+            "trace": cpu_res["trace"],
+        }
+
+    sys_prompt, schema = build_v4_route_prompt_and_schema(compiled)
+    use_image = bool(allow_visual_routing and cpu_res.get("needImage") and images)
+    image_used = False
+    image_note: str | None = None
+
+    # When routing visually on a sparse record from a known mixed/untrusted source category bucket,
+    # omit raw source category fields so the model classifies from the actual pictured product rather than copying the noisy bucket.
+    source_is_mixed = bool((cpu_res.get("trace") or {}).get("sourceIsMixed"))
+    route_hints_set = {str(h) for h in (compiled.route_attr.get("sourceFieldHints") or []) if str(h)}
+    if use_image and source_is_mixed and cpu_res.get("reason") == "no_sale_object_text":
+        prompt_fields = {k: v for k, v in field_texts.items() if k not in route_hints_set}
+    else:
+        prompt_fields = field_texts
+    listing_str = format_listing_for_prompt(prompt_fields)
+    user_content: str | list[dict[str, Any]] = f"Product listing:\n{listing_str}"
+
+    if use_image:
+        max_px = int(compiled.pixel_params.get("maxModelPixels") or (256 * 28 * 28))
+        min_short = int(compiled.pixel_params.get("minOriginalShortEdgePx") or 100)
+        try:
+            raw_bytes = await load_image_bytes(images[0], http_client=http_client, timeout=15.0)
+            rgb = decode_rgb_image(raw_bytes)
+            if min(rgb.size) >= min_short:
+                prep = encode_pil_image(
+                    rgb,
+                    max_pixels=max_px,
+                    min_pixels=0,
+                    output_format="JPEG",
+                    jpeg_quality=88,
+                )
+                user_content = [
+                    {"type": "image_url", "image_url": {"url": prep.dataUrl}},
+                    {
+                        "type": "text",
+                        "text": (
+                            "Look carefully at the product image FIRST to identify the actual physical item being sold (never copy brand/model into saleObject), then combine with the listing text to choose the exact declared category.\n"
+                            f"Product listing:\n{listing_str}"
+                        ),
+                    },
+                ]
+                image_used = True
+                image_note = f"attached({prep.processedSize[0]}x{prep.processedSize[1]})"
+            else:
+                image_note = f"skipped_small_image({rgb.size[0]}x{rgb.size[1]})"
+        except Exception as exc:
+            # Image unavailable or corrupted: fall back to text-only routing with full listing fields.
+            image_note = f"image_load_error({exc})"
+            user_content = f"Product listing:\n{format_listing_for_prompt(field_texts)}"
+
+    async def _invoke_4b() -> Any:
+        return await model_client.chat_completion(
+            static_system_prompt=sys_prompt,
+            user_content=user_content,
+            tier="advanced" if model_client.has_secondary_model() else "default",
+            thinking=False,
+            expect_json=True,
+            max_completion_tokens_override=220,
+            response_format=schema,
+            temperature_override=0.0,
+            strict_mode=True,
+            required_json_keys=[
+                "saleObject",
+                "evidence",
+                "relation",
+                "category",
+                "textImageConflict",
+                "confidence",
+            ],
+        )
+
+    if sem_secondary is not None:
+        async with sem_secondary:
+            res = await _invoke_4b()
+    else:
+        res = await _invoke_4b()
+
+    parsed = res.parsedJson
+    valid_cats = set(compiled.target_categories) | {compiled.terminal_category}
+    raw_cat = nfkc_clean(parsed.get("category"))
+    relation = nfkc_clean(parsed.get("relation")).lower()
+    conflict = bool(parsed.get("textImageConflict"))
+
+    if conflict:
+        final_cat = "MISSING"
+        reason = "text_image_conflict"
+    elif raw_cat in valid_cats:
+        final_cat = raw_cat
+        reason = f"4b_{relation}"
+    elif relation in ("standalone_part_or_container", "out_of_scope"):
+        final_cat = compiled.terminal_category
+        reason = f"4b_{relation}_mapped_terminal"
+    else:
+        final_cat = "MISSING"
+        reason = "4b_missing"
+
+    return {
+        "status": "ok",
+        "category": final_cat,
+        "method": "4b_image" if image_used else "4b_text",
+        "reason": reason,
+        "calls4b": 1,
+        "calls4bText": 0 if image_used else 1,
+        "calls4bImage": 1 if image_used else 0,
+        "trace": {
+            "cpu": cpu_res["trace"],
+            "escalateReason": cpu_res["reason"],
+            "imageNote": image_note,
+            "model": res.model,
+            "latencyMs": res.latencyMs,
+            "decision": parsed,
+        },
+    }
