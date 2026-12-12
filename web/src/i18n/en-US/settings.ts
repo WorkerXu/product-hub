@@ -72,8 +72,8 @@ export const DESKTOP_SETTINGS_EN_US: Record<string, string> = {
   // DesktopSettingsView - Task Execution tab
   "基础执行": "Basic Execution",
   "并发上限": "Max Concurrency",
-  "可输入 1–8 的整数。已暂停的任务保留并发名额，超过上限的任务会排队。": "Enter an integer from 1 to 8. Paused tasks retain their slots; tasks above the limit are queued.",
-  "请在任务执行中输入 1–8 的整数。": "Enter an integer between 1 and 8 for task concurrency.",
+  "可输入 1–16 的整数。超过上限的任务会自动排队。": "Enter an integer from 1 to 16. Tasks above the limit are queued automatically.",
+  "请在任务执行中输入 1–16 的整数。": "Enter an integer between 1 and 16 for task concurrency.",
   "执行时截图": "Capture Step Screenshots",
   "执行时，对每个步骤进行截图": "Take a screenshot at every step during execution.",
   "计划任务调度": "Scheduled Task Dispatch",

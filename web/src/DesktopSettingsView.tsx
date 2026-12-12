@@ -133,8 +133,8 @@ export default function DesktopSettingsView({
     effectiveScheduler.detectSleepWakeMisfire !== schedulerSettings.detectSleepWakeMisfire ||
     effectiveScheduler.startupCatchupDelaySec !== schedulerSettings.startupCatchupDelaySec;
   const taskSettingsChanged = limitChanged || screenshotsChanged || schedulerChanged;
-  const validLimit = limit !== null && Number.isInteger(limit) && limit >= 1 && limit <= 8;
-  const invalid = limitChanged && !validLimit ? t("请在任务执行中输入 1–8 的整数。") : undefined;
+  const validLimit = limit !== null && Number.isInteger(limit) && limit >= 1 && limit <= 16;
+  const invalid = limitChanged && !validLimit ? t("请在任务执行中输入 1–16 的整数。") : undefined;
   const hasChanges = generalChanged || taskSettingsChanged;
   const canSave = hasChanges && !invalid && !saving;
 
@@ -446,7 +446,7 @@ export default function DesktopSettingsView({
                 <div className="desktop-settings-row">
                   <div>
                     <label htmlFor="desktop-settings-parallelism"><strong>{t("并发上限")}</strong></label>
-                    <p id="desktop-settings-parallelism-help">{t("可输入 1–8 的整数。超过上限的任务会自动排队。")}</p>
+                    <p id="desktop-settings-parallelism-help">{t("可输入 1–16 的整数。超过上限的任务会自动排队。")}</p>
                   </div>
                   <InputNumber
                     id="desktop-settings-parallelism"
@@ -454,7 +454,7 @@ export default function DesktopSettingsView({
                     className="desktop-settings-parallelism"
                     value={limit ?? undefined}
                     min={1}
-                    max={8}
+                    max={16}
                     precision={0}
                     step={1}
                     disabled={saving}
