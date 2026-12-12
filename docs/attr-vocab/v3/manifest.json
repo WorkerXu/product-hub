@@ -1,0 +1,55 @@
+{
+  "version": "3.0.0",
+  "generated_at": "2026-12-12T18:23:24.925977+00:00",
+  "source_provenance": [
+    "product-hub/docs/attr-spec.md",
+    "product-hub/docs/attr-spec-conventions.md",
+    "product-hub/docs/design/attr-m0-redesign.md",
+    "product-hub/docs/design/attr-m0-redesign-review.md",
+    "Public brand/series/category catalogs and complete unlabeled candidate vocabulary (~608k rows, zero sealed-sample exposure)"
+  ],
+  "counts_by_attr": {
+    "accessory_style": 7,
+    "apparel_style": 16,
+    "bag_style": 11,
+    "bezel_material": 76,
+    "brand": 202,
+    "buckle_type": 15,
+    "case_material": 76,
+    "category": 7,
+    "color": 16,
+    "crystal_material": 13,
+    "dial_color": 18,
+    "dial_shape": 19,
+    "functions": 56,
+    "gemstone": 42,
+    "hardware_color": 7,
+    "jewelry_style": 7,
+    "material": 108,
+    "metal": 20,
+    "movement_type": 9,
+    "series": 9432,
+    "sex": 4,
+    "shoe_style": 7,
+    "size_class": 6,
+    "strap_material": 86
+  },
+  "total_concepts": 10003,
+  "total_hierarchy_edges": 176,
+  "total_open_attributes": 10,
+  "total_rules": 33,
+  "files": {
+    "concepts.json": {
+      "sha256": "ee338b565ef10d85b5f9e3319fc2da921011b372e46203c3d227d931415a8fb8"
+    },
+    "open_value_rules.json": {
+      "sha256": "14ad11d06af50d618a6e4a2465938bbed6a414b5db5ff2346e60d4c0e1fb29d4"
+    },
+    "normalization_and_rules.json": {
+      "sha256": "30c4c13a44ea64bbcfe91e6442c241646dfd2764f0ecb45433cc6e1949bf705e"
+    },
+    "conventions_v3.md": {
+      "sha256": "193583857ff71744e3773f2c3574154c930925b5879e4fa6ecfee2dab2b03cb9"
+    }
+  }
+}

@@ -1,0 +1,532 @@
+{
+  "version": "3.0.0",
+  "normalization_algorithm": {
+    "rule_id": "R9.1",
+    "punct_map": {
+      "，": ",",
+      "、": ",",
+      "；": ";",
+      "：": ":",
+      "。": ".",
+      "（": "(",
+      "）": ")",
+      "【": "[",
+      "】": "]",
+      "“": "\"",
+      "”": "\"",
+      "「": "\"",
+      "」": "\"",
+      "‘": "'",
+      "’": "'",
+      "—": "-",
+      "–": "-",
+      "－": "-",
+      "−": "-",
+      "•": "·",
+      "・": "·",
+      "∙": "·",
+      "／": "/",
+      "＋": "+",
+      "＊": "*",
+      "×": "*"
+    },
+    "tm_sentinel": "U+E000",
+    "test_vectors": [
+      {
+        "a": "Orbit™Line",
+        "b": "OrbitTMLine",
+        "expected_equal": true
+      },
+      {
+        "a": "Orbit™Line",
+        "b": "Orbit ＴＭ Line",
+        "expected_equal": true
+      },
+      {
+        "a": "3ATM",
+        "b": "3A",
+        "expected_equal": false
+      },
+      {
+        "a": "New Wave",
+        "b": "NewWave",
+        "expected_equal": false
+      },
+      {
+        "a": "１８Ｋ玫瑰金",
+        "b": "18k玫瑰金",
+        "expected_equal": true
+      }
+    ]
+  },
+  "rules": [
+    {
+      "rule_id": "R1.1",
+      "section": "一、总则与一级品类归属（A1）",
+      "title": "目标品类范围",
+      "statement": "目标共 6 个主品类：`腕表`、`箱包`、`首饰/饰品`、`服装`、`鞋靴`、`配饰`；不在 6 类内的商品统一输出 `\"非主品类\"`。",
+      "params": {
+        "target_categories": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ],
+        "non_target_value": "非主品类"
+      }
+    },
+    {
+      "rule_id": "R1.2",
+      "section": "一、总则与一级品类归属（A1）",
+      "title": "按真实实体归类与错置纠正",
+      "statement": "围巾/丝巾/披肩/眼镜(墨镜/太阳镜)/腰带(皮带)/帽子/领带/书写笔(统一归`笔`)/包挂件/钥匙扣/包肩带/手机挂绳一律归`配饰`；袜子(含短袜/中筒袜/长袜/高筒袜/过膝袜/连裤袜)归`服装`；怀表归`腕表`(无表带时 `strap_material=\"MISSING\"`)；拉杆箱/旅行箱/硬质收纳箱归`箱包`；座钟/空气钟/音箱/茶杯/独立空盒/防尘袋等非穿戴用品一律归`\"非主品类\"`（禁止输出`\"其他\"`/`\"配件\"`/`\"REJECT\"`/`\"MISSING\"`）。",
+      "params": {
+        "reclassified_accessory": [
+          "围巾",
+          "丝巾",
+          "披肩",
+          "眼镜",
+          "墨镜",
+          "太阳镜",
+          "腰带",
+          "皮带",
+          "帽子",
+          "领带",
+          "钢笔",
+          "圆珠笔",
+          "墨水笔",
+          "包挂件",
+          "钥匙扣",
+          "包肩带",
+          "手机挂绳"
+        ],
+        "reclassified_apparel": [
+          "短袜",
+          "中筒袜",
+          "长袜",
+          "高筒袜",
+          "过膝袜",
+          "连裤袜",
+          "丝袜"
+        ],
+        "reclassified_watch": [
+          "怀表"
+        ],
+        "reclassified_bag": [
+          "拉杆箱",
+          "旅行箱",
+          "收纳箱"
+        ],
+        "non_target_examples": [
+          "座钟",
+          "空气钟",
+          "音箱",
+          "茶杯",
+          "空表盒",
+          "空首饰盒",
+          "防尘袋"
+        ]
+      }
+    },
+    {
+      "rule_id": "R1.3",
+      "section": "一、总则与一级品类归属（A1）",
+      "title": "主品类正样本路由硬约束",
+      "statement": "主品类正样本若 `category` 输出 `\"MISSING\"`、`\"FAILED\"` 或空值，一律判错。",
+      "params": {}
+    },
+    {
+      "rule_id": "R2.1",
+      "section": "二、各品类属性清单、证据来源与看图权限",
+      "title": "文本与结构化优先（A2/A3）",
+      "statement": "标题、属性文本及明确结构化字段中有明确依据时，直接按文本或结构化字段提取，严禁以看图覆盖明确的文本规格。",
+      "params": {}
+    },
+    {
+      "rule_id": "R2.2",
+      "section": "二、各品类属性清单、证据来源与看图权限",
+      "title": "看图补全白名单与禁止猜测（A5）",
+      "statement": "仅当文本和结构化字段均缺失（或仅含无效占位词）时，才允许对白名单内属性看图作答；不在白名单内的属性严禁看图提取，文本无信息即必须输出 `\"MISSING\"`；白名单属性若遮挡/反光/无法确判亦输出 `\"MISSING\"`，不得猜测。",
+      "params": {
+        "attr_matrix": {
+          "腕表": {
+            "all": [
+              "category",
+              "brand",
+              "series",
+              "model_code",
+              "sex",
+              "movement_type",
+              "movement_model",
+              "case_diameter_mm",
+              "case_thickness_mm",
+              "case_material",
+              "bezel_material",
+              "crystal_material",
+              "dial_color",
+              "dial_shape",
+              "strap_material",
+              "buckle_type",
+              "water_resistance",
+              "power_reserve",
+              "functions"
+            ],
+            "image_allowed": [
+              "dial_color",
+              "dial_shape",
+              "strap_material"
+            ]
+          },
+          "箱包": {
+            "all": [
+              "category",
+              "brand",
+              "series",
+              "model_code",
+              "color",
+              "material",
+              "bag_style",
+              "size_class",
+              "dimensions_cm",
+              "hardware_color",
+              "season_year"
+            ],
+            "image_allowed": [
+              "bag_style",
+              "color",
+              "hardware_color"
+            ]
+          },
+          "首饰/饰品": {
+            "all": [
+              "category",
+              "brand",
+              "series",
+              "model_code",
+              "color",
+              "material",
+              "jewelry_style",
+              "metal",
+              "gemstone",
+              "ring_or_size"
+            ],
+            "image_allowed": [
+              "jewelry_style",
+              "color",
+              "gemstone"
+            ]
+          },
+          "服装": {
+            "all": [
+              "category",
+              "brand",
+              "series",
+              "model_code",
+              "color",
+              "material",
+              "apparel_style",
+              "sex",
+              "season"
+            ],
+            "image_allowed": [
+              "apparel_style",
+              "color"
+            ]
+          },
+          "鞋靴": {
+            "all": [
+              "category",
+              "brand",
+              "series",
+              "model_code",
+              "color",
+              "material",
+              "shoe_style",
+              "sex"
+            ],
+            "image_allowed": [
+              "shoe_style",
+              "color"
+            ]
+          },
+          "配饰": {
+            "all": [
+              "category",
+              "brand",
+              "series",
+              "model_code",
+              "color",
+              "material",
+              "accessory_style"
+            ],
+            "image_allowed": [
+              "accessory_style",
+              "color"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "rule_id": "R3.1",
+      "section": "三、MISSING 与无效占位词判定（含 F / 均码）",
+      "title": "MISSING 条件与禁跨字段伪造时间",
+      "statement": "文本/结构化无依据且不允许看图（或图像无法确判）时输出 `\"MISSING\"`；`season_year` 只取商品自身年份/季，严禁从抓取或入库时间戳（`fetched_at`、`dt_created`、`synced_at` 等）或 `编码款`/`芯片款` 推断。",
+      "params": {
+        "forbidden_timestamp_fields": [
+          "fetched_at",
+          "dt_created",
+          "synced_at",
+          "created_at",
+          "updated_at"
+        ]
+      }
+    },
+    {
+      "rule_id": "R3.2",
+      "section": "三、MISSING 与无效占位词判定（含 F / 均码）",
+      "title": "无效占位词与全零数值判定",
+      "statement": "无效占位词视同无信息：`未知`、`未知系列`、`通用系列`、`其他`、`其他材质`、`其他款式`、`暂无`、`暂无名称`、`字段待删`、`Default`、`default`、`默认尺寸`、`待定`、`null`、`none`、`n/a`、`-`、`—`；非明确规格修饰的 `常规`；全零数值 `0`、`0.00`。",
+      "params": {
+        "placeholders": [
+          "未知",
+          "未知系列",
+          "通用系列",
+          "其他",
+          "其他材质",
+          "其他款式",
+          "暂无",
+          "暂无名称",
+          "字段待删",
+          "default",
+          "默认尺寸",
+          "待定",
+          "null",
+          "none",
+          "n/a",
+          "-",
+          "—",
+          "常规",
+          "0",
+          "0.00"
+        ]
+      }
+    },
+    {
+      "rule_id": "R3.3",
+      "section": "三、MISSING 与无效占位词判定（含 F / 均码）",
+      "title": "`F`、均码与型号末尾 ` F`",
+      "statement": "首饰 `ring_or_size`：原文写 `均码` 或尺码字段明确 `F` 表均码时填 `均码`；仅标题末尾孤立 `F` 且无尺码字段时视为占位符输出 `MISSING`。`model_code` 末尾孤立 ` F` 平台后缀一律剥离（如 `AB12345 F` -> `AB12345`）。",
+      "params": {}
+    },
+    {
+      "rule_id": "R4.1",
+      "section": "四、属性取值粒度规范",
+      "title": "大类分组属性",
+      "statement": "适用于 `color`、`dial_color`（色系）、`bag_style`、`jewelry_style`、`apparel_style`、`shoe_style`、`accessory_style`、`hardware_color`、`size_class`：必须输出标准大类概念（不得用 `休闲鞋` 等跨类泛称作为 `shoe_style`）。",
+      "params": {}
+    },
+    {
+      "rule_id": "R4.2",
+      "section": "四、属性取值粒度规范",
+      "title": "最具体规格属性与禁上位塌缩",
+      "statement": "适用于 `material`、`case_material`、`bezel_material`、`strap_material`、`crystal_material`、`movement_type`、`buckle_type`、`metal`、`gemstone`：必须维持原文最具体子概念（`316L精钢`!=`精钢`、`自动机械`!=`机械`、`美利奴羊毛`!=`羊毛`、`小牛皮`!=`牛皮`!=`皮革`、`18K玫瑰金`!=`玫瑰金`、`950铂金`!=`铂金`、`防眩蓝宝石水晶玻璃`!=`蓝宝石水晶玻璃`），依 `concepts.json` 上下位父子边判定上位塌缩错误。",
+      "params": {}
+    },
+    {
+      "rule_id": "R4.3",
+      "section": "四、属性取值粒度规范",
+      "title": "首饰 `metal` 与共用 `material` 分工及非贵金属粒度对齐",
+      "statement": "含成色或明确贵金属时，`metal` 填带成色最具体写法（`18K玫瑰金`/`950铂金`），共用 `material` 填 `贵金属`；银饰 `metal` 填具体写法（`925银`/`银`），`material` 填 `银`；非贵金属及普通材质 `metal=\"MISSING\"`，`material` 填具体非贵金属材质（与箱包/配饰共享 `concepts.json` 同一粒度与概念集）。识别先匹配 `镀玫瑰金`/`玫瑰金色` 再匹配 `玫瑰金`，防止误判为贵金属。",
+      "params": {}
+    },
+    {
+      "rule_id": "R4.4",
+      "section": "四、属性取值粒度规范",
+      "title": "型号（`model_code`）完整保留与开放值规则",
+      "statement": "保留原文型号的全部有效分段（款号、材质码、色码、尺码/季节码等用空格/连字符连接的分段），不截取前缀，仅剥离 `R3.3` 所述末尾孤立 ` F`；型号不列入静态概念枚举，按 `open_value_rules.json` 解析。",
+      "params": {}
+    },
+    {
+      "rule_id": "R4.5",
+      "section": "四、属性取值粒度规范",
+      "title": "机芯型号（`movement_model`）前缀剥离与开放值规则",
+      "statement": "`Cal.`、`CAL.`、`Cal`、`Calibre`、`机芯型号` 纯前缀有无等价，前缀后编号必须完整一致；机芯型号按 `open_value_rules.json` 校验，不列入静态词表。",
+      "params": {}
+    },
+    {
+      "rule_id": "R5.1",
+      "section": "五、颜色与五大品类款式大类清单",
+      "title": "16 个标准颜色大类",
+      "statement": "共用 `color` 与 `dial_color` 色系统一采用 16 个标准大类：`黑色`、`白色`、`灰色`、`蓝色`、`红色`、`粉色`、`紫色`、`绿色`、`黄色`、`橙色`、`棕色`、`米色`、`金色`、`玫瑰金色`、`银色`、`拼色`（`玫瑰金色`独立成类，`玫红`归`粉色`，`卡其`归`米色`，`香槟`归`金色`，多色拼接归`拼色`）。",
+      "params": {
+        "colors_16": [
+          "黑色",
+          "白色",
+          "灰色",
+          "蓝色",
+          "红色",
+          "粉色",
+          "紫色",
+          "绿色",
+          "黄色",
+          "橙色",
+          "棕色",
+          "米色",
+          "金色",
+          "玫瑰金色",
+          "银色",
+          "拼色"
+        ]
+      }
+    },
+    {
+      "rule_id": "R5.2",
+      "section": "五、颜色与五大品类款式大类清单",
+      "title": "腕表 `dial_color` 工艺增补（不含 `贝母`）",
+      "statement": "腕表 `dial_color` 共用 16 个颜色大类，仅额外允许 2 个非色系工艺词：`镂空`、`图案`；不设独立 `贝母` 大类（`白贝母`/`白色珍珠母贝` 颜色归 `白色`）。",
+      "params": {
+        "dial_color_extra": [
+          "镂空",
+          "图案"
+        ]
+      }
+    },
+    {
+      "rule_id": "R5.3",
+      "section": "五、颜色与五大品类款式大类清单",
+      "title": "`hardware_color` 显式映射至颜色大类",
+      "statement": "箱包五金颜色（`hardware_color`）每个概念显式映射到 16 色大类：`淡金`/`浅金`/`香槟金`/`做旧金`/`金扣` -> `金色`；`银扣`/`钯金` -> `银色`；`枪灰` -> `灰色`；`玫瑰金扣` -> `玫瑰金色`；`黑扣` -> `黑色`（结构化明确无五金配件时记 `无金属`）。",
+      "params": {}
+    },
+    {
+      "rule_id": "R5.4",
+      "section": "五、颜色与五大品类款式大类清单",
+      "title": "五大品类款式大类清单",
+      "statement": "严格限定标准大类数：`bag_style` 11 类、`jewelry_style` 7 类、`apparel_style` 16 类、`shoe_style` 7 类（禁用泛称 `休闲鞋`）、`accessory_style` 7 类。",
+      "params": {
+        "style_counts": {
+          "bag_style": 11,
+          "jewelry_style": 7,
+          "apparel_style": 16,
+          "shoe_style": 7,
+          "accessory_style": 7
+        }
+      }
+    },
+    {
+      "rule_id": "R6.1",
+      "section": "六、系列字段（series）里的品类词、噪声与作用域规则",
+      "title": "纯品类词/排行词/占位词不作系列",
+      "statement": "若结构化 `series_name` 仅含品类或款式泛词、品牌自身全名或榜单词（如 `腰带`、`项链系列`、`宝格丽戒指人气榜第11名`、`未知系列`），不得作 `series`；标题另有真实系列则从标题提取，否则 `series=\"MISSING\"`。",
+      "params": {}
+    },
+    {
+      "rule_id": "R6.2",
+      "section": "六、系列字段（series）里的品类词、噪声与作用域规则",
+      "title": "`-废弃` 与品类前后缀清洗",
+      "statement": "先剥离 `-重复` / `-废弃` 标记；`品类或别称/系列名` 剥离斜杠前品类词（保留官方斜杠名如 `24/24`、`SL/10`、`Fake/Not`）；`系列名+品类词`（如 `星辰手镯`、`极光系列`）剥离尾部通用品类/`系列` 后缀。",
+      "params": {}
+    },
+    {
+      "rule_id": "R6.3",
+      "section": "六、系列字段（series）里的品类词、噪声与作用域规则",
+      "title": "系列自有品牌前缀剥离及防护条件",
+      "statement": "剥离系列名开头与商品同品牌名的品牌前缀（如 `TIFFANY SOLESTE` -> `SOLESTE`、`PIAGET ROSE` -> `ROSE`、`HERMES H08` -> `H08`），须满足严格词边界且剥离后非空：禁止从单词内部切分（`Diorama`/`Diorever`/`DIORODEO` 保留全词）；禁止剥离后只剩品牌自身（`BVLGARI BVLGARI`/`GUCCI GUCCI`）、单字符（`Tiffany T`）、纯数字（`Dior 8`）、联名/介词前缀或通用词（`Logo`/`Classic`/`Signature`/`Essentials`）。",
+      "params": {}
+    },
+    {
+      "rule_id": "R6.4",
+      "section": "六、系列字段（series）里的品类词、噪声与作用域规则",
+      "title": "系列跨品牌重名作用域与全局查找键",
+      "statement": "经 `concepts.json` 全集比对：跨多个正规品牌重名的系列名（如 `1921`、`Ace`、`Academy`、`Arco`、`Ariane`、`Army`、`Aqua` 等）标为 `requires_brand_scope=true`，解析和评测必须带 `brand` 作用域；唯一系列名标为 `requires_brand_scope=false`，导出全局查找键。",
+      "params": {}
+    },
+    {
+      "rule_id": "R7.1",
+      "section": "七、硬参数单位、顺序与裸数字规则（A4）",
+      "title": "A4 范围（8 项）与合法单位",
+      "statement": "A4 硬参数含 8 项：`case_diameter_mm`、`case_thickness_mm`、`water_resistance`、`power_reserve`、`dimensions_cm`、`season_year`、`season`、`ring_or_size`（均不列入静态概念枚举，按 `open_value_rules.json` 解析验证；`model_code`/`movement_model` 属 A2/A3）。未带要求单位的硬参数直接判错。",
+      "params": {}
+    },
+    {
+      "rule_id": "R7.2",
+      "section": "七、硬参数单位、顺序与裸数字规则（A4）",
+      "title": "多轴尺寸保序与单位归一",
+      "statement": "`dimensions_cm` 及异形 `case_diameter_mm` 按原文书写轴顺序输出和比较，不做数值排序也不按长宽高重排；`×`/`x`/`*` -> `*`，去除 `.0` 尾零，`毫米`->`mm`、`厘米`->`cm`、`米`->`m`、`小时`->`h`、年份末 `年` 去除。",
+      "params": {}
+    },
+    {
+      "rule_id": "R7.3",
+      "section": "七、硬参数单位、顺序与裸数字规则（A4）",
+      "title": "裸数字规则（禁止猜单位和反推 size_class）",
+      "statement": "`dimensions_cm` 仅认原文明确写出单位的值或明确以 cm 为契约的结构化实数字段（`size_length`/`size_width`/`size_height` 非 `0.00`）；标题/文本中无单位裸数字（`手提包 常规 20`、`底长30`、`15*20`、`尺寸：300 x 50 x 200`）一律判 `MISSING`，不得猜单位亦不得反推 `size_class`。",
+      "params": {}
+    },
+    {
+      "rule_id": "R8.1",
+      "section": "八、多值属性（functions）拆分与清洗规则",
+      "title": "数组逐项输出",
+      "statement": "`functions` 必须为标准功能概念列表（array），每个元素对应一个独立标准功能概念，严禁把多个人工功能拼接为一个字符串。",
+      "params": {}
+    },
+    {
+      "rule_id": "R8.2",
+      "section": "八、多值属性（functions）拆分与清洗规则",
+      "title": "叙事长句清洗与多值拆分",
+      "statement": "将长句或营销说明映射/拆分为独立标准功能短词（如暗处发光句子 -> `夜光`；含多功能的单句须拆为多个元素）。",
+      "params": {}
+    },
+    {
+      "rule_id": "R8.3",
+      "section": "八、多值属性（functions）拆分与清洗规则",
+      "title": "系列功能词映射",
+      "statement": "若商品标题/系列名本身明确指明具体功能（且有文本依据），据此提取对应标准功能概念。",
+      "params": {}
+    },
+    {
+      "rule_id": "R9.1",
+      "section": "九、格式归一与通用同义写法规则",
+      "title": "纯格式归一算法（含 NFKC 前置保护 `™`）",
+      "statement": "1) 去零宽字符；2) NFKC 之前先将 `\\s*™\\s*` 替换为私有哨兵字符；3) 执行 NFKC、移除 `®`、ASCII 小写与中英文标点统一；4) 将独立单词边界 `tm`（`(?<![a-z0-9])\\s*tm\\s*(?![a-z0-9])`）也映射至同一哨兵再并拢为 `tm`（从而 `Orbit™Line` == `OrbitTMLine` == `Orbit ＴＭ Line`，且不破坏 `3ATM` 与 `New Wave` != `NewWave`）；5) 去除标点两侧、中英文混排间与中文间多余空白。",
+      "params": {}
+    },
+    {
+      "rule_id": "R9.2",
+      "section": "九、格式归一与通用同义写法规则",
+      "title": "通用同义与纯部件/类别后缀等价",
+      "statement": "不改变语义、不含上位词的同义等价：`sex` 写法及品类别名；纯部件名/类别后缀（`表镜`/`表壳`/`表圈`/`表带`/`表链`/`机芯`/`扣`/`表扣`/`表盘`/`盘`/`形`=`型`/`五金`/`色`/`系列`/`号`=`码`、携带方式+`包`、`无宝石`=`无镶嵌`、`Cal.` 前缀）等价。",
+      "params": {}
+    },
+    {
+      "rule_id": "R9.3",
+      "section": "九、格式归一与通用同义写法规则",
+      "title": "无歧义规格词内同义替换（严禁上位塌缩）",
+      "statement": "`精钢` <-> `不锈钢`（保留 `316L`/`904L`/`镀金` 限定）；同色贵金属成色 `18K` <-> `18Kt` <-> `750` <-> `Au750`、`950铂金` <-> `铂金950` <-> `Pt950`、`925银` <-> `S925` <-> `S925银`；皮种 `牛皮` <-> `牛皮革`、`小牛皮` <-> `小牛皮革` 等（不跨粒度）；`钛`/`钛合金`/`钛金属`；`聚酰胺纤维`/`尼龙`/`锦纶`；`聚酯纤维`/`涤纶`；`聚氨酯`/`PU`；`聚氯乙烯`/`PVC`；`聚碳酸酯`/`PC`。",
+      "params": {}
+    },
+    {
+      "rule_id": "R9.4",
+      "section": "九、格式归一与通用同义写法规则",
+      "title": "品牌中英文简称与子品牌隔离",
+      "statement": "同一品牌官方英文、中文、通用简称等价（如 `Hermès`/`爱马仕`、`Vacheron Constantin`/`江诗丹顿`）；子品牌与主品牌仍按独立概念区分（如 `Giorgio Armani` vs `Emporio Armani`、`Chloé` vs `See by Chloé`、`Marc Jacobs` vs `Marc by Marc Jacobs`、`Michael Kors` vs `MICHAEL MICHAEL KORS`、`adidas` vs `adidas originals`）。",
+      "params": {}
+    },
+    {
+      "rule_id": "R9.5",
+      "section": "九、格式归一与通用同义写法规则",
+      "title": "单一真相源与零泄漏隔离规范",
+      "statement": "公开目录 `/root/attr-public/v3/` 仅包含版本化概念、上下位关系、开放值解析规则与附录口径；严禁出现任何样本 `record_id`、原文文本片段、图像字节/URL 或命中频次。",
+      "params": {}
+    },
+    {
+      "rule_id": "R9.6",
+      "section": "九、格式归一与通用同义写法规则",
+      "title": "双轨证据与校验门禁规范",
+      "statement": "封存真值仅记录概念 id（或开放值规范串）与原文/图像依据（字段指针+逐字片段，或图号+部位+可选争议框）；Unicode 字符位置由校验脚本自动反算，人工标注禁止读任何引擎输出。",
+      "params": {}
+    }
+  ]
+}
