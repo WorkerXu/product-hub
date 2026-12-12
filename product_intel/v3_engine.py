@@ -47,7 +47,7 @@ from product_intel.image_prep import (
     encode_pil_image,
     load_image_bytes,
 )
-from product_intel.model_client import ModelClient, ModelClientError
+from product_intel.model_client import ModelClient, ModelClientError, ModelReplayMissError
 from product_intel.parsers import normalize_alias_key, parse_attribute_value
 from product_intel.store import ProductIntelStore
 
@@ -482,6 +482,9 @@ async def _classify_route_node_v3(
             _call_tier("secondary"),
             return_exceptions=True,
         )
+        for p_res in (p1, p2):
+            if isinstance(p_res, ModelReplayMissError):
+                raise p_res
         d2 = p2 if isinstance(p2, dict) else None
         if isinstance(p1, dict):
             d1 = p1
@@ -597,6 +600,8 @@ async def _classify_route_node_v3(
                 )
             visual_dec = _parse_route_decision(vres.parsedJson, anchor_key_map)
             final_dec = visual_dec
+        except ModelReplayMissError:
+            raise
         except Exception as exc:
             visual_dec = {"error": str(exc)}
 
@@ -943,6 +948,9 @@ async def _extract_node_attributes_v3(
 
     if run_shadow:
         r1, r2 = await asyncio.gather(_call("primary"), _call("secondary"), return_exceptions=True)
+        for r_res in (r1, r2):
+            if isinstance(r_res, ModelReplayMissError):
+                raise r_res
         primary_raw = r1 if isinstance(r1, dict) else {}
         secondary_raw = r2 if isinstance(r2, dict) else None
         primary_err = str(r1) if isinstance(r1, Exception) else None
@@ -996,6 +1004,8 @@ async def _extract_node_attributes_v3(
                         audited_focus[c]["source"] = "text_shadow_recovered"
                         audited_p1[c] = audited_focus[c]
                         shadow_recovered.append(c)
+            except ModelReplayMissError:
+                raise
             except Exception as exc:
                 logger.debug("Shadow recall verification skipped due to error: %s", exc)
 
@@ -1068,6 +1078,8 @@ async def _extract_node_attributes_v3(
                         audited_rec[c]["source"] = "text_structured_recovered"
                         audited_p1[c] = audited_rec[c]
                         structured_recovered.append(c)
+            except ModelReplayMissError:
+                raise
             except Exception as exc:
                 warn_p1.append({"attr": ",".join(a["code"] for a in rec_attrs), "reason": f"structured_recovery_error:{exc}"})
 
@@ -1400,6 +1412,8 @@ async def _supplement_visual_v3(
                 temperature_override=0.0,
             )
         grounding_data = gres.parsedJson if isinstance(gres.parsedJson, dict) else {}
+    except ModelReplayMissError:
+        raise
     except Exception as exc:
         grounding_data = {"error": str(exc)}
 
@@ -1512,6 +1526,9 @@ async def _supplement_visual_v3(
             tasks.append(_call_vis(raw_prep.dataUrl, "secondary", f"Classify `{code}` from this cropped product image."))
 
         outs = await asyncio.gather(*tasks, return_exceptions=True)
+        for out in outs:
+            if isinstance(out, ModelReplayMissError):
+                raise out
         idx = 0
         v1_raw = outs[idx] if not isinstance(outs[idx], Exception) else {"error": str(outs[idx])}
         idx += 1
@@ -2122,6 +2139,9 @@ async def _canonicalize_concept_or_composite_attr(
                 return res.parsedJson
 
         v_cn, v_en = await asyncio.gather(_view(prompt_cn, facet_schema_cn), _view(prompt_en, facet_schema_en), return_exceptions=True)
+        for v_res in (v_cn, v_en):
+            if isinstance(v_res, ModelReplayMissError):
+                raise v_res
         d_cn = v_cn if isinstance(v_cn, dict) else {}
         d_en = v_en if isinstance(v_en, dict) else {}
         p_cn = _norm_pivots(d_cn.get("corePivots"))
@@ -2248,6 +2268,8 @@ async def _canonicalize_concept_or_composite_attr(
                         for b in valid_m[i + 1:]:
                             out_p.add((a, b))
                 return out_p
+            except ModelReplayMissError:
+                raise
             except Exception:
                 return set()
 
@@ -2375,6 +2397,9 @@ async def _canonicalize_concept_or_composite_attr(
             if has_sec:
                 tasks.extend([_ask_dir(a, b, "secondary"), _ask_dir(b, a, "secondary")])
             outs = await asyncio.gather(*tasks, return_exceptions=True)
+            for out in outs:
+                if isinstance(out, ModelReplayMissError):
+                    raise out
 
             def _read_flag(obj: Any) -> tuple[bool | None, str]:
                 if not isinstance(obj, dict) or "hasCounterexample" not in obj:
@@ -2720,6 +2745,8 @@ async def _canonicalize_entity_scope(
                 "officialEnglish": _nfkc_clean(d.get("officialEnglish") or "") or None,
                 "isNicknameOrAlias": bool(d.get("isNicknameOrAlias", False)),
             }
+        except ModelReplayMissError:
+            raise
         except Exception:
             return name, {"officialChinese": None, "officialEnglish": None, "isNicknameOrAlias": False}
 
@@ -2849,6 +2876,7 @@ async def run_batch_v3(
 ) -> dict[str, Any]:
     """Execute full Two-Phase Concurrent, Order-Invariant Extraction & Cold-Start Canonicalization."""
     t_start = time.perf_counter()
+    cpu_start = time.process_time()
     profile_id = profile["id"]
     profile_version = int(profile["version"])
     tree = await asyncio.to_thread(store.get_profile_tree, profile_id)
@@ -3061,12 +3089,15 @@ async def run_batch_v3(
         await http_client.aclose()
 
     t_after_extract = time.perf_counter()
+    cpu_after_extract = time.process_time()
 
     # ------------------------------------------------------------------
     # PHASE 3 & 4: Profile-Locked Corpus Reconciliation & Atomic Commit
     # (Phase 1/2 above ran completely lock-free for maximum GPU utilization!)
     # ------------------------------------------------------------------
     async def _run_phase3_and_4() -> dict[str, Any]:
+        t_phase3_start = time.perf_counter()
+        cpu_phase3_start = time.process_time()
         all_attr_defs: dict[str, dict[str, Any]] = {}
         for evr in evrs:
             if evr.get("itemError"):
@@ -3442,6 +3473,7 @@ async def run_batch_v3(
             canon_llm_calls += calls
 
         t_after_canon = time.perf_counter()
+        cpu_after_canon = time.process_time()
 
         # ------------------------------------------------------------------
         # PHASE 4: Assemble Final Canonicalized Item Outputs & Ledger Commit
@@ -3641,6 +3673,7 @@ async def run_batch_v3(
             })
 
         # Atomically commit observation ledger -> exact COUNT(DISTINCT item_key) hit counts!
+        t_ledger_start = time.perf_counter()
         if persist_result and ledger_item_keys:
             await asyncio.to_thread(
                 store.record_item_observations,
@@ -3648,8 +3681,11 @@ async def run_batch_v3(
                 item_keys_to_replace=ledger_item_keys,
                 observations=ledger_observations,
             )
+        t_ledger_end = time.perf_counter()
+        t_end = t_ledger_end
+        cpu_end = time.process_time()
 
-        total_elapsed = round(time.perf_counter() - t_start, 2)
+        total_elapsed = round(t_end - t_start, 2)
         return {
             "engine": "v3_two_phase",
             "profileId": profile_id,
@@ -3660,6 +3696,19 @@ async def run_batch_v3(
             "extractElapsedSec": round(t_after_extract - t_start, 2),
             "canonicalizeElapsedSec": round(t_after_canon - t_after_extract, 2),
             "totalElapsedSec": total_elapsed,
+            "timingMs": {
+                "extractWallMs": round((t_after_extract - t_start) * 1000.0, 3),
+                "extractCpuMs": round((cpu_after_extract - cpu_start) * 1000.0, 3),
+                "canonicalizeWallMs": round((t_after_canon - t_phase3_start) * 1000.0, 3),
+                "canonicalizeCpuMs": round((cpu_after_canon - cpu_phase3_start) * 1000.0, 3),
+                "phase4WallMs": round((t_end - t_after_canon) * 1000.0, 3),
+                "phase4CpuMs": round((cpu_end - cpu_after_canon) * 1000.0, 3),
+                "ledgerCommitWallMs": round((t_ledger_end - t_ledger_start) * 1000.0, 3),
+                "groupingAndLedgerWallMs": round((t_end - t_phase3_start) * 1000.0, 3),
+                "groupingAndLedgerCpuMs": round((cpu_end - cpu_phase3_start) * 1000.0, 3),
+                "totalWallMs": round((t_end - t_start) * 1000.0, 3),
+                "totalCpuMs": round((cpu_end - cpu_start) * 1000.0, 3),
+            },
             "avgSecPerItem": round(total_elapsed / max(1, len(records)), 3),
             "extractLlmCalls": total_extract_calls,
             "canonicalizeLlmCalls": canon_llm_calls,

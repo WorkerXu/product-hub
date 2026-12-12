@@ -15,12 +15,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
+from pathlib import Path
 import re
 import time
 from typing import Any, Literal
 
 import httpx
 
+from product_intel.llm_replay import (
+    LLMReplayStore,
+    ReplayMode,
+    compute_chat_request_hash,
+    resolve_replay_config,
+)
 from product_intel.schemas import (
     DEFAULT_MODEL_SETTINGS,
     WEMM_INSTRUCT_STRUCTURED_SAMPLING,
@@ -34,6 +41,10 @@ class ModelClientError(RuntimeError):
 
 class ModelTruncationError(ModelClientError):
     """Raised when generation stops with finish_reason='length' or empty/unclosed answer."""
+
+
+class ModelReplayMissError(ModelClientError):
+    """Raised in replay mode when a canonicalized chat request is not found in the cassette."""
 
 
 @dataclass(slots=True)
@@ -194,17 +205,45 @@ class ModelClient:
         settings: dict[str, Any] | None = None,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
+        replay_mode: str | None = None,
+        replay_db_path: str | Path | None = None,
+        pool_transport: bool = False,
     ) -> None:
         self._settings = settings or DEFAULT_MODEL_SETTINGS
         self._transport = transport
+        self._pool_transport = bool(pool_transport)
         self._shared_client: httpx.AsyncClient | None = None
+        try:
+            self._replay_mode, self._replay_db_path = resolve_replay_config(
+                mode=replay_mode,
+                db_path=replay_db_path,
+            )
+        except ValueError as exc:
+            raise ModelClientError(str(exc)) from exc
+        self._replay_store: LLMReplayStore | None = None
+        if self._replay_mode == "record" and self._replay_db_path is not None:
+            self._replay_store = LLMReplayStore(self._replay_db_path, read_only=False)
+        elif self._replay_mode == "replay" and self._replay_db_path is not None:
+            self._replay_store = LLMReplayStore(self._replay_db_path, read_only=True)
+
+    @property
+    def replay_mode(self) -> ReplayMode:
+        return self._replay_mode
+
+    @property
+    def replay_db_path(self) -> Path | None:
+        return self._replay_db_path
 
     async def aclose(self) -> None:
-        if self._shared_client is not None:
-            try:
-                await self._shared_client.aclose()
-            finally:
-                self._shared_client = None
+        try:
+            if self._shared_client is not None:
+                try:
+                    await self._shared_client.aclose()
+                finally:
+                    self._shared_client = None
+        finally:
+            if self._replay_store is not None:
+                self._replay_store.close()
 
     def has_secondary_model(self) -> bool:
         adv_cfg = self._settings.get("advancedModel") or {}
@@ -358,8 +397,8 @@ class ModelClient:
         return httpx.AsyncClient(**kwargs)
 
     def _get_pooled_client(self, timeout: float) -> tuple[httpx.AsyncClient, bool]:
-        """Return (client, should_close). Uses persistent pool when no mock transport is injected."""
-        if self._transport is not None:
+        """Return (client, should_close). Uses persistent pool when no mock transport is injected (or pool_transport=True)."""
+        if self._transport is not None and not self._pool_transport:
             return self._make_async_client(timeout), True
         if self._shared_client is None or self._shared_client.is_closed:
             self._shared_client = self._make_async_client(max(timeout, 120.0))
@@ -382,10 +421,13 @@ class ModelClient:
         temperature_override: float | None = None,
     ) -> ChatCompletionResult:
         cfg, resolved_tier = self._resolve_chat_endpoint(tier, override=endpoint_override)
-        base_url = _normalize_base_url(cfg.get("baseUrl", ""))
         model = str(cfg.get("model") or "").strip()
         if not model:
             raise ModelClientError(f"Model name is not configured for tier '{resolved_tier}'.")
+        if self._replay_mode == "replay":
+            base_url = str(cfg.get("baseUrl") or "").strip().rstrip("/")
+        else:
+            base_url = _normalize_base_url(cfg.get("baseUrl", ""))
         api_key = str(cfg.get("apiKey") or "").strip() or "EMPTY"
         timeout = float(cfg.get("timeoutSeconds") or 90.0)
         base_max_tokens = int(
@@ -418,7 +460,10 @@ class ModelClient:
         last_error: Exception | None = None
 
         max_attempts = 2 if retry_on_truncation else 1
-        client, should_close = self._get_pooled_client(timeout)
+        client: httpx.AsyncClient | None = None
+        should_close = False
+        if self._replay_mode != "replay":
+            client, should_close = self._get_pooled_client(timeout)
         try:
             for attempt in range(max_attempts):
                 payload = self.build_chat_request_body(
@@ -432,36 +477,63 @@ class ModelClient:
                     top_logprobs=top_logprobs,
                     temperature_override=temperature_override,
                 )
-                try:
-                    resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
-                except httpx.HTTPError as exc:
-                    raise ModelClientError(f"Failed to call model endpoint {url}: {exc}") from exc
 
-                # Graceful fallback if backend rejects json_schema response_format
-                if resp.status_code == 400 and active_response_format is not None:
-                    active_response_format = None
-                    payload = self.build_chat_request_body(
-                        messages=messages,
-                        model=model,
-                        max_completion_tokens=attempt_tokens,
-                        thinking=use_thinking,
-                        sampling_override=sampling_override,
-                        response_format=None,
-                        logprobs=logprobs,
-                        top_logprobs=top_logprobs,
-                        temperature_override=temperature_override,
-                    )
+                if self._replay_mode == "replay":
+                    req_hash, _ = compute_chat_request_hash(payload)
+                    recorded = self._replay_store.get(req_hash) if self._replay_store is not None else None
+                    if recorded is None:
+                        raise ModelReplayMissError(
+                            f"Replay cache miss for tier='{resolved_tier}', model='{model}', "
+                            f"request_hash='{req_hash}'."
+                        )
+                    data = recorded
+                else:
+                    req_hash = ""
+                    canonical_req_json = ""
+                    if self._replay_mode == "record":
+                        req_hash, canonical_req_json = compute_chat_request_hash(payload)
+
+                    assert client is not None
                     try:
                         resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
                     except httpx.HTTPError as exc:
                         raise ModelClientError(f"Failed to call model endpoint {url}: {exc}") from exc
 
-                if resp.status_code >= 400:
-                    raise ModelClientError(f"Model endpoint returned HTTP {resp.status_code}: {resp.text[:500]}")
-                try:
-                    data = resp.json()
-                except Exception as exc:
-                    raise ModelClientError(f"Invalid JSON response from model endpoint: {exc}") from exc
+                    # Graceful fallback if backend rejects json_schema response_format
+                    if resp.status_code == 400 and active_response_format is not None:
+                        active_response_format = None
+                        payload = self.build_chat_request_body(
+                            messages=messages,
+                            model=model,
+                            max_completion_tokens=attempt_tokens,
+                            thinking=use_thinking,
+                            sampling_override=sampling_override,
+                            response_format=None,
+                            logprobs=logprobs,
+                            top_logprobs=top_logprobs,
+                            temperature_override=temperature_override,
+                        )
+                        try:
+                            resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
+                        except httpx.HTTPError as exc:
+                            raise ModelClientError(f"Failed to call model endpoint {url}: {exc}") from exc
+
+                    if resp.status_code >= 400:
+                        raise ModelClientError(f"Model endpoint returned HTTP {resp.status_code}: {resp.text[:500]}")
+                    try:
+                        data = resp.json()
+                    except Exception as exc:
+                        raise ModelClientError(f"Invalid JSON response from model endpoint: {exc}") from exc
+
+                    if self._replay_mode == "record" and self._replay_store is not None and isinstance(data, dict):
+                        self._replay_store.record_first(
+                            request_hash=req_hash,
+                            model=model,
+                            tier=resolved_tier,
+                            canonical_request_json=canonical_req_json,
+                            response_data=data,
+                            http_status=resp.status_code,
+                        )
 
                 choices = data.get("choices") or []
                 if not choices:
@@ -507,7 +579,7 @@ class ModelClient:
                         continue
                     raise
         finally:
-            if should_close:
+            if should_close and client is not None:
                 await client.aclose()
 
         raise last_error or ModelTruncationError("Model completion truncated after retry.")
@@ -593,7 +665,10 @@ class ModelClient:
         """Probe configured model endpoints with GET {baseUrl}/models.
 
         Returns (True, None) if all required endpoints respond 2xx, else (False, reason).
+        In offline replay mode, returns (True, None) without contacting network endpoints.
         """
+        if self._replay_mode == "replay":
+            return True, None
         endpoints = self._required_health_endpoints()
         seen: set[tuple[str, str]] = set()
         async with self._make_async_client(timeout) as client:

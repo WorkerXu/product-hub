@@ -1,0 +1,1367 @@
+"""Offline single-process evaluation & scale benchmark runner for Product Hub (`product_intel`).
+
+Features:
+- Loads records from:
+  1. Local JSONL export (`--records-jsonl`), optionally filtered by `--record-ids` or `--dataset`/`--limit`.
+  2. Local `DesktopStore` directory (`--source-store-dir`).
+  3. Read-only `ssh india` MySQL query via `/opt/product-hub/.venv/bin/python` and
+     `backend.store.DesktopStore(data_dir="/opt/product-hub/data")` with remote MySQL
+     `timeout_sec` raised to 900.
+- Runs the complete v3 pipeline (Extraction -> Normalization -> Grouping -> Ledger)
+  in a single process using either:
+  - `replay`: offline SQLite cassette replay (zero network/GPU calls)
+  - `mock`: deterministic schema-driven CPU mock model (zero network/GPU calls)
+- Writes ALL output state strictly into an isolated temporary SQLite directory,
+  never touching production databases.
+- Emits structured JSON metrics for attr-spec S3, S4, and S5:
+  - S3: per-32-item-chunk grouping + ledger CPU & wall latency (p50, p95, max, trend vs total groups)
+  - S4: total CPU & wall time across N records
+  - S5: single-page group-list pagination latency (`list_groups` + `count_groups`) at final group count
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Literal
+
+from product_intel.llm_replay import ENV_LLM_REPLAY_DB
+from product_intel.mock_model import MockModelTransport
+from product_intel.model_client import ModelClient
+from product_intel.schemas import DEFAULT_MODEL_SETTINGS
+from product_intel.service import ProductIntelService, extract_text_and_images_from_record
+from product_intel.store import ProductIntelStore
+from product_intel.v3_engine import run_batch_v3
+
+EvalMode = Literal["replay", "mock"]
+
+_FORBIDDEN_PROD_DIRS = frozenset({
+    "/opt/product-hub/data",
+    "/root/attr-sealed",
+    "/root/attr-eval",
+})
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return round(float(ordered[0]), 3)
+    k = (len(ordered) - 1) * (float(pct) / 100.0)
+    lo = int(math.floor(k))
+    hi = min(len(ordered) - 1, int(math.ceil(k)))
+    if lo == hi:
+        return round(float(ordered[lo]), 3)
+    frac = k - lo
+    return round(float(ordered[lo] + (ordered[hi] - ordered[lo]) * frac), 3)
+
+
+def _summarize_ms(values: list[float]) -> dict[str, float]:
+    if not values:
+        return {"count": 0, "min": 0.0, "mean": 0.0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0}
+    return {
+        "count": len(values),
+        "min": round(float(min(values)), 3),
+        "mean": round(float(sum(values) / len(values)), 3),
+        "p50": _percentile(values, 50.0),
+        "p95": _percentile(values, 95.0),
+        "p99": _percentile(values, 99.0),
+        "max": round(float(max(values)), 3),
+    }
+
+
+def _ols_slope(xs: list[float], ys: list[float]) -> float:
+    """Compute ordinary-least-squares linear slope dy/dx (returns 0.0 if degenerate)."""
+    n = len(xs)
+    if n < 2 or len(ys) != n:
+        return 0.0
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    den = sum((x - mx) ** 2 for x in xs)
+    if den <= 1e-12:
+        return 0.0
+    return float(num / den)
+
+
+def load_record_ids_json(path: str | Path) -> list[str]:
+    """Load record IDs from a JSON file (`["id1", ...]`, `{"recordIds": [...]}`, or `[{"id": ...}]`)."""
+    raw = json.loads(Path(path).expanduser().resolve().read_text(encoding="utf-8"))
+    items: Any = raw
+    if isinstance(raw, dict):
+        for key in ("recordIds", "record_ids", "ids", "records"):
+            if key in raw and isinstance(raw[key], list):
+                items = raw[key]
+                break
+        else:
+            raise ValueError(f"Unsupported record IDs JSON object in {path}; expected a list or 'recordIds' key.")
+    if not isinstance(items, list):
+        raise ValueError(f"Record IDs file {path} must contain a JSON list.")
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in items:
+        if isinstance(entry, dict):
+            rid = str(entry.get("id") or entry.get("recordId") or entry.get("record_id") or "").strip()
+        else:
+            rid = str(entry or "").strip()
+        if rid and rid not in seen:
+            seen.add(rid)
+            out.append(rid)
+    return out
+
+
+def _normalize_record_entry(raw: dict[str, Any], idx: int) -> dict[str, Any]:
+    if "payload" in raw and isinstance(raw["payload"], dict):
+        rec_id = str(raw.get("id") or raw.get("recordId") or f"rec_{idx}").strip()
+        ds = str(raw.get("datasetName") or raw.get("dataset_name") or raw.get("sourceDataset") or "").strip()
+        return {"id": rec_id, "datasetName": ds, "payload": raw["payload"]}
+    if "payload_json" in raw and isinstance(raw["payload_json"], str):
+        rec_id = str(raw.get("id") or f"rec_{idx}").strip()
+        ds = str(raw.get("dataset_name") or raw.get("datasetName") or "").strip()
+        return {"id": rec_id, "datasetName": ds, "payload": json.loads(raw["payload_json"])}
+    rec_id = str(raw.get("id") or raw.get("record_key") or f"rec_{idx}").strip()
+    ds = str(raw.get("datasetName") or raw.get("dataset_name") or "").strip()
+    return {"id": rec_id, "datasetName": ds, "payload": raw}
+
+
+def load_records_from_jsonl(
+    path: str | Path,
+    *,
+    record_ids: list[str] | None = None,
+    dataset: str | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Read normalized emitted records from a local JSONL file."""
+    src = Path(path).expanduser().resolve()
+    id_set = set(record_ids) if record_ids is not None else None
+    ds_filter = str(dataset or "").strip() or None
+    records_by_id: dict[str, dict[str, Any]] = {}
+    ordered: list[dict[str, Any]] = []
+
+    with src.open("r", encoding="utf-8") as fh:
+        for idx, line in enumerate(fh):
+            s = line.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            if not isinstance(obj, dict):
+                continue
+            rec = _normalize_record_entry(obj, idx)
+            if ds_filter and rec["datasetName"] and rec["datasetName"] != ds_filter:
+                continue
+            if id_set is not None:
+                if rec["id"] not in id_set:
+                    continue
+                records_by_id[rec["id"]] = rec
+            else:
+                ordered.append(rec)
+                if limit is not None and limit > 0 and len(ordered) >= limit:
+                    break
+
+    if id_set is not None and record_ids is not None:
+        ordered = [records_by_id[rid] for rid in record_ids if rid in records_by_id]
+        if limit is not None and limit > 0:
+            ordered = ordered[:limit]
+    return ordered
+
+
+def load_records_from_local_store(
+    store_dir: str | Path,
+    *,
+    record_ids: list[str] | None = None,
+    dataset: str | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Read emitted records read-only from a local `DesktopStore` SQLite directory."""
+    db_path = Path(store_dir).expanduser().resolve() / "desktop.db"
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Local desktop.db not found at {db_path}")
+    uri = f"{db_path.as_uri()}?mode=ro"
+    out: list[dict[str, Any]] = []
+    with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        if record_ids is not None:
+            found: dict[str, dict[str, Any]] = {}
+            for start in range(0, len(record_ids), 400):
+                chunk = record_ids[start : start + 400]
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT id, dataset_name, payload_json FROM emitted_records WHERE id IN ({ph})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    found[str(row["id"])] = {
+                        "id": str(row["id"]),
+                        "datasetName": str(row["dataset_name"] or ""),
+                        "payload": json.loads(row["payload_json"]),
+                    }
+            out = [found[rid] for rid in record_ids if rid in found]
+            if limit is not None and limit > 0:
+                out = out[:limit]
+            return out
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if dataset:
+            clauses.append("dataset_name = ?")
+            params.append(dataset.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim_sql = ""
+        if limit is not None and limit > 0:
+            lim_sql = " LIMIT ?"
+            params.append(int(limit))
+        rows = conn.execute(
+            f"SELECT id, dataset_name, payload_json FROM emitted_records {where} ORDER BY emitted_at ASC, record_index ASC, id ASC{lim_sql}",
+            params,
+        ).fetchall()
+        for row in rows:
+            out.append({
+                "id": str(row["id"]),
+                "datasetName": str(row["dataset_name"] or ""),
+                "payload": json.loads(row["payload_json"]),
+            })
+    return out
+
+
+def parse_dataset_specs(
+    *,
+    dataset: str | None = None,
+    limit: int | None = None,
+    dataset_spec: str | None = None,
+) -> list[tuple[str, int]]:
+    """Parse `--dataset NAME --limit N` or `--dataset-spec ds1:n1,ds2:n2` into `[(dataset, limit), ...]`."""
+    specs: list[tuple[str, int]] = []
+    if dataset_spec:
+        for part in dataset_spec.split(","):
+            s = part.strip()
+            if not s:
+                continue
+            if ":" not in s:
+                raise ValueError(f"Invalid dataset spec '{s}'; expected format 'dataset_name:count'.")
+            ds_name, raw_n = s.rsplit(":", 1)
+            n = int(raw_n.strip())
+            if n <= 0:
+                raise ValueError(f"Dataset count must be > 0 in '{s}'.")
+            specs.append((ds_name.strip(), n))
+    elif dataset:
+        n = int(limit or 0)
+        if n <= 0:
+            raise ValueError("--limit must be > 0 when using --dataset.")
+        specs.append((dataset.strip(), n))
+    return specs
+
+
+def fetch_records_from_india_ssh(
+    *,
+    record_ids: list[str] | None = None,
+    dataset_specs: list[tuple[str, int]] | None = None,
+    export_jsonl_path: str | Path | None = None,
+    ssh_host: str = "india",
+    remote_python: str = "/opt/product-hub/.venv/bin/python",
+    remote_app_dir: str = "/opt/product-hub",
+    remote_data_dir: str = "/opt/product-hub/data",
+    mysql_timeout_sec: int = 900,
+    category_filter: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Read-only fetch of emitted records from `india` MySQL via SSH into local JSONL or memory.
+
+    Strictly read-only: only executes `SELECT` queries against `emitted_records` via
+    `backend.store.DesktopStore` with `_open_remote_connection` timeout raised to `mysql_timeout_sec`.
+    """
+    if not record_ids and not dataset_specs:
+        raise ValueError("Either record_ids or dataset_specs must be provided to fetch from india.")
+
+    req_cfg = {
+        "data_dir": remote_data_dir,
+        "timeout_sec": int(mysql_timeout_sec),
+        "record_ids": list(record_ids or []),
+        "dataset_specs": [[ds, int(n)] for ds, n in (dataset_specs or [])],
+        "category_filter": [str(c).strip() for c in (category_filter or []) if str(c).strip()],
+    }
+
+    remote_script = r"""
+import json, sys
+import backend.db_adapter as dba
+
+req = json.loads(sys.stdin.read())
+t_sec = max(int(req.get("timeout_sec") or 900), 900)
+_orig_open = dba._open_remote_connection
+dba._open_remote_connection = lambda cfg, timeout_sec=8: _orig_open(cfg, timeout_sec=max(int(timeout_sec), t_sec))
+
+from backend.store import DesktopStore
+
+store = DesktopStore(data_dir=req["data_dir"])
+tbl = store._db.t("emitted_records")
+out = sys.stdout
+cat_filter = set(req.get("category_filter") or [])
+
+def _matches_cat(payload_obj):
+    if not cat_filter:
+        return True
+    if not isinstance(payload_obj, dict):
+        return False
+    c1 = str(payload_obj.get("category_name") or "").strip()
+    c2 = str(payload_obj.get("parent_category_name") or "").strip()
+    return (c1 in cat_filter) or (c2 in cat_filter)
+
+with store._db.connect() as conn:
+    rids = req.get("record_ids") or []
+    if rids:
+        found = {}
+        for i in range(0, len(rids), 400):
+            chunk = rids[i:i+400]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT id, dataset_name, payload_json FROM {tbl} WHERE id IN ({ph})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                found[str(r["id"])] = {
+                    "id": str(r["id"]),
+                    "datasetName": str(r["dataset_name"] or ""),
+                    "payload": json.loads(r["payload_json"]),
+                }
+        for rid in rids:
+            rec = found.get(rid)
+            if rec is not None:
+                out.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+        out.flush()
+    else:
+        for ds_name, limit_n in (req.get("dataset_specs") or []):
+            emitted = 0
+            cur_ts = None
+            cur_ridx = None
+            cur_id = None
+            page_sz = 2000
+            cat_like_sql = ""
+            cat_like_params = []
+            if cat_filter:
+                like_clauses = ["payload_json LIKE ?" for _ in cat_filter]
+                cat_like_sql = " AND (" + " OR ".join(like_clauses) + ")"
+                cat_like_params = [f"%{c}%" for c in sorted(cat_filter)]
+            while emitted < limit_n:
+                fetch_n = min(page_sz, limit_n - emitted) if not cat_filter else page_sz
+                if cur_ts is None:
+                    rows = conn.execute(
+                        f"SELECT id, dataset_name, emitted_at, record_index, payload_json "
+                        f"FROM {tbl} WHERE dataset_name = ?{cat_like_sql} "
+                        f"ORDER BY emitted_at ASC, record_index ASC, id ASC LIMIT ?",
+                        (ds_name, *cat_like_params, fetch_n),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT id, dataset_name, emitted_at, record_index, payload_json "
+                        f"FROM {tbl} WHERE dataset_name = ? AND emitted_at >= ? "
+                        f"AND (emitted_at > ? OR (emitted_at = ? AND (record_index > ? OR (record_index = ? AND id > ?))))"
+                        f"{cat_like_sql} "
+                        f"ORDER BY emitted_at ASC, record_index ASC, id ASC LIMIT ?",
+                        (ds_name, cur_ts, cur_ts, cur_ts, cur_ridx, cur_ridx, cur_id, *cat_like_params, fetch_n),
+                    ).fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    cur_ts = str(r["emitted_at"])
+                    cur_ridx = int(r["record_index"] or 0)
+                    cur_id = str(r["id"])
+                    payload_obj = json.loads(r["payload_json"])
+                    if not _matches_cat(payload_obj):
+                        continue
+                    rec = {
+                        "id": cur_id,
+                        "datasetName": str(r["dataset_name"] or ""),
+                        "payload": payload_obj,
+                    }
+                    out.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    emitted += 1
+                    if emitted >= limit_n:
+                        break
+                out.flush()
+                if len(rows) < fetch_n:
+                    break
+"""
+
+    b64_script = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
+    cmd = [
+        "ssh",
+        ssh_host,
+        f"cd {remote_app_dir} && {remote_python} -c \"import base64; exec(base64.b64decode('{b64_script}').decode('utf-8'))\"",
+    ]
+
+    export_path = Path(export_jsonl_path).expanduser().resolve() if export_jsonl_path else None
+    if export_path is not None:
+        export_path.parent.mkdir(parents=True, exist_ok=True)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    proc.stdin.write(json.dumps(req_cfg, ensure_ascii=False))
+    proc.stdin.close()
+
+    records: list[dict[str, Any]] = []
+    count = 0
+    fh = export_path.open("w", encoding="utf-8") if export_path is not None else None
+    try:
+        for line in proc.stdout:
+            s = line.strip()
+            if not s:
+                continue
+            if fh is not None:
+                fh.write(s + "\n")
+            else:
+                records.append(json.loads(s))
+            count += 1
+    finally:
+        if fh is not None:
+            fh.close()
+
+    stderr_txt = proc.stderr.read()
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"SSH fetch from '{ssh_host}' failed (exit={rc}): {stderr_txt.strip()}")
+
+    return records, count
+
+
+def export_profile_snapshot_from_sqlite(
+    sqlite_db_path: str | Path,
+    profile_id: str,
+) -> dict[str, Any]:
+    """Read-only export of profile schema (profile, tree nodes, route anchor groups, attributes, bindings)."""
+    db = Path(sqlite_db_path).expanduser().resolve()
+    if not db.is_file():
+        raise FileNotFoundError(f"Profile SQLite DB not found: {db}")
+    uri = f"{db.as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        prof = conn.execute("SELECT * FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
+        if prof is None:
+            raise KeyError(f"Profile '{profile_id}' not found in {db}")
+        nodes = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM pi_tree_nodes WHERE profile_id = ? ORDER BY sort_order ASC, created_at ASC",
+                (profile_id,),
+            ).fetchall()
+        ]
+        route_group_ids = [str(n["route_group_id"]) for n in nodes if n.get("route_group_id")]
+        route_groups: dict[str, dict[str, Any]] = {}
+        if route_group_ids:
+            ph = ",".join("?" for _ in route_group_ids)
+            for gr in conn.execute(
+                f"SELECT id, attr_code, scope_key, group_code, canonical_name, status FROM pi_attr_groups WHERE id IN ({ph})",
+                route_group_ids,
+            ).fetchall():
+                route_groups[str(gr["id"])] = dict(gr)
+        attrs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM pi_attributes WHERE profile_id = ? AND enabled = 1 ORDER BY node_id ASC, sort_order ASC, code ASC",
+                (profile_id,),
+            ).fetchall()
+        ]
+        bindings = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT dataset_name, rule_id, text_fields_json, image_fields_json FROM pi_dataset_bindings WHERE profile_id = ? AND enabled = 1",
+                (profile_id,),
+            ).fetchall()
+        ]
+    return {
+        "profile": {
+            "id": str(prof["id"]),
+            "name": str(prof["name"]),
+            "description": str(prof["description"] or ""),
+            "discoverUndiscovered": bool(prof["discover_undiscovered"]),
+        },
+        "nodes": nodes,
+        "routeGroups": route_groups,
+        "attributes": attrs,
+        "bindings": [
+            {
+                "datasetName": str(b["dataset_name"]),
+                "ruleId": b["rule_id"],
+                "textFields": json.loads(b["text_fields_json"] or "[]"),
+                "imageFields": json.loads(b["image_fields_json"] or "[]"),
+            }
+            for b in bindings
+        ],
+    }
+
+
+def export_profile_snapshot_from_india_ssh(
+    profile_id: str,
+    *,
+    ssh_host: str = "india",
+    remote_python: str = "/opt/product-hub/.venv/bin/python",
+    remote_pi_db: str = "/opt/product-hub/data/product_intel.db",
+) -> dict[str, Any]:
+    """Read-only export of a profile schema snapshot from `india`'s `product_intel.db` via SSH."""
+    remote_script = r"""
+import json, sqlite3, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+db = Path(req["db_path"]).resolve()
+pid = req["profile_id"]
+uri = f"{db.as_uri()}?mode=ro"
+conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+conn.row_factory = sqlite3.Row
+try:
+    prof = conn.execute("SELECT * FROM pi_profiles WHERE id = ?", (pid,)).fetchone()
+    if prof is None:
+        raise SystemExit(f"Profile '{pid}' not found in {db}")
+    nodes = [dict(r) for r in conn.execute("SELECT * FROM pi_tree_nodes WHERE profile_id = ? ORDER BY sort_order ASC, created_at ASC", (pid,)).fetchall()]
+    rgids = [str(n["route_group_id"]) for n in nodes if n.get("route_group_id")]
+    route_groups = {}
+    if rgids:
+        ph = ",".join("?" for _ in rgids)
+        for gr in conn.execute(f"SELECT id, attr_code, scope_key, group_code, canonical_name, status FROM pi_attr_groups WHERE id IN ({ph})", rgids).fetchall():
+            route_groups[str(gr["id"])] = dict(gr)
+    attrs = [dict(r) for r in conn.execute("SELECT * FROM pi_attributes WHERE profile_id = ? AND enabled = 1 ORDER BY node_id ASC, sort_order ASC, code ASC", (pid,)).fetchall()]
+    bindings = [dict(r) for r in conn.execute("SELECT dataset_name, rule_id, text_fields_json, image_fields_json FROM pi_dataset_bindings WHERE profile_id = ? AND enabled = 1", (pid,)).fetchall()]
+    out = {
+        "profile": {
+            "id": str(prof["id"]),
+            "name": str(prof["name"]),
+            "description": str(prof["description"] or ""),
+            "discoverUndiscovered": bool(prof["discover_undiscovered"]),
+        },
+        "nodes": nodes,
+        "routeGroups": route_groups,
+        "attributes": attrs,
+        "bindings": [
+            {
+                "datasetName": str(b["dataset_name"]),
+                "ruleId": b["rule_id"],
+                "textFields": json.loads(b["text_fields_json"] or "[]"),
+                "imageFields": json.loads(b["image_fields_json"] or "[]"),
+            }
+            for b in bindings
+        ],
+    }
+    sys.stdout.write(json.dumps(out, ensure_ascii=False))
+finally:
+    conn.close()
+"""
+    b64_script = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
+    proc = subprocess.run(
+        [
+            "ssh",
+            ssh_host,
+            f"{remote_python} -c \"import base64; exec(base64.b64decode('{b64_script}').decode('utf-8'))\"",
+        ],
+        input=json.dumps({"db_path": remote_pi_db, "profile_id": profile_id}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to export profile '{profile_id}' from {ssh_host}: {proc.stderr.strip()}")
+    return json.loads(proc.stdout)
+
+
+def import_profile_snapshot(
+    store: ProductIntelStore,
+    snapshot: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, dict[str, list[str]]]]:
+    """Materialize a profile schema snapshot into a fresh temporary `ProductIntelStore`.
+
+    Returns `(created_profile, bindings_by_dataset)`.
+    """
+    p_meta = snapshot.get("profile") or {}
+    created = store.create_profile(
+        name=str(p_meta.get("name") or "Offline Eval Profile"),
+        description=str(p_meta.get("description") or ""),
+        discover_undiscovered=bool(p_meta.get("discoverUndiscovered", False)),
+    )
+    pid = created["id"]
+    root_node_id = str(created["rootNodeId"])
+
+    raw_nodes = list(snapshot.get("nodes") or [])
+    route_groups = snapshot.get("routeGroups") or {}
+    raw_attrs = list(snapshot.get("attributes") or [])
+
+    old_to_new_node: dict[str, str] = {}
+    root_old = next((n for n in raw_nodes if not n.get("parent_node_id")), None)
+    if root_old is not None:
+        old_to_new_node[str(root_old["id"])] = root_node_id
+
+    # Upsert root-level attributes first so route_attr_code exists before creating child nodes
+    def _upsert_node_attrs(old_nid: str, new_nid: str) -> None:
+        for a in raw_attrs:
+            if str(a.get("node_id") or "") != old_nid:
+                continue
+            store.upsert_attribute(
+                pid,
+                {
+                    "nodeId": new_nid,
+                    "code": str(a["code"]),
+                    "label": str(a.get("label") or a["code"]),
+                    "description": str(a.get("description") or ""),
+                    "extractionHint": str(a.get("extraction_hint") or ""),
+                    "required": bool(a.get("required", False)),
+                    "multiValue": bool(a.get("multi_value", False)),
+                    "enabled": bool(a.get("enabled", True)),
+                    "sortOrder": int(a.get("sort_order") or 0),
+                    "valueType": str(a.get("value_type") or "text"),
+                    "parseConfig": json.loads(a["parse_config_json"] or "{}") if isinstance(a.get("parse_config_json"), str) else (a.get("parseConfig") or {}),
+                    "imagePolicy": str(a.get("image_policy") or "never"),
+                    "imageConfig": json.loads(a["image_config_json"] or "{}") if isinstance(a.get("image_config_json"), str) else (a.get("imageConfig") or {}),
+                    "extractionStrategy": a.get("extraction_strategy"),
+                    "maxGroupsPerCall": int(a.get("max_groups_per_call") or 40),
+                    "autoAliasEnabled": bool(a.get("auto_alias_enabled", True)),
+                    "autoAliasMaxLen": int(a.get("auto_alias_max_len") or 20),
+                    "scopeAttrCodes": json.loads(a["scope_attr_codes_json"] or "[]") if isinstance(a.get("scope_attr_codes_json"), str) else (a.get("scopeAttrCodes") or []),
+                    "sourceFieldHints": json.loads(a["source_field_hints_json"] or "[]") if isinstance(a.get("source_field_hints_json"), str) else (a.get("sourceFieldHints") or []),
+                    "groupingConfig": json.loads(a["grouping_config_json"] or "{}") if isinstance(a.get("grouping_config_json"), str) else (a.get("groupingConfig") or {}),
+                },
+            )
+
+    if root_old is not None:
+        _upsert_node_attrs(str(root_old["id"]), root_node_id)
+
+    # Create child tree nodes in BFS parent-first order
+    pending = [n for n in raw_nodes if n.get("parent_node_id")]
+    progressed = True
+    while pending and progressed:
+        progressed = False
+        still_pending = []
+        for n in pending:
+            old_parent = str(n.get("parent_node_id") or "")
+            if old_parent not in old_to_new_node:
+                still_pending.append(n)
+                continue
+            new_parent = old_to_new_node[old_parent]
+            rg = route_groups.get(str(n.get("route_group_id") or "")) or {}
+            canon_name = str(rg.get("canonical_name") or n.get("name") or "").strip()
+            created_node = store.create_tree_node(
+                pid,
+                parent_node_id=new_parent,
+                name=str(n.get("name") or canon_name),
+                route_attr_code=str(n.get("route_attr_code") or "category"),
+                new_group_canonical_name=canon_name,
+                route_scope_key=str(rg.get("scope_key") or n.get("route_scope_key") or ""),
+                disabled_attr_codes=json.loads(n["disabled_attr_codes_json"] or "[]") if isinstance(n.get("disabled_attr_codes_json"), str) else [],
+                sort_order=int(n.get("sort_order") or 0),
+                enabled=bool(n.get("enabled", True)),
+            )
+            old_to_new_node[str(n["id"])] = created_node["id"]
+            _upsert_node_attrs(str(n["id"]), created_node["id"])
+            progressed = True
+        pending = still_pending
+
+    bindings_by_ds: dict[str, dict[str, list[str]]] = {}
+    for b in snapshot.get("bindings") or []:
+        ds = str(b.get("datasetName") or "").strip()
+        if ds:
+            bindings_by_ds[ds] = {
+                "textFields": [str(x) for x in (b.get("textFields") or []) if str(x).strip()],
+                "imageFields": [str(x) for x in (b.get("imageFields") or []) if str(x).strip()],
+            }
+
+    return store.get_profile(pid), bindings_by_ds
+
+
+def _guard_temp_work_dir(work_dir: Path, *, allow_existing: bool = False) -> None:
+    resolved = work_dir.resolve()
+    for forbidden in _FORBIDDEN_PROD_DIRS:
+        f_path = Path(forbidden).resolve()
+        if resolved == f_path or f_path in resolved.parents:
+            raise ValueError(f"Refusing to write offline eval output into protected path: {resolved}")
+    if (resolved / "storage-config.json").exists() or (resolved / "desktop.db").exists():
+        raise ValueError(f"Refusing to use existing Product Hub data directory as offline work_dir: {resolved}")
+    if not allow_existing and (resolved / "product_intel.db").exists():
+        raise ValueError(
+            f"work_dir already contains product_intel.db: {resolved}. "
+            "Pass a fresh directory or --allow-existing-work-dir."
+        )
+
+
+def _measure_s5_pagination(
+    store: ProductIntelStore,
+    profile_id: str,
+    *,
+    final_group_count: int,
+    group_counts_by_attr: dict[str, int],
+    page_size: int = 50,
+    trials: int = 10,
+) -> dict[str, Any]:
+    """Measure single-page `/groups` pagination latency (`list_groups` + `count_groups`) at final group count."""
+
+    def _bench_case(*, attr_code: str | None, offset: int) -> dict[str, Any]:
+        list_ms_all: list[float] = []
+        count_ms_all: list[float] = []
+        total_ms_all: list[float] = []
+        returned_n = 0
+        reported_total = 0
+
+        for _ in range(max(1, trials)):
+            t0 = time.perf_counter()
+            groups = store.list_groups(
+                profile_id=profile_id,
+                attr_code=attr_code,
+                exclude_merged=True,
+                include_aliases=True,
+                limit=page_size,
+                offset=offset,
+            )
+            t1 = time.perf_counter()
+            total = store.count_groups(
+                profile_id=profile_id,
+                attr_code=attr_code,
+                exclude_merged=True,
+            )
+            t2 = time.perf_counter()
+            list_ms_all.append((t1 - t0) * 1000.0)
+            count_ms_all.append((t2 - t1) * 1000.0)
+            total_ms_all.append((t2 - t0) * 1000.0)
+            returned_n = len(groups)
+            reported_total = total
+
+        warm_list = list_ms_all[1:] if len(list_ms_all) > 1 else list_ms_all
+        warm_count = count_ms_all[1:] if len(count_ms_all) > 1 else count_ms_all
+        warm_total = total_ms_all[1:] if len(total_ms_all) > 1 else total_ms_all
+
+        return {
+            "attrCode": attr_code,
+            "limit": page_size,
+            "offset": offset,
+            "trials": len(total_ms_all),
+            "returnedGroups": returned_n,
+            "reportedTotal": reported_total,
+            "coldTotalMs": round(total_ms_all[0], 3),
+            "listGroupsMs": _summarize_ms(warm_list),
+            "countGroupsMs": _summarize_ms(warm_count),
+            "totalPageMs": _summarize_ms(warm_total),
+        }
+
+    mid_offset = max(0, (final_group_count // 2) - (page_size // 2))
+    tail_offset = max(0, final_group_count - page_size)
+
+    cases: dict[str, Any] = {
+        "firstPage": _bench_case(attr_code=None, offset=0),
+        "middlePage": _bench_case(attr_code=None, offset=mid_offset),
+        "tailPage": _bench_case(attr_code=None, offset=tail_offset),
+    }
+
+    if group_counts_by_attr:
+        top_attr, top_cnt = max(group_counts_by_attr.items(), key=lambda kv: (kv[1], kv[0]))
+        cases["largestAttrFirstPage"] = _bench_case(attr_code=top_attr, offset=0)
+        cases["largestAttrMiddlePage"] = _bench_case(
+            attr_code=top_attr,
+            offset=max(0, (top_cnt // 2) - (page_size // 2)),
+        )
+
+    return {
+        "finalGroupCount": final_group_count,
+        "pageSize": page_size,
+        "budgetMsAt200kGroups": 50.0,
+        "cases": cases,
+    }
+
+
+def _build_s3_summary(
+    chunk_records: list[dict[str, Any]],
+    *,
+    configured_chunk_size: int,
+) -> dict[str, Any]:
+    full_chunks = [c for c in chunk_records if c["chunkSize"] == configured_chunk_size]
+    target = full_chunks if full_chunks else chunk_records
+
+    cpu_vals = [float(c["groupingAndLedgerCpuMs"]) for c in target]
+    wall_vals = [float(c["groupingAndLedgerWallMs"]) for c in target]
+    canon_cpu_vals = [float(c["canonicalizeCpuMs"]) for c in target]
+    phase4_cpu_vals = [float(c["phase4CpuMs"]) for c in target]
+    ledger_wall_vals = [float(c["ledgerCommitWallMs"]) for c in target]
+
+    # Build progression trend buckets (up to 10 buckets) showing latency as total group count grows
+    n = len(target)
+    num_buckets = min(10, n) if n > 0 else 0
+    trend_buckets: list[dict[str, Any]] = []
+    if num_buckets > 0:
+        for b in range(num_buckets):
+            start = (b * n) // num_buckets
+            end = ((b + 1) * n) // num_buckets
+            sl = target[start:end]
+            if not sl:
+                continue
+            b_cpu = [float(c["groupingAndLedgerCpuMs"]) for c in sl]
+            b_wall = [float(c["groupingAndLedgerWallMs"]) for c in sl]
+            trend_buckets.append({
+                "bucketIndex": b,
+                "chunkStart": int(sl[0]["chunkIndex"]),
+                "chunkEnd": int(sl[-1]["chunkIndex"]),
+                "chunksInBucket": len(sl),
+                "recordsProcessedEnd": int(sl[-1]["processedSoFar"]),
+                "totalGroupsStart": int(sl[0]["totalGroupsAfterChunk"]),
+                "totalGroupsEnd": int(sl[-1]["totalGroupsAfterChunk"]),
+                "medianCpuMs": _percentile(b_cpu, 50.0),
+                "p95CpuMs": _percentile(b_cpu, 95.0),
+                "maxCpuMs": round(max(b_cpu), 3),
+                "medianWallMs": _percentile(b_wall, 50.0),
+                "p95WallMs": _percentile(b_wall, 95.0),
+                "maxWallMs": round(max(b_wall), 3),
+            })
+
+    xs = [float(c["totalGroupsAfterChunk"]) for c in target]
+    slope_cpu_per_10k = round(_ols_slope(xs, cpu_vals) * 10_000.0, 3)
+    slope_wall_per_10k = round(_ols_slope(xs, wall_vals) * 10_000.0, 3)
+
+    first_b = trend_buckets[0] if trend_buckets else None
+    last_b = trend_buckets[-1] if trend_buckets else None
+    cpu_growth_ratio = (
+        round(last_b["medianCpuMs"] / max(0.001, first_b["medianCpuMs"]), 3)
+        if first_b and last_b
+        else 1.0
+    )
+    wall_growth_ratio = (
+        round(last_b["medianWallMs"] / max(0.001, first_b["medianWallMs"]), 3)
+        if first_b and last_b
+        else 1.0
+    )
+
+    cpu_stats = _summarize_ms(cpu_vals)
+    wall_stats = _summarize_ms(wall_vals)
+
+    return {
+        "chunkSize": configured_chunk_size,
+        "allChunksCount": len(chunk_records),
+        "measuredFullChunksCount": len(target),
+        "budgetMs": 200.0,
+        "groupingAndLedgerCpuMs": cpu_stats,
+        "groupingAndLedgerWallMs": wall_stats,
+        "canonicalizeCpuMs": _summarize_ms(canon_cpu_vals),
+        "phase4CpuMs": _summarize_ms(phase4_cpu_vals),
+        "ledgerCommitWallMs": _summarize_ms(ledger_wall_vals),
+        "trendByGroupCount": trend_buckets,
+        "growthSummary": {
+            "firstBucketMedianCpuMs": first_b["medianCpuMs"] if first_b else 0.0,
+            "lastBucketMedianCpuMs": last_b["medianCpuMs"] if last_b else 0.0,
+            "cpuGrowthRatio": cpu_growth_ratio,
+            "firstBucketMedianWallMs": first_b["medianWallMs"] if first_b else 0.0,
+            "lastBucketMedianWallMs": last_b["medianWallMs"] if last_b else 0.0,
+            "wallGrowthRatio": wall_growth_ratio,
+            "linearSlopeCpuMsPer10kGroups": slope_cpu_per_10k,
+            "linearSlopeWallMsPer10kGroups": slope_wall_per_10k,
+        },
+        "withinBudgetP95Cpu": cpu_stats["p95"] <= 200.0,
+        "withinBudgetP95Wall": wall_stats["p95"] <= 200.0,
+    }
+
+
+def _collect_store_totals(store: ProductIntelStore, profile_id: str) -> dict[str, Any]:
+    with store._lock, closing(store._connect()) as conn:
+        grp_rows = conn.execute(
+            "SELECT attr_code, COUNT(*) AS cnt FROM pi_attr_groups WHERE profile_id = ? AND status != 'merged' GROUP BY attr_code ORDER BY attr_code ASC",
+            (profile_id,),
+        ).fetchall()
+        by_attr = {str(r["attr_code"]): int(r["cnt"]) for r in grp_rows}
+        total_groups = sum(by_attr.values())
+        alias_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM pi_attr_aliases WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()["cnt"]
+        )
+        obs_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM pi_item_observations WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()["cnt"]
+        )
+        item_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM pi_items WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()["cnt"]
+        )
+    return {
+        "finalGroupCount": total_groups,
+        "finalAliasCount": alias_cnt,
+        "finalObservationCount": obs_cnt,
+        "finalItemCount": item_cnt,
+        "groupCountsByAttr": by_attr,
+    }
+
+
+async def run_offline_eval(
+    *,
+    records: list[dict[str, Any]],
+    mode: EvalMode,
+    replay_db_path: str | Path | None = None,
+    record_db_path: str | Path | None = None,
+    profile_snapshot: dict[str, Any] | None = None,
+    work_dir: str | Path | None = None,
+    keep_work_dir: bool = False,
+    allow_existing_work_dir: bool = False,
+    chunk_size: int = 32,
+    concurrency: int = 16,
+    use_secondary: bool = False,
+    include_images: bool | None = None,
+    default_model_name: str = "WeMM-Ecom-9B-FP8",
+    advanced_model_name: str = "Qwen3-VL-4B-Instruct-FP8",
+    max_duration_sec: float | None = None,
+    s5_page_size: int = 50,
+    s5_trials: int = 10,
+    progress_interval_chunks: int = 0,
+    include_chunk_series: bool = False,
+) -> dict[str, Any]:
+    """Run full single-process offline eval (Extract -> Normalize -> Group -> Ledger) into a temp SQLite dir."""
+    if mode not in ("replay", "mock"):
+        raise ValueError(f"Unsupported offline eval mode: {mode!r}. Expected 'replay' or 'mock'.")
+
+    if mode == "replay":
+        resolved_replay_db = (
+            Path(replay_db_path).expanduser().resolve()
+            if replay_db_path is not None
+            else (
+                Path(os.environ[ENV_LLM_REPLAY_DB]).expanduser().resolve()
+                if os.environ.get(ENV_LLM_REPLAY_DB, "").strip()
+                else None
+            )
+        )
+        if resolved_replay_db is None:
+            raise ValueError("Replay mode requires --replay-db or PRODUCT_INTEL_LLM_REPLAY_DB.")
+    else:
+        resolved_replay_db = None
+
+    auto_temp = work_dir is None
+    target_dir = (
+        Path(tempfile.mkdtemp(prefix="pi_offline_eval_"))
+        if auto_temp
+        else Path(work_dir).expanduser().resolve()
+    )
+    if not auto_temp:
+        _guard_temp_work_dir(target_dir, allow_existing=allow_existing_work_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+    use_images = (mode == "replay") if include_images is None else bool(include_images)
+    chunk_sz = max(1, int(chunk_size))
+
+    try:
+        store = ProductIntelStore(target_dir)
+        settings = {
+            **DEFAULT_MODEL_SETTINGS,
+            "engineMode": "v3",
+            "defaultModel": {
+                **DEFAULT_MODEL_SETTINGS["defaultModel"],
+                "baseUrl": "http://mock.offline.local/v1",
+                "model": default_model_name,
+            },
+            "advancedModel": {
+                **DEFAULT_MODEL_SETTINGS["advancedModel"],
+                "enabled": bool(use_secondary),
+                "baseUrl": "http://mock.offline.local/v1" if use_secondary else "",
+                "model": advanced_model_name if use_secondary else "",
+            },
+        }
+        store.update_settings(settings)
+
+        if profile_snapshot is not None:
+            profile, bindings_by_ds = import_profile_snapshot(store, profile_snapshot)
+        else:
+            svc = ProductIntelService(target_dir)
+            profile = svc.create_example_template_profile("Offline Eval Default Profile")
+            bindings_by_ds = {}
+
+        profile_id = profile["id"]
+
+        mock_transport: MockModelTransport | None = None
+        if mode == "mock":
+            mock_transport = MockModelTransport()
+            mc_mode = "record" if record_db_path else "off"
+            model_client = ModelClient(
+                settings=settings,
+                transport=mock_transport,
+                replay_mode=mc_mode,
+                replay_db_path=record_db_path,
+                pool_transport=True,
+            )
+        else:
+            model_client = ModelClient(
+                settings=settings,
+                replay_mode="replay",
+                replay_db_path=resolved_replay_db,
+            )
+
+        profile_lock = asyncio.Lock()
+        chunk_records: list[dict[str, Any]] = []
+        processed = 0
+        succeeded = 0
+        failed = 0
+        total_extract_calls = 0
+        total_canon_calls = 0
+        total_dict_hits = 0
+        total_new_groups = 0
+        stopped_early = False
+        stop_reason: str | None = None
+
+        run_wall_start = time.perf_counter()
+        run_cpu_start = time.process_time()
+
+        try:
+            for chunk_idx, offset in enumerate(range(0, len(records), chunk_sz)):
+                if max_duration_sec is not None and max_duration_sec > 0:
+                    elapsed_now = time.perf_counter() - run_wall_start
+                    if elapsed_now >= max_duration_sec:
+                        stopped_early = True
+                        stop_reason = f"max_duration_exceeded({elapsed_now:.1f}s >= {max_duration_sec:.1f}s)"
+                        break
+
+                raw_chunk = records[offset : offset + chunk_sz]
+                v3_inputs: list[dict[str, Any]] = []
+                for idx_in_chunk, rec in enumerate(raw_chunk):
+                    norm = _normalize_record_entry(rec, offset + idx_in_chunk)
+                    ds = norm["datasetName"]
+                    payload = norm["payload"]
+                    binding = bindings_by_ds.get(ds) or {}
+                    txt, imgs = extract_text_and_images_from_record(
+                        payload,
+                        text_fields=binding.get("textFields") or None,
+                        image_fields=binding.get("imageFields") or None,
+                    )
+                    v3_inputs.append({
+                        "recordId": norm["id"],
+                        "sourceDataset": ds or "offline",
+                        "text": txt,
+                        "item": payload if isinstance(payload, dict) else None,
+                        "images": imgs if use_images else [],
+                    })
+
+                v3_out = await run_batch_v3(
+                    store=store,
+                    model_client=model_client,
+                    profile=profile,
+                    records=v3_inputs,
+                    concurrency=concurrency,
+                    persist_result=True,
+                    use_secondary=use_secondary,
+                    profile_lock=profile_lock,
+                )
+
+                t_ms = v3_out.get("timingMs") or {}
+                c_ok = int(v3_out.get("succeededItems") or 0)
+                c_fail = int(v3_out.get("failedItems") or 0)
+                processed += len(v3_inputs)
+                succeeded += c_ok
+                failed += c_fail
+                total_extract_calls += int(v3_out.get("extractLlmCalls") or 0)
+                total_canon_calls += int(v3_out.get("canonicalizeLlmCalls") or 0)
+                total_dict_hits += int(v3_out.get("dictHitCount") or 0)
+                total_new_groups += int(v3_out.get("newGroupsCreated") or 0)
+
+                total_groups_now = store.count_groups(profile_id=profile_id, exclude_merged=True)
+                chunk_entry = {
+                    "chunkIndex": chunk_idx,
+                    "chunkSize": len(v3_inputs),
+                    "processedSoFar": processed,
+                    "succeededInChunk": c_ok,
+                    "failedInChunk": c_fail,
+                    "totalGroupsAfterChunk": total_groups_now,
+                    "extractWallMs": float(t_ms.get("extractWallMs") or 0.0),
+                    "extractCpuMs": float(t_ms.get("extractCpuMs") or 0.0),
+                    "canonicalizeWallMs": float(t_ms.get("canonicalizeWallMs") or 0.0),
+                    "canonicalizeCpuMs": float(t_ms.get("canonicalizeCpuMs") or 0.0),
+                    "phase4WallMs": float(t_ms.get("phase4WallMs") or 0.0),
+                    "phase4CpuMs": float(t_ms.get("phase4CpuMs") or 0.0),
+                    "ledgerCommitWallMs": float(t_ms.get("ledgerCommitWallMs") or 0.0),
+                    "groupingAndLedgerWallMs": float(t_ms.get("groupingAndLedgerWallMs") or 0.0),
+                    "groupingAndLedgerCpuMs": float(t_ms.get("groupingAndLedgerCpuMs") or 0.0),
+                    "totalChunkWallMs": float(t_ms.get("totalWallMs") or 0.0),
+                    "totalChunkCpuMs": float(t_ms.get("totalCpuMs") or 0.0),
+                    "extractLlmCalls": int(v3_out.get("extractLlmCalls") or 0),
+                    "canonicalizeLlmCalls": int(v3_out.get("canonicalizeLlmCalls") or 0),
+                    "newGroupsCreated": int(v3_out.get("newGroupsCreated") or 0),
+                    "dictHitCount": int(v3_out.get("dictHitCount") or 0),
+                }
+                chunk_records.append(chunk_entry)
+
+                if progress_interval_chunks > 0 and (chunk_idx + 1) % progress_interval_chunks == 0:
+                    elapsed_w = time.perf_counter() - run_wall_start
+                    elapsed_c = time.process_time() - run_cpu_start
+                    print(
+                        f"[offline_eval] processed={processed}/{len(records)} "
+                        f"groups={total_groups_now} wall={elapsed_w:.1f}s cpu={elapsed_c:.1f}s "
+                        f"chunk_gl_cpu={chunk_entry['groupingAndLedgerCpuMs']:.1f}ms "
+                        f"chunk_gl_wall={chunk_entry['groupingAndLedgerWallMs']:.1f}ms",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        finally:
+            await model_client.aclose()
+
+        run_wall_sec = time.perf_counter() - run_wall_start
+        run_cpu_sec = time.process_time() - run_cpu_start
+
+        totals = _collect_store_totals(store, profile_id)
+        s3 = _build_s3_summary(chunk_records, configured_chunk_size=chunk_sz)
+
+        extract_cpu_sec = sum(c["extractCpuMs"] for c in chunk_records) / 1000.0
+        extract_wall_sec = sum(c["extractWallMs"] for c in chunk_records) / 1000.0
+        gl_cpu_sec = sum(c["groupingAndLedgerCpuMs"] for c in chunk_records) / 1000.0
+        gl_wall_sec = sum(c["groupingAndLedgerWallMs"] for c in chunk_records) / 1000.0
+
+        s4 = {
+            "totalRecordsInput": len(records),
+            "processedRecords": processed,
+            "succeededRecords": succeeded,
+            "failedRecords": failed,
+            "stoppedEarly": stopped_early,
+            "stopReason": stop_reason,
+            "totalCpuSec": round(run_cpu_sec, 3),
+            "totalWallSec": round(run_wall_sec, 3),
+            "extractCpuSec": round(extract_cpu_sec, 3),
+            "extractWallSec": round(extract_wall_sec, 3),
+            "groupingAndLedgerCpuSec": round(gl_cpu_sec, 3),
+            "groupingAndLedgerWallSec": round(gl_wall_sec, 3),
+            "avgCpuMsPerRecord": round((run_cpu_sec * 1000.0) / max(1, processed), 3),
+            "avgWallMsPerRecord": round((run_wall_sec * 1000.0) / max(1, processed), 3),
+            "throughputRecordsPerSecWall": round(processed / max(0.001, run_wall_sec), 2),
+            "throughputRecordsPerSecCpu": round(processed / max(0.001, run_cpu_sec), 2),
+            "extractLlmCalls": total_extract_calls,
+            "canonicalizeLlmCalls": total_canon_calls,
+            "totalLlmCalls": total_extract_calls + total_canon_calls,
+            "dictHitCount": total_dict_hits,
+            "newGroupsCreated": total_new_groups,
+            "budget100kCpuSec": 900.0,
+            **totals,
+        }
+
+        s5 = _measure_s5_pagination(
+            store,
+            profile_id,
+            final_group_count=totals["finalGroupCount"],
+            group_counts_by_attr=totals["groupCountsByAttr"],
+            page_size=s5_page_size,
+            trials=s5_trials,
+        )
+
+        report: dict[str, Any] = {
+            "meta": {
+                "timestampUtc": _utc_now_iso(),
+                "mode": mode,
+                "profileName": profile["name"],
+                "profileId": profile_id,
+                "chunkSize": chunk_sz,
+                "concurrency": int(concurrency),
+                "useSecondary": bool(use_secondary),
+                "includeImages": bool(use_images),
+                "defaultModel": default_model_name,
+                "advancedModel": advanced_model_name if use_secondary else None,
+                "replayDb": str(resolved_replay_db) if resolved_replay_db else None,
+                "workDir": str(target_dir),
+                "workDirRetained": bool(keep_work_dir or not auto_temp),
+                "maxDurationSec": max_duration_sec,
+            },
+            "s3": s3,
+            "s4": s4,
+            "s5": s5,
+        }
+        if include_chunk_series:
+            report["chunks"] = chunk_records
+        return report
+    finally:
+        if auto_temp and not keep_work_dir:
+            shutil.rmtree(target_dir, ignore_errors=True)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Offline single-process Product Hub attribute eval & scale benchmark runner (S3/S4/S5)."
+    )
+    # Input selection
+    p.add_argument("--records-jsonl", help="Local JSONL file containing exported emitted records.")
+    p.add_argument("--source-store-dir", help="Local DesktopStore SQLite directory (read-only).")
+    p.add_argument("--record-ids", help="JSON file of record IDs to run (list or {'recordIds': [...]}).")
+    p.add_argument("--dataset", help="Dataset name in emitted_records (used with --limit).")
+    p.add_argument("--limit", type=int, default=0, help="Maximum number of records to fetch/run.")
+    p.add_argument(
+        "--dataset-spec",
+        help="Multi-dataset spec 'ds1:n1,ds2:n2' (e.g. xbiao_watch_products:5000,std_sku_products:5000).",
+    )
+    p.add_argument(
+        "--category-filter",
+        help="Optional comma-separated category_name/parent_category_name filter when fetching from india.",
+    )
+    p.add_argument("--ssh-host", default="india", help="SSH host for read-only MySQL fetch (default: india).")
+    p.add_argument("--mysql-timeout-sec", type=int, default=900, help="Remote MySQL timeout in seconds (default: 900).")
+    p.add_argument("--export-jsonl", help="Optionally save fetched records to a local JSONL file.")
+    p.add_argument("--export-only", action="store_true", help="Only export records to --export-jsonl and exit.")
+
+    # Profile selection
+    p.add_argument("--profile-json", help="Path to exported profile schema JSON file.")
+    p.add_argument("--clone-profile-from-sqlite", help="Path to a local product_intel.db to clone profile schema (read-only).")
+    p.add_argument("--clone-profile-from-india", help="Profile ID to read-only clone from india:/opt/product-hub/data/product_intel.db.")
+    p.add_argument("--profile-id", help="Profile ID when using --clone-profile-from-sqlite.")
+    p.add_argument("--export-profile-json", help="Optionally save cloned profile schema to a JSON file.")
+
+    # Execution mode
+    p.add_argument("--mode", choices=["replay", "mock"], default="mock", help="Model mode: replay or mock.")
+    p.add_argument("--replay-db", help="SQLite cassette path for replay mode (defaults to PRODUCT_INTEL_LLM_REPLAY_DB).")
+    p.add_argument("--record-db", help="Optional SQLite cassette path to record mock responses.")
+    p.add_argument("--default-model", default="WeMM-Ecom-9B-FP8", help="Primary model name in request payloads.")
+    p.add_argument("--advanced-model", default="Qwen3-VL-4B-Instruct-FP8", help="Secondary model name in request payloads.")
+    p.add_argument("--use-secondary", action="store_true", help="Enable secondary model calls (4B).")
+    p.add_argument("--images", dest="include_images", action="store_true", default=None, help="Include record images.")
+    p.add_argument("--no-images", dest="include_images", action="store_false", help="Strip record images (default in mock mode).")
+
+    # Runtime & output
+    p.add_argument("--chunk-size", type=int, default=32, help="Records per chunk (default: 32 for S3).")
+    p.add_argument("--concurrency", type=int, default=16, help="Intra-chunk async concurrency (default: 16).")
+    p.add_argument("--max-duration-sec", type=float, default=None, help="Stop cleanly after this many wall seconds.")
+    p.add_argument("--work-dir", help="Isolated temporary SQLite output directory (auto-created if omitted).")
+    p.add_argument("--keep-work-dir", action="store_true", help="Keep auto-created temporary directory after run.")
+    p.add_argument("--allow-existing-work-dir", action="store_true", help="Allow reusing an existing work-dir.")
+    p.add_argument("--s5-page-size", type=int, default=50, help="Page size for S5 pagination benchmark (default: 50).")
+    p.add_argument("--s5-trials", type=int, default=10, help="Trials per S5 pagination scenario (default: 10).")
+    p.add_argument("--progress-interval", type=int, default=25, help="Log progress to stderr every N chunks (0 disables).")
+    p.add_argument("--include-chunks", action="store_true", help="Include raw per-chunk array in output JSON.")
+    p.add_argument("--output", help="Write JSON report to this file path (also prints summary JSON to stdout).")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    record_ids = load_record_ids_json(args.record_ids) if args.record_ids else None
+    dataset_specs = parse_dataset_specs(
+        dataset=args.dataset,
+        limit=args.limit,
+        dataset_spec=args.dataset_spec,
+    )
+    cat_filter = (
+        [c.strip() for c in args.category_filter.split(",") if c.strip()]
+        if args.category_filter
+        else None
+    )
+
+    if args.records_jsonl:
+        records = load_records_from_jsonl(
+            args.records_jsonl,
+            record_ids=record_ids,
+            dataset=args.dataset,
+            limit=args.limit if args.limit > 0 else None,
+        )
+    elif args.source_store_dir:
+        records = load_records_from_local_store(
+            args.source_store_dir,
+            record_ids=record_ids,
+            dataset=args.dataset,
+            limit=args.limit if args.limit > 0 else None,
+        )
+        if args.export_jsonl:
+            out_p = Path(args.export_jsonl).expanduser().resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            with out_p.open("w", encoding="utf-8") as fh:
+                for rec in records:
+                    fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    else:
+        if not record_ids and not dataset_specs:
+            parser.error("Provide --records-jsonl, --source-store-dir, --record-ids, --dataset + --limit, or --dataset-spec.")
+        if args.export_jsonl:
+            _, exported_cnt = fetch_records_from_india_ssh(
+                record_ids=record_ids,
+                dataset_specs=dataset_specs,
+                export_jsonl_path=args.export_jsonl,
+                ssh_host=args.ssh_host,
+                mysql_timeout_sec=args.mysql_timeout_sec,
+                category_filter=cat_filter,
+            )
+            if args.export_only:
+                print(json.dumps({"exported": exported_cnt, "path": str(Path(args.export_jsonl).resolve())}, ensure_ascii=False, indent=2))
+                return 0
+            records = load_records_from_jsonl(args.export_jsonl)
+        else:
+            if args.export_only:
+                parser.error("--export-only requires --export-jsonl.")
+            records, _ = fetch_records_from_india_ssh(
+                record_ids=record_ids,
+                dataset_specs=dataset_specs,
+                ssh_host=args.ssh_host,
+                mysql_timeout_sec=args.mysql_timeout_sec,
+                category_filter=cat_filter,
+            )
+
+    if args.export_only:
+        print(json.dumps({"exported": len(records), "path": args.export_jsonl}, ensure_ascii=False, indent=2))
+        return 0
+
+    profile_snapshot: dict[str, Any] | None = None
+    if args.profile_json:
+        profile_snapshot = json.loads(Path(args.profile_json).expanduser().resolve().read_text(encoding="utf-8"))
+    elif args.clone_profile_from_sqlite:
+        if not args.profile_id:
+            parser.error("--clone-profile-from-sqlite requires --profile-id.")
+        profile_snapshot = export_profile_snapshot_from_sqlite(args.clone_profile_from_sqlite, args.profile_id)
+    elif args.clone_profile_from_india:
+        profile_snapshot = export_profile_snapshot_from_india_ssh(
+            args.clone_profile_from_india,
+            ssh_host=args.ssh_host,
+        )
+
+    if profile_snapshot is not None and args.export_profile_json:
+        ep = Path(args.export_profile_json).expanduser().resolve()
+        ep.parent.mkdir(parents=True, exist_ok=True)
+        ep.write_text(json.dumps(profile_snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    report = asyncio.run(
+        run_offline_eval(
+            records=records,
+            mode=args.mode,
+            replay_db_path=args.replay_db,
+            record_db_path=args.record_db,
+            profile_snapshot=profile_snapshot,
+            work_dir=args.work_dir,
+            keep_work_dir=args.keep_work_dir,
+            allow_existing_work_dir=args.allow_existing_work_dir,
+            chunk_size=args.chunk_size,
+            concurrency=args.concurrency,
+            use_secondary=args.use_secondary,
+            include_images=args.include_images,
+            default_model_name=args.default_model,
+            advanced_model_name=args.advanced_model,
+            max_duration_sec=args.max_duration_sec,
+            s5_page_size=args.s5_page_size,
+            s5_trials=args.s5_trials,
+            progress_interval_chunks=args.progress_interval,
+            include_chunk_series=args.include_chunks,
+        )
+    )
+
+    rendered = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.output:
+        out_file = Path(args.output).expanduser().resolve()
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
