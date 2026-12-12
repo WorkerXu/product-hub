@@ -210,7 +210,7 @@ def _classify_scalar_prediction(
     if attr_code not in pred.attributes:
         return "abstain", None, None
     raw_val = pred.attributes[attr_code]
-    sentinel = detect_status_sentinel(raw_val)
+    sentinel = detect_status_sentinel(raw_val, config=lexicon.norm_config)
     if sentinel == "MISSING":
         return "abstain", None, raw_val
     if sentinel == "FAILED":
@@ -251,15 +251,15 @@ def _classify_multivalue_prediction(
     if attr_code not in pred.attributes:
         return "abstain", []
     raw_val = pred.attributes[attr_code]
-    sentinel = detect_status_sentinel(raw_val)
+    sentinel = detect_status_sentinel(raw_val, config=lexicon.norm_config)
     if sentinel == "MISSING":
         return "abstain", []
     if sentinel == "FAILED":
         return "slot_failed", []
 
     if isinstance(raw_val, list):
-        items = [str(x) for x in raw_val if detect_status_sentinel(x) != "MISSING"]
-        if any(detect_status_sentinel(x) == "FAILED" for x in raw_val):
+        items = [str(x) for x in raw_val if detect_status_sentinel(x, config=lexicon.norm_config) != "MISSING"]
+        if any(detect_status_sentinel(x, config=lexicon.norm_config) == "FAILED" for x in raw_val):
             return "slot_failed", []
         if not items:
             return "abstain", []
@@ -336,13 +336,13 @@ def score_a1(
             failed_rows += 1
         else:
             raw_cat = pred.category
-            sent = detect_status_sentinel(raw_cat)
+            sent = detect_status_sentinel(raw_cat, config=lexicon.norm_config)
             if sent == "MISSING":
                 abstain_rows += 1
             elif sent == "FAILED":
                 failed_rows += 1
             else:
-                norm_cat = normalize_format(raw_cat)
+                norm_cat = normalize_format(raw_cat, config=lexicon.norm_config)
                 if norm_cat in ("其他", "other"):
                     is_other = True
                     other_rows += 1
@@ -453,11 +453,14 @@ def score_a2_a3_a5(
             "errors": 0,
             "hallucinated_on_missing": 0,
             "answered_on_evidenced": 0,
+            "excluded_unverifiable": 0,
             "abstain": 0,
             "failed": 0,
             "missing_row": 0,
             "oov_errors": 0,
             "hierarchy_errors": 0,
+            "upward_collapse_errors": 0,
+            "reverse_refinement_errors": 0,
         }
     )
     vis_cells: dict[tuple[str, str], dict[str, int]] = defaultdict(
@@ -474,6 +477,8 @@ def score_a2_a3_a5(
             "missing_row": 0,
             "oov_errors": 0,
             "hierarchy_errors": 0,
+            "upward_collapse_errors": 0,
+            "reverse_refinement_errors": 0,
         }
     )
 
@@ -541,24 +546,48 @@ def score_a2_a3_a5(
                         if is_multi:
                             all_hit = all(r.matched and r.concept_id is not None for _, r in mv_res)
                             pred_set = {r.concept_id for _, r in mv_res if r.matched and r.concept_id is not None}
-                            if all_hit and pred_set == set(gslot.concept_ids):
+                            gold_set = {lexicon.resolve_concept_id(attr, c) for c in gslot.concept_ids}
+                            if all_hit and pred_set == gold_set:
                                 vc["correct"] += 1
                             else:
                                 vc["errors"] += 1
                                 if not all_hit:
                                     vc["oov_errors"] += 1
+                                else:
+                                    up = any(
+                                        lexicon.is_ancestor(pc, gc)
+                                        for pc in (pred_set - gold_set)
+                                        for gc in (gold_set - pred_set)
+                                    )
+                                    rev = any(
+                                        lexicon.is_ancestor(gc, pc)
+                                        for pc in (pred_set - gold_set)
+                                        for gc in (gold_set - pred_set)
+                                    )
+                                    if up or rev:
+                                        vc["hierarchy_errors"] += 1
+                                        if up:
+                                            vc["upward_collapse_errors"] += 1
+                                        if rev:
+                                            vc["reverse_refinement_errors"] += 1
                         else:
                             assert lk is not None
-                            if lk.matched and lk.concept_id == gslot.concept_id:
+                            target_cid = (
+                                lexicon.resolve_concept_id(attr, gslot.concept_id) if gslot.concept_id else None
+                            )
+                            if lk.matched and lk.concept_id == target_cid:
                                 vc["correct"] += 1
                             else:
                                 vc["errors"] += 1
                                 if not lk.matched:
                                     vc["oov_errors"] += 1
-                                elif lk.concept_id and gslot.concept_id and lexicon.are_hierarchically_related(
-                                    lk.concept_id, gslot.concept_id
-                                ):
-                                    vc["hierarchy_errors"] += 1
+                                elif lk.concept_id and target_cid:
+                                    if lexicon.is_ancestor(lk.concept_id, target_cid):
+                                        vc["hierarchy_errors"] += 1
+                                        vc["upward_collapse_errors"] += 1
+                                    elif lexicon.is_ancestor(target_cid, lk.concept_id):
+                                        vc["hierarchy_errors"] += 1
+                                        vc["reverse_refinement_errors"] += 1
                     else:
                         # gslot.status == "MISSING" in visual pool: guessing enters error denominator!
                         vc["errors"] += 1
@@ -567,6 +596,9 @@ def score_a2_a3_a5(
 
             # Text/structured pool (evidenced text/structured OR text-only MISSING)
             tc = text_cells[cell_key]
+            if gslot.status == "unverifiable":
+                tc["excluded_unverifiable"] += 1
+                continue
             is_evidenced = gslot.status == "value" and gslot.is_text_or_structured
             if is_evidenced:
                 tc["evidenced_support"] += 1
@@ -599,24 +631,48 @@ def score_a2_a3_a5(
                     if is_multi:
                         all_hit = all(r.matched and r.concept_id is not None for _, r in mv_res)
                         pred_set = {r.concept_id for _, r in mv_res if r.matched and r.concept_id is not None}
-                        if all_hit and pred_set == set(gslot.concept_ids):
+                        gold_set = {lexicon.resolve_concept_id(attr, c) for c in gslot.concept_ids}
+                        if all_hit and pred_set == gold_set:
                             tc["correct"] += 1
                         else:
                             tc["errors"] += 1
                             if not all_hit:
                                 tc["oov_errors"] += 1
+                            else:
+                                up = any(
+                                    lexicon.is_ancestor(pc, gc)
+                                    for pc in (pred_set - gold_set)
+                                    for gc in (gold_set - pred_set)
+                                )
+                                rev = any(
+                                    lexicon.is_ancestor(gc, pc)
+                                    for pc in (pred_set - gold_set)
+                                    for gc in (gold_set - pred_set)
+                                )
+                                if up or rev:
+                                    tc["hierarchy_errors"] += 1
+                                    if up:
+                                        tc["upward_collapse_errors"] += 1
+                                    if rev:
+                                        tc["reverse_refinement_errors"] += 1
                     else:
                         assert lk is not None
-                        if lk.matched and lk.concept_id == gslot.concept_id:
+                        target_cid = (
+                            lexicon.resolve_concept_id(attr, gslot.concept_id) if gslot.concept_id else None
+                        )
+                        if lk.matched and lk.concept_id == target_cid:
                             tc["correct"] += 1
                         else:
                             tc["errors"] += 1
                             if not lk.matched:
                                 tc["oov_errors"] += 1
-                            elif lk.concept_id and gslot.concept_id and lexicon.are_hierarchically_related(
-                                lk.concept_id, gslot.concept_id
-                            ):
-                                tc["hierarchy_errors"] += 1
+                            elif lk.concept_id and target_cid:
+                                if lexicon.is_ancestor(lk.concept_id, target_cid):
+                                    tc["hierarchy_errors"] += 1
+                                    tc["upward_collapse_errors"] += 1
+                                elif lexicon.is_ancestor(target_cid, lk.concept_id):
+                                    tc["hierarchy_errors"] += 1
+                                    tc["reverse_refinement_errors"] += 1
                 else:
                     # Text-only MISSING slot guessed -> error in A2 precision!
                     tc["errors"] += 1
@@ -665,11 +721,14 @@ def score_a2_a3_a5(
             "status": a2_cell_status,
             "passed": a2_pass,
             "hallucinated_on_missing": tc["hallucinated_on_missing"],
+            "excluded_unverifiable": tc["excluded_unverifiable"],
             "abstain": tc["abstain"],
             "failed": tc["failed"],
             "missing_row": tc["missing_row"],
             "oov_errors": tc["oov_errors"],
             "hierarchy_errors": tc["hierarchy_errors"],
+            "upward_collapse_errors": tc["upward_collapse_errors"],
+            "reverse_refinement_errors": tc["reverse_refinement_errors"],
         }
 
         # A3
@@ -748,6 +807,8 @@ def score_a2_a3_a5(
             "missing_row": vc["missing_row"],
             "oov_errors": vc["oov_errors"],
             "hierarchy_errors": vc["hierarchy_errors"],
+            "upward_collapse_errors": vc["upward_collapse_errors"],
+            "reverse_refinement_errors": vc["reverse_refinement_errors"],
         }
 
     if a2_failed_cells:
@@ -821,7 +882,8 @@ def score_a4(
 ) -> dict[str, Any]:
     """Score A4 globally over the 8 hard parameters (>= 98%)."""
     target_cats = lexicon.target_category_ids()
-    hard_set = set(HARD_PARAM_ATTRS)
+    hard_attrs = lexicon.hard_param_attrs or HARD_PARAM_ATTRS
+    hard_set = set(hard_attrs)
 
     total_answered = 0
     total_correct = 0
@@ -829,6 +891,7 @@ def score_a4(
     total_abstain = 0
     total_failed = 0
     total_missing_row = 0
+    total_excluded_unverifiable = 0
     per_attr: dict[str, dict[str, int]] = defaultdict(
         lambda: {"answered": 0, "correct": 0, "errors": 0, "hallucinated_on_missing": 0, "abstain": 0, "failed": 0}
     )
@@ -846,6 +909,9 @@ def score_a4(
             if attr not in hard_set:
                 continue
             gslot = g.attributes.get(attr) or GoldSlot(status="MISSING", evidence_type="none")
+            if gslot.status == "unverifiable":
+                total_excluded_unverifiable += 1
+                continue
             pa = per_attr[attr]
 
             state, lk, _ = _classify_scalar_prediction(
@@ -899,11 +965,12 @@ def score_a4(
         "rate": _safe_rate(total_correct, total_answered),
         "threshold": ">= 98%",
         "passed": passed,
-        "hard_param_attributes": list(HARD_PARAM_ATTRS),
+        "hard_param_attributes": list(hard_attrs),
         "diagnostics": {
             "abstain": total_abstain,
             "failed": total_failed,
             "missing_row": total_missing_row,
+            "excluded_unverifiable": total_excluded_unverifiable,
             "per_attribute": {
                 k: {**v, "rate": _safe_rate(v["correct"], v["answered"])}
                 for k, v in sorted(per_attr.items())
@@ -969,13 +1036,17 @@ def score_a6_a7(
             if attr not in pred.attributes:
                 continue
             raw_val = pred.attributes[attr]
-            if detect_status_sentinel(raw_val) is not None:
+            if detect_status_sentinel(raw_val, config=lexicon.norm_config) is not None:
                 continue
 
             is_multi = _is_multi_attr(attr, lexicon) or isinstance(raw_val, list)
 
             if is_multi:
-                gold_set = set(gslot.concept_ids) if (gslot is not None and gslot.status == "value") else set()
+                gold_set = (
+                    {lexicon.resolve_concept_id(attr, c) for c in gslot.concept_ids}
+                    if (gslot is not None and gslot.status == "value")
+                    else set()
+                )
                 # Check scalar collapse of multiple gold concepts onto a single scalar group_id
                 if attr in pred.scalar_group_collapsed_multivalue:
                     collapsed_gid = pred.scalar_group_collapsed_multivalue[attr]
@@ -991,7 +1062,7 @@ def score_a6_a7(
                 pairs = pred.paired_multivalue.get(attr, ())
                 seen_item_concept_group: set[tuple[str, str]] = set()
                 for elem_val, gid in pairs:
-                    if detect_status_sentinel(elem_val) is not None:
+                    if detect_status_sentinel(elem_val, config=lexicon.norm_config) is not None:
                         continue
                     if not gid:
                         ungrouped_members += 1
@@ -1050,7 +1121,7 @@ def score_a6_a7(
                 missing_gold_grouped_members += 1
                 continue
 
-            gold_cid = gslot.concept_id
+            gold_cid = lexicon.resolve_concept_id(attr, gslot.concept_id)
             group_true_concepts[attr][gid].add(gold_cid)
             group_pred_concepts[attr][gid].add(pred_tag)
             group_categories[attr][gid].add(cat_label)
@@ -1203,7 +1274,7 @@ def _extract_attr_partition(
         if attr_code not in pred.attributes:
             continue
         raw_val = pred.attributes[attr_code]
-        if detect_status_sentinel(raw_val) is not None:
+        if detect_status_sentinel(raw_val, config=lexicon.norm_config) is not None:
             continue
 
         g_rec = gold_by_id.get(rid) if gold_by_id else None
@@ -1217,7 +1288,7 @@ def _extract_attr_partition(
         if is_multi or isinstance(raw_val, list):
             pairs = pred.paired_multivalue.get(attr_code, ())
             for elem_val, gid in pairs:
-                if detect_status_sentinel(elem_val) is not None:
+                if detect_status_sentinel(elem_val, config=lexicon.norm_config) is not None:
                     continue
                 lk = lexicon.lookup(attr_code, elem_val, category=cat_label, brand_concept_id=None)
                 if lk.matched and lk.concept_id is not None:
@@ -1778,8 +1849,11 @@ def evaluate_suite(
 
     return {
         "schema_version": "attr-eval-report-v3",
+        "lexicon_format": lexicon.lexicon_format,
         "lexicon_version": lexicon.lexicon_version,
         "lexicon_sha256": lexicon.content_sha256,
+        "manifest_verified": lexicon.manifest_verified,
+        "file_sha256s": dict(lexicon.file_sha256s),
         "normalization_version": lexicon.normalization_version,
         "overall_status": overall_status,
         "gates": gates,
@@ -1793,8 +1867,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     lines: list[str] = [
         "# Product Hub Attribute Evaluation Report (v3)",
         "",
+        f"- Lexicon format: `{report.get('lexicon_format')}`",
         f"- Lexicon version: `{report.get('lexicon_version')}`",
         f"- Lexicon SHA-256: `{report.get('lexicon_sha256')}`",
+        f"- Manifest verified: `{report.get('manifest_verified')}`",
         f"- Normalization version: `{report.get('normalization_version')}`",
         f"- Overall status: **{report.get('overall_status')}**",
         "",

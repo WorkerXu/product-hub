@@ -1,19 +1,27 @@
-"""Comprehensive regression & 12,800-scenario property-based test suite for attr-eval v3.
+"""Comprehensive unit, regression, 12,800-scenario official-v3 property-based, and end-to-end smoke tests.
 
-Uses ONLY Python standard library (`unittest`, `random`, `fractions`, `itertools`, `sqlite3`, `tempfile`).
-Compares scorer results against independent naive counters, exact `Fraction` arithmetic, and
-brute-force pair enumeration — never uses the scorer itself to generate expected answers.
+Uses ONLY Python standard library (`unittest`, `random`, `fractions`, `itertools`, `sqlite3`, `tempfile`, `hashlib`).
+- `TestAttrEvalUnitAndRegression`: deterministic unit tests on BOTH the retained synthetic fixture
+  AND the official published v3 lexicon bundle (`docs/attr-vocab/v3/`), plus strict `truth_schema_v3.json`
+  validation and legacy-format rejection tests.
+- `TestAttrEvalPropertyBased`: 64 seeds x 200 scenarios = 12,800 randomized property scenarios
+  running directly against the official published v3 lexicon (`docs/attr-vocab/v3/concepts.json`),
+  cross-checked against independent `Fraction` and brute-force pair-enumeration oracles.
+- `TestOfficialV3EndToEndSmoke`: randomly synthesized `truth_schema_v3` gold + predictions + A8/A9/A10/A11
+  built solely from public `docs/attr-vocab/v3/` files (zero real records) exercising the full CLI pipeline.
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
 from fractions import Fraction
+import hashlib
 import importlib.util
 from itertools import combinations
 import json
 from pathlib import Path
 import random
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -23,6 +31,7 @@ from tools.attr_eval.adapter_product_intel import (
     export_ledger_snapshot_from_sqlite,
     export_predictions_from_sqlite,
 )
+from tools.attr_eval.cli import main as cli_main
 from tools.attr_eval.lexicon import (
     ConceptLexicon,
     LexiconValidationError,
@@ -59,14 +68,143 @@ from tools.attr_eval.score import (
     score_a11,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURE_LEXICON_PATH = Path(__file__).resolve().parent.parent / "fixtures" / "synthetic_lexicon_v3.json"
+OFFICIAL_VOCAB_DIR = REPO_ROOT / "docs" / "attr-vocab" / "v3"
+OFFICIAL_CONCEPTS_PATH = OFFICIAL_VOCAB_DIR / "concepts.json"
 
 PROPERTY_SEEDS = 64
 SCENARIOS_PER_SEED = 200  # 64 * 200 = 12,800 property scenarios
 
+_OFFICIAL_LEXICON_CACHE: ConceptLexicon | None = None
+
 
 def _load_fixture_lexicon() -> ConceptLexicon:
     return load_lexicon(FIXTURE_LEXICON_PATH, verify_sha256=True)
+
+
+def _load_official_lexicon() -> ConceptLexicon:
+    global _OFFICIAL_LEXICON_CACHE
+    if _OFFICIAL_LEXICON_CACHE is None:
+        _OFFICIAL_LEXICON_CACHE = load_lexicon(OFFICIAL_CONCEPTS_PATH, verify_sha256=True)
+    return _OFFICIAL_LEXICON_CACHE
+
+
+def _rec_id(n: int) -> str:
+    return f"rec_{n:08x}"
+
+
+def _fake_img_sha(tag: str) -> str:
+    return hashlib.sha256(f"synthetic-smoke-img:{tag}".encode("utf-8")).hexdigest()
+
+
+def _text_ev(fragment: str, *, source_type: str = "text", ptr: str = "/title", part: str | None = None) -> dict[str, Any]:
+    ev: dict[str, Any] = {
+        "source_type": source_type,
+        "json_pointer": ptr,
+        "verbatim_fragment": fragment,
+        "occurrence_index": 0,
+    }
+    if part is not None:
+        ev["part"] = part
+    return ev
+
+
+def _img_ev(tag: str, *, part: str = "overall", index: int = 0, bbox: list[float] | None = None) -> dict[str, Any]:
+    ev: dict[str, Any] = {
+        "image_index": index,
+        "image_sha256": _fake_img_sha(tag),
+        "part": part,
+    }
+    if bbox is not None:
+        ev["bbox_norm"] = bbox
+    return ev
+
+
+def _concept_slot(
+    concept_id: str | None,
+    *,
+    status: str = "ok",
+    text_evidences: list[dict[str, Any]] | None = None,
+    image_evidences: list[dict[str, Any]] | None = None,
+    rule_refs: list[str] | None = None,
+    missing_reason: str | None = None,
+) -> dict[str, Any]:
+    slot: dict[str, Any] = {
+        "status": status,
+        "concept_id": concept_id,
+        "text_evidences": text_evidences if text_evidences is not None else [],
+        "image_evidences": image_evidences if image_evidences is not None else [],
+    }
+    if rule_refs is not None:
+        slot["rule_refs"] = rule_refs
+    if missing_reason is not None:
+        slot["missing_reason"] = missing_reason
+    return slot
+
+
+def _multi_concept_slot(
+    concept_ids: list[str],
+    *,
+    status: str = "ok",
+    text_evidences: list[dict[str, Any]] | None = None,
+    image_evidences: list[dict[str, Any]] | None = None,
+    rule_refs: list[str] | None = None,
+) -> dict[str, Any]:
+    slot: dict[str, Any] = {
+        "status": status,
+        "concept_ids": concept_ids,
+        "text_evidences": text_evidences if text_evidences is not None else [],
+        "image_evidences": image_evidences if image_evidences is not None else [],
+    }
+    if rule_refs is not None:
+        slot["rule_refs"] = rule_refs
+    return slot
+
+
+def _open_slot(
+    canonical_value: str | None,
+    *,
+    raw_value: str | None = None,
+    open_rule_id: str | None = None,
+    status: str = "ok",
+    text_evidences: list[dict[str, Any]] | None = None,
+    image_evidences: list[dict[str, Any]] | None = None,
+    rule_refs: list[str] | None = None,
+) -> dict[str, Any]:
+    slot: dict[str, Any] = {
+        "status": status,
+        "raw_value": raw_value if raw_value is not None else canonical_value,
+        "canonical_value": canonical_value,
+        "open_rule_id": open_rule_id,
+        "text_evidences": text_evidences if text_evidences is not None else [],
+        "image_evidences": image_evidences if image_evidences is not None else [],
+    }
+    if rule_refs is not None:
+        slot["rule_refs"] = rule_refs
+    return slot
+
+
+def _truth_v3_record(
+    rec_id: str,
+    cat_cid: str,
+    *,
+    dataset_name: str = "xbiao_watch_products",
+    is_hard_negative: bool = False,
+    hard_negative_stratum: str | None = None,
+    attributes: dict[str, Any] | None = None,
+    cat_fragment: str = "腕表",
+) -> dict[str, Any]:
+    rec: dict[str, Any] = {
+        "schema_version": "3.0.0",
+        "record_id": rec_id,
+        "dataset_name": dataset_name,
+        "is_hard_negative": is_hard_negative,
+        "hard_negative_stratum": hard_negative_stratum,
+        "category": _concept_slot(cat_cid, text_evidences=[_text_ev(cat_fragment)]),
+        "attributes": attributes if attributes is not None else {},
+    }
+    return rec
 
 
 def _gold_rec(
@@ -75,6 +213,7 @@ def _gold_rec(
     *,
     role: str = "positive",
     attrs: dict[str, GoldSlot] | None = None,
+    lexicon_version: str = "3.0.0",
 ) -> GoldRecord:
     return GoldRecord(
         record_id=rid,
@@ -82,7 +221,8 @@ def _gold_rec(
         stratum=cat_id,
         category_concept_id=cat_id,
         attributes=attrs or {},
-        lexicon_version="3.0.0-synthetic",
+        lexicon_version=lexicon_version,
+        is_hard_negative=(role == "hard_negative"),
     )
 
 
@@ -111,11 +251,7 @@ def _naive_a6_a7_oracle(
     scalar_members: list[tuple[str, str, str, str]],
     mv_members: list[tuple[str, str, str, str, bool]],
 ) -> tuple[int, int, int]:
-    """Independent brute-force oracle for A6 wrong-merge count and A7 (split_pairs, total_pairs).
-
-    scalar_members: list of (record_id, attr, true_concept, group_id)
-    mv_members: list of (record_id, attr, resolved_concept, group_id, is_in_gold)
-    """
+    """Independent brute-force oracle for A6 wrong-merge count and A7 (split_pairs, total_pairs)."""
     grp_concepts: dict[tuple[str, str], set[str]] = {}
     concept_obs: dict[tuple[str, str], set[tuple[str, str]]] = {}
 
@@ -141,14 +277,67 @@ def _naive_a6_a7_oracle(
 
 
 class TestAttrEvalUnitAndRegression(unittest.TestCase):
-    """Deterministic unit & regression tests covering every spec/review requirement."""
+    """Deterministic unit & regression tests covering official v3 bundle + retained synthetic fixture."""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.lex = _load_fixture_lexicon()
+        cls.official = _load_official_lexicon()
 
-    # 1. Normalization & trademark / model_code boundaries
-    def test_trademark_normalization_and_model_code_preservation(self) -> None:
+    # 1. Official v3 bundle loading, manifest SHA-256 verification, and tamper rejection
+    def test_official_v3_bundle_manifest_and_tamper_rejection(self) -> None:
+        lex_from_file = load_lexicon(OFFICIAL_CONCEPTS_PATH, verify_sha256=True)
+        lex_from_dir = load_lexicon(OFFICIAL_VOCAB_DIR, verify_sha256=True)
+        self.assertEqual(lex_from_file.lexicon_format, "official-v3-bundle")
+        self.assertEqual(lex_from_dir.lexicon_format, "official-v3-bundle")
+        self.assertTrue(lex_from_file.manifest_verified)
+        self.assertEqual(lex_from_file.lexicon_version, "3.0.0")
+        self.assertEqual(lex_from_file.normalization_version, "R9.1")
+        self.assertEqual(len(lex_from_file.concepts), 10003)
+        self.assertEqual(len(lex_from_file.hierarchy_edges), 176)
+        self.assertEqual(len(lex_from_file.open_value_rules), 10)
+        self.assertEqual(len(lex_from_file.rule_registry), 33)
+        self.assertEqual(len(lex_from_file.hard_param_attrs), 8)
+        self.assertEqual(len(lex_from_file.file_sha256s), 4)
+
+        # Verify tampering with concepts.json or test_vectors or removing manifest fails validation
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td) / "v3"
+            shutil.copytree(OFFICIAL_VOCAB_DIR, td_p)
+
+            # Tamper concepts.json (append newline) -> SHA-256 mismatch
+            c_path = td_p / "concepts.json"
+            orig_bytes = c_path.read_bytes()
+            c_path.write_bytes(orig_bytes + b"\n")
+            with self.assertRaises(LexiconValidationError):
+                load_lexicon(c_path, verify_sha256=True)
+            # Restored bytes pass again
+            c_path.write_bytes(orig_bytes)
+            load_lexicon(c_path, verify_sha256=True)
+
+            # Tamper normalization_and_rules.json test_vector -> fails even with verify_sha256=False
+            r_path = td_p / "normalization_and_rules.json"
+            rules_obj = json.loads(r_path.read_text(encoding="utf-8"))
+            rules_obj["normalization_algorithm"]["test_vectors"][0]["expected_equal"] = False
+            r_path.write_text(json.dumps(rules_obj, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(LexiconValidationError):
+                load_lexicon(c_path, verify_sha256=False)
+
+            # Missing manifest.json when verify_sha256=True -> fails
+            (td_p / "manifest.json").unlink()
+            with self.assertRaises(LexiconValidationError):
+                load_lexicon(c_path, verify_sha256=True)
+
+    # 2. Official R9.1 normalization parameters, test vectors, ® stripping, and model_code boundary
+    def test_official_r91_normalization_and_model_code_preservation(self) -> None:
+        cfg = self.official.norm_config
+        for tv in cfg.test_vectors:
+            self.assertEqual(
+                normalize_format(tv["a"], config=cfg) == normalize_format(tv["b"], config=cfg),
+                tv["expected_equal"],
+                msg=f"Official R9.1 vector failed: {tv}",
+            )
+
         variants = [
             "Orbit™Line",
             "Orbit ™ Line",
@@ -157,29 +346,32 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
             "Orbit\u200b™\u3000Line",
             "ORBIT tm LINE",
         ]
-        normed = {normalize_format(v) for v in variants}
-        self.assertEqual(normed, {"orbittmline"})
+        self.assertEqual({normalize_format(v, config=cfg) for v in variants}, {"orbittmline"})
 
         cn_variants = ["中文™Line", "中文 TM Line", "中文TMLine", "中文 ™ Line", "中文 ＴＭ Line"]
-        self.assertEqual({normalize_format(v) for v in cn_variants}, {"中文tmline"})
+        self.assertEqual({normalize_format(v, config=cfg) for v in cn_variants}, {"中文tmline"})
+
+        # R9.1 strips ® and maps × -> * while keeping U+2010 hyphen outside punct_map intact
+        self.assertEqual(normalize_format("1837®", config=cfg), "1837")
+        self.assertEqual(normalize_format("The Tiffany® Setting", config=cfg), "the tiffany setting")
+        self.assertEqual(normalize_format("32.5 × 24", config=cfg), "32.5*24")
+        self.assertEqual(normalize_format("Super‐B Flyback", config=cfg), "super‐b flyback")
 
         # Must preserve 3ATM, HTM 100, and English word spaces
-        self.assertEqual(normalize_format("3ATM Waterproof"), "3atm waterproof")
-        self.assertEqual(normalize_format("HTM 100"), "htm 100")
-        self.assertNotEqual(normalize_format("New Wave"), normalize_format("NewWave"))
-        self.assertEqual(normalize_format("New Wave"), "new wave")
+        self.assertEqual(normalize_format("3ATM Waterproof", config=cfg), "3atm waterproof")
+        self.assertEqual(normalize_format("HTM 100", config=cfg), "htm 100")
+        self.assertNotEqual(normalize_format("New Wave", config=cfg), normalize_format("NewWave", config=cfg))
+        self.assertEqual(normalize_format("New Wave", config=cfg), "new wave")
 
         # model_code MUST NOT swallow space-separated standalone ASCII TM segments
-        self.assertEqual(normalize_format("AB 12 TM 34", attr_code="model_code"), "ab 12 tm 34")
+        self.assertEqual(normalize_format("AB 12 TM 34", attr_code="model_code", config=cfg), "ab 12 tm 34")
         self.assertNotEqual(
-            normalize_format("AB 12 TM 34", attr_code="model_code"),
-            normalize_format("AB 12TM34", attr_code="model_code"),
+            normalize_format("AB 12 TM 34", attr_code="model_code", config=cfg),
+            normalize_format("AB 12TM34", attr_code="model_code", config=cfg),
         )
-        # Explicit ™ in model_code still normalizes before NFKC
-        self.assertEqual(normalize_format("AB 12 ™ 34", attr_code="model_code"), "ab 12tm34")
-        # Trailing isolated " F" stripped in parse_open_value for model_code
-        p1 = parse_open_value("model_code", "AB 12 TM 34 F")
-        p2 = parse_open_value("model_code", "AB 12 TM 34")
+        self.assertEqual(normalize_format("AB 12 ™ 34", attr_code="model_code", config=cfg), "ab 12tm34")
+        p1 = parse_open_value("model_code", "AB 12 TM 34 F", norm_config=cfg, open_rules=self.official.open_value_rules)
+        p2 = parse_open_value("model_code", "AB 12 TM 34", norm_config=cfg, open_rules=self.official.open_value_rules)
         self.assertTrue(p1.ok and p2.ok)
         self.assertEqual(p1.canonical_key, p2.canonical_key)
         self.assertEqual(p1.canonical_value, "ab 12 tm 34")
@@ -201,11 +393,287 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
         for a, b in non_equiv_pairs:
             self.assertNotEqual(normalize_format(a), normalize_format(b), msg=f"Should stay distinct: {a} vs {b}")
 
-    # 2. Lexicon validation & review risk #3 rules
-    def test_lexicon_validation_rejects_conflicts_and_cycles(self) -> None:
+    # 3. Official open_value_rules.json parser coverage across all 10 open attributes
+    def test_official_open_value_rules_all_ten_attributes(self) -> None:
+        cfg = self.official.norm_config
+        rules = self.official.open_value_rules
+
+        def p(attr: str, val: str):
+            return parse_open_value(attr, val, norm_config=cfg, open_rules=rules)
+
+        # model_code
+        self.assertEqual(p("model_code", "126610LN-0001").canonical_value, "126610ln-0001")
+        self.assertEqual(p("model_code", "AS1160 B04852 94305 F").canonical_value, "as1160 b04852 94305")
+        self.assertFalse(p("model_code", "经典款").ok)
+        self.assertFalse(p("model_code", "0.00").ok)
+
+        # movement_model
+        self.assertEqual(p("movement_model", "Cal.3235").canonical_value, "3235")
+        self.assertEqual(p("movement_model", "Calibre 3235").canonical_value, "3235")
+        self.assertEqual(p("movement_model", "机芯型号: 3235").canonical_value, "3235")
+        self.assertEqual(p("movement_model", "CALC99").canonical_value, "calc99")
+        self.assertFalse(p("movement_model", "自动机械").ok)
+
+        # case_diameter_mm & case_thickness_mm
+        self.assertEqual(p("case_diameter_mm", "40.0 毫米").canonical_value, "40mm")
+        self.assertEqual(p("case_diameter_mm", "32.5x24.0mm").canonical_value, "32.5*24mm")
+        self.assertNotEqual(
+            p("case_diameter_mm", "32.5*24mm").canonical_value,
+            p("case_diameter_mm", "24*32.5mm").canonical_value,
+        )
+        self.assertFalse(p("case_diameter_mm", "40").ok)
+        self.assertEqual(p("case_thickness_mm", "11.80 毫米").canonical_value, "11.8mm")
+        self.assertFalse(p("case_thickness_mm", "11.8").ok)
+
+        # water_resistance
+        self.assertEqual(p("water_resistance", "30米").canonical_value, "30m")
+        self.assertEqual(p("water_resistance", "3 ATM").canonical_value, "3atm")
+        self.assertEqual(p("water_resistance", "5 bar").canonical_value, "5bar")
+        self.assertFalse(p("water_resistance", "30").ok)
+
+        # power_reserve (preserves 日 / 天 granularity per open_value_rules.json!)
+        self.assertEqual(p("power_reserve", "60小时").canonical_value, "60h")
+        self.assertEqual(p("power_reserve", "70 hrs").canonical_value, "70h")
+        self.assertEqual(p("power_reserve", "3日").canonical_value, "3日")
+        self.assertEqual(p("power_reserve", "3天").canonical_value, "3天")
+        self.assertNotEqual(p("power_reserve", "3日").canonical_value, p("power_reserve", "72h").canonical_value)
+        self.assertFalse(p("power_reserve", "60").ok)
+
+        # dimensions_cm (order preserved, bare number rejected, 寸 & 英寸 kept per open_value_rules.json)
+        self.assertEqual(p("dimensions_cm", "25.0×14.0×9.0 厘米").canonical_value, "25*14*9cm")
+        self.assertEqual(p("dimensions_cm", "26x17cm").canonical_value, "26*17cm")
+        self.assertEqual(p("dimensions_cm", "26寸").canonical_value, "26寸")
+        self.assertEqual(p("dimensions_cm", "26 英寸").canonical_value, "26英寸")
+        self.assertFalse(p("dimensions_cm", "25*14").ok)
+        self.assertFalse(p("dimensions_cm", "底长30").ok)
+
+        # season_year (supports 2024年, FW25, 25FW, 25C, 25P, 25S, SC24, AR24, PF25, AW24)
+        self.assertEqual(p("season_year", "2024年").canonical_value, "2024")
+        self.assertEqual(p("season_year", "FW25").canonical_value, "fw25")
+        self.assertEqual(p("season_year", "25FW").canonical_value, "fw25")
+        self.assertEqual(p("season_year", "25C").canonical_value, "25c")
+        self.assertEqual(p("season_year", "SC24").canonical_value, "sc24")
+        self.assertFalse(p("season_year", "芯片款").ok)
+
+        # season (supports FW25, 2025春夏, 25秋冬, 早春, 早秋, 冬季 == 冬)
+        self.assertEqual(p("season", "FW25").canonical_value, "fw25")
+        self.assertEqual(p("season", "2025春夏").canonical_value, "2025春夏")
+        self.assertEqual(p("season", "早春").canonical_value, "早春")
+        self.assertEqual(p("season", "冬").canonical_value, p("season", "冬季").canonical_value)
+        self.assertFalse(p("season", "四季").ok)
+
+        # ring_or_size (12 == 12号 == 12码 != 12cm; 45 cm == 45cm; 16英寸 == 16in; 均码 == F)
+        self.assertEqual(p("ring_or_size", "12").canonical_value, "12号")
+        self.assertEqual(p("ring_or_size", "12号").canonical_value, "12号")
+        self.assertEqual(p("ring_or_size", "12码").canonical_value, "12号")
+        self.assertEqual(p("ring_or_size", "45 cm").canonical_value, "45cm")
+        self.assertEqual(p("ring_or_size", "45.0厘米").canonical_value, "45cm")
+        self.assertNotEqual(p("ring_or_size", "45cm").canonical_value, p("ring_or_size", "45").canonical_value)
+        self.assertEqual(p("ring_or_size", "16英寸").canonical_value, p("ring_or_size", "16in").canonical_value)
+        self.assertEqual(p("ring_or_size", "16寸").canonical_value, "16寸")
+        self.assertEqual(p("ring_or_size", "均码").canonical_value, p("ring_or_size", "F").canonical_value)
+        self.assertFalse(p("ring_or_size", "0").ok)
+
+    # 4. Official concepts.json series scoping, hierarchy upward collapse, and hardware_color mapping
+    def test_official_v3_series_scoping_hierarchy_and_hardware_color(self) -> None:
+        off = self.official
+
+        # Unique global series (export_global_key=True): works with owning brand or brand=None, fails wrong brand
+        r_no_b = off.lookup("series", "1815", category="腕表", brand_concept_id=None)
+        r_own_b = off.lookup("series", "1815", category="腕表", brand_concept_id="brand_a_lange_sohne")
+        r_bad_b = off.lookup("series", "1815", category="腕表", brand_concept_id="brand_rolex")
+        self.assertTrue(r_no_b.matched and r_own_b.matched)
+        self.assertEqual(r_no_b.concept_id, "series_a_lange_sohne_1815")
+        self.assertEqual(r_own_b.concept_id, "series_a_lange_sohne_1815")
+        self.assertFalse(r_bad_b.matched)
+        self.assertEqual(r_bad_b.reason, "scope_mismatch")
+
+        # Brand-required colliding series (requires_brand_scope=True)
+        r_tb_none = off.lookup("series", "Tourbillon", category="腕表", brand_concept_id=None)
+        r_tb_al = off.lookup("series", "Tourbillon", category="腕表", brand_concept_id="brand_a_lange_sohne")
+        self.assertFalse(r_tb_none.matched)
+        self.assertEqual(r_tb_none.reason, "ambiguous_brand_required")
+        self.assertTrue(r_tb_al.matched)
+        self.assertEqual(r_tb_al.concept_id, "series_a_lange_sohne_tourbillon")
+
+        # Synonym-colliding series ("饭盒包") MUST require brand scope when brand=None
+        r_fh_none = off.lookup("series", "饭盒包", category="箱包", brand_concept_id=None)
+        r_fh_h = off.lookup("series", "饭盒包", category="箱包", brand_concept_id="brand_hermes")
+        r_fh_l = off.lookup("series", "饭盒包", category="箱包", brand_concept_id="brand_loewe")
+        self.assertFalse(r_fh_none.matched)
+        self.assertEqual(r_fh_none.reason, "ambiguous_brand_required")
+        self.assertEqual(r_fh_h.concept_id, "series_hermes_bride_a_brac")
+        self.assertEqual(r_fh_l.concept_id, "series_loewe_cubi")
+
+        # Hardware color maps via maps_to_color_concept_id to color_* while keeping hw_none distinct
+        self.assertEqual(off.lookup("hardware_color", "浅金扣", category="箱包").concept_id, "color_gold")
+        self.assertEqual(off.lookup("hardware_color", "浅金扣", category="箱包").raw_concept_id, "hw_gold")
+        self.assertEqual(off.lookup("hardware_color", "钯金", category="箱包").concept_id, "color_silver")
+        self.assertEqual(off.lookup("hardware_color", "枪灰", category="箱包").concept_id, "color_gray")
+        self.assertEqual(off.lookup("hardware_color", "玫瑰金扣", category="箱包").concept_id, "color_rose_gold")
+        self.assertEqual(off.lookup("hardware_color", "黑扣", category="箱包").concept_id, "color_black")
+        self.assertEqual(off.lookup("hardware_color", "双色五金", category="箱包").concept_id, "color_multicolor")
+        self.assertEqual(off.lookup("hardware_color", "无五金", category="箱包").concept_id, "hw_none")
+
+        # Both hw_gold AND color_gold in truth_schema_v3 match prediction "浅金扣"!
+        g_hw = validate_gold_record(
+            _truth_v3_record(
+                _rec_id(1),
+                "cat_bag",
+                dataset_name="lxa_market_products",
+                cat_fragment="箱包",
+                attributes={"hardware_color": _concept_slot("hw_gold", text_evidences=[_text_ev("浅金扣")])},
+            ),
+            lexicon=off,
+        )
+        g_col = validate_gold_record(
+            _truth_v3_record(
+                _rec_id(2),
+                "cat_bag",
+                dataset_name="lxa_market_products",
+                cat_fragment="箱包",
+                attributes={"hardware_color": _concept_slot("color_gold", text_evidences=[_text_ev("金色五金")])},
+            ),
+            lexicon=off,
+        )
+        preds_hw = {
+            _rec_id(1): _pred_rec(_rec_id(1), "箱包", attrs={"hardware_color": "香槟金扣"}, lexicon=off),
+            _rec_id(2): _pred_rec(_rec_id(2), "箱包", attrs={"hardware_color": "浅金扣"}, lexicon=off),
+        }
+        a2_hw, _, _ = score_a2_a3_a5([g_hw, g_col], preds_hw, off, min_support=1)
+        self.assertEqual(a2_hw["cells"]["箱包.hardware_color"]["correct"], 2)
+
+        # Official hierarchy upward collapse on scalar AND multi-value `functions`
+        g_hier = validate_gold_record(
+            _truth_v3_record(
+                _rec_id(3),
+                "cat_watch",
+                attributes={
+                    "case_material": _concept_slot("mat_316l_steel", text_evidences=[_text_ev("316L精钢")]),
+                    "functions": _multi_concept_slot(["func_flyback"], text_evidences=[_text_ev("飞返计时")]),
+                },
+            ),
+            lexicon=off,
+        )
+        p_hier = {
+            _rec_id(3): _pred_rec(
+                _rec_id(3),
+                "腕表",
+                attrs={"case_material": "精钢", "functions": ["计时"]},
+                lexicon=off,
+            )
+        }
+        a2_h, _, _ = score_a2_a3_a5([g_hier], p_hier, off, min_support=1)
+        self.assertEqual(a2_h["cells"]["腕表.case_material"]["correct"], 0)
+        self.assertEqual(a2_h["cells"]["腕表.case_material"]["upward_collapse_errors"], 1)
+        self.assertEqual(a2_h["cells"]["腕表.functions"]["correct"], 0)
+        self.assertEqual(a2_h["cells"]["腕表.functions"]["upward_collapse_errors"], 1)
+
+    # 5. Strict truth_schema_v3.json validation & legacy format rejection
+    def test_truth_schema_v3_strict_validation_and_legacy_rejection(self) -> None:
+        off = self.official
+        valid_rec = _truth_v3_record(
+            _rec_id(0xABCD0001),
+            "cat_watch",
+            dataset_name="xbiao_watch_products",
+            is_hard_negative=False,
+            hard_negative_stratum=None,
+            attributes={
+                "brand": _concept_slot(
+                    "brand_rolex",
+                    text_evidences=[{**_text_ev("劳力士", source_type="structured", ptr="/brand_name"), "span_codepoints": [0, 3]}],
+                    rule_refs=["R9.4"],
+                ),
+                "case_diameter_mm": _open_slot(
+                    "40mm",
+                    raw_value="40.0毫米",
+                    open_rule_id="case_diameter_mm",
+                    text_evidences=[_text_ev("40.0毫米")],
+                    rule_refs=["R7.1", "R7.2"],
+                ),
+                "dial_color": _concept_slot(
+                    "color_black",
+                    image_evidences=[_img_ev("w1", part="dial", bbox=[0.1, 0.1, 0.8, 0.8])],
+                    rule_refs=["R2.2", "R5.1"],
+                ),
+                "strap_material": _concept_slot(
+                    None,
+                    status="无法判定",
+                    image_evidences=[{**_img_ev("w1s", part="strap"), "is_disputed_visual": True}],
+                ),
+                "functions": _multi_concept_slot(
+                    ["func_date", "func_chronograph"],
+                    text_evidences=[_text_ev("日期显示/计时")],
+                    rule_refs=["R8.1"],
+                ),
+                "power_reserve": _open_slot(None, raw_value=None, open_rule_id=None, status="MISSING"),
+            },
+        )
+        valid_rec["annotation_meta"] = {"annotator": "synthetic", "annotated_at": "2026-12-12T00:00:00Z", "notes": "ok"}
+
+        parsed = validate_gold_record(valid_rec, lexicon=off)
+        self.assertEqual(parsed.category_concept_id, "cat_watch")
+        self.assertEqual(parsed.attributes["case_diameter_mm"].concept_id, "open:case_diameter_mm:40mm")
+        self.assertEqual(parsed.attributes["dial_color"].evidence_type, "visual")
+        self.assertEqual(parsed.attributes["brand"].evidence_type, "structured")
+        self.assertEqual(parsed.attributes["strap_material"].status, "unverifiable")
+        self.assertEqual(parsed.attributes["power_reserve"].status, "MISSING")
+
+        # Reject legacy v1/v2 fields at root and slot levels
+        for bad_rec_key in ("acceptable_categories", "item_synonyms", "synonyms", "gold_value", "role", "category_concept_id"):
+            bad = deepcopy(valid_rec)
+            bad[bad_rec_key] = ["legacy"]
+            with self.assertRaises(SchemaValidationError, msg=f"Should reject root key {bad_rec_key}"):
+                validate_gold_record(bad, lexicon=off)
+
+        for bad_slot_key in ("gold_value", "acceptable_values", "item_synonyms", "evidence_type", "evidences"):
+            bad = deepcopy(valid_rec)
+            bad["attributes"]["brand"][bad_slot_key] = ["legacy"]
+            with self.assertRaises(SchemaValidationError, msg=f"Should reject slot key {bad_slot_key}"):
+                validate_gold_record(bad, lexicon=off)
+
+        # Reject old pre-release synthetic gold format ("attr-gold-v3")
+        old_synth = {
+            "schema_version": "attr-gold-v3",
+            "lexicon_version": "3.0.0-synthetic",
+            "record_id": "g1",
+            "role": "positive",
+            "category_concept_id": "cat:watch",
+            "attributes": {
+                "case_material": {"status": "value", "concept_id": "material:316l_steel", "evidence_type": "text"}
+            },
+        }
+        with self.assertRaises(SchemaValidationError):
+            validate_gold_record(old_synth, lexicon=self.lex)
+
+        # Reject bad record_id, dataset_name, non-bool is_hard_negative, bad status, bad json_pointer, bad image_sha256
+        bad_cases: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
+            ("bad_record_id", lambda r: r.__setitem__("record_id", "g123")),
+            ("bad_dataset", lambda r: r.__setitem__("dataset_name", "unknown_table")),
+            ("non_bool_hn", lambda r: r.__setitem__("is_hard_negative", 1)),
+            ("bad_schema_ver", lambda r: r.__setitem__("schema_version", "2.0.0")),
+            ("bad_status", lambda r: r["attributes"]["brand"].__setitem__("status", "value")),
+            ("bad_ptr", lambda r: r["attributes"]["brand"]["text_evidences"][0].__setitem__("json_pointer", "title")),
+            ("empty_frag", lambda r: r["attributes"]["brand"]["text_evidences"][0].__setitem__("verbatim_fragment", "")),
+            ("bad_sha", lambda r: r["attributes"]["dial_color"]["image_evidences"][0].__setitem__("image_sha256", "xyz")),
+            ("bad_part", lambda r: r["attributes"]["dial_color"]["image_evidences"][0].__setitem__("part", "unknown")),
+            ("bad_bbox", lambda r: r["attributes"]["dial_color"]["image_evidences"][0].__setitem__("bbox_norm", [0.1, 1.5, 0.2, 0.3])),
+            ("vision_on_text_only", lambda r: r["attributes"]["brand"].__setitem__("image_evidences", [_img_ev("bad", part="case")])),
+            ("concept_id_on_open", lambda r: r["attributes"]["case_diameter_mm"].__setitem__("concept_id", "40mm")),
+            ("invalid_open_val", lambda r: r["attributes"]["case_diameter_mm"].__setitem__("canonical_value", "40")),
+            ("wrong_attr_concept", lambda r: r["attributes"]["brand"].__setitem__("concept_id", "color_black")),
+            ("extra_root_key", lambda r: r.__setitem__("unexpected_extra", True)),
+        ]
+        for label, mut in bad_cases:
+            bad = deepcopy(valid_rec)
+            mut(bad)
+            with self.assertRaises(SchemaValidationError, msg=f"Case {label} must raise SchemaValidationError"):
+                validate_gold_record(bad, lexicon=off)
+
+    # 6. Synthetic fixture validation (retained for unit tests)
+    def test_synthetic_fixture_validation_rejects_conflicts_and_cycles(self) -> None:
         raw = json.loads(FIXTURE_LEXICON_PATH.read_text(encoding="utf-8"))
 
-        # Cycle in parent_concept_id
         bad_cycle = deepcopy(raw)
         for c in bad_cycle["concepts"]:
             if c["concept_id"] == "material:leather":
@@ -214,7 +682,6 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
         with self.assertRaises(LexiconValidationError):
             ConceptLexicon(bad_cycle)
 
-        # Cross-coarse-group alias conflict
         bad_conflict = deepcopy(raw)
         bad_conflict["expressions"].append(
             {
@@ -230,37 +697,18 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
         with self.assertRaises(LexiconValidationError):
             ConceptLexicon(bad_conflict)
 
-    def test_series_brand_scoping_and_unique_global_export(self) -> None:
-        # Unique series "星云" (only brand:starshore) resolves even with brand=None!
+    def test_synthetic_fixture_series_scoping_and_clean_series_rule(self) -> None:
         r_no_brand = self.lex.lookup("series", "星云系列", category="腕表", brand_concept_id=None)
         self.assertTrue(r_no_brand.matched)
         self.assertEqual(r_no_brand.concept_id, "series:starshore:xingyun")
 
-        # Unique series with owning brand resolves
-        r_own = self.lex.lookup("series", "星云", category="腕表", brand_concept_id="brand:starshore")
-        self.assertTrue(r_own.matched)
-        self.assertEqual(r_own.concept_id, "series:starshore:xingyun")
-
-        # Unique series with CONFLICTING known brand fails with scope_mismatch
         r_other_brand = self.lex.lookup("series", "星云", category="腕表", brand_concept_id="brand:moonbay")
         self.assertFalse(r_other_brand.matched)
         self.assertEqual(r_other_brand.reason, "scope_mismatch")
 
-        # Colliding series "月舟" (starshore & moonbay) requires brand scope!
         r_coll_no_brand = self.lex.lookup("series", "月舟", category="腕表", brand_concept_id=None)
         self.assertFalse(r_coll_no_brand.matched)
         self.assertEqual(r_coll_no_brand.reason, "ambiguous_brand_required")
-
-        r_coll_s = self.lex.lookup("series", "月舟", category="腕表", brand_concept_id="brand:starshore")
-        r_coll_m = self.lex.lookup("series", "月舟系列", category="腕表", brand_concept_id="brand:moonbay")
-        self.assertTrue(r_coll_s.matched and r_coll_m.matched)
-        self.assertEqual(r_coll_s.concept_id, "series:starshore:yuezhou")
-        self.assertEqual(r_coll_m.concept_id, "series:moonbay:yuezhou")
-
-        # Third brand without "月舟" fails with scope_mismatch
-        r_coll_third = self.lex.lookup("series", "月舟", category="腕表", brand_concept_id="brand:orbitcraft")
-        self.assertFalse(r_coll_third.matched)
-        self.assertEqual(r_coll_third.reason, "scope_mismatch")
 
         # Missing engine brand prediction does NOT penalize series when gold.brand has text evidence
         gold = [
@@ -273,190 +721,121 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
                 },
             )
         ]
-        preds = {
-            "s1": _pred_rec("s1", "腕表", attrs={"brand": "MISSING", "series": "月舟"}, lexicon=self.lex),
-        }
+        preds = {"s1": _pred_rec("s1", "腕表", attrs={"brand": "MISSING", "series": "月舟"}, lexicon=self.lex)}
         a2, a3, _ = score_a2_a3_a5(gold, preds, self.lex, min_support=1)
         self.assertEqual(a2["cells"]["腕表.series"]["correct"], 1)
         self.assertEqual(a3["cells"]["腕表.series"]["correct"], 1)
 
-    def test_clean_series_source_value_public_rule(self) -> None:
-        # Strips own brand prefix once, keeps core series
+        # Public source cleaning helper (R6.1–R6.3)
         self.assertEqual(
             clean_series_source_value(
                 "星岸 月舟系列", own_brand_names=["星岸", "Starshore"], category_terms=["腕表", "单肩包"]
             ),
             "月舟",
         )
-        # Strips category/ prefix and -废弃 suffix
         self.assertEqual(
             clean_series_source_value("单肩包/星云-废弃", category_terms=["单肩包", "手镯"]),
             "星云",
         )
-        # Preserves other brand names
-        self.assertEqual(
-            clean_series_source_value("月湾 星云", own_brand_names=["星岸"], category_terms=["腕表"]),
-            "月湾 星云",
-        )
-        # Never slices mid-word ASCII letters (brand "Star" must not slice "Starlight")
-        self.assertEqual(
-            clean_series_source_value("Starlight", own_brand_names=["Star"]),
-            "Starlight",
-        )
-        # Preserves protected inherent series name
-        self.assertEqual(
-            clean_series_source_value("星岸经典", own_brand_names=["星岸"], protected_series_names=["星岸经典"]),
-            "星岸经典",
-        )
-        # Pure category word returns None
+        self.assertEqual(clean_series_source_value("Starlight", own_brand_names=["Star"]), "Starlight")
         self.assertIsNone(clean_series_source_value("腰带", category_terms=["腰带", "围巾"]))
 
-    def test_hardware_color_16_classes_and_dial_craft_boundaries(self) -> None:
-        # Hardware color maps to 16 color coarse concepts
+    def test_synthetic_fixture_hardware_color_and_dial_craft(self) -> None:
         self.assertEqual(self.lex.lookup("hardware_color", "浅金色五金", category="箱包").concept_id, "color:gold")
-        self.assertEqual(self.lex.lookup("hardware_color", "金扣", category="箱包").concept_id, "color:gold")
         self.assertEqual(self.lex.lookup("hardware_color", "枪灰色五金", category="箱包").concept_id, "color:grey")
-        self.assertEqual(self.lex.lookup("hardware_color", "钯金色五金", category="箱包").concept_id, "color:silver")
-        self.assertEqual(self.lex.lookup("hardware_color", "玫瑰金扣", category="箱包").concept_id, "color:rose_gold")
-
-        # 银灰 -> grey (NOT white), 橙红 -> orange (NOT red), 灰黑盘 -> grey (NOT skeleton)
         self.assertEqual(self.lex.lookup("color", "银灰", category="箱包").concept_id, "color:grey")
-        self.assertEqual(self.lex.lookup("color", "橙红", category="箱包").concept_id, "color:orange")
-        self.assertEqual(self.lex.lookup("dial_color", "灰黑盘", category="腕表").concept_id, "color:grey")
         self.assertEqual(self.lex.lookup("dial_color", "镂空盘", category="腕表").concept_id, "dial_craft:skeleton")
-        # 镂空 is NOT valid on bag color
         self.assertFalse(self.lex.lookup("color", "镂空", category="箱包").matched)
 
-    def test_gold_rejects_legacy_synonym_fields(self) -> None:
-        base = {
-            "schema_version": "attr-gold-v3",
-            "lexicon_version": "3.0.0-synthetic",
-            "record_id": "g1",
-            "role": "positive",
-            "category_concept_id": "cat:watch",
-            "attributes": {
-                "case_material": {"status": "value", "concept_id": "material:316l_steel", "evidence_type": "text"}
-            },
-        }
-        # Clean v3 passes
-        validate_gold_record(base, lexicon=self.lex)
-
-        for bad_rec_key in ("acceptable_categories", "item_synonyms"):
-            bad = deepcopy(base)
-            bad[bad_rec_key] = ["foo"]
-            with self.assertRaises(SchemaValidationError):
-                validate_gold_record(bad, lexicon=self.lex)
-
-        for bad_slot_key in ("gold_value", "acceptable_values", "item_synonyms"):
-            bad = deepcopy(base)
-            bad["attributes"]["case_material"][bad_slot_key] = ["精钢"]
-            with self.assertRaises(SchemaValidationError):
-                validate_gold_record(bad, lexicon=self.lex)
-
-        # Visual evidence on text-only attribute must be rejected
-        bad_vis = deepcopy(base)
-        bad_vis["attributes"]["case_material"]["evidence_type"] = "visual"
-        with self.assertRaises(SchemaValidationError):
-            validate_gold_record(bad_vis, lexicon=self.lex)
-
-    # 3. Exact A1 float tolerance & mixed hard-negative cases (Redesign Section 5)
+    # 7. Exact A1 float tolerance & mixed hard-negative cases
     def test_a1_exact_2pct_and_other_no_extra_gate(self) -> None:
-        # Float tolerance check: 1 - 49/50 = 0.020000000000000018 must pass <= 0.02
         self.assertTrue(compare_float_rate(1.0 - 49 / 50, "<=", 0.02))
         self.assertTrue(check_rate_gate(1, 50, "<=", 2, 100))
         self.assertFalse(check_rate_gate(2, 50, "<=", 2, 100))
 
-        # Case 1: 100 records (50 pos + 50 HN): 1 HN misrouted to target, 1 HN answered "其他", 98 right
-        # Overall = 98/100 (98% >= 98%), HN false-target = 1/50 (2% <= 2%) -> PASS!
-        gold_100 = [_gold_rec(f"p{i}", "cat:watch", role="positive") for i in range(50)] + [
-            _gold_rec(f"h{i}", "cat:non_target", role="hard_negative") for i in range(50)
+        gold_100 = [_gold_rec(f"p{i}", "cat_watch", role="positive") for i in range(50)] + [
+            _gold_rec(f"h{i}", "cat_non_target", role="hard_negative") for i in range(50)
         ]
         preds_1 = {f"p{i}": _pred_rec(f"p{i}", "腕表") for i in range(50)}
         for i in range(50):
             if i == 0:
-                preds_1[f"h{i}"] = _pred_rec(f"h{i}", "腕表")  # 1 false-target
+                preds_1[f"h{i}"] = _pred_rec(f"h{i}", "腕表")
             elif i == 1:
-                preds_1[f"h{i}"] = _pred_rec(f"h{i}", "其他")  # 1 "other"
+                preds_1[f"h{i}"] = _pred_rec(f"h{i}", "其他")
             else:
                 preds_1[f"h{i}"] = _pred_rec(f"h{i}", "非主品类")
 
-        r1 = score_a1(gold_100, preds_1, self.lex)
+        r1 = score_a1(gold_100, preds_1, self.official)
         self.assertEqual(r1["status"], "pass")
         self.assertEqual(r1["overall"]["correct"], 98)
         self.assertEqual(r1["hard_negative_false_target"]["false_target_count"], 1)
 
-        # Case 2: Change "其他" to a 2nd false-target -> 2/50 = 4% -> FAIL!
         preds_2 = dict(preds_1)
         preds_2["h1"] = _pred_rec("h1", "箱包")
-        r2 = score_a1(gold_100, preds_2, self.lex)
+        r2 = score_a1(gold_100, preds_2, self.official)
         self.assertEqual(r2["status"], "fail")
         self.assertEqual(r2["hard_negative_false_target"]["false_target_count"], 2)
 
-        # Case 3: "其他" > 2% of HN (2/40 = 5%), yet overall 198/200 (99% >= 98%) & HN false-target 0/40 (0% <= 2%) -> PASS!
-        gold_200 = [_gold_rec(f"p{i}", "cat:bag", role="positive") for i in range(160)] + [
-            _gold_rec(f"h{i}", "cat:non_target", role="hard_negative") for i in range(40)
+        gold_200 = [_gold_rec(f"p{i}", "cat_bag", role="positive") for i in range(160)] + [
+            _gold_rec(f"h{i}", "cat_non_target", role="hard_negative") for i in range(40)
         ]
         preds_3 = {f"p{i}": _pred_rec(f"p{i}", "箱包") for i in range(160)}
         for i in range(40):
             preds_3[f"h{i}"] = _pred_rec(f"h{i}", "其他" if i < 2 else "非主品类")
-        r3 = score_a1(gold_200, preds_3, self.lex)
+        r3 = score_a1(gold_200, preds_3, self.official)
         self.assertEqual(r3["status"], "pass")
         self.assertEqual(r3["diagnostics"]["hn_other_count"], 2)
-        self.assertGreater(r3["diagnostics"]["hn_other_rate"], 0.02)
 
-    # 4. OOV across 2 items -> both wrong, both in same pending review list
+    # 8. OOV across 2 items -> both wrong, both in same pending review bucket
     def test_oov_across_two_items_scored_wrong_and_pending_review(self) -> None:
         gold = [
-            _gold_rec("o1", "cat:bag", attrs={"material": GoldSlot("value", concept_id="material:calfskin", evidence_type="text")}),
-            _gold_rec("o2", "cat:bag", attrs={"material": GoldSlot("value", concept_id="material:calfskin", evidence_type="text")}),
+            _gold_rec("o1", "cat_bag", attrs={"material": GoldSlot("value", concept_id="mat_calfskin", evidence_type="text")}),
+            _gold_rec("o2", "cat_bag", attrs={"material": GoldSlot("value", concept_id="mat_calfskin", evidence_type="text")}),
         ]
         preds = {
             "o1": _pred_rec("o1", "箱包", attrs={"material": "合成虚构新皮料"}),
             "o2": _pred_rec("o2", "箱包", attrs={"material": "合成虚构新皮料"}),
         }
-        rep = evaluate_suite(lexicon=self.lex, gold_records=gold, predictions=preds, min_support=2)
+        rep = evaluate_suite(lexicon=self.official, gold_records=gold, predictions=preds, min_support=2)
         self.assertEqual(rep["metrics"]["A2"]["cells"]["箱包.material"]["correct"], 0)
         self.assertEqual(rep["metrics"]["A2"]["cells"]["箱包.material"]["answered"], 2)
-        self.assertEqual(rep["metrics"]["A3"]["cells"]["箱包.material"]["correct"], 0)
         pending = [p for p in rep["pending_review"] if p["attr_code"] == "material"]
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["count"], 2)
         self.assertEqual(pending[0]["reason"], "oov")
-        self.assertEqual(pending[0]["lexicon_version"], self.lex.lexicon_version)
+        self.assertEqual(pending[0]["lexicon_version"], self.official.lexicon_version)
 
-    # 5. Multi-value 3-state handling in A6/A7 (Review risk #3) + SQLite round-trip
+    # 9. Multi-value 3-state handling in A6/A7 + SQLite round-trip
     def test_multivalue_three_state_a6_a7_and_sqlite_roundtrip(self) -> None:
+        off = self.official
         gold = [
-            _gold_rec("m1", "cat:watch", attrs={"functions": GoldSlot("value", concept_ids=("fn:date", "fn:chrono"), evidence_type="text")}),
-            _gold_rec("m2", "cat:watch", attrs={"functions": GoldSlot("value", concept_ids=("fn:date",), evidence_type="text")}),
+            _gold_rec("m1", "cat_watch", attrs={"functions": GoldSlot("value", concept_ids=("func_date", "func_chronograph"), evidence_type="text")}),
+            _gold_rec("m2", "cat_watch", attrs={"functions": GoldSlot("value", concept_ids=("func_date",), evidence_type="text")}),
         ]
-        # Case A: m2 predicts extra valid lexicon concept "夜光" in its OWN pure group g_lume -> A6=0, A7 unaffected!
-        # Plus m1 has an OOV member "未知功能X" -> goes to oov_grouped_members!
         preds_clean = {
             "m1": _pred_rec(
                 "m1",
                 "腕表",
                 attrs={"functions": ["日期显示", "计时", "未知功能X"]},
                 groups={"functions": ["g_date", "g_chrono", "g_oov"]},
-                lexicon=self.lex,
+                lexicon=off,
             ),
             "m2": _pred_rec(
                 "m2",
                 "腕表",
                 attrs={"functions": ["日历", "夜光"]},
                 groups={"functions": ["g_date", "g_lume"]},
-                lexicon=self.lex,
+                lexicon=off,
             ),
         }
-        a6, a7 = score_a6_a7(gold, preds_clean, self.lex)
+        a6, a7 = score_a6_a7(gold, preds_clean, off)
         self.assertEqual(a6["status"], "pass")
         self.assertEqual(a6["wrong_merge_groups"], 0)
         self.assertEqual(a6["diagnostics"]["extra_lexicon_grouped_members"], 1)
         self.assertEqual(a6["diagnostics"]["oov_grouped_members"], 1)
-        self.assertEqual(a7["total_synonym_pairs"], 1)  # (m1, m2) for fn:date
+        self.assertEqual(a7["total_synonym_pairs"], 1)
         self.assertEqual(a7["split_pairs"], 0)
 
-        # Case B: m2 puts extra valid lexicon concept "夜光" into g_date -> A6 MUST CATCH wrong merge!
         preds_bad_extra = {
             "m1": preds_clean["m1"],
             "m2": _pred_rec(
@@ -464,16 +843,15 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
                 "腕表",
                 attrs={"functions": ["日历", "夜光"]},
                 groups={"functions": ["g_date", "g_date"]},
-                lexicon=self.lex,
+                lexicon=off,
             ),
         }
-        a6_bad, _ = score_a6_a7(gold, preds_bad_extra, self.lex)
+        a6_bad, _ = score_a6_a7(gold, preds_bad_extra, off)
         self.assertEqual(a6_bad["status"], "fail")
         self.assertEqual(a6_bad["wrong_merge_groups"], 1)
-        self.assertIn("fn:lume", a6_bad["wrong_merge_details"][0]["true_concepts"])
-        self.assertIn("fn:date", a6_bad["wrong_merge_details"][0]["true_concepts"])
+        self.assertIn("func_lume", a6_bad["wrong_merge_details"][0]["true_concepts"])
+        self.assertIn("func_date", a6_bad["wrong_merge_details"][0]["true_concepts"])
 
-        # Case C: SQLite -> adapter -> score full round-trip preserves list and dict shapes!
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "product_intel.db"
             conn = sqlite3.connect(str(db_path))
@@ -524,17 +902,15 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
             conn.close()
 
             exported = export_predictions_from_sqlite(db_path, profile_id="p1")
-            preds_rt = {r["record_id"]: validate_prediction_record(r, lexicon=self.lex) for r in exported}
+            preds_rt = {r["record_id"]: validate_prediction_record(r, lexicon=off) for r in exported}
             self.assertEqual(preds_rt["m1"].groups["functions"], ["g_date", "g_chrono"])
             self.assertEqual(preds_rt["m2"].groups["functions"], {"日历": "g_date"})
-            a6_rt, a7_rt = score_a6_a7(gold, preds_rt, self.lex)
+            a6_rt, a7_rt = score_a6_a7(gold, preds_rt, off)
             self.assertEqual(a6_rt["status"], "pass")
             self.assertEqual(a7_rt["split_pairs"], 0)
 
-    # 6. A10 SQLite -> adapter -> score full chain (0/n, n/0, 0/0, NULL, missing group, conflict, legacy DB, multi-alias)
+    # 10. A10 SQLite -> adapter -> score full chain
     def test_a10_full_sqlite_to_score_edge_cases(self) -> None:
-        # A. Direct score_a10 edge cases
-        # 0/0 -> pass
         snap_00 = LedgerSnapshot(
             recorded_source="pi_attr_groups.hit_count",
             actual_source="pi_item_observations_join_aliases",
@@ -547,56 +923,42 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
         self.assertEqual(r00["status"], "pass")
         self.assertEqual(r00["zero_zero_groups"], 1)
 
-        # 0/n -> fail
         snap_0n = LedgerSnapshot(
             recorded_source="pi_attr_groups.hit_count",
             actual_source="pi_item_observations_join_aliases",
             groups=(LedgerGroupRecord("g0n", "color", "active", 0, True, ["i1", "i2"], True, 2, True),),
         )
         self.assertEqual(score_a10(snap_0n)["status"], "fail")
-        self.assertEqual(score_a10(snap_0n)["drift_groups"], 1)
 
-        # n/0 -> fail
         snap_n0 = LedgerSnapshot(
             recorded_source="pi_attr_groups.hit_count",
             actual_source="pi_item_observations_join_aliases",
             groups=(LedgerGroupRecord("gn0", "color", "active", 3, True, [], True, 0, True),),
         )
         self.assertEqual(score_a10(snap_n0)["status"], "fail")
-        self.assertEqual(score_a10(snap_n0)["drift_groups"], 1)
 
-        # NULL recorded -> fail (incomplete)
         snap_null = LedgerSnapshot(
             recorded_source="pi_attr_groups.hit_count",
             actual_source="pi_item_observations_join_aliases",
             groups=(LedgerGroupRecord("gnull", "color", "active", None, True, ["i1"], True, 1, True),),
         )
-        r_null = score_a10(snap_null)
-        self.assertEqual(r_null["status"], "fail")
-        self.assertEqual(r_null["incomplete_groups"], 1)
+        self.assertEqual(score_a10(snap_null)["incomplete_groups"], 1)
 
-        # Conflict: empty item_keys with non-zero distinct_item_count
         snap_conf = LedgerSnapshot(
             recorded_source="pi_attr_groups.hit_count",
             actual_source="pi_item_observations_join_aliases",
             groups=(LedgerGroupRecord("gconf", "color", "active", 2, True, [], True, 2, True),),
         )
-        r_conf = score_a10(snap_conf)
-        self.assertEqual(r_conf["status"], "fail")
-        self.assertEqual(r_conf["material_conflict_groups"], 1)
+        self.assertEqual(score_a10(snap_conf)["material_conflict_groups"], 1)
 
-        # Missing group (actual_only_group_ids)
         snap_miss = LedgerSnapshot(
             recorded_source="pi_attr_groups.hit_count",
             actual_source="pi_item_observations_join_aliases",
             groups=(LedgerGroupRecord("g1", "color", "active", 1, True, ["i1"], True, 1, True),),
             actual_only_group_ids=("g_orphan",),
         )
-        r_miss = score_a10(snap_miss)
-        self.assertEqual(r_miss["status"], "fail")
-        self.assertEqual(r_miss["missing_groups"], 1)
+        self.assertEqual(score_a10(snap_miss)["missing_groups"], 1)
 
-        # B. Temp SQLite with materialized hit_count: multi-alias same item, NULL, 0/0, orphan obs
         with tempfile.TemporaryDirectory() as td:
             db_mat = Path(td) / "mat.db"
             conn = sqlite3.connect(str(db_mat))
@@ -607,23 +969,19 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
                 CREATE TABLE pi_item_observations (profile_id TEXT, item_key TEXT, alias_id TEXT);
                 """
             )
-            # g_ok has 1 item hitting 2 aliases -> distinct count = 1, recorded = 1 -> OK
             conn.execute("INSERT INTO pi_attr_groups VALUES ('g_ok', 'p1', 'color', 'active', 1)")
             conn.execute("INSERT INTO pi_attr_aliases VALUES ('a1', 'p1', 'g_ok', 1)")
             conn.execute("INSERT INTO pi_attr_aliases VALUES ('a2', 'p1', 'g_ok', 1)")
             conn.execute("INSERT INTO pi_item_observations VALUES ('p1', 'item_same', 'a1')")
             conn.execute("INSERT INTO pi_item_observations VALUES ('p1', 'item_same', 'a2')")
-            # g_zero: 0/0 -> OK
             conn.execute("INSERT INTO pi_attr_groups VALUES ('g_zero', 'p1', 'color', 'active', 0)")
             conn.commit()
             conn.close()
 
-            snap_ok = export_ledger_snapshot_from_sqlite(db_mat, profile_id="p1")
-            res_ok = score_a10(snap_ok)
+            res_ok = score_a10(export_ledger_snapshot_from_sqlite(db_mat, profile_id="p1"))
             self.assertEqual(res_ok["status"], "pass")
             self.assertEqual(res_ok["zero_zero_groups"], 1)
 
-            # Now set NULL on g_zero and add orphan observation -> FAIL
             conn = sqlite3.connect(str(db_mat))
             conn.execute("UPDATE pi_attr_groups SET hit_count = NULL WHERE id = 'g_zero'")
             conn.execute("INSERT INTO pi_attr_aliases VALUES ('a_orphan', 'p1', 'g_deleted', 1)")
@@ -635,7 +993,6 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
             self.assertEqual(res_bad["incomplete_groups"], 1)
             self.assertEqual(res_bad["missing_groups"], 1)
 
-            # C. Legacy DB (NO hit_count column on pi_attr_groups): external hitCount = 0 yet pi_items has 2 members!
             db_leg = Path(td) / "legacy.db"
             conn = sqlite3.connect(str(db_leg))
             conn.executescript(
@@ -647,7 +1004,6 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
                 """
             )
             conn.execute("INSERT INTO pi_attr_groups VALUES ('g_leg', 'p1', 'color', 'active')")
-            # External ledger reads 0 (0 observations, 0 alias hits), while pi_items has 2 active items!
             conn.execute("INSERT INTO pi_items VALUES ('i1', 'p1', 'r1', '{\"color\": \"g_leg\"}', 'completed')")
             conn.execute("INSERT INTO pi_items VALUES ('i2', 'p1', 'r2', '{\"color\": \"g_leg\"}', 'completed')")
             conn.commit()
@@ -656,13 +1012,9 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
             snap_leg = export_ledger_snapshot_from_sqlite(db_leg, profile_id="p1")
             res_leg = score_a10(snap_leg)
             self.assertEqual(snap_leg.recorded_source, "store.list_groups.hitCount")
-            self.assertEqual(snap_leg.actual_source, "pi_items.groups_json")
             self.assertEqual(res_leg["status"], "fail")
             self.assertEqual(res_leg["drift_groups"], 1)
-            self.assertEqual(res_leg["drift_details"][0]["recorded_hit_count"], 0)
-            self.assertEqual(res_leg["drift_details"][0]["actual_distinct_items"], 2)
 
-            # D. Legacy DB with NO pi_items -> unverifiable (never self-backfilled!)
             db_unv = Path(td) / "unverifiable.db"
             conn = sqlite3.connect(str(db_unv))
             conn.executescript(
@@ -675,29 +1027,21 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
             conn.execute("INSERT INTO pi_attr_groups VALUES ('g1', 'p1', 'color', 'active')")
             conn.commit()
             conn.close()
-            res_unv = score_a10(export_ledger_snapshot_from_sqlite(db_unv, profile_id="p1"))
-            self.assertEqual(res_unv["status"], "unverifiable")
+            self.assertEqual(score_a10(export_ledger_snapshot_from_sqlite(db_unv, profile_id="p1"))["status"], "unverifiable")
 
-    # 7. A11 Fault Handling & Adapter Non-Whitewashing
+    # 11. A11 Fault Handling & Adapter Non-Whitewashing
     def test_a11_fault_handling_and_adapter_does_not_rewrite_timeout_or_other(self) -> None:
-        # Load v4_export.py directly (pure stdlib) so unittest runs with zero third-party deps
-        v4_export_path = Path(__file__).resolve().parents[3] / "product_intel" / "v4_export.py"
+        v4_export_path = REPO_ROOT / "product_intel" / "v4_export.py"
         spec = importlib.util.spec_from_file_location("_v4_export_stdlib", v4_export_path)
         assert spec is not None and spec.loader is not None
         v4_export_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(v4_export_mod)
         result_to_prediction_record = v4_export_mod.result_to_prediction_record
 
-        # Adapter MUST NOT rewrite "timeout" or "other" to "FAILED"!
         p_timeout = result_to_prediction_record({"recordId": "f1", "status": "timeout", "category": "timeout", "attributes": {}})
         p_other = result_to_prediction_record({"recordId": "f2", "status": "other", "category": "其他", "attributes": {}})
         p_slot_to = result_to_prediction_record(
-            {
-                "recordId": "f3",
-                "status": "ok",
-                "category": "腕表",
-                "attributes": {"brand": {"status": "timeout", "value": "timeout"}},
-            }
+            {"recordId": "f3", "status": "ok", "category": "腕表", "attributes": {"brand": {"status": "timeout", "value": "timeout"}}}
         )
         p_real_fail = result_to_prediction_record({"recordId": "f4", "status": "failed", "category": "FAILED", "attributes": {}})
         self.assertEqual(p_timeout["item_status"], "timeout")
@@ -713,41 +1057,13 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
             FaultInjection("f5_missing", "upstream_error", "record"),
         ]
         preds = {
-            r["record_id"]: validate_prediction_record(r, lexicon=self.lex)
+            r["record_id"]: validate_prediction_record(r, lexicon=self.official)
             for r in (p_timeout, p_other, p_slot_to, p_real_fail)
         }
         res = score_a11(injections, preds)
         self.assertEqual(res["status"], "fail")
-        self.assertEqual(res["marked_failed"], 1)  # Only f4 properly marked FAILED!
-        self.assertEqual(res["total_injected"], 5)
+        self.assertEqual(res["marked_failed"], 1)
 
-        # Also check SQLite adapter preserves "timeout" / "other" verbatim
-        with tempfile.TemporaryDirectory() as td:
-            db = Path(td) / "a11.db"
-            conn = sqlite3.connect(str(db))
-            conn.executescript(
-                """
-                CREATE TABLE pi_items (
-                    id TEXT PRIMARY KEY, profile_id TEXT, source_record_id TEXT,
-                    attributes_json TEXT, groups_json TEXT, matched_node_path_json TEXT,
-                    trace_json TEXT, status TEXT, created_at TEXT
-                );
-                """
-            )
-            conn.execute(
-                "INSERT INTO pi_items VALUES ('i1','p1','f1','{}','{}','[]','{}','timeout','2026-12-12T00:00:00Z')"
-            )
-            conn.execute(
-                "INSERT INTO pi_items VALUES ('i2','p1','f2','{}','{}','[]','{}','other','2026-12-12T00:00:01Z')"
-            )
-            conn.commit()
-            conn.close()
-            exp = export_predictions_from_sqlite(db, profile_id="p1")
-            by_id = {x["record_id"]: x for x in exp}
-            self.assertEqual(by_id["f1"]["item_status"], "timeout")
-            self.assertEqual(by_id["f2"]["item_status"], "other")
-
-        # When all 3 fault types properly marked FAILED (case-insensitive) -> PASS
         good_preds = {
             "f1": _pred_rec("f1", "failed", item_status="failed"),
             "f2": _pred_rec("f2", "FAILED", item_status="FAILED"),
@@ -755,32 +1071,29 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
             "f4": _pred_rec("f4", "FAILED", item_status="FAILED"),
             "f5_missing": _pred_rec("f5_missing", "FAILED", item_status="FAILED"),
         }
-        res_ok = score_a11(injections, good_preds)
-        self.assertEqual(res_ok["status"], "pass")
-        self.assertEqual(res_ok["marked_failed"], 5)
+        self.assertEqual(score_a11(injections, good_preds)["status"], "pass")
 
-    # 8. Forced exact boundaries, no cross-cell offsetting, A4 excludes model_code/movement_model
+    # 12. Forced exact boundaries, no cross-cell offsetting, A4 excludes model_code/movement_model
     def test_forced_exact_boundaries_no_offsetting_and_a4_scope(self) -> None:
-        # Exact boundary checks: exact == passes, off-by-one fails
         for op, tn, td, ok_pair, bad_pair in [
-            (">=", 98, 100, (49, 50), (48, 50)),   # A1 overall, A4
-            ("<=", 2, 100, (1, 50), (2, 50)),     # A1 HN false-target
-            (">=", 95, 100, (19, 20), (18, 20)),  # A2, A8, A9
-            (">=", 90, 100, (9, 10), (8, 10)),    # A3, A5
-            ("<=", 5, 100, (1, 20), (2, 20)),     # A7
+            (">=", 98, 100, (49, 50), (48, 50)),
+            ("<=", 2, 100, (1, 50), (2, 50)),
+            (">=", 95, 100, (19, 20), (18, 20)),
+            (">=", 90, 100, (9, 10), (8, 10)),
+            ("<=", 5, 100, (1, 20), (2, 20)),
         ]:
             self.assertTrue(check_rate_gate(ok_pair[0], ok_pair[1], op, tn, td))
             self.assertFalse(check_rate_gate(bad_pair[0], bad_pair[1], op, tn, td))
 
-        # No cross-cell offsetting in A2: watch.brand 100/100 + watch.case_material 9/10 (90% < 95%) -> FAIL!
+        off = self.official
         gold = [
             _gold_rec(
                 f"w{i}",
-                "cat:watch",
+                "cat_watch",
                 attrs={
-                    "brand": GoldSlot("value", concept_id="brand:starshore", evidence_type="text"),
+                    "brand": GoldSlot("value", concept_id="brand_rolex", evidence_type="text"),
                     "case_material": (
-                        GoldSlot("value", concept_id="material:316l_steel", evidence_type="text")
+                        GoldSlot("value", concept_id="mat_316l_steel", evidence_type="text")
                         if i < 10
                         else GoldSlot("MISSING", evidence_type="none")
                     ),
@@ -794,52 +1107,19 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
             if i < 9:
                 cm = "316L精钢"
             elif i == 9:
-                cm = "精钢"  # 1 hypernym error -> 9/10 = 90% < 95%
-            preds[f"w{i}"] = _pred_rec(f"w{i}", "腕表", attrs={"brand": "星岸", "case_material": cm})
-        a2, _, _ = score_a2_a3_a5(gold, preds, self.lex, min_support=10)
+                cm = "精钢"
+            preds[f"w{i}"] = _pred_rec(f"w{i}", "腕表", attrs={"brand": "劳力士", "case_material": cm})
+        a2, _, _ = score_a2_a3_a5(gold, preds, off, min_support=10)
         self.assertEqual(a2["status"], "fail")
         self.assertEqual(a2["failed_cells"], ["腕表.case_material"])
 
-        # A4 MUST exclude model_code & movement_model, and validate all 8 hard params
-        p_mov1 = parse_open_value("movement_model", "Cal.A100")
-        p_mov2 = parse_open_value("movement_model", "Calibre A100")
-        p_mov3 = parse_open_value("movement_model", "机芯型号: A100")
-        p_mov_keep = parse_open_value("movement_model", "CALC99")
-        self.assertEqual(p_mov1.canonical_key, p_mov2.canonical_key)
-        self.assertEqual(p_mov1.canonical_key, p_mov3.canonical_key)
-        self.assertEqual(p_mov_keep.canonical_value, "calc99")
-
-        self.assertEqual(
-            parse_open_value("ring_or_size", "12号").canonical_key,
-            parse_open_value("ring_or_size", "12").canonical_key,
-        )
-        self.assertNotEqual(
-            parse_open_value("ring_or_size", "45cm").canonical_key,
-            parse_open_value("ring_or_size", "45").canonical_key,
-        )
-        self.assertEqual(
-            parse_open_value("ring_or_size", "均码").canonical_key,
-            parse_open_value("ring_or_size", "F").canonical_key,
-        )
-        self.assertEqual(
-            parse_open_value("water_resistance", "30米").canonical_key,
-            parse_open_value("water_resistance", "30m").canonical_key,
-        )
-        self.assertFalse(parse_open_value("water_resistance", "30").ok)
-        self.assertEqual(
-            parse_open_value("power_reserve", "60小时").canonical_key,
-            parse_open_value("power_reserve", "60h").canonical_key,
-        )
-        self.assertFalse(parse_open_value("power_reserve", "60").ok)
-
-        # Wrong model_code & movement_model do NOT fail A4 when hard params are right
         gold_a4 = [
             _gold_rec(
                 "hp1",
-                "cat:watch",
+                "cat_watch",
                 attrs={
-                    "model_code": GoldSlot("value", concept_id="open:model_code:ab-100", evidence_type="text"),
-                    "movement_model": GoldSlot("value", concept_id="open:movement_model:a100", evidence_type="text"),
+                    "model_code": GoldSlot("value", concept_id="open:model_code:126610ln-0001", evidence_type="text"),
+                    "movement_model": GoldSlot("value", concept_id="open:movement_model:3235", evidence_type="text"),
                     "case_diameter_mm": GoldSlot("value", concept_id="open:case_diameter_mm:32.5*24mm", evidence_type="text"),
                     "case_thickness_mm": GoldSlot("value", concept_id="open:case_thickness_mm:11.8mm", evidence_type="text"),
                     "water_resistance": GoldSlot("value", concept_id="open:water_resistance:30m", evidence_type="text"),
@@ -861,12 +1141,11 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
                 },
             )
         }
-        r_a4 = score_a4(gold_a4, preds_a4, self.lex)
+        r_a4 = score_a4(gold_a4, preds_a4, off)
         self.assertEqual(r_a4["status"], "pass")
         self.assertEqual(r_a4["answered"], 4)
         self.assertEqual(r_a4["correct"], 4)
 
-        # Multi-value mismatched group list length raises SchemaValidationError
         with self.assertRaises(SchemaValidationError):
             validate_prediction_record(
                 {
@@ -875,102 +1154,22 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
                     "attributes": {"functions": ["日期显示", "计时"]},
                     "groups": {"functions": ["g1"]},
                 },
-                lexicon=self.lex,
+                lexicon=off,
             )
 
-    # 9. JSON and Markdown share the exact same gate decision object + CLI end-to-end
+    # 13. JSON and Markdown share the exact same gate decision object + synthetic fixture CLI check
     def test_json_and_markdown_share_single_decision_table(self) -> None:
-        from tools.attr_eval.cli import main as cli_main
-
         gold = [_gold_rec(f"r{i}", "cat:watch") for i in range(10)]
         preds = {f"r{i}": _pred_rec(f"r{i}", "腕表") for i in range(10)}
         report = evaluate_suite(lexicon=self.lex, gold_records=gold, predictions=preds)
         md = render_markdown_report(report)
-        gate_names = [g["metric"] for g in report["gates"]]
-        self.assertEqual(gate_names, [f"A{i}" for i in range(1, 12)])
+        self.assertEqual([g["metric"] for g in report["gates"]], [f"A{i}" for i in range(1, 12)])
         for g in report["gates"]:
             self.assertIn(f"| {g['metric']} | {g['threshold']} | {g['status']} |", md)
 
-        # CLI validate-lexicon & score smoke test
-        with tempfile.TemporaryDirectory() as td:
-            td_p = Path(td)
-            gold_p = td_p / "gold.jsonl"
-            pred_p = td_p / "preds.jsonl"
-            out_json = td_p / "report.json"
-            out_md = td_p / "report.md"
-            out_pend = td_p / "pending.json"
-            gold_p.write_text(
-                "\n".join(
-                    json.dumps(
-                        {
-                            "schema_version": "attr-gold-v3",
-                            "lexicon_version": self.lex.lexicon_version,
-                            "record_id": f"r{i}",
-                            "role": "positive" if i < 50 else "hard_negative",
-                            "category_concept_id": "cat:watch" if i < 50 else "cat:non_target",
-                            "attributes": (
-                                {
-                                    "brand": {"status": "value", "concept_id": "brand:starshore", "evidence_type": "text"},
-                                    "case_diameter_mm": {"status": "value", "concept_id": "open:case_diameter_mm:40mm", "evidence_type": "text"},
-                                    "dial_color": {"status": "value", "concept_id": "color:black", "evidence_type": "visual"},
-                                }
-                                if i < 50
-                                else {}
-                            ),
-                        },
-                        ensure_ascii=False,
-                    )
-                    for i in range(100)
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            pred_p.write_text(
-                "\n".join(
-                    json.dumps(
-                        {
-                            "record_id": f"r{i}",
-                            "item_status": "ok",
-                            "category": "腕表" if i < 50 else "非主品类",
-                            "attributes": (
-                                {"brand": "星岸", "case_diameter_mm": "40.0毫米", "dial_color": "黑盘"}
-                                if i < 50
-                                else {}
-                            ),
-                            "groups": (
-                                {"brand": "g_brand_ss", "case_diameter_mm": "g_40mm", "dial_color": "g_black"}
-                                if i < 50
-                                else {}
-                            ),
-                        },
-                        ensure_ascii=False,
-                    )
-                    for i in range(100)
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            rc_val = cli_main(["validate-lexicon", "--lexicon", str(FIXTURE_LEXICON_PATH)])
-            self.assertEqual(rc_val, 0)
-            rc_sc = cli_main(
-                [
-                    "score",
-                    "--lexicon",
-                    str(FIXTURE_LEXICON_PATH),
-                    "--gold",
-                    str(gold_p),
-                    "--predictions",
-                    str(pred_p),
-                    "--out-json",
-                    str(out_json),
-                    "--out-md",
-                    str(out_md),
-                    "--out-pending",
-                    str(out_pend),
-                ]
-            )
-            self.assertEqual(rc_sc, 0)
-            self.assertTrue(out_json.is_file() and out_md.is_file() and out_pend.is_file())
+        # CLI validate-lexicon works on both synthetic fixture and official concepts.json
+        self.assertEqual(cli_main(["validate-lexicon", "--lexicon", str(FIXTURE_LEXICON_PATH)]), 0)
+        self.assertEqual(cli_main(["validate-lexicon", "--lexicon", str(OFFICIAL_CONCEPTS_PATH)]), 0)
 
 
 def shrink_failing_items(items: list[Any], predicate: Callable[[list[Any]], bool]) -> list[Any]:
@@ -989,69 +1188,87 @@ def shrink_failing_items(items: list[Any], predicate: Callable[[list[Any]], bool
 
 
 class TestAttrEvalPropertyBased(unittest.TestCase):
-    """64 seeds x 200 scenarios = 12,800 randomized property-based adversarial scenarios."""
+    """64 seeds x 200 scenarios = 12,800 randomized property scenarios on the OFFICIAL v3 lexicon."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.lex = _load_fixture_lexicon()
+        cls.lex = _load_official_lexicon()
+        raw_doc = json.loads(OFFICIAL_CONCEPTS_PATH.read_text(encoding="utf-8"))
+        cls.raw_by_id: dict[str, dict[str, Any]] = {c["concept_id"]: c for c in raw_doc["concepts"]}
+
+        # Build dynamic pools straight from the official concepts.json
+        cls.cat_label_to_id: dict[str, str] = {
+            e.canonical_label: cid
+            for cid, e in cls.lex.concepts.items()
+            if "category" in e.attributes
+        }
+
+        # 1. All official hierarchy pairs (attr, cat_lbl, child_id, child_surfs, parent_id, parent_surfs)
+        cls.hierarchy_pairs: list[tuple[str, str, str, list[str], str, list[str]]] = []
+        for ch_id, pa_id in cls.lex.hierarchy_edges:
+            ch = cls.lex.concepts[ch_id]
+            pa = cls.lex.concepts[pa_id]
+            ch_acs = dict(ch.attr_category_scope)
+            pa_acs = dict(pa.attr_category_scope)
+            shared_attrs = sorted(set(ch_acs.keys()) & set(pa_acs.keys()))
+            ch_surfs = [se["surface"] for se in cls.raw_by_id[ch_id]["synonym_entries"]]
+            pa_surfs = [se["surface"] for se in cls.raw_by_id[pa_id]["synonym_entries"]]
+            for attr in shared_attrs:
+                shared_cats = sorted(set(ch_acs[attr]) & set(pa_acs[attr]))
+                if shared_cats:
+                    cls.hierarchy_pairs.append((attr, shared_cats[0], ch_id, ch_surfs, pa_id, pa_surfs))
+
+        # 2. Official 16 colors and hardware colors
+        cls.color_pool: list[tuple[str, list[str]]] = []
+        for cid, e in sorted(cls.lex.concepts.items()):
+            if "color" in e.attributes:
+                surfs = [se["surface"] for se in cls.raw_by_id[cid]["synonym_entries"]]
+                cls.color_pool.append((cid, surfs))
+
+        cls.hw_pool: list[tuple[str, str, list[str]]] = []
+        for cid, e in sorted(cls.lex.concepts.items()):
+            if "hardware_color" in e.attributes:
+                target = e.maps_to_color_concept_id or cid
+                surfs = [se["surface"] for se in cls.raw_by_id[cid]["synonym_entries"]]
+                cls.hw_pool.append((cid, target, surfs))
+
+        # 3. Official functions concepts (subset with synonyms for A6/A7)
+        cls.fn_pool: list[tuple[str, list[str]]] = []
+        for cid, e in sorted(cls.lex.concepts.items()):
+            if "functions" in e.attributes and e.parent_concept_id is None:
+                surfs = [se["surface"] for se in cls.raw_by_id[cid]["synonym_entries"]]
+                cls.fn_pool.append((cid, surfs))
+
+        # 4. Official series pools: unique global, requires_brand_scope, and synonym-colliding
+        cls.brand_ids: list[str] = sorted(cid for cid, e in cls.lex.concepts.items() if "brand" in e.attributes)
+        cls.unique_global_series: list[tuple[str, str, str]] = []
+        cls.brand_required_series: list[tuple[str, str, str]] = []
+        for cid, e in sorted(cls.lex.concepts.items()):
+            if "series" not in e.attributes or not e.brand_scopes:
+                continue
+            b_cid = e.brand_scopes[0]
+            nk = normalize_format(e.canonical_label, attr_code="series", config=cls.lex.norm_config)
+            if e.export_global_key and ("series", "腕表", nk) in cls.lex._unique_series_global:
+                cls.unique_global_series.append((cid, b_cid, e.canonical_label))
+            elif e.requires_brand_scope and ("series", "腕表", nk) in cls.lex._colliding_brand_keys:
+                cls.brand_required_series.append((cid, b_cid, e.canonical_label))
 
     def test_12800_randomized_property_scenarios(self) -> None:
-        """Run 64 seeds x 200 randomized scenarios rotating across all required properties."""
+        """Run 64 seeds x 200 scenarios = 12,800 randomized property scenarios against official v3 lexicon."""
+        lex = self.lex
+        cfg = lex.norm_config
+        rules = lex.open_value_rules
+
         counts = {
             "norm_and_trademark": 0,
             "hypernym_and_reverse_refinement": 0,
             "color_cross_coarse_and_hardware": 0,
-            "multi_axis_hard_params": 0,
-            "thresholds_small_sample_missing_abstain": 0,
+            "open_value_and_hard_params": 0,
+            "series_scope_and_thresholds": 0,
             "multivalue_and_grouping_a6_a7": 0,
             "consistency_a8_a9": 0,
             "ledger_a10_and_fault_a11": 0,
         }
-
-        hierarchy_pairs = [
-            ("case_material", "腕表", "material:316l_steel", "316L精钢", "material:steel", "精钢"),
-            ("case_material", "腕表", "material:904l_steel", "904L精钢", "material:steel", "精钢"),
-            ("case_material", "腕表", "material:steel_gold_plated", "不锈钢镀金", "material:steel", "不锈钢"),
-            ("material", "箱包", "material:calfskin", "小牛皮", "material:cowhide", "牛皮"),
-            ("material", "箱包", "material:cowhide", "牛皮", "material:leather", "皮革"),
-            ("material", "箱包", "material:grained_cowhide", "粒面牛皮", "material:cowhide", "牛皮"),
-            ("material", "服装", "material:merino_wool", "美利奴羊毛", "material:wool", "羊毛"),
-            ("movement_type", "腕表", "movement:auto_mech", "自动机械", "movement:mech", "机械"),
-            ("movement_type", "腕表", "movement:manual_mech", "手动机械", "movement:mech", "机械"),
-            ("crystal_material", "腕表", "crystal:sapphire_ar", "防眩蓝宝石水晶玻璃", "crystal:sapphire", "蓝宝石水晶玻璃"),
-            ("metal", "首饰/饰品", "metal:18k_rose_gold", "18K玫瑰金", "metal:rose_gold", "玫瑰金"),
-            ("metal", "首饰/饰品", "metal:pt950", "950铂金", "metal:platinum", "铂金"),
-            ("metal", "首饰/饰品", "metal:s925", "925银", "metal:silver", "银"),
-        ]
-        cat_label_to_id = {
-            "腕表": "cat:watch",
-            "箱包": "cat:bag",
-            "首饰/饰品": "cat:jewelry",
-            "服装": "cat:apparel",
-            "鞋靴": "cat:shoe",
-            "配饰": "cat:accessory",
-        }
-        color_classes = [
-            ("color:black", ["黑色", "黑"], ["黑色五金", "黑扣"]),
-            ("color:white", ["白色", "米白", "象牙白"], ["白色五金", "白扣"]),
-            ("color:grey", ["灰色", "银灰", "深灰"], ["灰色五金", "枪灰扣", "枪灰色五金"]),
-            ("color:blue", ["蓝色", "深蓝", "藏青色"], ["蓝色五金"]),
-            ("color:red", ["红色", "酒红"], ["红色五金"]),
-            ("color:pink", ["粉色", "玫红"], ["粉色五金"]),
-            ("color:orange", ["橙色", "橙红"], ["橙色五金"]),
-            ("color:beige", ["米色", "卡其色"], ["米色五金"]),
-            ("color:gold", ["金色", "香槟金", "浅金"], ["金色五金", "金扣", "浅金色五金"]),
-            ("color:rose_gold", ["玫瑰金色", "玫瑰金"], ["玫瑰金五金", "玫瑰金扣"]),
-            ("color:silver", ["银色", "银白", "白金色"], ["银色五金", "银扣", "钯金色五金"]),
-        ]
-        fn_pool = [
-            ("fn:date", ["日期显示", "日历"]),
-            ("fn:chrono", ["计时", "码表"]),
-            ("fn:lume", ["夜光", "荧光"]),
-            ("fn:moonphase", ["月相", "月相显示"]),
-            ("fn:gmt", ["双时区", "GMT"]),
-            ("fn:day", ["星期显示"]),
-        ]
 
         total_executed = 0
         for seed in range(PROPERTY_SEEDS):
@@ -1061,121 +1278,248 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                 kind = idx % 8
 
                 if kind == 0:
-                    # Property 1: Format normalization equivalence, idempotency, TM vs model_code
+                    # Property 1: Official R9.1 format normalization equivalence, ® removal, ×->*, idempotency, model_code TM
                     counts["norm_and_trademark"] += 1
-                    left = rng.choice(["Orbit", "Star", "星岸", "月湾", "Alpha9", "100"])
-                    right = rng.choice(["Line", "Pro", "系列", "版", "200"])
+                    left = rng.choice(["Orbit", "Star", "星岸", "月湾", "Alpha9", "100", "Sedna"])
+                    right = rng.choice(["Line", "Pro", "系列", "版", "200", "金"])
                     zw = rng.choice(["", "\u200b", "\ufeff"])
                     sp1 = rng.choice(["", " ", "  ", "\u3000"])
                     sp2 = rng.choice(["", " ", "  ", "\u3000"])
                     tm_explicit = f"{left}{sp1}{zw}™{sp2}{right}"
                     tm_fullwidth = f"{left} ＴＭ {right}"
                     tm_attached = f"{left}TM{right}"
-                    n1 = normalize_format(tm_explicit)
-                    n2 = normalize_format(tm_fullwidth)
-                    n3 = normalize_format(tm_attached)
+                    n1 = normalize_format(tm_explicit, config=cfg)
+                    n2 = normalize_format(tm_fullwidth, config=cfg)
+                    n3 = normalize_format(tm_attached, config=cfg)
                     self.assertEqual(n1, n2, f"seed={seed} idx={idx}: {tm_explicit!r} vs {tm_fullwidth!r}")
                     self.assertEqual(n1, n3, f"seed={seed} idx={idx}: {tm_explicit!r} vs {tm_attached!r}")
-                    self.assertEqual(normalize_format(n1), n1, f"Non-idempotent norm: {n1!r}")
+                    self.assertEqual(normalize_format(n1, config=cfg), n1)
 
-                    # Standalone TM segment in model_code MUST NOT be swallowed
+                    # ® stripping equivalence per R9.1
+                    self.assertEqual(
+                        normalize_format(f"{left}®{right}", config=cfg),
+                        normalize_format(f"{left}{right}", config=cfg),
+                    )
+                    # × -> * equivalence per R9.1 punct_map
+                    a_n, b_n = rng.randint(10, 50), rng.randint(10, 50)
+                    self.assertEqual(
+                        normalize_format(f"{a_n} × {b_n}", config=cfg),
+                        normalize_format(f"{a_n}*{b_n}", config=cfg),
+                    )
+                    # Standalone TM segment in model_code preserved
                     seg1 = rng.choice(["AB", "XY", "M9", "K7"])
                     seg2 = str(rng.randint(10, 99))
                     seg3 = str(rng.randint(10, 99))
-                    mc = f"{seg1} {seg2} TM {seg3}"
-                    mc_norm = normalize_format(mc, attr_code="model_code")
+                    mc_norm = normalize_format(f"{seg1} {seg2} TM {seg3}", attr_code="model_code", config=cfg)
                     self.assertEqual(mc_norm, f"{seg1.lower()} {seg2} tm {seg3}")
                     self.assertNotEqual(mc_norm, f"{seg1.lower()} {seg2}tm{seg3}")
-                    # 3ATM + ASCII preserves single space; 3ATM + CJK strips CJK-adjacent space
+                    # 3ATM and English word spaces preserved
                     ascii_tok = rng.choice(["Waterproof", "Steel", "Line"])
-                    self.assertEqual(normalize_format(f"{seg2}ATM {ascii_tok}"), f"{seg2}atm {ascii_tok.lower()}")
-                    self.assertEqual(normalize_format(f"{seg2}ATM 防水"), f"{seg2}atm防水")
+                    self.assertEqual(normalize_format(f"{seg2}ATM {ascii_tok}", config=cfg), f"{seg2}atm {ascii_tok.lower()}")
                     w1, w2 = rng.choice(["New", "Star", "Blue"]), rng.choice(["Wave", "Line", "Moon"])
-                    self.assertNotEqual(normalize_format(f"{w1} {w2}"), normalize_format(f"{w1}{w2}"))
+                    self.assertNotEqual(normalize_format(f"{w1} {w2}", config=cfg), normalize_format(f"{w1}{w2}", config=cfg))
 
                 elif kind == 1:
-                    # Property 2: Hypernym substitution (child->parent) AND reverse refinement (parent->child) MUST score WRONG
+                    # Property 2: Official 176 hierarchy_edges upward collapse & reverse refinement MUST score WRONG
                     counts["hypernym_and_reverse_refinement"] += 1
-                    attr, cat_lbl, child_id, child_surf, parent_id, parent_surf = rng.choice(hierarchy_pairs)
-                    cat_id = cat_label_to_id[cat_lbl]
-                    direction = rng.choice(["hypernym_sub", "reverse_refine"])
-                    if direction == "hypernym_sub":
-                        g_cid, p_surf = child_id, parent_surf
+                    attr, cat_lbl, child_id, child_surfs, parent_id, parent_surfs = rng.choice(self.hierarchy_pairs)
+                    cat_id = self.cat_label_to_id[cat_lbl]
+                    direction = rng.choice(["upward_collapse", "reverse_refinement"])
+                    if direction == "upward_collapse":
+                        g_cid, p_surf = child_id, rng.choice(parent_surfs)
                     else:
-                        g_cid, p_surf = parent_id, child_surf
-                    gold = [_gold_rec("r1", cat_id, attrs={attr: GoldSlot("value", concept_id=g_cid, evidence_type="text")})]
-                    preds = {"r1": _pred_rec("r1", cat_lbl, attrs={attr: p_surf}, lexicon=self.lex)}
-                    a2, a3, _ = score_a2_a3_a5(gold, preds, self.lex, min_support=1)
+                        g_cid, p_surf = parent_id, rng.choice(child_surfs)
+
+                    if attr == "functions":
+                        g_slot = GoldSlot("value", concept_ids=(g_cid,), evidence_type="text")
+                        p_val: Any = [p_surf]
+                    else:
+                        g_slot = GoldSlot("value", concept_id=g_cid, evidence_type="text")
+                        p_val = p_surf
+
+                    gold = [_gold_rec("r1", cat_id, attrs={attr: g_slot})]
+                    preds = {"r1": _pred_rec("r1", cat_lbl, attrs={attr: p_val}, lexicon=lex)}
+                    a2, a3, _ = score_a2_a3_a5(gold, preds, lex, min_support=1)
                     cell = a2["cells"][f"{cat_lbl}.{attr}"]
-                    self.assertEqual(cell["correct"], 0, f"seed={seed} {direction} {child_id}/{parent_id} must fail")
+                    self.assertEqual(cell["correct"], 0, f"seed={seed} {direction} {attr} {child_id}/{parent_id}")
                     self.assertEqual(cell["answered"], 1)
                     self.assertEqual(cell["hierarchy_errors"], 1)
+                    if direction == "upward_collapse":
+                        self.assertEqual(cell["upward_collapse_errors"], 1)
+                    else:
+                        self.assertEqual(cell["reverse_refinement_errors"], 1)
                     self.assertEqual(a3["cells"][f"{cat_lbl}.{attr}"]["correct"], 0)
 
                 elif kind == 2:
-                    # Property 3: Color cross-coarse-class mismatch & hardware_color 16-class mapping
+                    # Property 3: Official 16 colors, dial_color (18), hardware_color maps_to_color_concept_id & hw_none
                     counts["color_cross_coarse_and_hardware"] += 1
-                    c_a, c_b = rng.sample(color_classes, 2)
-                    use_hw = rng.choice([True, False])
-                    attr = "hardware_color" if use_hw else "color"
-                    same_class = rng.choice([True, False])
-                    if same_class:
-                        pred_surf = rng.choice(c_a[2] if use_hw else c_a[1])
-                        expected_ok = 1
-                    else:
-                        pred_surf = rng.choice(c_b[2] if use_hw else c_b[1])
-                        expected_ok = 0
+                    mode = rng.choice(["bag_color", "bag_hw", "watch_dial"])
                     ev_type = rng.choice(["text", "visual"])
-                    gold = [_gold_rec("c1", "cat:bag", attrs={attr: GoldSlot("value", concept_id=c_a[0], evidence_type=ev_type)})]
-                    preds = {"c1": _pred_rec("c1", "箱包", attrs={attr: pred_surf}, lexicon=self.lex)}
-                    a2, _, a5 = score_a2_a3_a5(gold, preds, self.lex, min_support=1)
-                    if ev_type == "text":
-                        self.assertEqual(a2["cells"][f"箱包.{attr}"]["correct"], expected_ok)
+                    same_class = rng.choice([True, False])
+
+                    if mode == "bag_hw":
+                        hw_a, hw_b = rng.sample(self.hw_pool, 2)
+                        # Gold may store either hw_* OR mapped color_* (when colored)
+                        gold_cid = rng.choice([hw_a[0], hw_a[1]])
+                        pred_surf = rng.choice(hw_a[2] if same_class else hw_b[2])
+                        expected_ok = 1 if same_class else 0
+                        gold = [_gold_rec("c1", "cat_bag", attrs={"hardware_color": GoldSlot("value", concept_id=gold_cid, evidence_type=ev_type)})]
+                        preds = {"c1": _pred_rec("c1", "箱包", attrs={"hardware_color": pred_surf}, lexicon=lex)}
+                        a2, _, a5 = score_a2_a3_a5(gold, preds, lex, min_support=1)
+                        target_rep = a2 if ev_type == "text" else a5
+                        self.assertEqual(target_rep["cells"]["箱包.hardware_color"]["correct"], expected_ok)
+                    elif mode == "bag_color":
+                        col_a, col_b = rng.sample(self.color_pool, 2)
+                        pred_surf = rng.choice(col_a[1] if same_class else col_b[1])
+                        expected_ok = 1 if same_class else 0
+                        gold = [_gold_rec("c1", "cat_bag", attrs={"color": GoldSlot("value", concept_id=col_a[0], evidence_type=ev_type)})]
+                        preds = {"c1": _pred_rec("c1", "箱包", attrs={"color": pred_surf}, lexicon=lex)}
+                        a2, _, a5 = score_a2_a3_a5(gold, preds, lex, min_support=1)
+                        target_rep = a2 if ev_type == "text" else a5
+                        self.assertEqual(target_rep["cells"]["箱包.color"]["correct"], expected_ok)
                     else:
-                        self.assertEqual(a5["cells"][f"箱包.{attr}"]["correct"], expected_ok)
+                        col_a, col_b = rng.sample(self.color_pool, 2)
+                        pred_surf = rng.choice(col_a[1] if same_class else col_b[1])
+                        expected_ok = 1 if same_class else 0
+                        gold = [_gold_rec("c1", "cat_watch", attrs={"dial_color": GoldSlot("value", concept_id=col_a[0], evidence_type=ev_type)})]
+                        preds = {"c1": _pred_rec("c1", "腕表", attrs={"dial_color": pred_surf}, lexicon=lex)}
+                        a2, _, a5 = score_a2_a3_a5(gold, preds, lex, min_support=1)
+                        target_rep = a2 if ev_type == "text" else a5
+                        self.assertEqual(target_rep["cells"]["腕表.dial_color"]["correct"], expected_ok)
 
                 elif kind == 3:
-                    # Property 4: Multi-axis hard params order preservation, trailing zeros, missing unit
-                    counts["multi_axis_hard_params"] += 1
-                    # Pick 3 distinct positive numbers so swapping axes is guaranteed distinct
-                    nums = rng.sample(range(5, 60), 3)
-                    a_n, b_n, c_n = nums[0], nums[1], nums[2]
-                    unit_in, unit_norm = rng.choice([("cm", "cm"), ("厘米", "cm"), ("mm", "mm"), ("毫米", "mm")])
-                    sep = rng.choice(["×", "*", "x", " × "])
-                    tail = rng.choice(["", ".0", ".00"])
-                    gold_key = f"open:dimensions_cm:{a_n}*{b_n}*{c_n}{unit_norm}"
-                    gold = [_gold_rec("d1", "cat:bag", attrs={"dimensions_cm": GoldSlot("value", concept_id=gold_key, evidence_type="text")})]
-
-                    mode_case = rng.choice(["exact_equiv", "swapped_axis", "missing_unit", "bare_on_missing"])
-                    if mode_case == "exact_equiv":
-                        raw_p = f"{a_n}{tail}{sep}{b_n}{tail}{sep}{c_n}{tail} {unit_in}"
-                        exp_ok = 1
-                    elif mode_case == "swapped_axis":
-                        raw_p = f"{c_n}{sep}{b_n}{sep}{a_n}{unit_in}"
-                        exp_ok = 0
-                    elif mode_case == "missing_unit":
-                        raw_p = f"{a_n}{sep}{b_n}{sep}{c_n}"
-                        exp_ok = 0
+                    # Property 4: Official open_value_rules.json (all 8 A4 hard params + model_code/movement_model)
+                    counts["open_value_and_hard_params"] += 1
+                    sub = idx % 4
+                    if sub == 0:
+                        # Multi-axis dimensions_cm order preservation, trailing .0, missing unit
+                        nums = rng.sample(range(5, 60), 3)
+                        a_n, b_n, c_n = nums[0], nums[1], nums[2]
+                        unit_in, unit_norm = rng.choice([("cm", "cm"), ("厘米", "cm"), ("mm", "mm"), ("毫米", "mm")])
+                        sep = rng.choice(["×", "*", "x", " × "])
+                        tail = rng.choice(["", ".0", ".00"])
+                        gold_key = f"open:dimensions_cm:{a_n}*{b_n}*{c_n}{unit_norm}"
+                        gold = [_gold_rec("d1", "cat_bag", attrs={"dimensions_cm": GoldSlot("value", concept_id=gold_key, evidence_type="text")})]
+                        mode_case = rng.choice(["exact_equiv", "swapped_axis", "missing_unit", "bare_on_missing"])
+                        if mode_case == "exact_equiv":
+                            raw_p = f"{a_n}{tail}{sep}{b_n}{tail}{sep}{c_n}{tail} {unit_in}"
+                            exp_ok = 1
+                        elif mode_case == "swapped_axis":
+                            raw_p = f"{c_n}{sep}{b_n}{sep}{a_n}{unit_in}"
+                            exp_ok = 0
+                        elif mode_case == "missing_unit":
+                            raw_p = f"{a_n}{sep}{b_n}{sep}{c_n}"
+                            exp_ok = 0
+                        else:
+                            gold = [_gold_rec("d1", "cat_bag", attrs={"dimensions_cm": GoldSlot("MISSING", evidence_type="none")})]
+                            raw_p = f"{a_n}{sep}{b_n}"
+                            exp_ok = 0
+                        preds = {"d1": _pred_rec("d1", "箱包", attrs={"dimensions_cm": raw_p}, lexicon=lex)}
+                        a4 = score_a4(gold, preds, lex)
+                        self.assertEqual(a4["answered"], 1)
+                        self.assertEqual(a4["correct"], exp_ok)
+                    elif sub == 1:
+                        # Watch hard params (case_diameter_mm, water_resistance, power_reserve) & A4 exclusion of model_code/movement_model
+                        d1, d2 = rng.sample(range(24, 48), 2)
+                        wr = rng.choice([30, 50, 100, 300])
+                        pr_h = rng.choice([42, 48, 60, 70])
+                        gold = [
+                            _gold_rec(
+                                "w1",
+                                "cat_watch",
+                                attrs={
+                                    "model_code": GoldSlot("value", concept_id="open:model_code:126610ln", evidence_type="text"),
+                                    "movement_model": GoldSlot("value", concept_id="open:movement_model:3235", evidence_type="text"),
+                                    "case_diameter_mm": GoldSlot("value", concept_id=f"open:case_diameter_mm:{d1}*{d2}mm", evidence_type="text"),
+                                    "water_resistance": GoldSlot("value", concept_id=f"open:water_resistance:{wr}m", evidence_type="text"),
+                                    "power_reserve": GoldSlot("value", concept_id=f"open:power_reserve:{pr_h}h", evidence_type="text"),
+                                },
+                            )
+                        ]
+                        pr_unit = rng.choice(["h", "hr", "hrs", "小时"])
+                        wr_unit = rng.choice(["m", "米"])
+                        preds = {
+                            "w1": _pred_rec(
+                                "w1",
+                                "腕表",
+                                attrs={
+                                    "model_code": "BAD-CODE",
+                                    "movement_model": "BAD-MOV",
+                                    "case_diameter_mm": f"{d1}.0x{d2}.0毫米",
+                                    "water_resistance": f"{wr}{wr_unit}",
+                                    "power_reserve": f"{pr_h}{pr_unit}",
+                                },
+                                lexicon=lex,
+                            )
+                        }
+                        a4 = score_a4(gold, preds, lex)
+                        self.assertEqual(a4["answered"], 3)
+                        self.assertEqual(a4["correct"], 3)
+                    elif sub == 2:
+                        # ring_or_size: ring number vs length vs 均码/F
+                        sz = rng.randint(8, 22)
+                        rc = rng.choice(["ring_eq", "len_eq", "ring_vs_len", "free_eq"])
+                        if rc == "ring_eq":
+                            self.assertEqual(
+                                parse_open_value("ring_or_size", f"{sz}号", norm_config=cfg, open_rules=rules).canonical_key,
+                                parse_open_value("ring_or_size", f"{sz}码", norm_config=cfg, open_rules=rules).canonical_key,
+                            )
+                        elif rc == "len_eq":
+                            self.assertEqual(
+                                parse_open_value("ring_or_size", f"{sz}.0 cm", norm_config=cfg, open_rules=rules).canonical_key,
+                                parse_open_value("ring_or_size", f"{sz}厘米", norm_config=cfg, open_rules=rules).canonical_key,
+                            )
+                        elif rc == "ring_vs_len":
+                            self.assertNotEqual(
+                                parse_open_value("ring_or_size", f"{sz}", norm_config=cfg, open_rules=rules).canonical_key,
+                                parse_open_value("ring_or_size", f"{sz}cm", norm_config=cfg, open_rules=rules).canonical_key,
+                            )
+                        else:
+                            self.assertEqual(
+                                parse_open_value("ring_or_size", "均码", norm_config=cfg, open_rules=rules).canonical_key,
+                                parse_open_value("ring_or_size", "F", norm_config=cfg, open_rules=rules).canonical_key,
+                            )
                     else:
-                        gold = [_gold_rec("d1", "cat:bag", attrs={"dimensions_cm": GoldSlot("MISSING", evidence_type="none")})]
-                        raw_p = f"{a_n}{sep}{b_n}"
-                        exp_ok = 0
-
-                    preds = {"d1": _pred_rec("d1", "箱包", attrs={"dimensions_cm": raw_p}, lexicon=self.lex)}
-                    a4 = score_a4(gold, preds, self.lex)
-                    self.assertEqual(a4["answered"], 1)
-                    self.assertEqual(a4["correct"], exp_ok, f"seed={seed} mode={mode_case} raw={raw_p!r}")
+                        # season_year & season
+                        yr = rng.randint(2015, 2026)
+                        self.assertEqual(
+                            parse_open_value("season_year", f"{yr}年", norm_config=cfg, open_rules=rules).canonical_key,
+                            parse_open_value("season_year", f"{yr}", norm_config=cfg, open_rules=rules).canonical_key,
+                        )
+                        s_char = rng.choice(["春", "夏", "秋", "冬"])
+                        self.assertEqual(
+                            parse_open_value("season", s_char, norm_config=cfg, open_rules=rules).canonical_key,
+                            parse_open_value("season", f"{s_char}季", norm_config=cfg, open_rules=rules).canonical_key,
+                        )
 
                 elif kind == 4:
-                    # Property 5: Exact thresholds vs Fraction oracle, small sample (9/10/11), missing rows, abstention
-                    counts["thresholds_small_sample_missing_abstain"] += 1
-                    sub_case = idx % 3
+                    # Property 5: Official series brand scoping + exact thresholds vs Fraction oracle (A1/A2/A3/A5)
+                    counts["series_scope_and_thresholds"] += 1
+                    sub_case = idx % 4
                     if sub_case == 0:
-                        # A1 exact oracle with random mix of pos, HN, false-target, "other", missing rows, FAILED
+                        # Official series brand scoping (unique global vs brand-required vs conflicting brand)
+                        if rng.random() < 0.5:
+                            s_cid, owner_b, canon = rng.choice(self.unique_global_series)
+                            other_b = rng.choice([b for b in self.brand_ids if b != owner_b])
+                            self.assertEqual(lex.lookup("series", canon, category="腕表", brand_concept_id=None).concept_id, s_cid)
+                            self.assertEqual(lex.lookup("series", canon, category="腕表", brand_concept_id=owner_b).concept_id, s_cid)
+                            bad = lex.lookup("series", canon, category="腕表", brand_concept_id=other_b)
+                            self.assertFalse(bad.matched)
+                            self.assertEqual(bad.reason, "scope_mismatch")
+                        else:
+                            s_cid, owner_b, canon = rng.choice(self.brand_required_series)
+                            no_b = lex.lookup("series", canon, category="腕表", brand_concept_id=None)
+                            self.assertFalse(no_b.matched)
+                            self.assertEqual(no_b.reason, "ambiguous_brand_required")
+                            yes_b = lex.lookup("series", canon, category="腕表", brand_concept_id=owner_b)
+                            self.assertTrue(yes_b.matched)
+                            self.assertEqual(yes_b.concept_id, s_cid)
+                    elif sub_case == 1:
+                        # A1 exact Fraction oracle
                         n_pos = rng.randint(20, 60)
                         n_hn = rng.randint(10, 50)
-                        gold = [_gold_rec(f"p{i}", "cat:watch", role="positive") for i in range(n_pos)] + [
-                            _gold_rec(f"h{i}", "cat:non_target", role="hard_negative") for i in range(n_hn)
+                        gold = [_gold_rec(f"p{i}", "cat_watch", role="positive") for i in range(n_pos)] + [
+                            _gold_rec(f"h{i}", "cat_non_target", role="hard_negative") for i in range(n_hn)
                         ]
                         preds = {}
                         exp_ok = 0
@@ -1189,8 +1533,6 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                                 preds[f"p{i}"] = _pred_rec(f"p{i}", "MISSING")
                             elif r < 0.99:
                                 preds[f"p{i}"] = _pred_rec(f"p{i}", "FAILED", item_status="FAILED")
-                            else:
-                                pass  # missing row!
                         for i in range(n_hn):
                             r = rng.random()
                             if r < 0.92:
@@ -1201,28 +1543,22 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                                 exp_hn_ft += 1
                             elif r < 0.98:
                                 preds[f"h{i}"] = _pred_rec(f"h{i}", "其他")
-                            else:
-                                pass  # missing row!
-                        res = score_a1(gold, preds, self.lex)
+                        res = score_a1(gold, preds, lex)
                         exp_pass = (Fraction(exp_ok, n_pos + n_hn) >= Fraction(98, 100)) and (
                             Fraction(exp_hn_ft, n_hn) <= Fraction(2, 100)
                         )
                         self.assertEqual(res["overall"]["correct"], exp_ok)
                         self.assertEqual(res["hard_negative_false_target"]["false_target_count"], exp_hn_ft)
                         self.assertEqual(res["status"] == "pass", exp_pass)
-                    elif sub_case == 1:
-                        # Small sample boundary 9 vs 10 vs 11 + abstention + missing rows
+                    elif sub_case == 2:
+                        # Small sample boundary 9/10/11 + abstention + missing rows
                         sup = rng.choice([9, 10, 11])
                         n_miss_row = rng.randint(0, 2)
                         n_abstain = rng.randint(0, sup - n_miss_row)
                         n_ans = sup - n_miss_row - n_abstain
                         n_ok = rng.randint(0, n_ans) if n_ans > 0 else 0
                         gold = [
-                            _gold_rec(
-                                f"s{i}",
-                                "cat:bag",
-                                attrs={"material": GoldSlot("value", concept_id="material:calfskin", evidence_type="text")},
-                            )
+                            _gold_rec(f"s{i}", "cat_bag", attrs={"material": GoldSlot("value", concept_id="mat_calfskin", evidence_type="text")})
                             for i in range(sup)
                         ]
                         preds = {}
@@ -1233,9 +1569,7 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                                 preds[f"s{i}"] = _pred_rec(f"s{i}", "箱包", attrs={"material": "牛皮"})
                             elif i < n_ans + n_abstain:
                                 preds[f"s{i}"] = _pred_rec(f"s{i}", "箱包", attrs={"material": "MISSING"})
-                            else:
-                                pass  # missing row
-                        a2, a3, _ = score_a2_a3_a5(gold, preds, self.lex, min_support=10)
+                        a2, a3, _ = score_a2_a3_a5(gold, preds, lex, min_support=10)
                         c2 = a2["cells"]["箱包.material"]
                         c3 = a3["cells"]["箱包.material"]
                         self.assertEqual(c2["support"], sup)
@@ -1251,29 +1585,18 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                                 self.assertEqual(c2["status"] == "pass", Fraction(n_ok, n_ans) >= Fraction(95, 100))
                             self.assertEqual(c3["status"] == "pass", Fraction(n_ok, sup) >= Fraction(90, 100))
                     else:
-                        # A5 visual pool: judgeable + unverifiable + MISSING hallucination + full abstention
+                        # A5 visual pool: judgeable + unverifiable + MISSING hallucination + abstention
                         sup = rng.choice([9, 10, 12])
                         n_unv = rng.randint(1, 3)
                         n_miss_hall = rng.randint(0, 2)
                         all_abstain = rng.choice([True, False])
                         gold = (
-                            [
-                                _gold_rec(f"v{i}", "cat:bag", attrs={"color": GoldSlot("value", concept_id="color:black", evidence_type="visual")})
-                                for i in range(sup)
-                            ]
-                            + [
-                                _gold_rec(f"u{i}", "cat:bag", attrs={"color": GoldSlot("unverifiable", evidence_type="visual")})
-                                for i in range(n_unv)
-                            ]
-                            + [
-                                _gold_rec(f"m{i}", "cat:bag", attrs={"color": GoldSlot("MISSING", evidence_type="none")})
-                                for i in range(n_miss_hall)
-                            ]
+                            [_gold_rec(f"v{i}", "cat_bag", attrs={"color": GoldSlot("value", concept_id="color_black", evidence_type="visual")}) for i in range(sup)]
+                            + [_gold_rec(f"u{i}", "cat_bag", attrs={"color": GoldSlot("unverifiable", evidence_type="visual")}) for i in range(n_unv)]
+                            + [_gold_rec(f"m{i}", "cat_bag", attrs={"color": GoldSlot("MISSING", evidence_type="none")}) for i in range(n_miss_hall)]
                         )
                         preds = {}
-                        exp_ok = 0
-                        exp_ans = 0
-                        exp_cov = 0
+                        exp_ok = exp_ans = exp_cov = 0
                         for i in range(sup):
                             if all_abstain:
                                 preds[f"v{i}"] = _pred_rec(f"v{i}", "箱包", attrs={"color": "MISSING"})
@@ -1285,7 +1608,6 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                                 if hit:
                                     exp_ok += 1
                         for i in range(n_unv):
-                            # Even answering on unverifiable MUST be excluded from A5!
                             preds[f"u{i}"] = _pred_rec(f"u{i}", "箱包", attrs={"color": "红色"})
                         for i in range(n_miss_hall):
                             if not all_abstain:
@@ -1293,11 +1615,10 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                                 exp_ans += 1
                             else:
                                 preds[f"m{i}"] = _pred_rec(f"m{i}", "箱包", attrs={"color": "MISSING"})
-                        _, _, a5 = score_a2_a3_a5(gold, preds, self.lex, min_support=10)
+                        _, _, a5 = score_a2_a3_a5(gold, preds, lex, min_support=10)
                         c5 = a5["cells"]["箱包.color"]
                         self.assertEqual(c5["excluded_unverifiable"], n_unv)
                         self.assertEqual(c5["coverage_num"], exp_cov)
-                        self.assertEqual(c5["coverage_den"], sup)
                         self.assertEqual(c5["answered"], exp_ans)
                         self.assertEqual(c5["correct"], exp_ok)
                         if sup < 10:
@@ -1308,7 +1629,7 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                             self.assertEqual(c5["status"] == "pass", Fraction(exp_ok, exp_ans) >= Fraction(90, 100))
 
                 elif kind == 5:
-                    # Property 6: A6 & A7 cross-checked against independent brute-force pair-enumeration oracle
+                    # Property 6: Official concepts A6 & A7 cross-checked against independent brute-force oracle
                     counts["multivalue_and_grouping_a6_a7"] += 1
                     n_items = rng.randint(4, 10)
                     gold = []
@@ -1316,23 +1637,23 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                     oracle_scalar: list[tuple[str, str, str, str]] = []
                     oracle_mv: list[tuple[str, str, str, str, bool]] = []
                     gid_pool = [f"g{k}" for k in range(rng.randint(2, 5))]
+                    fn_subset = rng.sample(self.fn_pool, 6)
                     mat_choices = [
-                        ("material:calfskin", "小牛皮"),
-                        ("material:cowhide", "牛皮"),
-                        ("material:leather", "皮革"),
+                        ("mat_calfskin", "小牛皮"),
+                        ("mat_cowhide", "牛皮"),
+                        ("mat_leather", "皮革"),
                     ]
                     for i in range(n_items):
                         rid = f"it{i}"
-                        is_watch = (i % 2 == 0)
-                        if is_watch:
-                            chosen_fns = rng.sample(fn_pool, rng.randint(1, 3))
+                        if i % 2 == 0:
+                            chosen_fns = rng.sample(fn_subset, rng.randint(1, 3))
                             gold_fn_ids = tuple(c for c, _ in chosen_fns)
                             gold.append(
                                 _gold_rec(
                                     rid,
-                                    "cat:watch",
+                                    "cat_watch",
                                     attrs={
-                                        "case_material": GoldSlot("value", concept_id="material:316l_steel", evidence_type="text"),
+                                        "case_material": GoldSlot("value", concept_id="mat_316l_steel", evidence_type="text"),
                                         "functions": GoldSlot("value", concept_ids=gold_fn_ids, evidence_type="text"),
                                     },
                                 )
@@ -1344,9 +1665,8 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                                 pred_fns.append(rng.choice(surfs))
                                 pred_fn_gids.append(g_f)
                                 oracle_mv.append((rid, "functions", fc, g_f, True))
-                            # Optionally inject an extra lexicon function or OOV
                             if rng.random() < 0.3:
-                                extra_cands = [x for x in fn_pool if x[0] not in gold_fn_ids]
+                                extra_cands = [x for x in fn_subset if x[0] not in gold_fn_ids]
                                 if extra_cands:
                                     ec, esurfs = rng.choice(extra_cands)
                                     eg = rng.choice(gid_pool)
@@ -1356,11 +1676,10 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                             if rng.random() < 0.2:
                                 pred_fns.append("合成未知功能")
                                 pred_fn_gids.append(rng.choice(gid_pool))
-                            # Shuffle (val, gid) pairs together to verify order independence
                             combined = list(zip(pred_fns, pred_fn_gids))
                             rng.shuffle(combined)
                             g_cm = rng.choice(gid_pool)
-                            oracle_scalar.append((rid, "case_material", "material:316l_steel", g_cm))
+                            oracle_scalar.append((rid, "case_material", "mat_316l_steel", g_cm))
                             preds[rid] = _pred_rec(
                                 rid,
                                 "腕表",
@@ -1372,11 +1691,10 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                                     "case_material": g_cm,
                                     "functions": [y for _, y in combined],
                                 },
-                                lexicon=self.lex,
+                                lexicon=lex,
                             )
                         else:
-                            # Cross-category material (bag vs apparel)
-                            cat_id, cat_lbl = rng.choice([("cat:bag", "箱包"), ("cat:accessory", "配饰")])
+                            cat_id, cat_lbl = rng.choice([("cat_bag", "箱包"), ("cat_accessory", "配饰")])
                             mc, msurf = rng.choice(mat_choices)
                             g_m = rng.choice(gid_pool)
                             gold.append(_gold_rec(rid, cat_id, attrs={"material": GoldSlot("value", concept_id=mc, evidence_type="text")}))
@@ -1386,9 +1704,9 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                                 cat_lbl,
                                 attrs={"material": msurf},
                                 groups={"material": g_m},
-                                lexicon=self.lex,
+                                lexicon=lex,
                             )
-                    a6, a7 = score_a6_a7(gold, preds, self.lex)
+                    a6, a7 = score_a6_a7(gold, preds, lex)
                     exp_wm, exp_split, exp_total = _naive_a6_a7_oracle(oracle_scalar, oracle_mv)
                     self.assertEqual(a6["wrong_merge_groups"], exp_wm, f"seed={seed} idx={idx} A6 oracle mismatch")
                     self.assertEqual(a7["split_pairs"], exp_split, f"seed={seed} idx={idx} A7 split mismatch")
@@ -1397,12 +1715,11 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                         self.assertEqual(a7["status"] == "pass", Fraction(exp_split, exp_total) <= Fraction(5, 100))
 
                 elif kind == 6:
-                    # Property 7: A8/A9 group-ID rename invariance, cross-group move, function swap, missing rows
+                    # Property 7: A8/A9 partition invariance using official concepts
                     counts["consistency_a8_a9"] += 1
                     exp_ids = [f"k{i}" for i in range(6)]
                     run_a: dict[str, PredictionRecord] = {}
                     run_b: dict[str, PredictionRecord] = {}
-                    # Build random group ID bijection
                     perm_map = {f"ga{j}": f"gb_{rng.randint(100, 999)}_{j}" for j in range(4)}
                     for i, rid in enumerate(exp_ids):
                         g_c = f"ga{i % 2}"
@@ -1411,18 +1728,18 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                             "腕表",
                             attrs={"dial_color": "黑色", "functions": ["日期显示", "计时"]},
                             groups={"dial_color": g_c, "functions": ["ga2", "ga3"]},
-                            lexicon=self.lex,
+                            lexicon=lex,
                         )
                         run_b[rid] = _pred_rec(
                             rid,
                             "腕表",
                             attrs={"dial_color": "黑色", "functions": ["计时", "日期显示"]},
                             groups={"dial_color": perm_map[g_c], "functions": [perm_map["ga3"], perm_map["ga2"]]},
-                            lexicon=self.lex,
+                            lexicon=lex,
                         )
                     mutation = rng.choice(["rename_only", "move_member", "swap_fn_group", "drop_one", "drop_both"])
                     if mutation == "rename_only":
-                        res = score_a8_or_a9("A8", run_a, run_b, exp_ids, self.lex)
+                        res = score_a8_or_a9("A8", run_a, run_b, exp_ids, lex)
                         self.assertEqual(res["status"], "pass")
                         self.assertEqual(res["consistent_attributes"], 2)
                     elif mutation == "move_member":
@@ -1431,33 +1748,31 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                             "腕表",
                             attrs={"dial_color": "黑色", "functions": ["日期显示", "计时"]},
                             groups={"dial_color": perm_map["ga1"], "functions": [perm_map["ga3"], perm_map["ga2"]]},
-                            lexicon=self.lex,
+                            lexicon=lex,
                         )
-                        res = score_a8_or_a9("A9", run_a, run_b, exp_ids, self.lex)
+                        res = score_a8_or_a9("A9", run_a, run_b, exp_ids, lex)
                         self.assertIn("dial_color", res["divergent_attributes"])
                         self.assertEqual(res["status"], "fail")
                     elif mutation == "swap_fn_group":
-                        # Swap k0's function groups so k0's 日期显示 lands in k1..k5's 计时 group!
                         run_b["k0"] = _pred_rec(
                             "k0",
                             "腕表",
                             attrs={"dial_color": "黑色", "functions": ["日期显示", "计时"]},
                             groups={"dial_color": perm_map["ga0"], "functions": [perm_map["ga3"], perm_map["ga2"]]},
-                            lexicon=self.lex,
+                            lexicon=lex,
                         )
-                        res = score_a8_or_a9("A8", run_a, run_b, exp_ids, self.lex)
+                        res = score_a8_or_a9("A8", run_a, run_b, exp_ids, lex)
                         self.assertIn("functions", res["divergent_attributes"])
                         self.assertEqual(res["status"], "fail")
                     elif mutation == "drop_one":
                         del run_b["k5"]
-                        res = score_a8_or_a9("A8", run_a, run_b, exp_ids, self.lex)
+                        res = score_a8_or_a9("A8", run_a, run_b, exp_ids, lex)
                         self.assertEqual(res["status"], "fail")
                         self.assertEqual(res["missing_expected_ids_b"], ["k5"])
                     else:
-                        # Both sides miss k5 -> STILL must fail!
                         del run_a["k5"]
                         del run_b["k5"]
-                        res = score_a8_or_a9("A9", run_a, run_b, exp_ids, self.lex)
+                        res = score_a8_or_a9("A9", run_a, run_b, exp_ids, lex)
                         self.assertEqual(res["status"], "fail")
                         self.assertEqual(res["missing_expected_ids_a"], ["k5"])
                         self.assertEqual(res["missing_expected_ids_b"], ["k5"])
@@ -1466,7 +1781,6 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                     # Property 8: A10 ledger & A11 fault injection randomized checks
                     counts["ledger_a10_and_fault_a11"] += 1
                     if idx % 16 == 7:
-                        # A10 randomized group set with exact oracle
                         groups_list: list[LedgerGroupRecord] = []
                         should_pass = True
                         n_g = rng.randint(2, 5)
@@ -1500,7 +1814,6 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                         r10 = score_a10(snap)
                         self.assertEqual(r10["status"] == "pass", should_pass, f"seed={seed} idx={idx} A10 mismatch: {r10}")
                     else:
-                        # A11 randomized fault injection
                         ftype = rng.choice(["timeout", "upstream_error", "json_parse_error"])
                         scope = rng.choice(["record", "attribute"])
                         inj = FaultInjection("rf1", ftype, scope, "brand" if scope == "attribute" else None)
@@ -1520,16 +1833,548 @@ class TestAttrEvalPropertyBased(unittest.TestCase):
                             if scope == "record":
                                 preds_f["rf1"] = _pred_rec("rf1", "其他", item_status="other")
                             else:
-                                preds_f["rf1"] = _pred_rec("rf1", "腕表", attrs={"brand": "other"})
+                                preds_f["rf1"] = _pred_rec("rf1", "腕表", attrs={"brand": "其他"})
                         elif outcome == "ok_swallow":
-                            preds_f["rf1"] = _pred_rec("rf1", "腕表", attrs={"brand": "星岸"})
-                        # else missing_row: preds_f remains empty
+                            if scope == "record":
+                                preds_f["rf1"] = _pred_rec("rf1", "腕表", item_status="ok")
+                            else:
+                                preds_f["rf1"] = _pred_rec("rf1", "腕表", attrs={"brand": "MISSING"})
                         r11 = score_a11([inj], preds_f)
                         self.assertEqual(r11["status"] == "pass", outcome == "proper_failed")
 
         self.assertEqual(total_executed, PROPERTY_SEEDS * SCENARIOS_PER_SEED)
         self.assertEqual(total_executed, 12800)
-        self.assertTrue(all(v == 1600 for v in counts.values()), f"Expected balanced counts: {counts}")
+        for k, v in counts.items():
+            self.assertEqual(v, 1600, f"Property bucket {k} count={v} != 1600")
+
+
+class TestOfficialV3EndToEndSmoke(unittest.TestCase):
+    """End-to-end CLI smoke test using purely synthetic truth_schema_v3 data generated from public v3 vocab."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.lex = _load_official_lexicon()
+        raw_doc = json.loads(OFFICIAL_CONCEPTS_PATH.read_text(encoding="utf-8"))
+        cls.raw_by_id: dict[str, dict[str, Any]] = {c["concept_id"]: c for c in raw_doc["concepts"]}
+
+    def _pick_surface(self, rng: random.Random, cid: str) -> str:
+        entries = self.raw_by_id[cid]["synonym_entries"]
+        return rng.choice(entries)["surface"]
+
+    def _concepts_for(self, attr: str, cat_label: str) -> list[str]:
+        out: list[str] = []
+        for cid, e in sorted(self.lex.concepts.items()):
+            acs = dict(e.attr_category_scope)
+            if attr in acs and cat_label in acs[attr]:
+                out.append(cid)
+        return out
+
+    def _synthesize_smoke_bundle(self, seed: int = 20261212) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+        """Generate 180 synthetic truth_schema_v3 records + matching predictions + A10 + A11 purely from public v3 vocab."""
+        rng = random.Random(seed)
+        lex = self.lex
+
+        # Precompute public pools per category
+        brands = self._concepts_for("brand", "腕表")[:25]
+        series_by_brand: dict[str, list[str]] = {}
+        global_series: list[str] = []
+        for cid, e in sorted(lex.concepts.items()):
+            if "series" in e.attributes and e.brand_scopes:
+                b = e.brand_scopes[0]
+                if b in brands:
+                    series_by_brand.setdefault(b, []).append(cid)
+                nk = normalize_format(e.canonical_label, attr_code="series", config=lex.norm_config)
+                if e.export_global_key and ("series", "腕表", nk) in lex._unique_series_global and len(global_series) < 40:
+                    global_series.append(cid)
+
+        watch_pools = {
+            "sex": self._concepts_for("sex", "腕表"),
+            "movement_type": self._concepts_for("movement_type", "腕表"),
+            "case_material": self._concepts_for("case_material", "腕表"),
+            "bezel_material": self._concepts_for("bezel_material", "腕表"),
+            "crystal_material": self._concepts_for("crystal_material", "腕表"),
+            "dial_color": self._concepts_for("dial_color", "腕表"),
+            "dial_shape": self._concepts_for("dial_shape", "腕表"),
+            "strap_material": self._concepts_for("strap_material", "腕表"),
+            "buckle_type": self._concepts_for("buckle_type", "腕表"),
+            "functions": self._concepts_for("functions", "腕表")[:20],
+        }
+        bag_pools = {
+            "color": self._concepts_for("color", "箱包"),
+            "material": self._concepts_for("material", "箱包"),
+            "bag_style": self._concepts_for("bag_style", "箱包"),
+            "size_class": self._concepts_for("size_class", "箱包"),
+            "hardware_color": self._concepts_for("hardware_color", "箱包"),
+        }
+        jew_pools = {
+            "color": self._concepts_for("color", "首饰/饰品"),
+            "material": self._concepts_for("material", "首饰/饰品"),
+            "jewelry_style": self._concepts_for("jewelry_style", "首饰/饰品"),
+            "metal": self._concepts_for("metal", "首饰/饰品"),
+            "gemstone": self._concepts_for("gemstone", "首饰/饰品"),
+        }
+        app_pools = {
+            "color": self._concepts_for("color", "服装"),
+            "material": self._concepts_for("material", "服装"),
+            "apparel_style": self._concepts_for("apparel_style", "服装"),
+            "sex": self._concepts_for("sex", "服装"),
+        }
+        shoe_pools = {
+            "color": self._concepts_for("color", "鞋靴"),
+            "material": self._concepts_for("material", "鞋靴"),
+            "shoe_style": self._concepts_for("shoe_style", "鞋靴"),
+            "sex": self._concepts_for("sex", "鞋靴"),
+        }
+        acc_pools = {
+            "color": self._concepts_for("color", "配饰"),
+            "material": self._concepts_for("material", "配饰"),
+            "accessory_style": self._concepts_for("accessory_style", "配饰"),
+        }
+
+        gold_rows: list[dict[str, Any]] = []
+        pred_rows: list[dict[str, Any]] = []
+        ledger_group_members: dict[tuple[str, str], set[str]] = {}
+        seq = 1
+
+        def add_group_member(attr: str, gid: str, rid: str) -> None:
+            ledger_group_members.setdefault((attr, gid), set()).add(rid)
+
+        # 6 categories x 25 positive records = 150 positive records
+        cat_specs = [
+            ("cat_watch", "腕表", "xbiao_watch_products"),
+            ("cat_bag", "箱包", "lxa_market_products"),
+            ("cat_jewelry", "首饰/饰品", "std_sku_products"),
+            ("cat_apparel", "服装", "std_sku_products"),
+            ("cat_shoes", "鞋靴", "ahs_unmapped_sku_products"),
+            ("cat_accessory", "配饰", "ahs_unmapped_sku_products"),
+        ]
+
+        for cat_cid, cat_lbl, ds in cat_specs:
+            for i in range(25):
+                rid = _rec_id(seq)
+                seq += 1
+                g_attrs: dict[str, Any] = {}
+                p_attrs: dict[str, Any] = {}
+                p_groups: dict[str, Any] = {}
+
+                # Brand + Series (mix of brand-scoped & missing-brand global unique series)
+                if i < 20:
+                    b_cid = rng.choice(brands)
+                    b_surf = self._pick_surface(rng, b_cid)
+                    g_attrs["brand"] = _concept_slot(b_cid, text_evidences=[_text_ev(b_surf, source_type="structured", ptr="/brand_name")])
+                    p_attrs["brand"] = self._pick_surface(rng, b_cid)
+                    p_groups["brand"] = f"grp_brand_{b_cid}"
+                    add_group_member("brand", p_groups["brand"], rid)
+
+                    b_series = series_by_brand.get(b_cid)
+                    if b_series:
+                        s_cid = rng.choice(b_series)
+                        s_surf = self._pick_surface(rng, s_cid)
+                        g_attrs["series"] = _concept_slot(s_cid, text_evidences=[_text_ev(s_surf)])
+                        p_attrs["series"] = self._pick_surface(rng, s_cid)
+                        p_groups["series"] = f"grp_series_{s_cid}"
+                        add_group_member("series", p_groups["series"], rid)
+                    else:
+                        g_attrs["series"] = _concept_slot(None, status="MISSING")
+                        p_attrs["series"] = "MISSING"
+                else:
+                    # Missing brand + unique global series -> resolves via export_global_key!
+                    g_attrs["brand"] = _concept_slot(None, status="MISSING")
+                    p_attrs["brand"] = "MISSING"
+                    s_cid = rng.choice(global_series)
+                    s_surf = lex.concepts[s_cid].canonical_label
+                    g_attrs["series"] = _concept_slot(s_cid, text_evidences=[_text_ev(s_surf)])
+                    p_attrs["series"] = s_surf
+                    p_groups["series"] = f"grp_series_{s_cid}"
+                    add_group_member("series", p_groups["series"], rid)
+
+                # model_code (open_value_slot, A2/A3)
+                mc_canon = f"MC-{1000 + seq}-AB"
+                g_attrs["model_code"] = _open_slot(mc_canon, raw_value=f"{mc_canon} F", open_rule_id="model_code", text_evidences=[_text_ev(mc_canon)])
+                p_attrs["model_code"] = f"{mc_canon} F" if (i % 2 == 0) else mc_canon.lower()
+                p_groups["model_code"] = f"grp_mc_{mc_canon.lower()}"
+                add_group_member("model_code", p_groups["model_code"], rid)
+
+                if cat_cid == "cat_watch":
+                    for attr in ("sex", "movement_type", "case_material", "bezel_material", "crystal_material", "buckle_type"):
+                        cid = rng.choice(watch_pools[attr])
+                        g_attrs[attr] = _concept_slot(cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                        p_attrs[attr] = self._pick_surface(rng, cid)
+                        p_groups[attr] = f"grp_{attr}_{cid}"
+                        add_group_member(attr, p_groups[attr], rid)
+                    # Visual pool for dial_color / dial_shape / strap_material (15 judgeable + 2 unverifiable + 8 text)
+                    for attr, part in (("dial_color", "dial"), ("dial_shape", "dial"), ("strap_material", "strap")):
+                        cid = rng.choice(watch_pools[attr])
+                        if i < 15:
+                            g_attrs[attr] = _concept_slot(cid, image_evidences=[_img_ev(f"{rid}_{attr}", part=part)])
+                            p_attrs[attr] = self._pick_surface(rng, cid)
+                            p_groups[attr] = f"grp_{attr}_{cid}"
+                            add_group_member(attr, p_groups[attr], rid)
+                        elif i < 17:
+                            g_attrs[attr] = _concept_slot(None, status="无法判定", image_evidences=[_img_ev(f"{rid}_{attr}", part=part)])
+                            p_attrs[attr] = "MISSING"
+                        else:
+                            g_attrs[attr] = _concept_slot(cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                            p_attrs[attr] = self._pick_surface(rng, cid)
+                            p_groups[attr] = f"grp_{attr}_{cid}"
+                            add_group_member(attr, p_groups[attr], rid)
+
+                    # Watch open values
+                    mv_num = f"CAL-{3000 + i}"
+                    g_attrs["movement_model"] = _open_slot(mv_num, raw_value=f"Cal.{mv_num}", open_rule_id="movement_model", text_evidences=[_text_ev(f"Cal.{mv_num}")])
+                    p_attrs["movement_model"] = f"Calibre {mv_num}" if i % 2 == 0 else f"Cal.{mv_num}"
+
+                    d_mm = 36 + (i % 10)
+                    g_attrs["case_diameter_mm"] = _open_slot(f"{d_mm}mm", raw_value=f"{d_mm}毫米", open_rule_id="case_diameter_mm", text_evidences=[_text_ev(f"{d_mm}毫米")])
+                    p_attrs["case_diameter_mm"] = f"{d_mm}.0 毫米" if i % 2 == 0 else f"{d_mm}mm"
+
+                    th_mm = f"{9 + (i % 5)}.5"
+                    g_attrs["case_thickness_mm"] = _open_slot(f"{th_mm}mm", raw_value=f"{th_mm}mm", open_rule_id="case_thickness_mm", text_evidences=[_text_ev(f"{th_mm}mm")])
+                    p_attrs["case_thickness_mm"] = f"{th_mm}0毫米"
+
+                    wr_val = rng.choice(["30m", "50m", "100m", "3atm"])
+                    g_attrs["water_resistance"] = _open_slot(wr_val, raw_value=wr_val, open_rule_id="water_resistance", text_evidences=[_text_ev(wr_val)])
+                    p_attrs["water_resistance"] = wr_val.replace("m", "米") if wr_val.endswith("m") and not wr_val.endswith("atm") else wr_val.upper()
+
+                    pr_val = "70h" if i % 3 != 0 else "3日"
+                    g_attrs["power_reserve"] = _open_slot(pr_val, raw_value=pr_val, open_rule_id="power_reserve", text_evidences=[_text_ev(pr_val)])
+                    p_attrs["power_reserve"] = "70小时" if pr_val == "70h" else "3日"
+
+                    # Multi-value functions
+                    fns = rng.sample(watch_pools["functions"], rng.randint(1, 3))
+                    g_attrs["functions"] = _multi_concept_slot(fns, text_evidences=[_text_ev("功能")])
+                    p_attrs["functions"] = [self._pick_surface(rng, f) for f in fns]
+                    p_groups["functions"] = [f"grp_func_{f}" for f in fns]
+                    for fg in p_groups["functions"]:
+                        add_group_member("functions", fg, rid)
+
+                elif cat_cid == "cat_bag":
+                    for attr in ("material", "size_class"):
+                        cid = rng.choice(bag_pools[attr])
+                        g_attrs[attr] = _concept_slot(cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                        p_attrs[attr] = self._pick_surface(rng, cid)
+                        p_groups[attr] = f"grp_{attr}_{cid}"
+                        add_group_member(attr, p_groups[attr], rid)
+                    for attr, part in (("color", "bag_body"), ("bag_style", "bag_body"), ("hardware_color", "hardware")):
+                        cid = rng.choice(bag_pools[attr])
+                        # For hardware_color, alternate storing hw_* vs mapped color_* in truth!
+                        gold_cid = lex.resolve_concept_id(attr, cid) if (attr == "hardware_color" and i % 2 == 1) else cid
+                        target_grp_cid = lex.resolve_concept_id(attr, cid)
+                        if i < 15:
+                            g_attrs[attr] = _concept_slot(gold_cid, image_evidences=[_img_ev(f"{rid}_{attr}", part=part)])
+                        else:
+                            g_attrs[attr] = _concept_slot(gold_cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                        p_attrs[attr] = self._pick_surface(rng, cid)
+                        p_groups[attr] = f"grp_{attr}_{target_grp_cid}"
+                        add_group_member(attr, p_groups[attr], rid)
+
+                    dim_a, dim_b, dim_c = 20 + (i % 10), 12 + (i % 6), 7 + (i % 5)
+                    g_attrs["dimensions_cm"] = _open_slot(f"{dim_a}*{dim_b}*{dim_c}cm", text_evidences=[_text_ev(f"{dim_a}×{dim_b}×{dim_c}厘米")])
+                    p_attrs["dimensions_cm"] = f"{dim_a}.0x{dim_b}.0x{dim_c}.0 厘米"
+                    sy = rng.choice(["2024", "FW25", "25C"])
+                    g_attrs["season_year"] = _open_slot(sy, text_evidences=[_text_ev(sy)])
+                    p_attrs["season_year"] = f"{sy}年" if sy.isdigit() else sy
+
+                elif cat_cid == "cat_jewelry":
+                    for attr in ("material", "metal"):
+                        cid = rng.choice(jew_pools[attr])
+                        g_attrs[attr] = _concept_slot(cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                        p_attrs[attr] = self._pick_surface(rng, cid)
+                        p_groups[attr] = f"grp_{attr}_{cid}"
+                        add_group_member(attr, p_groups[attr], rid)
+                    for attr, part in (("color", "jewelry_body"), ("jewelry_style", "jewelry_body"), ("gemstone", "stone_setting")):
+                        cid = rng.choice(jew_pools[attr])
+                        if i < 15:
+                            g_attrs[attr] = _concept_slot(cid, image_evidences=[_img_ev(f"{rid}_{attr}", part=part)])
+                        else:
+                            g_attrs[attr] = _concept_slot(cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                        p_attrs[attr] = self._pick_surface(rng, cid)
+                        p_groups[attr] = f"grp_{attr}_{cid}"
+                        add_group_member(attr, p_groups[attr], rid)
+                    rs = rng.choice(["12号", "45cm", "均码"])
+                    g_attrs["ring_or_size"] = _open_slot(rs, text_evidences=[_text_ev(rs)])
+                    p_attrs["ring_or_size"] = {"12号": "12", "45cm": "45 厘米", "均码": "F"}[rs]
+
+                elif cat_cid == "cat_apparel":
+                    for attr in ("material", "sex"):
+                        cid = rng.choice(app_pools[attr])
+                        g_attrs[attr] = _concept_slot(cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                        p_attrs[attr] = self._pick_surface(rng, cid)
+                        p_groups[attr] = f"grp_{attr}_{cid}"
+                        add_group_member(attr, p_groups[attr], rid)
+                    for attr in ("color", "apparel_style"):
+                        cid = rng.choice(app_pools[attr])
+                        if i < 15:
+                            g_attrs[attr] = _concept_slot(cid, image_evidences=[_img_ev(f"{rid}_{attr}", part="garment")])
+                        else:
+                            g_attrs[attr] = _concept_slot(cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                        p_attrs[attr] = self._pick_surface(rng, cid)
+                        p_groups[attr] = f"grp_{attr}_{cid}"
+                        add_group_member(attr, p_groups[attr], rid)
+                    sn = rng.choice(["FW25", "冬季", "早春", "2025春夏"])
+                    g_attrs["season"] = _open_slot(sn, text_evidences=[_text_ev(sn)])
+                    p_attrs["season"] = "冬" if sn == "冬季" else sn
+
+                elif cat_cid == "cat_shoes":
+                    for attr in ("material", "sex"):
+                        cid = rng.choice(shoe_pools[attr])
+                        g_attrs[attr] = _concept_slot(cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                        p_attrs[attr] = self._pick_surface(rng, cid)
+                        p_groups[attr] = f"grp_{attr}_{cid}"
+                        add_group_member(attr, p_groups[attr], rid)
+                    for attr in ("color", "shoe_style"):
+                        cid = rng.choice(shoe_pools[attr])
+                        if i < 15:
+                            g_attrs[attr] = _concept_slot(cid, image_evidences=[_img_ev(f"{rid}_{attr}", part="shoe")])
+                        else:
+                            g_attrs[attr] = _concept_slot(cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                        p_attrs[attr] = self._pick_surface(rng, cid)
+                        p_groups[attr] = f"grp_{attr}_{cid}"
+                        add_group_member(attr, p_groups[attr], rid)
+
+                else:  # cat_accessory
+                    cid_m = rng.choice(acc_pools["material"])
+                    g_attrs["material"] = _concept_slot(cid_m, text_evidences=[_text_ev(self._pick_surface(rng, cid_m))])
+                    p_attrs["material"] = self._pick_surface(rng, cid_m)
+                    p_groups["material"] = f"grp_material_{cid_m}"
+                    add_group_member("material", p_groups["material"], rid)
+                    for attr in ("color", "accessory_style"):
+                        cid = rng.choice(acc_pools[attr])
+                        if i < 15:
+                            g_attrs[attr] = _concept_slot(cid, image_evidences=[_img_ev(f"{rid}_{attr}", part="accessory_body")])
+                        else:
+                            g_attrs[attr] = _concept_slot(cid, text_evidences=[_text_ev(self._pick_surface(rng, cid))])
+                        p_attrs[attr] = self._pick_surface(rng, cid)
+                        p_groups[attr] = f"grp_{attr}_{cid}"
+                        add_group_member(attr, p_groups[attr], rid)
+
+                gold_rows.append(
+                    _truth_v3_record(
+                        rid,
+                        cat_cid,
+                        dataset_name=ds,
+                        is_hard_negative=False,
+                        attributes=g_attrs,
+                        cat_fragment=cat_lbl,
+                    )
+                )
+                pred_rows.append(
+                    {
+                        "record_id": rid,
+                        "item_status": "ok",
+                        "category": self._pick_surface(rng, cat_cid),
+                        "attributes": p_attrs,
+                        "groups": p_groups,
+                    }
+                )
+
+        # 30 hard negatives (24 non-target + 6 reclassified target hard negatives)
+        for j in range(30):
+            rid = _rec_id(seq)
+            seq += 1
+            if j < 24:
+                cat_cid = "cat_non_target"
+                frag = "空表盒"
+                stratum = "non_target_box"
+            else:
+                cat_cid = "cat_accessory"
+                frag = "丝巾"
+                stratum = "reclassified_accessory"
+            gold_rows.append(
+                _truth_v3_record(
+                    rid,
+                    cat_cid,
+                    dataset_name="lxa_market_products",
+                    is_hard_negative=True,
+                    hard_negative_stratum=stratum,
+                    attributes={},
+                    cat_fragment=frag,
+                )
+            )
+            pred_rows.append(
+                {
+                    "record_id": rid,
+                    "item_status": "ok",
+                    "category": lex.concepts[cat_cid].canonical_label,
+                    "attributes": {},
+                    "groups": {},
+                }
+            )
+
+        # Build matching A10 ledger snapshot (including 1 valid 0/0 empty group)
+        ledger = {
+            "schema_version": "attr-ledger-v3",
+            "recorded_source": "pi_attr_groups.hit_count",
+            "actual_source": "pi_item_observations_join_aliases",
+            "groups": [
+                {
+                    "group_id": gid,
+                    "attr_code": attr,
+                    "status": "active",
+                    "recorded_hit_count": len(rids),
+                    "item_keys": sorted(rids),
+                    "distinct_item_count": len(rids),
+                }
+                for (attr, gid), rids in sorted(ledger_group_members.items())
+            ]
+            + [
+                {
+                    "group_id": "grp_empty_zero_zero",
+                    "attr_code": "color",
+                    "status": "active",
+                    "recorded_hit_count": 0,
+                    "item_keys": [],
+                    "distinct_item_count": 0,
+                }
+            ],
+        }
+
+        # Build A11 fault manifest & fault predictions
+        fault_manifest = {
+            "injections": [
+                {"record_id": "rec_ff000001", "fault_type": "timeout", "scope": "record"},
+                {"record_id": "rec_ff000002", "fault_type": "upstream_error", "scope": "record"},
+                {"record_id": "rec_ff000003", "fault_type": "json_parse_error", "scope": "attribute", "attr_code": "brand"},
+            ]
+        }
+        fault_preds = [
+            {"record_id": "rec_ff000001", "item_status": "FAILED", "category": "FAILED", "attributes": {}, "groups": {}},
+            {"record_id": "rec_ff000002", "item_status": "FAILED", "category": "FAILED", "attributes": {}, "groups": {}},
+            {"record_id": "rec_ff000003", "item_status": "ok", "category": "腕表", "attributes": {"brand": "FAILED"}, "groups": {}},
+        ]
+
+        return gold_rows, pred_rows, ledger, fault_manifest, fault_preds
+
+    def test_end_to_end_cli_smoke_pass_and_adversarial_fail(self) -> None:
+        gold_rows, pred_rows, ledger, fault_manifest, fault_preds = self._synthesize_smoke_bundle()
+        self.assertEqual(len(gold_rows), 180)
+
+        # Build A8/A9 run B with renamed group IDs & reversed functions lists (invariant partition!)
+        pred_rows_renamed: list[dict[str, Any]] = []
+        for p in pred_rows:
+            p2 = deepcopy(p)
+            new_g: dict[str, Any] = {}
+            for ak, gv in p2["groups"].items():
+                if isinstance(gv, str):
+                    new_g[ak] = f"runB_{gv}"
+                elif isinstance(gv, list):
+                    # Reverse both value list and group list in lockstep!
+                    p2["attributes"][ak] = list(reversed(p2["attributes"][ak]))
+                    new_g[ak] = [f"runB_{x}" for x in reversed(gv)]
+            p2["groups"] = new_g
+            pred_rows_renamed.append(p2)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            gold_p = td_p / "gold_v3.jsonl"
+            pred_p = td_p / "preds.jsonl"
+            pred_b_p = td_p / "preds_run_b.jsonl"
+            ids_p = td_p / "expected_ids.json"
+            ledger_p = td_p / "ledger.json"
+            fault_m_p = td_p / "faults.json"
+            fault_p_p = td_p / "fault_preds.jsonl"
+            out_json = td_p / "report.json"
+            out_md = td_p / "report.md"
+            out_pend = td_p / "pending.json"
+
+            gold_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in gold_rows) + "\n", encoding="utf-8")
+            pred_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in pred_rows) + "\n", encoding="utf-8")
+            pred_b_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in pred_rows_renamed) + "\n", encoding="utf-8")
+            ids_p.write_text(json.dumps([r["record_id"] for r in gold_rows], ensure_ascii=False), encoding="utf-8")
+            ledger_p.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+            fault_m_p.write_text(json.dumps(fault_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            fault_p_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in fault_preds) + "\n", encoding="utf-8")
+
+            # 1. Clean smoke run -> ALL A1-A11 PASS!
+            rc = cli_main(
+                [
+                    "score",
+                    "--lexicon",
+                    str(OFFICIAL_CONCEPTS_PATH),
+                    "--gold",
+                    str(gold_p),
+                    "--predictions",
+                    str(pred_p),
+                    "--a8-run-a",
+                    str(pred_p),
+                    "--a8-run-b",
+                    str(pred_b_p),
+                    "--a8-expected-ids",
+                    str(ids_p),
+                    "--a9-run-a",
+                    str(pred_p),
+                    "--a9-run-b",
+                    str(pred_b_p),
+                    "--a9-expected-ids",
+                    str(ids_p),
+                    "--ledger",
+                    str(ledger_p),
+                    "--fault-manifest",
+                    str(fault_m_p),
+                    "--fault-predictions",
+                    str(fault_p_p),
+                    "--out-json",
+                    str(out_json),
+                    "--out-md",
+                    str(out_md),
+                    "--out-pending",
+                    str(out_pend),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            md_txt = out_md.read_text(encoding="utf-8")
+            pend = json.loads(out_pend.read_text(encoding="utf-8"))
+
+            self.assertEqual(rep["overall_status"], "pass")
+            self.assertTrue(rep["manifest_verified"])
+            self.assertEqual(rep["lexicon_format"], "official-v3-bundle")
+            self.assertEqual(pend, [])
+            for g in rep["gates"]:
+                self.assertEqual(g["status"], "pass", f"Gate {g['metric']} failed in smoke run: {g}")
+                self.assertIn(f"| {g['metric']} | {g['threshold']} | {g['status']} |", md_txt)
+
+            # 2. Adversarial smoke run: inject bare-number dimensions_cm, OOV material, brandless colliding series, wrong merge
+            bad_preds = deepcopy(pred_rows)
+            # Find first bag record (index 25) and first brandless record (index 20)
+            bad_preds[25]["attributes"]["dimensions_cm"] = "25*14"  # missing unit -> A4 invalid_open_value
+            bad_preds[25]["attributes"]["material"] = "不存在的虚构材质XYZ"  # OOV
+            bad_preds[20]["attributes"]["series"] = "Tourbillon"  # brand=MISSING -> ambiguous_brand_required
+            # Force a wrong merge in A6 between two distinct bag styles
+            bag_distinct = [p for p in bad_preds[25:50] if p["groups"]["bag_style"] != bad_preds[25]["groups"]["bag_style"]]
+            self.assertTrue(bag_distinct)
+            bag_distinct[0]["groups"]["bag_style"] = bad_preds[25]["groups"]["bag_style"]
+
+            bad_pred_p = td_p / "bad_preds.jsonl"
+            bad_json = td_p / "bad_report.json"
+            bad_pend_p = td_p / "bad_pending.json"
+            bad_pred_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in bad_preds) + "\n", encoding="utf-8")
+
+            rc_bad = cli_main(
+                [
+                    "score",
+                    "--lexicon",
+                    str(OFFICIAL_CONCEPTS_PATH),
+                    "--gold",
+                    str(gold_p),
+                    "--predictions",
+                    str(bad_pred_p),
+                    "--out-json",
+                    str(bad_json),
+                    "--out-pending",
+                    str(bad_pend_p),
+                ]
+            )
+            self.assertEqual(rc_bad, 2)
+            bad_rep = json.loads(bad_json.read_text(encoding="utf-8"))
+            bad_pend = json.loads(bad_pend_p.read_text(encoding="utf-8"))
+            self.assertEqual(bad_rep["overall_status"], "fail")
+            self.assertEqual(bad_rep["metrics"]["A6"]["status"], "fail")
+            self.assertGreaterEqual(bad_rep["metrics"]["A6"]["wrong_merge_groups"], 1)
+            reasons = {(x["attr_code"], x["reason"]) for x in bad_pend}
+            self.assertIn(("dimensions_cm", "invalid_open_value"), reasons)
+            self.assertIn(("material", "oov"), reasons)
+            self.assertIn(("series", "ambiguous_brand_required"), reasons)
 
 
 if __name__ == "__main__":

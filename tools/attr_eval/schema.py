@@ -1,26 +1,40 @@
-"""Strict v3 schemas & loaders for gold truth, predictions, A10 ledger snapshots, and A11 faults.
+"""Strict v3 schemas & loaders aligned with `docs/attr-vocab/v3/truth_schema_v3.json`.
+
+Pure Python standard library validation (zero external dependencies like `jsonschema`).
 
 Key invariants:
-- Gold v3 MUST ONLY store concept IDs / open-value canonical keys and evidence metadata;
-  any legacy per-item synonym fields (`gold_value`, `acceptable_values`, `acceptable_categories`,
-  `item_synonyms`, `synonyms`) are REJECTED immediately with `SchemaValidationError`.
+- Gold records MUST strictly conform to `truth_schema_v3.json`:
+  * `schema_version == "3.0.0"`, `record_id` matching `^rec_[0-9a-f]{8,}$`,
+    `dataset_name` in the 4 official datasets, boolean `is_hard_negative`,
+    `category` as a `concept_slot`, and `attributes` mapping to `concept_slot`,
+    `multi_concept_slot`, or `open_value_slot`.
+  * `additionalProperties: false` enforced on record root, all 3 slot types,
+    `text_evidence`, and `image_evidence`.
+  * All legacy v1/v2 fields (`gold_value`, `acceptable_values`, `acceptable_categories`,
+    `item_synonyms`, `synonyms`, `hit_count`) and legacy pre-release synthetic gold fields
+    (`attr-gold-v3`, `role`, `category_concept_id`, `evidence_type`, `evidences`,
+    `status="value"`, `status="unverifiable"`) are REJECTED immediately with `SchemaValidationError`.
 - Multi-value attribute values and groups (`functions`) are paired BEFORE any sorting or deduping.
-  List-shaped group arrays with mismatched length raise `SchemaValidationError`.
 - Duplicate `record_id` in gold or predictions raises `SchemaValidationError`.
-- Lexicon version mismatch between gold and loaded lexicon raises `SchemaValidationError`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
+import re
 from typing import Any
 
 from tools.attr_eval.lexicon import ConceptLexicon
-from tools.attr_eval.normalize import detect_status_sentinel
+from tools.attr_eval.normalize import (
+    ALL_OPEN_VALUE_ATTRS,
+    detect_status_sentinel,
+    parse_open_value,
+)
 
-# Frozen spec Section 1.2 category -> non-category attributes
+# Frozen spec Section 1.2 / R2.2 category -> non-category attributes
 CATEGORY_ATTRIBUTES: dict[str, tuple[str, ...]] = {
     "腕表": (
         "brand",
@@ -94,7 +108,7 @@ CATEGORY_ATTRIBUTES: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Frozen spec Section 1.2 vision-allowed whitelist per category
+# Frozen spec Section 1.2 / R2.2 vision-allowed whitelist per category
 VISION_ALLOWED_ATTRIBUTES: dict[str, frozenset[str]] = {
     "腕表": frozenset({"dial_color", "dial_shape", "strap_material"}),
     "箱包": frozenset({"bag_style", "color", "hardware_color"}),
@@ -104,6 +118,59 @@ VISION_ALLOWED_ATTRIBUTES: dict[str, frozenset[str]] = {
     "配饰": frozenset({"accessory_style", "color"}),
 }
 
+# Official truth_schema_v3.json constraints
+TRUTH_SCHEMA_VERSION = "3.0.0"
+RECORD_ID_RE = re.compile(r"^rec_[0-9a-f]{8,}$")
+JSON_POINTER_RE = re.compile(r"^/")
+IMAGE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+VALID_DATASET_NAMES: frozenset[str] = frozenset(
+    {
+        "xbiao_watch_products",
+        "std_sku_products",
+        "lxa_market_products",
+        "ahs_unmapped_sku_products",
+    }
+)
+
+VALID_TRUTH_SLOT_STATUSES: frozenset[str] = frozenset({"ok", "MISSING", "无法判定"})
+VALID_TEXT_SOURCE_TYPES: frozenset[str] = frozenset({"text", "structured"})
+VALID_IMAGE_PARTS: frozenset[str] = frozenset(
+    {
+        "overall",
+        "dial",
+        "case",
+        "bezel",
+        "strap",
+        "bag_body",
+        "hardware",
+        "jewelry_body",
+        "stone_setting",
+        "garment",
+        "shoe",
+        "accessory_body",
+    }
+)
+
+_REQUIRED_ROOT_KEYS: frozenset[str] = frozenset(
+    {"schema_version", "record_id", "dataset_name", "is_hard_negative", "category", "attributes"}
+)
+_ALLOWED_ROOT_KEYS: frozenset[str] = _REQUIRED_ROOT_KEYS | frozenset({"hard_negative_stratum", "annotation_meta"})
+
+_REQUIRED_SLOT_KEYS: frozenset[str] = frozenset({"status", "text_evidences", "image_evidences"})
+_COMMON_SLOT_KEYS: frozenset[str] = _REQUIRED_SLOT_KEYS | frozenset({"rule_refs", "missing_reason"})
+_CONCEPT_SLOT_KEYS: frozenset[str] = _COMMON_SLOT_KEYS | frozenset({"concept_id"})
+_MULTI_CONCEPT_SLOT_KEYS: frozenset[str] = _COMMON_SLOT_KEYS | frozenset({"concept_ids"})
+_OPEN_VALUE_SLOT_KEYS: frozenset[str] = _COMMON_SLOT_KEYS | frozenset({"raw_value", "canonical_value", "open_rule_id"})
+
+_REQUIRED_TEXT_EV_KEYS: frozenset[str] = frozenset(
+    {"source_type", "json_pointer", "verbatim_fragment", "occurrence_index"}
+)
+_ALLOWED_TEXT_EV_KEYS: frozenset[str] = _REQUIRED_TEXT_EV_KEYS | frozenset({"part", "span_codepoints"})
+
+_REQUIRED_IMAGE_EV_KEYS: frozenset[str] = frozenset({"image_index", "image_sha256", "part"})
+_ALLOWED_IMAGE_EV_KEYS: frozenset[str] = _REQUIRED_IMAGE_EV_KEYS | frozenset({"bbox_norm", "is_disputed_visual"})
+
 FORBIDDEN_LEGACY_RECORD_KEYS: frozenset[str] = frozenset(
     {
         "acceptable_categories",
@@ -111,6 +178,13 @@ FORBIDDEN_LEGACY_RECORD_KEYS: frozenset[str] = frozenset(
         "synonyms",
         "gold_category_str",
         "acceptable_values",
+        "gold_value",
+        "gold_values",
+        "hit_count",
+        "role",
+        "stratum",
+        "category_concept_id",
+        "lexicon_version",
     }
 )
 
@@ -122,6 +196,9 @@ FORBIDDEN_LEGACY_SLOT_KEYS: frozenset[str] = frozenset(
         "acceptable_categories",
         "item_synonyms",
         "synonyms",
+        "hit_count",
+        "evidence_type",
+        "evidences",
     }
 )
 
@@ -136,11 +213,19 @@ class SchemaValidationError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class GoldSlot:
-    status: str  # "value" | "MISSING" | "unverifiable"
+    status: str  # internal normalized: "value" | "MISSING" | "unverifiable"
     concept_id: str | None = None
     concept_ids: tuple[str, ...] = ()
     evidence_type: str = "none"  # "text" | "structured" | "visual" | "none"
     evidences: tuple[dict[str, Any], ...] = ()
+    text_evidences: tuple[dict[str, Any], ...] = ()
+    image_evidences: tuple[dict[str, Any], ...] = ()
+    rule_refs: tuple[str, ...] = ()
+    missing_reason: str | None = None
+    raw_value: str | None = None
+    canonical_value: str | None = None
+    open_rule_id: str | None = None
+    raw_concept_id: str | None = None
 
     @property
     def is_text_or_structured(self) -> bool:
@@ -159,7 +244,12 @@ class GoldRecord:
     category_concept_id: str
     attributes: dict[str, GoldSlot]
     lexicon_version: str | None = None
-    schema_version: str = "attr-gold-v3"
+    schema_version: str = TRUTH_SCHEMA_VERSION
+    dataset_name: str = ""
+    is_hard_negative: bool = False
+    hard_negative_stratum: str | None = None
+    category_slot: GoldSlot | None = None
+    annotation_meta: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,21 +295,24 @@ class FaultInjection:
     attr_code: str | None = None
 
 
-def _normalize_gold_status(raw: Any) -> str:
-    s = str(raw or "").strip()
-    if s in ("value", "有值"):
-        return "value"
-    if s.upper() == "MISSING" or s in ("缺失", "无据"):
-        return "MISSING"
-    if s in ("unverifiable", "无法判定", "不可辨"):
-        return "unverifiable"
-    raise SchemaValidationError(f"Invalid gold slot status: {raw!r}")
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_strict_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
 def _is_multi_value_attr(attr_code: str, lexicon: ConceptLexicon | None = None) -> bool:
     if lexicon is not None and attr_code in lexicon.attribute_rules:
         return bool(lexicon.attribute_rules[attr_code].get("multi_value", False))
     return attr_code == "functions"
+
+
+def _is_open_value_attr(attr_code: str, lexicon: ConceptLexicon | None = None) -> bool:
+    if lexicon is not None:
+        return lexicon.is_open_value_attr(attr_code)
+    return attr_code in ALL_OPEN_VALUE_ATTRS
 
 
 def get_category_attributes(category_label: str, lexicon: ConceptLexicon | None = None) -> tuple[str, ...]:
@@ -234,150 +327,470 @@ def get_vision_allowed_attributes(category_label: str, lexicon: ConceptLexicon |
     return VISION_ALLOWED_ATTRIBUTES.get(category_label, frozenset())
 
 
+def _validate_text_evidence(ev: Any, *, ctx: str) -> dict[str, Any]:
+    if not isinstance(ev, dict):
+        raise SchemaValidationError(f"{ctx} text_evidence must be an object.")
+    missing = sorted(_REQUIRED_TEXT_EV_KEYS - set(ev.keys()))
+    if missing:
+        raise SchemaValidationError(f"{ctx} text_evidence missing required field(s): {missing}")
+    extra = sorted(set(ev.keys()) - _ALLOWED_TEXT_EV_KEYS)
+    if extra:
+        raise SchemaValidationError(f"{ctx} text_evidence has unexpected field(s): {extra}")
+
+    src_type = ev["source_type"]
+    if not isinstance(src_type, str) or src_type not in VALID_TEXT_SOURCE_TYPES:
+        raise SchemaValidationError(f"{ctx} text_evidence invalid source_type={src_type!r}")
+
+    ptr = ev["json_pointer"]
+    if not isinstance(ptr, str) or not JSON_POINTER_RE.match(ptr):
+        raise SchemaValidationError(f"{ctx} text_evidence invalid json_pointer={ptr!r}; must start with '/'")
+
+    frag = ev["verbatim_fragment"]
+    if not isinstance(frag, str) or len(frag) < 1:
+        raise SchemaValidationError(f"{ctx} text_evidence verbatim_fragment must be non-empty string")
+
+    occ = ev["occurrence_index"]
+    if not _is_strict_int(occ) or occ < 0:
+        raise SchemaValidationError(f"{ctx} text_evidence occurrence_index must be integer >= 0, got {occ!r}")
+
+    if "part" in ev and not isinstance(ev["part"], str):
+        raise SchemaValidationError(f"{ctx} text_evidence 'part' must be string")
+
+    if "span_codepoints" in ev:
+        span = ev["span_codepoints"]
+        if (
+            not isinstance(span, list)
+            or len(span) != 2
+            or not all(_is_strict_int(x) and x >= 0 for x in span)
+        ):
+            raise SchemaValidationError(f"{ctx} text_evidence span_codepoints must be [int>=0, int>=0], got {span!r}")
+
+    return dict(ev)
+
+
+def _validate_image_evidence(ev: Any, *, ctx: str) -> dict[str, Any]:
+    if not isinstance(ev, dict):
+        raise SchemaValidationError(f"{ctx} image_evidence must be an object.")
+    missing = sorted(_REQUIRED_IMAGE_EV_KEYS - set(ev.keys()))
+    if missing:
+        raise SchemaValidationError(f"{ctx} image_evidence missing required field(s): {missing}")
+    extra = sorted(set(ev.keys()) - _ALLOWED_IMAGE_EV_KEYS)
+    if extra:
+        raise SchemaValidationError(f"{ctx} image_evidence has unexpected field(s): {extra}")
+
+    idx = ev["image_index"]
+    if not _is_strict_int(idx) or idx < 0:
+        raise SchemaValidationError(f"{ctx} image_evidence image_index must be integer >= 0, got {idx!r}")
+
+    sha = ev["image_sha256"]
+    if not isinstance(sha, str) or not IMAGE_SHA256_RE.fullmatch(sha):
+        raise SchemaValidationError(f"{ctx} image_evidence invalid image_sha256={sha!r}")
+
+    part = ev["part"]
+    if not isinstance(part, str) or part not in VALID_IMAGE_PARTS:
+        raise SchemaValidationError(f"{ctx} image_evidence invalid part={part!r}")
+
+    if "bbox_norm" in ev:
+        bbox = ev["bbox_norm"]
+        if (
+            not isinstance(bbox, list)
+            or len(bbox) != 4
+            or not all(_is_strict_number(x) and 0.0 <= float(x) <= 1.0 for x in bbox)
+        ):
+            raise SchemaValidationError(f"{ctx} image_evidence bbox_norm must be 4 numbers in [0, 1], got {bbox!r}")
+
+    if "is_disputed_visual" in ev and not isinstance(ev["is_disputed_visual"], bool):
+        raise SchemaValidationError(f"{ctx} image_evidence is_disputed_visual must be boolean")
+
+    return dict(ev)
+
+
+def _validate_slot_common(
+    slot_raw: Any,
+    *,
+    allowed_keys: frozenset[str],
+    ctx: str,
+) -> tuple[str, str, tuple[dict[str, Any], ...], tuple[dict[str, Any], ...], tuple[str, ...], str | None]:
+    if not isinstance(slot_raw, dict):
+        raise SchemaValidationError(f"{ctx} must be an object.")
+
+    bad_legacy = sorted(FORBIDDEN_LEGACY_SLOT_KEYS.intersection(slot_raw.keys()))
+    if bad_legacy:
+        raise SchemaValidationError(f"{ctx} contains forbidden legacy field(s): {bad_legacy}")
+
+    missing = sorted(_REQUIRED_SLOT_KEYS - set(slot_raw.keys()))
+    if missing:
+        raise SchemaValidationError(f"{ctx} missing required field(s): {missing}")
+
+    extra = sorted(set(slot_raw.keys()) - allowed_keys)
+    if extra:
+        raise SchemaValidationError(f"{ctx} contains disallowed/mismatched field(s): {extra}")
+
+    raw_status = slot_raw["status"]
+    if not isinstance(raw_status, str) or raw_status not in VALID_TRUTH_SLOT_STATUSES:
+        raise SchemaValidationError(
+            f"{ctx} invalid status={raw_status!r}; expected one of {sorted(VALID_TRUTH_SLOT_STATUSES)}"
+        )
+    if raw_status == "ok":
+        internal_status = "value"
+    elif raw_status == "MISSING":
+        internal_status = "MISSING"
+    else:
+        internal_status = "unverifiable"
+
+    raw_text_evs = slot_raw["text_evidences"]
+    if not isinstance(raw_text_evs, list):
+        raise SchemaValidationError(f"{ctx} text_evidences must be a list.")
+    text_evs = tuple(_validate_text_evidence(ev, ctx=f"{ctx}.text_evidences[{i}]") for i, ev in enumerate(raw_text_evs))
+
+    raw_img_evs = slot_raw["image_evidences"]
+    if not isinstance(raw_img_evs, list):
+        raise SchemaValidationError(f"{ctx} image_evidences must be a list.")
+    img_evs = tuple(_validate_image_evidence(ev, ctx=f"{ctx}.image_evidences[{i}]") for i, ev in enumerate(raw_img_evs))
+
+    rule_refs: tuple[str, ...] = ()
+    if "rule_refs" in slot_raw:
+        rr = slot_raw["rule_refs"]
+        if not isinstance(rr, list) or any(not isinstance(x, str) for x in rr):
+            raise SchemaValidationError(f"{ctx} rule_refs must be a list of strings.")
+        rule_refs = tuple(rr)
+
+    missing_reason: str | None = None
+    if "missing_reason" in slot_raw:
+        mr = slot_raw["missing_reason"]
+        if mr is not None and not isinstance(mr, str):
+            raise SchemaValidationError(f"{ctx} missing_reason must be string or null.")
+        missing_reason = mr
+
+    return raw_status, internal_status, text_evs, img_evs, rule_refs, missing_reason
+
+
+def _derive_evidence_type(
+    internal_status: str,
+    text_evs: tuple[dict[str, Any], ...],
+    img_evs: tuple[dict[str, Any], ...],
+    *,
+    is_vision_allowed: bool,
+) -> str:
+    """Derive scoring pool evidence_type from `text_evidences` and `image_evidences` (R2.1 / R2.2)."""
+    if text_evs:
+        if all(ev.get("source_type") == "structured" for ev in text_evs):
+            return "structured"
+        return "text"
+    if img_evs:
+        return "visual"
+    if internal_status == "MISSING":
+        return "none"
+    if internal_status == "unverifiable":
+        return "visual" if is_vision_allowed else "none"
+    return "text"
+
+
 def validate_gold_record(
     raw: dict[str, Any],
     *,
     lexicon: ConceptLexicon | None = None,
     enforce_vision_whitelist: bool = True,
 ) -> GoldRecord:
-    """Validate and parse a single Gold v3 record, rejecting legacy per-item synonym fields."""
+    """Validate and parse a single Gold record strictly per `docs/attr-vocab/v3/truth_schema_v3.json`."""
     if not isinstance(raw, dict):
         raise SchemaValidationError("Gold record must be a JSON object.")
 
     bad_rec_keys = sorted(FORBIDDEN_LEGACY_RECORD_KEYS.intersection(raw.keys()))
     if bad_rec_keys:
         raise SchemaValidationError(
-            f"Gold record '{raw.get('record_id')}' contains forbidden legacy synonym field(s): {bad_rec_keys}"
+            f"Gold record '{raw.get('record_id')}' contains forbidden legacy field(s): {bad_rec_keys}"
         )
 
-    schema_ver = str(raw.get("schema_version") or "attr-gold-v3").strip()
-    if schema_ver != "attr-gold-v3":
+    missing_root = sorted(_REQUIRED_ROOT_KEYS - set(raw.keys()))
+    if missing_root:
         raise SchemaValidationError(
-            f"Unsupported gold schema_version={schema_ver!r}; expected 'attr-gold-v3'."
+            f"Gold record '{raw.get('record_id')}' missing required field(s): {missing_root}"
         )
 
-    rec_id = str(raw.get("record_id") or "").strip()
-    if not rec_id:
-        raise SchemaValidationError("Gold record missing non-empty 'record_id'.")
-
-    role = str(raw.get("role") or "positive").strip()
-    if role not in VALID_GOLD_ROLES:
-        raise SchemaValidationError(f"Gold record '{rec_id}' has invalid role={role!r}.")
-
-    stratum = str(raw.get("stratum") or "").strip()
-    lex_ver = str(raw["lexicon_version"]).strip() if raw.get("lexicon_version") else None
-    if lexicon is not None and lex_ver is not None and lex_ver != lexicon.lexicon_version:
+    extra_root = sorted(set(raw.keys()) - _ALLOWED_ROOT_KEYS)
+    if extra_root:
         raise SchemaValidationError(
-            f"Gold record '{rec_id}' lexicon_version={lex_ver!r} != loaded lexicon {lexicon.lexicon_version!r}."
+            f"Gold record '{raw.get('record_id')}' contains unexpected root field(s): {extra_root}"
         )
 
-    cat_cid = str(raw.get("category_concept_id") or "").strip()
-    if not cat_cid:
-        raise SchemaValidationError(f"Gold record '{rec_id}' missing 'category_concept_id'.")
-    if lexicon is not None and cat_cid not in lexicon.concepts:
+    schema_ver = raw["schema_version"]
+    if not isinstance(schema_ver, str) or schema_ver != TRUTH_SCHEMA_VERSION:
         raise SchemaValidationError(
-            f"Gold record '{rec_id}' references unknown category_concept_id={cat_cid!r}."
+            f"Unsupported gold schema_version={schema_ver!r}; expected {TRUTH_SCHEMA_VERSION!r}."
         )
 
+    rec_id = raw["record_id"]
+    if not isinstance(rec_id, str) or not RECORD_ID_RE.fullmatch(rec_id):
+        raise SchemaValidationError(
+            f"Gold record invalid record_id={rec_id!r}; expected pattern '^rec_[0-9a-f]{{8,}}$'."
+        )
+
+    dataset_name = raw["dataset_name"]
+    if not isinstance(dataset_name, str) or dataset_name not in VALID_DATASET_NAMES:
+        raise SchemaValidationError(
+            f"Gold record '{rec_id}' invalid dataset_name={dataset_name!r}; "
+            f"expected one of {sorted(VALID_DATASET_NAMES)}."
+        )
+
+    is_hn = raw["is_hard_negative"]
+    if not isinstance(is_hn, bool):
+        raise SchemaValidationError(f"Gold record '{rec_id}' field 'is_hard_negative' must be boolean.")
+
+    hn_stratum: str | None = None
+    if "hard_negative_stratum" in raw:
+        hns = raw["hard_negative_stratum"]
+        if hns is not None and not isinstance(hns, str):
+            raise SchemaValidationError(f"Gold record '{rec_id}' hard_negative_stratum must be string or null.")
+        hn_stratum = hns
+
+    ann_meta: dict[str, Any] | None = None
+    if "annotation_meta" in raw:
+        am = raw["annotation_meta"]
+        if not isinstance(am, dict):
+            raise SchemaValidationError(f"Gold record '{rec_id}' annotation_meta must be an object.")
+        bad_am = sorted(FORBIDDEN_LEGACY_RECORD_KEYS.intersection(am.keys()))
+        if bad_am:
+            raise SchemaValidationError(f"Gold record '{rec_id}' annotation_meta has legacy field(s): {bad_am}")
+        for mk in ("annotator", "annotated_at", "notes"):
+            if mk in am and not isinstance(am[mk], str):
+                raise SchemaValidationError(f"Gold record '{rec_id}' annotation_meta.{mk} must be string.")
+        ann_meta = dict(am)
+
+    # Validate top-level `category` concept_slot
+    cat_raw = raw["category"]
+    cat_raw_status, cat_internal_status, cat_text_evs, cat_img_evs, cat_rrefs, cat_mr = _validate_slot_common(
+        cat_raw,
+        allowed_keys=_CONCEPT_SLOT_KEYS,
+        ctx=f"Gold record '{rec_id}'.category",
+    )
+    if cat_raw_status != "ok":
+        raise SchemaValidationError(
+            f"Gold record '{rec_id}'.category must have status='ok', got {cat_raw_status!r}."
+        )
+    cat_cid_val = cat_raw.get("concept_id")
+    if not isinstance(cat_cid_val, str) or not cat_cid_val.strip():
+        raise SchemaValidationError(f"Gold record '{rec_id}'.category requires non-empty string 'concept_id'.")
+    cat_cid = cat_cid_val.strip()
+    if lexicon is not None and not lexicon.is_concept_applicable("category", cat_cid):
+        raise SchemaValidationError(
+            f"Gold record '{rec_id}'.category references unknown or non-category concept_id={cat_cid!r}."
+        )
+    cat_slot = GoldSlot(
+        status=cat_internal_status,
+        concept_id=cat_cid,
+        concept_ids=(),
+        evidence_type=_derive_evidence_type(cat_internal_status, cat_text_evs, cat_img_evs, is_vision_allowed=True),
+        evidences=cat_text_evs + cat_img_evs,
+        text_evidences=cat_text_evs,
+        image_evidences=cat_img_evs,
+        rule_refs=cat_rrefs,
+        missing_reason=cat_mr,
+        raw_concept_id=cat_cid,
+    )
+
+    role = "hard_negative" if is_hn else "positive"
     cat_label = lexicon.get_category_label(cat_cid) if lexicon is not None else cat_cid
     vision_allowed = get_vision_allowed_attributes(cat_label, lexicon)
 
-    raw_attrs = raw.get("attributes")
-    if raw_attrs is None:
-        raw_attrs = {}
+    raw_attrs = raw["attributes"]
     if not isinstance(raw_attrs, dict):
         raise SchemaValidationError(f"Gold record '{rec_id}' field 'attributes' must be an object.")
 
     slots: dict[str, GoldSlot] = {}
     for attr_code, slot_raw in raw_attrs.items():
         acode = str(attr_code).strip()
-        if not isinstance(slot_raw, dict):
-            raise SchemaValidationError(f"Gold record '{rec_id}' attr '{acode}' must be an object.")
-        bad_slot_keys = sorted(FORBIDDEN_LEGACY_SLOT_KEYS.intersection(slot_raw.keys()))
-        if bad_slot_keys:
-            raise SchemaValidationError(
-                f"Gold record '{rec_id}' attr '{acode}' contains forbidden legacy field(s): {bad_slot_keys}"
-            )
-        status = _normalize_gold_status(slot_raw.get("status"))
-        ev_type = str(slot_raw.get("evidence_type") or ("none" if status == "MISSING" else "text")).strip()
-        if ev_type not in VALID_EVIDENCE_TYPES:
-            raise SchemaValidationError(
-                f"Gold record '{rec_id}' attr '{acode}' invalid evidence_type={ev_type!r}."
-            )
-        if enforce_vision_whitelist and role == "positive" and ev_type == "visual" and acode not in vision_allowed:
-            raise SchemaValidationError(
-                f"Gold record '{rec_id}' attr '{acode}' has visual evidence on text-only attribute "
-                f"(category={cat_label!r})."
-            )
+        if not acode:
+            raise SchemaValidationError(f"Gold record '{rec_id}' has empty attribute name.")
+        ctx = f"Gold record '{rec_id}'.attributes.{acode}"
 
+        is_open = _is_open_value_attr(acode, lexicon)
         is_multi = _is_multi_value_attr(acode, lexicon)
-        cid_val = slot_raw.get("concept_id")
-        cids_val = slot_raw.get("concept_ids")
+        is_vis_allowed = acode in vision_allowed
 
-        if status == "value":
-            if is_multi:
-                if not isinstance(cids_val, list) or not cids_val:
+        if is_open:
+            allowed_keys = _OPEN_VALUE_SLOT_KEYS
+        elif is_multi:
+            allowed_keys = _MULTI_CONCEPT_SLOT_KEYS
+        else:
+            allowed_keys = _CONCEPT_SLOT_KEYS
+
+        raw_status, internal_status, text_evs, img_evs, rrefs, mr = _validate_slot_common(
+            slot_raw,
+            allowed_keys=allowed_keys,
+            ctx=ctx,
+        )
+
+        if enforce_vision_whitelist and role == "positive" and img_evs and not is_vis_allowed:
+            raise SchemaValidationError(
+                f"{ctx} has image_evidences on text-only attribute (category={cat_label!r})."
+            )
+
+        ev_type = _derive_evidence_type(internal_status, text_evs, img_evs, is_vision_allowed=is_vis_allowed)
+        all_evs = text_evs + img_evs
+
+        if is_open:
+            rv = slot_raw.get("raw_value")
+            cv = slot_raw.get("canonical_value")
+            orid = slot_raw.get("open_rule_id")
+            if rv is not None and not isinstance(rv, str):
+                raise SchemaValidationError(f"{ctx} raw_value must be string or null.")
+            if cv is not None and not isinstance(cv, str):
+                raise SchemaValidationError(f"{ctx} canonical_value must be string or null.")
+            if orid is not None and not isinstance(orid, str):
+                raise SchemaValidationError(f"{ctx} open_rule_id must be string or null.")
+
+            if internal_status == "value":
+                if not isinstance(cv, str) or not cv.strip():
+                    raise SchemaValidationError(f"{ctx} with status='ok' requires non-empty string 'canonical_value'.")
+                parsed = parse_open_value(
+                    acode,
+                    cv,
+                    key_prefix=lexicon.open_value_key_prefix(acode) if lexicon is not None else None,
+                    norm_config=lexicon.norm_config if lexicon is not None else None,
+                    open_rules=lexicon.open_value_rules if lexicon is not None else None,
+                )
+                if not parsed.ok or parsed.canonical_key is None:
                     raise SchemaValidationError(
-                        f"Gold record '{rec_id}' multi-value attr '{acode}' with status='value' requires non-empty 'concept_ids'."
+                        f"{ctx} canonical_value={cv!r} fails open_value_rules validation ({parsed.reason})."
                     )
+                slot = GoldSlot(
+                    status="value",
+                    concept_id=parsed.canonical_key,
+                    concept_ids=(),
+                    evidence_type=ev_type,
+                    evidences=all_evs,
+                    text_evidences=text_evs,
+                    image_evidences=img_evs,
+                    rule_refs=rrefs,
+                    missing_reason=mr,
+                    raw_value=rv,
+                    canonical_value=cv,
+                    open_rule_id=orid,
+                )
+            else:
+                if cv not in (None, ""):
+                    raise SchemaValidationError(
+                        f"{ctx} with status={raw_status!r} must have null/empty canonical_value, got {cv!r}."
+                    )
+                slot = GoldSlot(
+                    status=internal_status,
+                    concept_id=None,
+                    concept_ids=(),
+                    evidence_type=ev_type,
+                    evidences=all_evs,
+                    text_evidences=text_evs,
+                    image_evidences=img_evs,
+                    rule_refs=rrefs,
+                    missing_reason=mr,
+                    raw_value=rv,
+                    canonical_value=None,
+                    open_rule_id=orid,
+                )
+
+        elif is_multi:
+            cids_val = slot_raw.get("concept_ids")
+            if cids_val is not None:
+                if not isinstance(cids_val, list) or any(not isinstance(x, str) for x in cids_val):
+                    raise SchemaValidationError(f"{ctx} concept_ids must be a list of strings.")
+            if internal_status == "value":
+                if not isinstance(cids_val, list) or not cids_val:
+                    raise SchemaValidationError(f"{ctx} with status='ok' requires non-empty 'concept_ids'.")
                 clean_cids: list[str] = []
                 for c in cids_val:
-                    cs = str(c or "").strip()
+                    cs = c.strip()
                     if not cs:
+                        raise SchemaValidationError(f"{ctx} contains empty concept_id in concept_ids.")
+                    if lexicon is not None and not lexicon.is_concept_applicable(acode, cs):
                         raise SchemaValidationError(
-                            f"Gold record '{rec_id}' multi-value attr '{acode}' has empty concept_id."
+                            f"{ctx} unknown or inapplicable concept_id={cs!r} for attr '{acode}'."
                         )
-                    if lexicon is not None and not lexicon.is_open_value_attr(acode) and cs not in lexicon.concepts:
-                        raise SchemaValidationError(
-                            f"Gold record '{rec_id}' attr '{acode}' unknown concept_id={cs!r}."
-                        )
-                    clean_cids.append(cs)
+                    clean_cids.append(lexicon.resolve_concept_id(acode, cs) if lexicon is not None else cs)
                 slot = GoldSlot(
                     status="value",
                     concept_id=None,
                     concept_ids=tuple(clean_cids),
                     evidence_type=ev_type,
-                    evidences=tuple(slot_raw.get("evidences") or ()),
+                    evidences=all_evs,
+                    text_evidences=text_evs,
+                    image_evidences=img_evs,
+                    rule_refs=rrefs,
+                    missing_reason=mr,
                 )
             else:
-                cs = str(cid_val or "").strip()
-                if not cs:
+                if isinstance(cids_val, list) and len(cids_val) > 0:
                     raise SchemaValidationError(
-                        f"Gold record '{rec_id}' attr '{acode}' with status='value' requires non-empty 'concept_id'."
-                    )
-                if lexicon is not None and not lexicon.is_open_value_attr(acode) and cs not in lexicon.concepts:
-                    raise SchemaValidationError(
-                        f"Gold record '{rec_id}' attr '{acode}' unknown concept_id={cs!r}."
+                        f"{ctx} with status={raw_status!r} must have empty concept_ids."
                     )
                 slot = GoldSlot(
-                    status="value",
-                    concept_id=cs,
+                    status=internal_status,
+                    concept_id=None,
                     concept_ids=(),
                     evidence_type=ev_type,
-                    evidences=tuple(slot_raw.get("evidences") or ()),
+                    evidences=all_evs,
+                    text_evidences=text_evs,
+                    image_evidences=img_evs,
+                    rule_refs=rrefs,
+                    missing_reason=mr,
                 )
+
         else:
-            if cid_val not in (None, "") or (isinstance(cids_val, list) and len(cids_val) > 0):
-                raise SchemaValidationError(
-                    f"Gold record '{rec_id}' attr '{acode}' with status={status!r} must have empty concept_id(s)."
+            cid_val = slot_raw.get("concept_id")
+            if cid_val is not None and not isinstance(cid_val, str):
+                raise SchemaValidationError(f"{ctx} concept_id must be string or null.")
+            if internal_status == "value":
+                if not isinstance(cid_val, str) or not cid_val.strip():
+                    raise SchemaValidationError(f"{ctx} with status='ok' requires non-empty string 'concept_id'.")
+                cs = cid_val.strip()
+                if lexicon is not None and not lexicon.is_concept_applicable(acode, cs):
+                    raise SchemaValidationError(
+                        f"{ctx} unknown or inapplicable concept_id={cs!r} for attr '{acode}'."
+                    )
+                resolved_cid = lexicon.resolve_concept_id(acode, cs) if lexicon is not None else cs
+                slot = GoldSlot(
+                    status="value",
+                    concept_id=resolved_cid,
+                    concept_ids=(),
+                    evidence_type=ev_type,
+                    evidences=all_evs,
+                    text_evidences=text_evs,
+                    image_evidences=img_evs,
+                    rule_refs=rrefs,
+                    missing_reason=mr,
+                    raw_concept_id=cs,
                 )
-            slot = GoldSlot(
-                status=status,
-                concept_id=None,
-                concept_ids=(),
-                evidence_type=ev_type,
-                evidences=tuple(slot_raw.get("evidences") or ()),
-            )
+            else:
+                if cid_val not in (None, ""):
+                    raise SchemaValidationError(
+                        f"{ctx} with status={raw_status!r} must have null/empty concept_id, got {cid_val!r}."
+                    )
+                slot = GoldSlot(
+                    status=internal_status,
+                    concept_id=None,
+                    concept_ids=(),
+                    evidence_type=ev_type,
+                    evidences=all_evs,
+                    text_evidences=text_evs,
+                    image_evidences=img_evs,
+                    rule_refs=rrefs,
+                    missing_reason=mr,
+                )
+
         slots[acode] = slot
 
     return GoldRecord(
         record_id=rec_id,
         role=role,
-        stratum=stratum or cat_label,
+        stratum=hn_stratum or cat_label,
         category_concept_id=cat_cid,
         attributes=slots,
-        lexicon_version=lex_ver,
+        lexicon_version=lexicon.lexicon_version if lexicon is not None else None,
         schema_version=schema_ver,
+        dataset_name=dataset_name,
+        is_hard_negative=is_hn,
+        hard_negative_stratum=hn_stratum,
+        category_slot=cat_slot,
+        annotation_meta=ann_meta,
     )
 
 
@@ -409,6 +822,7 @@ def validate_prediction_record(
     if not isinstance(groups, dict):
         raise SchemaValidationError(f"Prediction '{rec_id}' field 'groups' must be a dict.")
 
+    norm_cfg = lexicon.norm_config if lexicon is not None else None
     paired_mv: dict[str, tuple[tuple[str, str | None], ...]] = {}
     collapsed_mv: dict[str, str] = {}
 
@@ -416,11 +830,10 @@ def validate_prediction_record(
         is_mv = _is_multi_value_attr(acode, lexicon) or isinstance(val, list)
         if not is_mv:
             continue
-        sentinel = detect_status_sentinel(val)
+        sentinel = detect_status_sentinel(val, config=norm_cfg)
         if sentinel is not None:
             continue
         if isinstance(val, str):
-            # Single string in multi-value attribute (e.g. non-split string); keep as 1-element list
             val_list = [val]
         elif isinstance(val, list):
             if any(not isinstance(x, str) for x in val):
@@ -467,7 +880,6 @@ def validate_prediction_record(
                     )
             paired_mv[acode] = tuple(pairs)
         elif isinstance(g_entry, str) and g_entry.strip():
-            # Scalar collapse on a multi-value attribute: record collapse so A6 catches wrong merge!
             gid_s = g_entry.strip()
             collapsed_mv[acode] = gid_s
             paired_mv[acode] = tuple((v, gid_s) for v in val_list)

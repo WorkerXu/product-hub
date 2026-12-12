@@ -37,13 +37,20 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m tools.attr_eval.cli", description="Attr-Eval v3 CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_val = sub.add_parser("validate-lexicon", help="Validate a public concept lexicon JSON file.")
-    p_val.add_argument("--lexicon", required=True)
+    p_val = sub.add_parser("validate-lexicon", help="Validate an official v3 lexicon bundle or synthetic fixture.")
+    p_val.add_argument("--lexicon", required=True, help="Path to concepts.json, bundle directory, or fixture JSON.")
+    p_val.add_argument("--open-value-rules", help="Optional override path to open_value_rules.json.")
+    p_val.add_argument("--normalization-rules", help="Optional override path to normalization_and_rules.json.")
+    p_val.add_argument("--manifest", help="Optional override path to manifest.json.")
     p_val.add_argument("--no-verify-sha256", action="store_true")
 
     p_score = sub.add_parser("score", help="Run A1–A11 concept-based scoring and output JSON/Markdown/pending-review.")
-    p_score.add_argument("--lexicon", required=True, help="Path to public concept lexicon v3 JSON.")
-    p_score.add_argument("--gold", help="Path to Gold v3 JSONL.")
+    p_score.add_argument("--lexicon", required=True, help="Path to official concepts.json, bundle directory, or fixture JSON.")
+    p_score.add_argument("--open-value-rules", help="Optional override path to open_value_rules.json.")
+    p_score.add_argument("--normalization-rules", help="Optional override path to normalization_and_rules.json.")
+    p_score.add_argument("--manifest", help="Optional override path to manifest.json.")
+    p_score.add_argument("--no-verify-sha256", action="store_true")
+    p_score.add_argument("--gold", help="Path to Gold v3 JSONL (truth_schema_v3.json).")
     p_score.add_argument("--predictions", help="Path to predictions JSONL.")
     p_score.add_argument("--a8-run-a", help="Path to A8 50+50 predictions JSONL.")
     p_score.add_argument("--a8-run-b", help="Path to A8 100-batch predictions JSONL.")
@@ -76,16 +83,32 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     if args.cmd == "validate-lexicon":
-        lex = load_lexicon(args.lexicon, verify_sha256=not args.no_verify_sha256)
+        lex = load_lexicon(
+            args.lexicon,
+            verify_sha256=not args.no_verify_sha256,
+            open_value_rules_path=args.open_value_rules,
+            normalization_rules_path=args.normalization_rules,
+            manifest_path=args.manifest,
+        )
         print(
             json.dumps(
                 {
                     "valid": True,
+                    "lexicon_format": lex.lexicon_format,
                     "lexicon_version": lex.lexicon_version,
                     "normalization_version": lex.normalization_version,
+                    "manifest_verified": lex.manifest_verified,
                     "content_sha256": lex.computed_sha256,
+                    "file_sha256s": lex.file_sha256s,
                     "concept_count": len(lex.concepts),
+                    "hierarchy_edge_count": len(lex.hierarchy_edges),
+                    "open_attribute_count": len(lex.open_value_rules),
+                    "rule_count": len(lex.rule_registry),
+                    "series_scope": lex.series_scope_counts(),
                     "expression_count": len(lex.expressions),
+                    "test_vectors_verified": len(lex.norm_config.test_vectors),
+                    "warnings_count": len(lex.warnings),
+                    "warnings": list(lex.warnings[:10]),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -118,7 +141,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "score":
-        lex = load_lexicon(args.lexicon)
+        lex = load_lexicon(
+            args.lexicon,
+            verify_sha256=not args.no_verify_sha256,
+            open_value_rules_path=args.open_value_rules,
+            normalization_rules_path=args.normalization_rules,
+            manifest_path=args.manifest,
+        )
         gold = load_gold_jsonl(args.gold, lexicon=lex) if args.gold else None
         preds = load_predictions_jsonl(args.predictions, lexicon=lex) if args.predictions else None
 

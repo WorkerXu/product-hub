@@ -3,4 +3,5 @@
 from tools.attr_eval.tests.test_score import (  # noqa: F401
     TestAttrEvalPropertyBased,
     TestAttrEvalUnitAndRegression,
+    TestOfficialV3EndToEndSmoke,
 )
