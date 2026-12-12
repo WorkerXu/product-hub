@@ -30,15 +30,22 @@
 
 | 品类 | 专属属性 | 只许从文本取（禁止看图） | 允许看图补全 |
 |---|---|---|---|
-| 腕表 | 沿用现有 18 项（sex、movement_type、movement_model、case_diameter_mm、case_thickness_mm、case_material、bezel_material、crystal_material、dial_color、dial_shape、strap_material、buckle_type、water_resistance、power_reserve、functions 等） | 尺寸、防水、动储、机芯型号 | dial_color、dial_shape、strap_material（按现有收紧范围） |
+| 腕表（含怀表，作为款式之一） | 沿用现有 18 项（sex、movement_type、movement_model、case_diameter_mm、case_thickness_mm、case_material、bezel_material、crystal_material、dial_color、dial_shape、strap_material、buckle_type、water_resistance、power_reserve、functions 等）；不单独标共用的 color、material，分别由 dial_color、case_material 代替；异形表径记成「宽×长」，两个数都对上才算对 | 尺寸、防水、动储、机芯型号 | dial_color、dial_shape、strap_material（按现有收紧范围） |
 | 箱包（含拉杆箱，作为款式之一） | bag_style 款式（手提/单肩/斜挎/双肩/钱包/卡包/旅行包/拉杆箱…）、size_class 尺寸档（迷你/小/中/大）、dimensions_cm 长×宽×高、hardware_color 五金颜色、season_year 年份/季 | dimensions_cm、season_year | bag_style、color、hardware_color |
-| 首饰/饰品 | jewelry_style 款式（项链/耳环/戒指/手镯/手链/吊坠/胸针/围巾/眼镜/腰带…）、metal 贵金属材质（18K 白金/玫瑰金/铂金/925 银…）、gemstone 宝石镶嵌（钻石/珍珠/无…）、ring_or_size 圈号/尺寸 | metal 的成色（如 18K、750、925）、ring_or_size | jewelry_style、color、gemstone 有无 |
-| 服装 | apparel_style 款式（卫衣/衬衫/T 恤/羽绒服/短裤…）、sex 适用性别、season 季（如 FW21、SS22） | season | apparel_style、color |
+| 首饰/饰品 | jewelry_style 款式（项链/耳环/戒指/手镯/手链/吊坠/胸针…）、metal 贵金属材质，填带成色的写法（18K 白金/18K 玫瑰金/铂金/925 银…）、gemstone 宝石镶嵌（钻石/珍珠/无…）、ring_or_size 圈号/尺寸；共用的 material 填大类（贵金属/银/合金/皮革…） | metal 的成色（如 18K、750、925）、ring_or_size | jewelry_style、color、gemstone 有无 |
+| 服装（含袜子、连裤袜） | apparel_style 款式（卫衣/衬衫/T 恤/羽绒服/短裤/袜子…）、sex 适用性别、season 季（如 FW21、SS22） | season | apparel_style、color |
 | 鞋靴 | shoe_style 款式（运动鞋/板鞋/靴/拖鞋/凉鞋/单鞋…）、sex | 无 | shoe_style、color |
-| 配饰（350 条） | 只做共用属性 + accessory_style 款式 | 无 | accessory_style、color |
+| 配饰 | 共用属性 + accessory_style 款式（围巾/丝巾/披肩/眼镜/腰带/帽子/领带/钢笔/包挂件/钥匙扣/包肩带…） | 无 | accessory_style、color |
+
+品类归属规则（2026-12-12 拍板）：
+- 按商品本身归品类，不按数据源类目。围巾、丝巾、披肩、眼镜、腰带、帽子、领带、钢笔、包挂件、钥匙扣、包肩带不论来自哪个数据源，一律归配饰。
+- 袜子、连裤袜归服装；怀表归腕表。
+- 座钟、空气钟、音箱、茶杯等不在以上品类里的商品，品类输出「非主品类」。
+- 标题或类目字段与商品图明显矛盾的记录，不进封存集。
 
 原则：
 - 属性、标准词、别名全部放在属性中心配置里（SQLite profile/树节点），引擎代码里不出现任何品类、品牌、材质词。
+- 颜色、各品类款式按大类分组（如米白色与白色同组，短袖连衣裙与连衣裙同组）；材质、机芯、表镜等规格类属性取原文最具体的规格，上下位不同组（如 316L 精钢与精钢不同组）。
 - 文本里没有、看图又不允许的，输出 MISSING，不许猜。
 
 ---
@@ -46,6 +53,12 @@
 ## 2. 验收指标与阈值【已拍板】
 
 所有指标都在第 4 节的封存集上由脚本计算，不靠模型主观判断。允许弃权，弃权不算错，但计入覆盖率。
+
+计分口径（2026-12-12 拍板）：
+- A2、A3、A5 按「品类 × 属性」分别卡线；样本少于 10 个的属性只报数，不卡线。
+- A1：非主品类商品统一输出「非主品类」；正样本路由输出不了品类算错，不算弃权。
+- A4 不含型号和机芯型号，这两项按 A2 计。
+- A6、A7 按属性全局计算，跨品类混组也算错。
 
 | 编号 | 指标 | 阈值 |
 |---|---|---|
@@ -66,6 +79,8 @@
 ## 3. 规模预算【已拍板】
 
 计时口径：S1、S2 都按 **1 张 A100 + 1 张 L4** 的墙钟时间估算。实际回填时可以加 A100、L4 提速，但验收按这个配置折算。
+
+规模基线按实时库计：2026-12-12 实查全库约 60 万条（腕表之家已从 2.8 万涨到 8 万），S1 仍为 72 小时，不放宽。
 
 | 编号 | 项目 | 预算 |
 |---|---|---|
@@ -141,3 +156,6 @@
 | 2026-12-12 | 第 3 节规模预算按草案，S1、S2 的计时口径改为 1 张 A100 + 1 张 L4 的墙钟时间；实际跑可以加卡提速。 |
 | 2026-12-12 | 第 6 节模型分工按草案。 |
 | 2026-12-12 | 基线定在 eb537e4；dev100、holdout40、hard_neg_20、blind50 全部降为开发集，封存集按新品类重建。 |
+| 2026-12-12 | 出题模型提出的 9 个口径问题按主对话建议：腕表不单独标共用颜色和材质；异形表径记「宽×长」；鞋靴、配饰难负样本缺口接受，不编造；袜子归服装，怀表归腕表，钢笔、挂件归配饰；非主品类统一输出「非主品类」，正样本路由输出不了算错；图文明显矛盾的题剔除；规模基线按实时 60 万条，S1 仍 72 小时；A2/A3/A5 按「品类 × 属性」卡线，少于 10 个样本只报数；A4 不含型号和机芯型号；A6/A7 按属性全局计；首饰 metal 填带成色写法，material 填大类。 |
+| 2026-12-12 | 口径冲突按主对话建议：围巾、眼镜、腰带等不论来源统一归配饰（取代上面"围巾、眼镜、腰带算首饰款式"一条）；包挂件、钥匙扣、包肩带归配饰；颜色、款式按大类分组，规格类属性取最具体规格。 |
+| 2026-12-12 | 主对话对封存集全量复核标出的 17 个真值，用户全部同意按建议修改。 |
