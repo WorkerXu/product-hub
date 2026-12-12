@@ -6,7 +6,8 @@
       "items": [
         {"groupCode": "sex_male", "canonicalName": "男表", "aliases": ["男士", "男款", "男", "男性", "男装", "男鞋"]},
         {"groupCode": "sex_female", "canonicalName": "女表", "aliases": ["女士", "女款", "女", "女性", "女装", "女鞋"]},
-        {"groupCode": "sex_unisex", "canonicalName": "中性表", "aliases": ["中性", "中性款", "男女通用", "男女同款", "情侣款"]}
+        {"groupCode": "sex_unisex", "canonicalName": "中性表", "aliases": ["中性", "中性款", "男女", "男女通用", "男女同款", "男女表", "男女装", "男女鞋", "情侣款"]},
+        {"groupCode": "sex_kids", "canonicalName": "童装", "aliases": ["儿童", "女童", "女童款", "女童装", "男童", "男童款", "男童装"]}
       ]
     },
     {
@@ -64,10 +65,11 @@
       "attrCodes": ["functions"],
       "scopeKey": "",
       "items": [
-        {"groupCode": "fn_date", "canonicalName": "日期显示", "aliases": ["日历", "日期"]},
+        {"groupCode": "fn_date", "canonicalName": "日期显示", "aliases": ["日历", "日期", "瞬跳日历"]},
         {"groupCode": "fn_big_date", "canonicalName": "大日历", "aliases": ["大日期", "大日期显示"]},
         {"groupCode": "fn_day", "canonicalName": "星期显示", "aliases": ["星期"]},
         {"groupCode": "fn_month", "canonicalName": "月份显示", "aliases": ["月份"]},
+        {"groupCode": "fn_full_cal", "canonicalName": "全日历", "aliases": ["全历"]},
         {"groupCode": "fn_annual_cal", "canonicalName": "年历", "aliases": ["年历显示"]},
         {"groupCode": "fn_perp_cal", "canonicalName": "万年历", "aliases": ["万年历显示"]},
         {"groupCode": "fn_chrono", "canonicalName": "计时", "aliases": ["计时码表", "计时功能", "码表"]},
@@ -75,16 +77,22 @@
         {"groupCode": "fn_retrograde", "canonicalName": "逆跳", "aliases": ["逆跳显示"]},
         {"groupCode": "fn_gmt", "canonicalName": "双时区", "aliases": ["两地时", "GMT", "第二时区"]},
         {"groupCode": "fn_worldtime", "canonicalName": "世界时", "aliases": ["世界时间"]},
-        {"groupCode": "fn_moonphase", "canonicalName": "月相", "aliases": ["月相显示"]},
+        {"groupCode": "fn_moonphase", "canonicalName": "月相", "aliases": ["月相显示", "双月相"]},
         {"groupCode": "fn_power_reserve", "canonicalName": "动力储备显示", "aliases": ["动储显示", "动力储存显示"]},
         {"groupCode": "fn_tourbillon", "canonicalName": "陀飞轮", "aliases": []},
         {"groupCode": "fn_minute_repeater", "canonicalName": "三问", "aliases": ["三问报时"]},
         {"groupCode": "fn_alarm", "canonicalName": "闹铃", "aliases": ["响闹"]},
         {"groupCode": "fn_lume", "canonicalName": "夜光", "aliases": ["夜光显示"]},
         {"groupCode": "fn_antimag", "canonicalName": "防磁", "aliases": ["防磁功能"]},
+        {"groupCode": "fn_shockproof", "canonicalName": "防震", "aliases": ["抗震"]},
         {"groupCode": "fn_cosc", "canonicalName": "天文台认证", "aliases": ["COSC认证", "至臻天文台认证"]},
-        {"groupCode": "fn_small_sec", "canonicalName": "小三针", "aliases": ["小秒针"]},
-        {"groupCode": "fn_open_back", "canonicalName": "背透", "aliases": ["透底"]}
+        {"groupCode": "fn_small_sec", "canonicalName": "小三针", "aliases": ["小秒针", "小秒盘"]},
+        {"groupCode": "fn_open_back", "canonicalName": "背透", "aliases": ["透底"]},
+        {"groupCode": "fn_24h", "canonicalName": "24小时显示", "aliases": ["24小时"]},
+        {"groupCode": "fn_sunrise_sunset", "canonicalName": "日出日落", "aliases": ["日出日落时间"]},
+        {"groupCode": "fn_eot", "canonicalName": "等时差", "aliases": ["时间等式"]},
+        {"groupCode": "fn_stop_sec", "canonicalName": "停秒", "aliases": ["停秒功能"]},
+        {"groupCode": "fn_eol", "canonicalName": "电量不足提示", "aliases": ["电池寿命指示", "EOL"]}
       ]
     }
   ]

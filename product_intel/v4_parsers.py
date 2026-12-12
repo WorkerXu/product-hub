@@ -28,7 +28,13 @@ _AXIS_SEP_RE = re.compile(r"\s*(?:[×xX*＊]|by)\s*", re.IGNORECASE)
 _NUM_UNIT_RE = re.compile(
     r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<unit>[a-zA-Z\u4e00-\u9fff%°℃℉]*)"
 )
+_MIXED_FRAC_RE = re.compile(r"(?<!\d)(\d+)\s+(\d+)\s*/\s*(\d+)(?!\d)")
 _STRICT_NUM_RE = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?$")
+_LEADING_CJK_CODE_PREFIX_RE = re.compile(r"^[\u4e00-\u9fff\s·•]+(?=[A-Za-z0-9])")
+_TEXT_CODE_SHORT_NUM_ALPHA_RE = re.compile(r"^\d{1,2}[A-Za-z][a-z]{2,}$")
+_TEXT_CODE_ALPHA_SHORT_NUM_RE = re.compile(r"^[A-Z][a-z]{2,}\d{1,2}$")
+_TEXT_CODE_SHORT_UPPER_NUM_RE = re.compile(r"^[A-Z]{1,3}\s+\d{1,2}$")
+_ALL_CAPS_CODE_RE = re.compile(r"^[A-Z]{6,20}$")
 
 
 def nfkc_clean(val: Any) -> str:
@@ -220,23 +226,22 @@ def _resolve_unit(
     return None, None, u_clean
 
 
-def parse_decimal_measure(
-    raw_val: Any,
-    parse_cfg: dict[str, Any],
-    *,
-    implied_unit: str = "",
-) -> dict[str, Any]:
-    """Parse scalar or multi-axis numeric measurements using Decimal with strict unit provenance."""
-    measure_kind = str(parse_cfg.get("measureKind") or "scalar").strip().lower()
-    target_unit = str(parse_cfg.get("targetUnit") or "").strip()
-    require_unit = bool(parse_cfg.get("requireUnit", True))
-    min_val = _to_decimal(str(parse_cfg["minValue"])) if parse_cfg.get("minValue") is not None else None
-    max_val = _to_decimal(str(parse_cfg["maxValue"])) if parse_cfg.get("maxValue") is not None else None
-    max_decimals = parse_cfg.get("maxDecimals")
-    axis_joiner = str(parse_cfg.get("axisJoiner") or "×")
-    min_axes = int(parse_cfg.get("minAxes") or 1)
-    max_axes = int(parse_cfg.get("maxAxes") or (1 if measure_kind == "scalar" else 3))
+def _normalize_mixed_fractions(text: str) -> str:
+    """Convert common imperial mixed fractions (e.g. '9 1/4') to exact decimals ('9.25')."""
+    def _repl(m: re.Match[str]) -> str:
+        whole = int(m.group(1))
+        num = int(m.group(2))
+        den = int(m.group(3))
+        if den in (2, 4, 8, 16) and 0 < num < den:
+            val = Decimal(whole) + (Decimal(num) / Decimal(den))
+            return _format_decimal(val)
+        return m.group(0)
 
+    return _MIXED_FRAC_RE.sub(_repl, text)
+
+
+def _collect_declared_units(parse_cfg: dict[str, Any]) -> tuple[dict[str, Decimal], set[str], str, list[str]]:
+    target_unit = str(parse_cfg.get("targetUnit") or "").strip()
     raw_conv = parse_cfg.get("unitConversions") or {}
     unit_conversions: dict[str, Decimal] = {}
     for k, v in raw_conv.items():
@@ -248,8 +253,63 @@ def parse_decimal_measure(
         for u in (parse_cfg.get("preserveUnits") or [])
         if str(u).strip()
     }
+    all_units = sorted(
+        {
+            *[unicodedata.normalize("NFKC", str(k)).strip() for k in raw_conv.keys() if str(k).strip()],
+            *preserve_units,
+            *([unicodedata.normalize("NFKC", target_unit).strip()] if target_unit else []),
+        },
+        key=len,
+        reverse=True,
+    )
+    return unit_conversions, preserve_units, target_unit, all_units
 
-    s = nfkc_clean(raw_val)
+
+def _build_known_unit_pattern(all_units: list[str]) -> str:
+    parts: list[str] = []
+    for u in all_units:
+        if not u:
+            continue
+        esc = re.escape(u)
+        if u.isascii() and u[-1].isalpha():
+            parts.append(rf"{esc}(?![A-Za-z])")
+        else:
+            parts.append(esc)
+    return "|".join(parts)
+
+
+def text_has_declared_unit(text: str, parse_cfg: dict[str, Any]) -> bool:
+    """Return True if `text` contains a numeric measurement paired with a declared unit from `parse_cfg`."""
+    s = _normalize_mixed_fractions(nfkc_clean(text))
+    if not s:
+        return False
+    _, _, _, all_units = _collect_declared_units(parse_cfg)
+    unit_pat = _build_known_unit_pattern(all_units)
+    if not unit_pat:
+        return False
+    return re.search(rf"\d+(?:,\d{{3}})*(?:\.\d+)?\s*(?:{unit_pat})", s, flags=re.IGNORECASE) is not None
+
+
+def parse_decimal_measure(
+    raw_val: Any,
+    parse_cfg: dict[str, Any],
+    *,
+    implied_unit: str = "",
+) -> dict[str, Any]:
+    """Parse scalar or multi-axis numeric measurements using Decimal with strict unit provenance."""
+    measure_kind = str(parse_cfg.get("measureKind") or "scalar").strip().lower()
+    require_unit = bool(parse_cfg.get("requireUnit", True))
+    min_val = _to_decimal(str(parse_cfg["minValue"])) if parse_cfg.get("minValue") is not None else None
+    max_val = _to_decimal(str(parse_cfg["maxValue"])) if parse_cfg.get("maxValue") is not None else None
+    max_decimals = parse_cfg.get("maxDecimals")
+    axis_joiner = str(parse_cfg.get("axisJoiner") or "×")
+    min_axes = int(parse_cfg.get("minAxes") or 1)
+    max_axes = int(parse_cfg.get("maxAxes") or (1 if measure_kind == "scalar" else 3))
+
+    unit_conversions, preserve_units, target_unit, all_units = _collect_declared_units(parse_cfg)
+    unit_pat = _build_known_unit_pattern(all_units)
+
+    s = _normalize_mixed_fractions(nfkc_clean(raw_val))
     if not s:
         return {"status": "missing", "value": None, "parsedValue": None, "warning": "empty_measure"}
 
@@ -258,62 +318,80 @@ def parse_decimal_measure(
     if measure_kind == "multi_axis":
         axis_order = [str(a) for a in (parse_cfg.get("axisOrder") or [])]
         axis_labels = parse_cfg.get("axisLabels") or {}
+        preserve_source_axis_order = bool(parse_cfg.get("preserveSourceAxisOrder", False))
+        axis_exclude_prefixes = [str(p).strip() for p in (parse_cfg.get("axisExcludePrefixes") or []) if str(p).strip()]
 
-        # 1. Try labeled axes extraction first
+        # Pre-count unlabeled separated numeric chunks to prevent partial-label runs from silently dropping axes
+        sep_tokens = [t.strip() for t in _AXIS_SEP_RE.split(s) if t.strip()]
+        sep_num_count = sum(1 for tok in sep_tokens if _NUM_UNIT_RE.search(tok))
+
+        # 1. Try labeled axes extraction first using strict declared unit alternation (never swallows adjacent labels/x)
         labeled_hits: dict[str, tuple[Decimal, str]] = {}
+        ordered_labeled_hits: list[tuple[Decimal, str, str]] = []
         if axis_order and isinstance(axis_labels, dict) and axis_labels:
             trailing_u = ""
-            m_end = re.search(r"([a-zA-Z\u4e00-\u9fff]+)\s*$", s)
-            if m_end:
-                ru_check, _, _ = _resolve_unit(
-                    m_end.group(1),
-                    unit_conversions=unit_conversions,
-                    preserve_units=preserve_units,
-                    target_unit=target_unit,
-                )
-                if ru_check is not None:
-                    trailing_u = m_end.group(1)
+            if unit_pat:
+                m_end = re.search(rf"({unit_pat})\s*$", s, flags=re.IGNORECASE)
+                if m_end:
+                    trailing_u = m_end.group(1).strip()
 
-            # Collect ALL distinct label matches with their positions so secondary aliases
-            # (e.g. two distinct labels mapped to the same axis when another axis is empty) never overwrite each other.
-            all_label_matches: list[tuple[str, str, int, Decimal, str]] = []
+            all_label_matches: list[tuple[str, str, int, int, Decimal, str]] = []
+            unit_grp = rf"(?:\s*({unit_pat}))?" if unit_pat else r"()"
             for axis_key in axis_order:
                 labels = [str(x).strip() for x in (axis_labels.get(axis_key) or []) if str(x).strip()]
                 if not labels:
                     continue
-                lbl_pat = "|".join(re.escape(lb) for lb in sorted(labels, key=len, reverse=True))
-                for m in re.finditer(
-                    rf"(?:^|[\s×xX*＊,，;/])({lbl_pat})\s*[:：=]?\s*(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*([a-zA-Z\u4e00-\u9fff]*)",
-                    s,
-                    flags=re.IGNORECASE,
-                ):
-                    dv = _to_decimal(m.group(2))
-                    if dv is None:
-                        continue
-                    u_tok = m.group(3).strip()
-                    ru_tok, _, _ = _resolve_unit(
-                        u_tok,
-                        unit_conversions=unit_conversions,
-                        preserve_units=preserve_units,
-                        target_unit=target_unit,
-                    )
-                    u_final = u_tok if ru_tok is not None else trailing_u
-                    all_label_matches.append((axis_key, m.group(1).strip(), m.start(), dv, u_final))
+                cjk_labels = [lb for lb in labels if has_cjk(lb)]
+                ascii_labels = [lb for lb in labels if not has_cjk(lb)]
 
-            # Deduplicate by start position, then assign to axes preserving distinct labels
-            seen_pos: set[int] = set()
+                if cjk_labels:
+                    cjk_pat = "|".join(re.escape(lb) for lb in sorted(cjk_labels, key=len, reverse=True))
+                    for m in re.finditer(
+                        rf"({cjk_pat})\s*[:：=]?\s*(\d+(?:,\d{{3}})*(?:\.\d+)?){unit_grp}",
+                        s,
+                        flags=re.IGNORECASE,
+                    ):
+                        if axis_exclude_prefixes:
+                            before = s[: m.start(1)].rstrip()
+                            if any(before.endswith(pref) for pref in axis_exclude_prefixes):
+                                continue
+                        dv = _to_decimal(m.group(2))
+                        if dv is None:
+                            continue
+                        u_tok = (m.group(3) or "").strip()
+                        u_final = u_tok or trailing_u
+                        all_label_matches.append((axis_key, m.group(1).strip(), m.start(1), m.end(2), dv, u_final))
+
+                if ascii_labels:
+                    asc_pat = "|".join(re.escape(lb) for lb in sorted(ascii_labels, key=len, reverse=True))
+                    for m in re.finditer(
+                        rf"(?:^|[\s×xX*＊,，、;/])({asc_pat})(?![A-Za-z])\s*[:：=]?\s*(\d+(?:,\d{{3}})*(?:\.\d+)?){unit_grp}",
+                        s,
+                        flags=re.IGNORECASE,
+                    ):
+                        dv = _to_decimal(m.group(2))
+                        if dv is None:
+                            continue
+                        u_tok = (m.group(3) or "").strip()
+                        u_final = u_tok or trailing_u
+                        all_label_matches.append((axis_key, m.group(1).strip(), m.start(1), m.end(2), dv, u_final))
+
+            # Deduplicate overlapping matches (longest label wins at same num span), preserve left-to-right order
+            all_label_matches.sort(key=lambda x: (x[2], -(x[3] - x[2]), -len(x[1])))
+            occupied_end = -1
             overflow_matches: list[tuple[str, str, int, Decimal, str]] = []
-            for axis_key, lbl_str, pos, dv, u_final in sorted(all_label_matches, key=lambda x: x[2]):
-                if pos in seen_pos:
+            for axis_key, lbl_str, pos_start, pos_end, dv, u_final in all_label_matches:
+                if pos_start < occupied_end:
                     continue
-                seen_pos.add(pos)
+                occupied_end = pos_end
+                if len(ordered_labeled_hits) < max_axes:
+                    ordered_labeled_hits.append((dv, u_final, axis_key))
                 if axis_key not in labeled_hits:
                     labeled_hits[axis_key] = (dv, u_final)
                 else:
-                    overflow_matches.append((axis_key, lbl_str, pos, dv, u_final))
-            # If an axis had two distinct labeled measurements while another canonical axis is empty,
-            # shift into the empty axis slot preserving natural left-to-right axis order.
-            if overflow_matches:
+                    overflow_matches.append((axis_key, lbl_str, pos_start, dv, u_final))
+
+            if not preserve_source_axis_order and overflow_matches:
                 empty_axes = [ak for ak in axis_order if ak not in labeled_hits]
                 for idx_ov, (orig_ak, _lbl_str, _pos, dv, u_final) in enumerate(overflow_matches):
                     if idx_ov < len(empty_axes):
@@ -324,7 +402,11 @@ def parse_decimal_measure(
                         else:
                             labeled_hits[target_empty] = (dv, u_final)
 
-            if labeled_hits:
+            # Only accept labeled hits if they didn't silently lose axes from a partially-labeled multi-axis string
+            if preserve_source_axis_order:
+                if ordered_labeled_hits and not (2 <= sep_num_count <= max_axes and len(ordered_labeled_hits) < sep_num_count):
+                    raw_axes.extend(ordered_labeled_hits)
+            elif labeled_hits and not (2 <= sep_num_count <= max_axes and len(labeled_hits) < sep_num_count):
                 for ak in axis_order:
                     if ak in labeled_hits:
                         dv, u_str = labeled_hits[ak]
@@ -332,9 +414,18 @@ def parse_decimal_measure(
 
         # 2. Fallback: unlabeled separated axes (e.g. "41.00 u x 47.40 u", "10.5x22x7.5u", "40u")
         if not raw_axes:
-            tokens = [t.strip() for t in _AXIS_SEP_RE.split(s) if t.strip()]
             parsed_toks: list[tuple[Decimal, str]] = []
-            for tok in tokens:
+            for tok in sep_tokens:
+                m_known = (
+                    re.search(rf"(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*({unit_pat})", tok, flags=re.IGNORECASE)
+                    if unit_pat
+                    else None
+                )
+                if m_known:
+                    dv = _to_decimal(m_known.group(1))
+                    if dv is not None:
+                        parsed_toks.append((dv, m_known.group(2).strip()))
+                        continue
                 m = _NUM_UNIT_RE.search(tok)
                 if not m:
                     continue
@@ -364,12 +455,22 @@ def parse_decimal_measure(
                     ak = axis_order[idx] if idx < len(axis_order) else f"axis_{idx}"
                     raw_axes.append((dv, u_cand or shared_u, ak))
     else:
-        # Scalar measurement
-        m = _NUM_UNIT_RE.search(s)
-        if m:
-            dv = _to_decimal(m.group("num"))
+        # Scalar measurement (prefer declared unit match first so trailing non-unit text never breaks resolution)
+        m_known = (
+            re.search(rf"(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*({unit_pat})", s, flags=re.IGNORECASE)
+            if unit_pat
+            else None
+        )
+        if m_known:
+            dv = _to_decimal(m_known.group(1))
             if dv is not None:
-                raw_axes.append((dv, (m.group("unit") or "").strip(), "value"))
+                raw_axes.append((dv, m_known.group(2).strip(), "value"))
+        else:
+            m = _NUM_UNIT_RE.search(s)
+            if m:
+                dv = _to_decimal(m.group("num"))
+                if dv is not None:
+                    raw_axes.append((dv, (m.group("unit") or "").strip(), "value"))
 
     if not raw_axes or len(raw_axes) < min_axes or len(raw_axes) > max_axes:
         return {
@@ -507,21 +608,80 @@ def parse_composite_axis_columns(
     return parsed
 
 
-def parse_pattern_value(raw_val: Any, parse_cfg: dict[str, Any]) -> dict[str, Any]:
+def parse_pattern_value(
+    raw_val: Any,
+    parse_cfg: dict[str, Any],
+    *,
+    span: str = "",
+    source_field: str = "",
+    from_structured: bool = False,
+) -> dict[str, Any]:
     """Validate structured pattern attributes (e.g., codes/seasons/sizes) purely from config regexes."""
     s = nfkc_clean(raw_val)
     if not s:
         return {"status": "missing", "value": None, "warning": "empty_pattern"}
     s = s.strip(_QUOTE_CHARS + " ")
+
+    # Optional: if raw_val is a bare number while `span` carries that same number with a declared unit suffix,
+    # restore the unit from `span` so unitful sizes/measurements never drop their unit.
+    if span and parse_cfg.get("preserveSpanUnit") and _STRICT_NUM_RE.fullmatch(s):
+        unit_suffixes = [str(u).strip() for u in (parse_cfg.get("spanUnitSuffixes") or []) if str(u).strip()]
+        if unit_suffixes:
+            u_alt = "|".join(re.escape(u) for u in sorted(unit_suffixes, key=len, reverse=True))
+            m_su = re.search(rf"(?<!\d){re.escape(s)}\s*({u_alt})(?![A-Za-z])", nfkc_clean(span), flags=re.IGNORECASE)
+            if m_su:
+                s = f"{s}{m_su.group(1)}"
+
+    # Declarative valueMap before uppercase/pattern checks
+    val_map = parse_cfg.get("valueMap") or {}
+    if isinstance(val_map, dict) and val_map:
+        norm_map = {normalize_alias_key(str(k)): str(v) for k, v in val_map.items() if str(k).strip()}
+        hit = norm_map.get(normalize_alias_key(s))
+        if hit is not None:
+            s = hit
+
     if parse_cfg.get("uppercase"):
-        # Uppercase ASCII letters while keeping non-ASCII exact
-        s = "".join(ch.upper() if ("a" <= ch <= "z") else ch for ch in s)
+        # Uppercase ASCII letters while keeping non-ASCII exact (preserve lowercase unit suffixes like cm/mm/in)
+        preserve_lower = [str(u).strip().lower() for u in (parse_cfg.get("preserveLowercaseUnits") or []) if str(u).strip()]
+        m_low_u = None
+        if preserve_lower:
+            u_alt = "|".join(re.escape(u) for u in sorted(preserve_lower, key=len, reverse=True))
+            m_low_u = re.fullmatch(rf"(.+?)\s*({u_alt})", s, flags=re.IGNORECASE)
+        if m_low_u:
+            head = "".join(ch.upper() if ("a" <= ch <= "z") else ch for ch in m_low_u.group(1).strip())
+            s = f"{head}{m_low_u.group(2).lower()}"
+        else:
+            s = "".join(ch.upper() if ("a" <= ch <= "z") else ch for ch in s)
+
     reject_exact = {normalize_alias_key(str(x)) for x in (parse_cfg.get("rejectExactValues") or []) if str(x).strip()}
     if normalize_alias_key(s) in reject_exact:
         return {"status": "missing", "value": None, "warning": f"rejected_exact({s})"}
     for rpat in parse_cfg.get("rejectPatterns") or []:
         if re.search(str(rpat), s, flags=re.IGNORECASE):
             return {"status": "missing", "value": None, "warning": f"rejected_pattern({s})"}
+
+    # Optional per-value context gate (e.g. single-letter sentinel only accepted when explicit cue or dedicated size field backs it)
+    ctx_gates = parse_cfg.get("valueRequireSpanContext") or {}
+    if isinstance(ctx_gates, dict) and ctx_gates:
+        gate = None
+        for gk, gspec in ctx_gates.items():
+            if normalize_alias_key(str(gk)) == normalize_alias_key(s) and isinstance(gspec, dict):
+                gate = gspec
+                break
+        if gate is not None:
+            span_txt = nfkc_clean(span or str(raw_val))
+            field_txt = nfkc_clean(source_field)
+            pats = [str(p) for p in (gate.get("patterns") or []) if str(p).strip()]
+            field_pats = [str(p) for p in (gate.get("orFieldNamePatterns") or []) if str(p).strip()]
+            ok_span = any(re.search(p, span_txt, flags=re.IGNORECASE) for p in pats) if pats else False
+            ok_field = (
+                bool(field_txt) and any(re.search(fp, field_txt, flags=re.IGNORECASE) for fp in field_pats)
+                if field_pats
+                else False
+            )
+            if not (ok_span or ok_field):
+                return {"status": "missing", "value": None, "warning": f"missing_required_value_context({s})"}
+
     valid_pats = [str(p) for p in (parse_cfg.get("validPatterns") or []) if str(p).strip()]
     if valid_pats:
         compact = _SPACE_RE.sub("", s)
@@ -549,6 +709,24 @@ def parse_identifier_value(
         return {"status": "missing", "value": None, "warning": "empty_identifier"}
     s = _TRAILING_BALANCED_PAREN_RE.sub("", s).strip()
     s = _TRAILING_OPEN_PAREN_RE.sub("", s).strip()
+
+    # Optional: strip trailing CJK noun suffixes (e.g. generic part word appended to code)
+    for tsfx in sorted([str(x).strip() for x in (parse_cfg.get("stripTrailingCjkSuffixes") or []) if str(x).strip()], key=len, reverse=True):
+        if s.endswith(tsfx):
+            s = s[: -len(tsfx)].strip()
+
+    # Optional: strip leading CJK prefix (e.g. brand word prepended to alphanumeric code in structured field)
+    if parse_cfg.get("stripLeadingCjkPrefix") and has_cjk(s):
+        stripped = _LEADING_CJK_CODE_PREFIX_RE.sub("", s).strip()
+        if stripped:
+            s = stripped
+
+    # Regex prefix patterns (e.g. Cal. / Cal / Calibre with boundary check)
+    for ppat in parse_cfg.get("stripPrefixPatterns") or []:
+        rem = re.sub(str(ppat), "", s, count=1, flags=re.IGNORECASE).strip()
+        if rem:
+            s = rem
+
     prefixes = [str(p).strip() for p in (parse_cfg.get("stripPrefixes") or []) if str(p).strip()]
     if prefixes:
         changed = True
@@ -562,12 +740,32 @@ def parse_identifier_value(
                         changed = True
                         break
     s = s.strip(" ,，;；。()（）[]【】" + _QUOTE_CHARS)
-    if not from_structured and (parse_cfg.get("rejectMultiWordAlphaPhrase") or parse_cfg.get("rejectMultiWordLowercasePhrase")):
+
+    # Strip isolated trailing placeholder tokens (e.g. " F" appended by platform after real code)
+    trailing_toks = {str(t).strip().casefold() for t in (parse_cfg.get("stripTrailingTokens") or []) if str(t).strip()}
+    if trailing_toks:
+        parts = s.split()
+        while len(parts) >= 2 and parts[-1].casefold() in trailing_toks:
+            parts.pop()
+        s = " ".join(parts).strip()
+
+    if not from_structured:
         ws_tokens = [tok for tok in s.split() if tok]
-        if len(ws_tokens) >= 2:
-            lower_alpha = sum(1 for tok in ws_tokens if tok.isalpha() and any(ch.islower() for ch in tok))
-            if lower_alpha >= 2:
-                return {"status": "missing", "value": None, "warning": "multi_word_alpha_phrase_rejected"}
+        if parse_cfg.get("rejectAlphaWordInTextCode"):
+            # Reject named style/series phrases with numbers (e.g. "Style 25", "25Name", "Name30", "AB 25")
+            for tok in ws_tokens:
+                if len(tok) >= 2 and tok.isalpha() and any(ch.islower() for ch in tok):
+                    return {"status": "missing", "value": None, "warning": "alpha_word_in_text_code_rejected"}
+                if _TEXT_CODE_SHORT_NUM_ALPHA_RE.fullmatch(tok) or _TEXT_CODE_ALPHA_SHORT_NUM_RE.fullmatch(tok):
+                    return {"status": "missing", "value": None, "warning": "style_plus_short_num_rejected"}
+            if _TEXT_CODE_SHORT_UPPER_NUM_RE.fullmatch(s):
+                return {"status": "missing", "value": None, "warning": "short_upper_plus_num_rejected"}
+        elif parse_cfg.get("rejectMultiWordAlphaPhrase") or parse_cfg.get("rejectMultiWordLowercasePhrase"):
+            if len(ws_tokens) >= 2:
+                lower_alpha = sum(1 for tok in ws_tokens if tok.isalpha() and any(ch.islower() for ch in tok))
+                if lower_alpha >= 2:
+                    return {"status": "missing", "value": None, "warning": "multi_word_alpha_phrase_rejected"}
+
     if parse_cfg.get("stripSpaces", True):
         s = _SPACE_RE.sub("", s)
     else:
@@ -580,7 +778,8 @@ def parse_identifier_value(
         return {"status": "missing", "value": None, "warning": f"invalid_len({len(s)})"}
     if parse_cfg.get("rejectCjk", True) and has_cjk(s):
         return {"status": "missing", "value": None, "warning": "cjk_rejected"}
-    if parse_cfg.get("requireDigit", True) and not _DIGIT_RE.search(s):
+    allow_struct_alpha = bool(from_structured and parse_cfg.get("allowAlphaWhenStructured") and _ALL_CAPS_CODE_RE.fullmatch(s))
+    if parse_cfg.get("requireDigit", True) and not allow_struct_alpha and not _DIGIT_RE.search(s):
         return {"status": "missing", "value": None, "warning": "digit_required"}
     if parse_cfg.get("uppercase", True) and not has_cjk(s):
         s = s.upper()
@@ -612,16 +811,59 @@ def apply_text_cleaners(
     parent_values: list[str] | None = None,
     span: str = "",
     source_field: str = "",
+    unknown_sentinels: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """Apply declarative cleaners, value maps, include/exclude regexes, and suffix strippers."""
+    """Apply declarative cleaners, markers, slash-segment policy, value maps, and suffix strippers."""
     s = nfkc_clean(raw_val)
     if not s:
         return {"status": "missing", "value": None, "warning": "empty_text"}
 
     if parse_cfg.get("stripQuotes"):
         s = s.strip(_QUOTE_CHARS + " ").strip()
+
+    # 1. Strip declared trailing deprecation/noise markers FIRST before any other check
+    markers = [str(x).strip() for x in (parse_cfg.get("stripTrailingMarkers") or []) if str(x).strip()]
+    if markers:
+        changed = True
+        while changed:
+            changed = False
+            for mk in sorted(markers, key=len, reverse=True):
+                if s.casefold().endswith(mk.casefold()):
+                    cand = s[: -len(mk)].strip(" -_·/()（）" + _QUOTE_CHARS)
+                    s = cand
+                    changed = True
+                    break
+        if not s:
+            return {"status": "missing", "value": None, "warning": "empty_after_marker_strip"}
+
+    # 2. Optional slash-segment policy (e.g. "CategoryOrAlias/CoreName" -> "CoreName", preserving numeric ratios like "24/24")
+    slash_policy = str(parse_cfg.get("slashSegmentPolicy") or "").strip().lower()
+    if slash_policy == "last_non_rejected" and ("/" in s or "／" in s):
+        segs = [seg.strip() for seg in re.split(r"[/／]+", s) if seg.strip()]
+        if len(segs) >= 2 and not all(seg.isdigit() for seg in segs):
+            reject_set = {normalize_alias_key(str(x)) for x in (parse_cfg.get("rejectExactValues") or []) if str(x).strip()}
+            unk_set = unknown_sentinels or frozenset()
+            chosen_seg = None
+            for seg in reversed(segs):
+                nk = normalize_alias_key(seg)
+                if nk and nk not in reject_set and nk not in unk_set:
+                    chosen_seg = seg
+                    break
+            if chosen_seg is None:
+                return {"status": "missing", "value": None, "warning": f"all_slash_segments_rejected({s})"}
+            s = chosen_seg
+
     if parse_cfg.get("preferBilingualChinese"):
         s = split_bilingual_prefer_cjk(s)
+
+    # Check exact & regex rejects BEFORE suffix stripping so compound noise/style words
+    # are rejected whole instead of leaving bogus leading fragments after suffix removal.
+    reject_exact_pre = {normalize_alias_key(str(x)) for x in (parse_cfg.get("rejectExactValues") or []) if str(x).strip()}
+    if normalize_alias_key(s) in reject_exact_pre:
+        return {"status": "missing", "value": None, "warning": f"rejected_exact_pre({s})"}
+    for rpat in parse_cfg.get("rejectPatterns") or []:
+        if re.search(str(rpat), s, flags=re.IGNORECASE):
+            return {"status": "missing", "value": None, "warning": f"rejected_pattern_pre({s})"}
 
     # Strip configured suffixes iteratively (guarding against stripping >=2 CJK chars down to 1 char)
     suffixes = [str(x).strip() for x in (parse_cfg.get("stripSuffixes") or []) if str(x).strip()]
@@ -644,12 +886,18 @@ def apply_text_cleaners(
                     break
 
     if parse_cfg.get("stripParentAttrPrefix") and parent_values:
-        for pfx in sorted({nfkc_clean(p) for p in parent_values if nfkc_clean(p)}, key=len, reverse=True):
+        # Only strip CJK parent prefixes (e.g. CJK brand prepended to series) and never leave a leading connector (&, x, +)
+        cjk_parents = [nfkc_clean(p) for p in parent_values if nfkc_clean(p) and has_cjk(nfkc_clean(p))]
+        for pfx in sorted(set(cjk_parents), key=len, reverse=True):
             if len(s) > len(pfx) and s.casefold().startswith(pfx.casefold()):
                 rem = s[len(pfx):].lstrip(" -_·/()（）" + _QUOTE_CHARS).strip()
-                if len(rem) >= 2:
+                if len(rem) >= 2 and not re.match(r"^(?:[&×+]|x\s)", rem, flags=re.IGNORECASE):
                     s = rem
                     break
+
+    # Re-strip trailing suffixes if parent-prefix stripping exposed one, then check unknown sentinels
+    if unknown_sentinels and normalize_alias_key(s) in unknown_sentinels:
+        return {"status": "missing", "value": None, "warning": "unknown_after_clean"}
 
     # Apply declarative valueMap (exact normalized lookup)
     val_map = parse_cfg.get("valueMap") or {}
@@ -701,6 +949,38 @@ def apply_text_cleaners(
     return {"status": "ok", "value": s, "parsedValue": s, "warning": None}
 
 
+def extract_narrative_terms_from_text(text: str, rules: list[dict[str, Any]]) -> list[str]:
+    """Deterministically extract canonical atomic terms from narrative text using declarative regex rules."""
+    clean = nfkc_clean(text)
+    if not clean or not rules:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        canon_list = rule.get("canonicals")
+        if isinstance(canon_list, list):
+            targets = [str(c).strip() for c in canon_list if str(c).strip()]
+        else:
+            c1 = str(rule.get("canonical") or "").strip()
+            targets = [c1] if c1 else []
+        if not targets:
+            continue
+        matched = False
+        for pat in rule.get("patterns") or []:
+            if pat and re.search(str(pat), clean, flags=re.IGNORECASE):
+                matched = True
+                break
+        if matched:
+            for t in targets:
+                tk = normalize_alias_key(t, strip_punctuation=True)
+                if tk and tk not in seen:
+                    seen.add(tk)
+                    found.append(t)
+    return found
+
+
 def parse_multi_value_slot(
     raw_vals: Any,
     parse_cfg: dict[str, Any],
@@ -709,7 +989,7 @@ def parse_multi_value_slot(
     default_negative_sentinels: frozenset[str],
     explicit_other_tokens: frozenset[str],
 ) -> list[str]:
-    """Deterministically extract atomic multi-value items without splitting prose on whitespace."""
+    """Deterministically extract atomic multi-value items, cleaning narrative clauses via config rules."""
     if raw_vals is None:
         return []
     items_in = raw_vals if isinstance(raw_vals, list) else [raw_vals]
@@ -720,34 +1000,85 @@ def parse_multi_value_slot(
     pat = "|".join(re.escape(d) for d in delims)
     splitter = re.compile(rf"\s*(?:{pat})\s*") if pat else None
 
-    # Multi-value rejectExactValues support
     reject_exact = {normalize_alias_key(str(x)) for x in (parse_cfg.get("rejectExactValues") or []) if str(x).strip()}
+    known_atomic = {
+        normalize_alias_key(str(x)): str(x).strip()
+        for x in (parse_cfg.get("knownAtomicTerms") or [])
+        if str(x).strip()
+    }
+    raw_vmap = parse_cfg.get("valueMap") or {}
+    val_map = (
+        {normalize_alias_key(str(k)): str(v).strip() for k, v in raw_vmap.items() if str(k).strip() and str(v).strip()}
+        if isinstance(raw_vmap, dict)
+        else {}
+    )
+    narrative_rules = [r for r in (parse_cfg.get("narrativeTermRules") or []) if isinstance(r, dict)]
+    drop_long_len = int(parse_cfg.get("dropUnmatchedLongClauseLen") or 0)
+
     out: list[str] = []
     seen: set[str] = set()
+
+    def _emit(tok: str) -> None:
+        if not tok:
+            return
+        nk = normalize_alias_key(tok)
+        if nk in reject_exact:
+            return
+        if is_unknown_value(
+            tok,
+            unknown_sentinels=unknown_sentinels,
+            default_negative_sentinels=default_negative_sentinels,
+            attr_parse_cfg=parse_cfg,
+        ) or is_explicit_other(tok, explicit_other_tokens):
+            return
+        dk = normalize_alias_key(tok, strip_punctuation=True)
+        if dk and dk not in seen:
+            seen.add(dk)
+            out.append(tok)
+
     for entry in items_in:
         s = nfkc_clean(entry)
         if not s:
             continue
+        # First check exact match on the unsplit entry (e.g. "飞返/逆跳" before splitting "/")
+        nk_full = normalize_alias_key(s)
+        if nk_full in val_map:
+            _emit(val_map[nk_full])
+            continue
+        if nk_full in known_atomic:
+            _emit(known_atomic[nk_full])
+            continue
+
         pieces = splitter.split(s) if splitter is not None else [s]
         for piece in pieces:
             clean = piece.strip(" .。:：()（）" + _QUOTE_CHARS)
             if not clean:
                 continue
-            if normalize_alias_key(clean) in reject_exact:
+            nk = normalize_alias_key(clean)
+            if nk in reject_exact:
                 continue
             if is_unknown_value(
                 clean,
                 unknown_sentinels=unknown_sentinels,
                 default_negative_sentinels=default_negative_sentinels,
                 attr_parse_cfg=parse_cfg,
-            ):
+            ) or is_explicit_other(clean, explicit_other_tokens):
                 continue
-            if is_explicit_other(clean, explicit_other_tokens):
+            if nk in val_map:
+                _emit(val_map[nk])
                 continue
-            k = normalize_alias_key(clean, strip_punctuation=True)
-            if k and k not in seen:
-                seen.add(k)
-                out.append(clean)
+            if nk in known_atomic:
+                _emit(known_atomic[nk])
+                continue
+            if narrative_rules:
+                extracted = extract_narrative_terms_from_text(clean, narrative_rules)
+                if extracted:
+                    for term in extracted:
+                        _emit(term)
+                    continue
+                if drop_long_len > 0 and (len(clean) > drop_long_len or any(ch in clean for ch in "()（）。：:")):
+                    continue
+            _emit(clean)
     return out
 
 
@@ -773,6 +1104,16 @@ def check_refinement_relation(
     if s_norm == t_norm:
         return "same"
 
+    # Reject non-refining adjectival suffixes/values if configured
+    reject_ref_vals = {normalize_alias_key(str(x)) for x in (parse_cfg.get("rejectRefinementValues") or []) if str(x).strip()}
+    if normalize_alias_key(text_val) in reject_ref_vals:
+        return "conflict"
+    t_clean = nfkc_clean(text_val)
+    for rsfx in parse_cfg.get("rejectRefinementSuffixes") or []:
+        rs = str(rsfx).strip()
+        if rs and t_clean.endswith(rs) and normalize_loose(t_clean[: -len(rs)]) == s_norm:
+            return "same"
+
     # 1. Explicit refinementFamilies declaration in config
     families = parse_cfg.get("refinementFamilies") or {}
     if isinstance(families, dict):
@@ -795,6 +1136,9 @@ def derive_coarse_category(source_val: str, parse_cfg: dict[str, Any]) -> str | 
     s = nfkc_clean(source_val)
     if not s:
         return None
+    for skip_pat in parse_cfg.get("excludeFromCoarsePatterns") or []:
+        if skip_pat and re.search(str(skip_pat), s, flags=re.IGNORECASE):
+            return None
     norm_s = normalize_alias_key(s)
     rules = parse_cfg.get("coarseCategoryRules") or []
     # Pass 1: exact normalized matches

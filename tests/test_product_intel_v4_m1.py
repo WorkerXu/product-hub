@@ -392,8 +392,8 @@ def test_v4_ambiguous_items_escalate_to_4b() -> None:
         # Watch box / winder -> MUST escalate
         ("lxa_market_products", {"category_name": "箱包", "title": "LV COFFRET 8 MONTRES 腕表箱 小牛皮"}, True),
         ("ahs_unmapped_sku_products", {"title": "瑞士静音双表位自动机械表摇表器 上链盒 腕表收纳盒"}, True),
-        # Non-target clock / teacup / speaker -> MUST escalate
-        ("std_sku_products", {"category_name": "腕表", "title": "积家 Atmos 空气钟 座钟"}, True),
+        # Ambiguous non-target (e.g. lifestyle/gift or watch-box edge) escalates to 4B,
+        # while explicit clocks/cups/speakers resolve directly on CPU to 非主品类.
         # Series mentions watch while sale object is wallet -> MUST escalate (text-only enough)
         ("std_sku_products", {"category_name": "箱包", "title": "Cartier PANTHÈRE猎豹高级珠宝腕表系列 L3002165 钱包"}, False),
     ]
@@ -423,10 +423,25 @@ def test_v4_non_target_terminates_with_zero_9b_calls() -> None:
 
     transport = MockModelTransport(fault_injector=_injector)
     client = ModelClient(settings=_make_v4_settings(), transport=transport)
-    rec = {
-        "recordId": "nt_1",
+    # 1. Explicit non-target clock resolves directly on CPU -> 非主品类 with 0 4B and 0 9B calls
+    rec_clock = {
+        "recordId": "nt_clock",
         "sourceDataset": "std_sku_products",
         "item": {"category_name": "腕表", "title": "积家 Atmos 空气钟 座钟 Q5101201"},
+        "images": [],
+    }
+    res_clock = asyncio.run(run_single_v4(compiled=compiled, record=rec_clock, model_client=client, allow_visual_routing=False))
+    assert res_clock["status"] == "ok"
+    assert res_clock["category"] == "非主品类"
+    assert res_clock["attributes"] == {}
+    assert res_clock["calls"]["calls4b"] == 0
+    assert res_clock["calls"]["calls9bText"] == 0
+
+    # 2. Ambiguous non-target watch box escalates to 4B -> 非主品类 with 1 4B and 0 9B calls
+    rec = {
+        "recordId": "nt_1",
+        "sourceDataset": "ahs_unmapped_sku_products",
+        "item": {"title": "瑞士静音双表位自动机械表摇表器 上链盒 腕表收纳盒"},
         "images": [],
     }
     res = asyncio.run(run_single_v4(compiled=compiled, record=rec, model_client=client, allow_visual_routing=False))
@@ -588,7 +603,7 @@ def test_v4_decimal_multi_axis_and_hard_parameter_parsers() -> None:
     assert parse_decimal_measure("4.2cm", diam_cfg)["value"] == "42mm"
     assert parse_decimal_measure("41.00 毫米 x 47.40 毫米", diam_cfg)["value"] == "41×47.4mm"
     assert parse_decimal_measure("34.00x39.20mm", diam_cfg)["value"] == "34×39.2mm"
-    assert parse_decimal_measure("长39.6mm 宽34mm", diam_cfg)["value"] == "34×39.6mm"
+    assert parse_decimal_measure("长39.6mm 宽34mm", diam_cfg)["value"] == "39.6×34mm"
     # Missing unit MUST be rejected
     assert parse_decimal_measure("40", diam_cfg)["status"] == "missing"
 
@@ -602,7 +617,7 @@ def test_v4_decimal_multi_axis_and_hard_parameter_parsers() -> None:
     assert parse_decimal_measure("70h", pr_cfg)["value"] == "70小时"
 
     dim_cfg = bag_br.effective_attrs_by_code["dimensions_cm"]["parseConfig"]
-    assert parse_decimal_measure("长26 x 高15 x 宽7.5 cm", dim_cfg)["value"] == "26×7.5×15cm"
+    assert parse_decimal_measure("长26 x 高15 x 宽7.5 cm", dim_cfg)["value"] == "26×15×7.5cm"
     assert parse_decimal_measure("29.0 x 26.5 x 9.5 厘米", dim_cfg)["value"] == "29×26.5×9.5cm"
     assert parse_decimal_measure("30寸", dim_cfg)["value"] == "30寸"
     # Unitless free text MUST be rejected!
@@ -626,12 +641,14 @@ def test_v4_decimal_multi_axis_and_hard_parameter_parsers() -> None:
     ring_cfg = jwl_br.effective_attrs_by_code["ring_or_size"]["parseConfig"]
     assert parse_pattern_value("58", ring_cfg)["value"] == "58"
     assert parse_pattern_value("均码", ring_cfg)["value"] == "均码"
-    assert parse_pattern_value("f", ring_cfg)["value"] == "F"
+    # Bare trailing "F" without 均码/size-field context is rejected per conventions §3.3
+    assert parse_pattern_value("f", ring_cfg)["status"] == "missing"
+    assert parse_pattern_value("F", ring_cfg, span="F", source_field="properties_text.大小")["value"] == "均码"
     assert parse_pattern_value("925", ring_cfg)["status"] == "missing"
 
-    # Labeled width + depth + height preserves all 3 axes in canonical order
-    assert parse_decimal_measure("高度：10厘米 x 宽度：23.5厘米 x 深度：10厘米", dim_cfg)["value"] == "23.5×10×10cm"
-    assert parse_decimal_measure("宽 5 英寸 x 高 8.5 英寸 x 深 6 英寸", dim_cfg)["value"] == "5×6×8.5英寸"
+    # Labeled width + depth + height preserves all 3 axes in source appearance order per conventions §7.2
+    assert parse_decimal_measure("高度：10厘米 x 宽度：23.5厘米 x 深度：10厘米", dim_cfg)["value"] == "10×23.5×10cm"
+    assert parse_decimal_measure("宽 5 英寸 x 高 8.5 英寸 x 深 6 英寸", dim_cfg)["value"] == "5×8.5×6英寸"
     # Watch triple-axis diameter takes leading 2 axes (width × length)
     assert parse_decimal_measure("43.0 x 49.4 x 10.4毫米", diam_cfg)["value"] == "43×49.4mm"
 
@@ -955,3 +972,254 @@ def test_v4_offline_eval_mock_record_and_strict_replay(tmp_path: Path) -> None:
                 include_images=False,
             )
         )
+
+
+# ------------------------------------------------------------------------------
+# 7. Conventions & Rework Generalized Failure-Class Regression Tests
+# ------------------------------------------------------------------------------
+
+
+def test_v4_rework_routing_four_rules_and_positive_protection() -> None:
+    """Verify all 4 A1 routing rules (scarf/shawl, bag strap/charm, clocks, cups/speakers) and modifier protection."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    cases = [
+        # Rule 1: shawls/scarves misfiled under 服装 -> 配饰; garment modifiers stay 服装
+        ("lxa_market_products", {"category_name": "服装", "title": "Burberry 休闲格纹 羊绒 披肩 女款 黑色 8029387"}, "配饰"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Burberry FW22 围巾细节蒙太奇印花长袖披肩 女款 蓝色 80560931"}, "配饰"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Balenciaga FW22 纯色围巾领连帽夹克外套 女款 黑色 725348"}, "服装"),
+        ("lxa_market_products", {"category_name": "服装", "title": "LOUIS VUITTON FW22 披肩式套头卫衣 女款 米色 1A9NTY"}, "服装"),
+        ("lxa_market_products", {"category_name": "服装", "title": "LOUIS VUITTON SS23 纯色休闲带丝巾单排扣长袖衬衫 女款 白色 1AB918"}, "服装"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Givenchy FW21 衬里束腰中长款披肩领大衣 女款 深灰色 BWC09213"}, "服装"),
+        # Rule 2: bag straps, phone lanyards, keychains -> 配饰; bags with detachable straps stay 箱包
+        ("ahs_unmapped_sku_products", {"category_name": "箱包", "title": "LOEWE Anagram 浮雕通勤 包肩带 牛皮 99*4 棕褐色"}, "配饰"),
+        ("std_sku_products", {"category_name": "首饰", "title": "Balenciaga/巴黎世家 EXPLORER挂绳 6745072101M1090"}, "配饰"),
+        ("ahs_unmapped_sku_products", {"category_name": "箱包", "title": "DIOR Lingot 可调节可拆卸肩带 帆布拼牛皮革细节 公文包单肩斜挎手提包 灰色"}, "箱包"),
+        ("lxa_market_products", {"category_name": "首饰", "title": "Harry Winston/海瑞温斯顿 首饰挂件 Charms 铂金 钻石 CMDPRD000HWL"}, "首饰/饰品"),
+        # Rule 3: Atmos/table clocks -> 非主品类 even when filed under 腕表 with watch properties
+        ("std_sku_products", {"category_name": "腕表", "title": "Jaeger/积家 ATMOS 空气钟系列 Q5755201", "properties_text": "表壳材质:黄铜；机芯类型:机械"}, "非主品类"),
+        ("xbiao_watch_products", {"title": "百达翡丽圆顶座钟20216M-001", "brand_name": "百达翡丽", "case_material": "黄金"}, "非主品类"),
+        # Rule 4: teacups / speakers filed under 配饰 -> 非主品类
+        ("lxa_market_products", {"category_name": "配饰", "title": "Hermès/爱马仕 茶杯 茶杯 陶瓷 拼色 P055231P"}, "非主品类"),
+        ("lxa_market_products", {"category_name": "配饰", "title": "LOUIS VUITTON/路易威登 音响 NANOGRAM 音箱 树脂 灰色 QAE000"}, "非主品类"),
+    ]
+    for ds, payload, exp_cat in cases:
+        binding = compiled.bindings_by_dataset.get(ds)
+        rec = {"recordId": "r_route", "sourceDataset": ds, "item": payload, "images": []}
+        ft, nkv, _ = extract_record_fields(rec, binding)
+        res = route_cpu(compiled, rec, ft, nkv, binding)
+        assert res["resolved"] is True, f"Expected CPU resolve for {payload['title']}, got {res}"
+        assert res["category"] == exp_cat, f"Wrong category for {payload['title']}: {res['category']} != {exp_cat}"
+
+
+def test_v4_rework_class1_series_cleaning_and_noise_rejection() -> None:
+    """Verify conventions §6 series cleaning (-废弃, slash prefix, suffix strip, CJK brand strip, style reject)."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    ser_cfg = compiled.branches_by_category["配饰"].effective_attrs_by_code["series"]["parseConfig"]
+    unks = compiled.unknown_sentinels
+
+    assert apply_text_cleaners("单肩包/星云-废弃", ser_cfg, unknown_sentinels=unks)["value"] == "星云"
+    assert apply_text_cleaners("24/24", ser_cfg, unknown_sentinels=unks)["value"] == "24/24"
+    assert apply_text_cleaners("EXPLORER挂绳", ser_cfg, unknown_sentinels=unks)["value"] == "EXPLORER"
+    assert apply_text_cleaners("1955", ser_cfg, unknown_sentinels=unks)["value"] == "1955"
+    assert apply_text_cleaners("25C", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
+    assert apply_text_cleaners("2024", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
+    assert apply_text_cleaners("一字拖鞋", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
+    assert apply_text_cleaners("未知系列", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
+    assert apply_text_cleaners("通用系列", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
+    assert apply_text_cleaners("3000元以上戒指热销榜第10名", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
+    # CJK brand prefix stripped cleanly (and sentinel after strip rejected), while Latin brand-named series stay intact
+    assert apply_text_cleaners("百年灵暂无", ser_cfg, parent_values=["百年灵"], unknown_sentinels=unks)["status"] == "missing"
+    assert apply_text_cleaners("法穆兰DOUBLE MYSTERY", ser_cfg, parent_values=["法兰克穆勒", "法穆兰"], unknown_sentinels=unks)["value"] == "DOUBLE MYSTERY"
+    assert apply_text_cleaners("Piaget Heart", ser_cfg, parent_values=["伯爵", "Piaget"], unknown_sentinels=unks)["value"] == "Piaget Heart"
+    assert apply_text_cleaners("LV & ME", ser_cfg, parent_values=["路易威登", "LV"], unknown_sentinels=unks)["value"] == "LV & ME"
+    assert apply_text_cleaners("GUCCI x THE NORTH FACE", ser_cfg, parent_values=["古驰", "GUCCI"], unknown_sentinels=unks)["value"] == "GUCCI x THE NORTH FACE"
+
+
+def test_v4_rework_class2_class3_class4_class5_class6_class7_class8() -> None:
+    """End-to-end deterministic tests covering generalized failure classes 2 through 8."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+
+    # --- Class 2 & 6: watch specific specs, bezel guard, buckle digits, movement_model Cal., narrative+title functions ---
+    watch_br = compiled.branches_by_category["腕表"]
+    bezel_cfg = watch_br.effective_attrs_by_code["bezel_material"]["parseConfig"]
+    buckle_cfg = watch_br.effective_attrs_by_code["buckle_type"]["parseConfig"]
+    mm_cfg = watch_br.effective_attrs_by_code["movement_model"]["parseConfig"]
+    fn_cfg = watch_br.effective_attrs_by_code["functions"]["parseConfig"]
+
+    assert apply_text_cleaners("18k白金镶钻", bezel_cfg)["value"] == "18k白金镶钻"
+    assert apply_text_cleaners("双向棘轮式旋转", bezel_cfg)["status"] == "missing"
+    assert apply_text_cleaners("折叠扣，蚝式摺扣配5毫米易调链节伸展系统", buckle_cfg)["value"] == "折叠扣,蚝式摺扣配5毫米易调链节伸展系统"
+    assert parse_identifier_value("Cal.2235", mm_cfg, from_structured=True)["value"] == "2235"
+    assert parse_identifier_value("Caliber 12.1", mm_cfg, from_structured=True)["value"] == "12.1"
+    assert parse_identifier_value("自动机械 Cal.01", mm_cfg, from_structured=True)["value"] == "01"
+    assert parse_identifier_value("自动机械", mm_cfg, from_structured=True)["status"] == "missing"
+    fns = parse_multi_value_slot(
+        ["日期显示", "能量耗尽提示功能；中央秒针附掣停装置；指针涂覆夜光物料在暗处清晰读时"],
+        fn_cfg,
+        unknown_sentinels=compiled.unknown_sentinels,
+        default_negative_sentinels=compiled.default_negative_sentinels,
+        explicit_other_tokens=compiled.explicit_other_tokens,
+    )
+    assert set(fns) >= {"日期显示", "电量不足提示", "停秒", "夜光"}
+
+    # --- Class 3: jewelry electroplating/color disambiguation vs real precious metal ---
+    jwl_br = compiled.branches_by_category["首饰/饰品"]
+    metal_cfg = jwl_br.effective_attrs_by_code["metal"]["parseConfig"]
+    jmat_cfg = jwl_br.effective_attrs_by_code["material"]["parseConfig"]
+    assert apply_text_cleaners("镀玫瑰金", metal_cfg, span="镀玫瑰金")["status"] == "missing"
+    assert apply_text_cleaners("玫瑰金色", metal_cfg, span="玫瑰金色")["status"] == "missing"
+    assert apply_text_cleaners("镀金黄铜", metal_cfg, span="镀金黄铜")["status"] == "missing"
+    assert apply_text_cleaners("18K玫瑰金", metal_cfg, span="18K玫瑰金")["value"] == "18K玫瑰金"
+    assert derive_coarse_category("镀玫瑰金", jmat_cfg) is None
+    assert derive_coarse_category("镀金黄铜", jmat_cfg) is None
+    assert derive_coarse_category("18K玫瑰金", jmat_cfg) == "贵金属"
+    assert derive_coarse_category("925银", jmat_cfg) == "银"
+
+    # --- Class 4: model_code trailing F strip, style+size reject, space-segment extension ---
+    mc_cfg = compiled.branches_by_category["箱包"].effective_attrs_by_code["model_code"]["parseConfig"]
+    assert parse_identifier_value("G36H0318 F", mc_cfg, from_structured=False)["value"] == "G36H0318"
+    assert parse_identifier_value("Birkin 25", mc_cfg, from_structured=False)["status"] == "missing"
+    assert parse_identifier_value("25Bag 25B", mc_cfg, from_structured=False)["status"] == "missing"
+    assert parse_identifier_value("30 Montaigne", mc_cfg, from_structured=False)["status"] == "missing"
+    assert parse_identifier_value("CF 25", mc_cfg, from_structured=False)["status"] == "missing"
+
+    # --- Class 5: hard params (source axis order, mixed fractions, strap-length exclusion, unitless rejection) ---
+    dim_cfg = compiled.branches_by_category["箱包"].effective_attrs_by_code["dimensions_cm"]["parseConfig"]
+    assert parse_decimal_measure("长25cm宽10cm高15cm", dim_cfg)["value"] == "25×10×15cm"
+    assert parse_decimal_measure("长 9 1/4 英寸 x 高 5 英寸 x 宽 3 1/4 英寸", dim_cfg)["value"] == "9.25×5×3.25英寸"
+    assert parse_decimal_measure("高 105 毫米 x 宽 70 毫米", dim_cfg)["value"] == "10.5×7cm"
+    assert parse_decimal_measure("长25cm 宽10cm 高15cm 肩带长50cm", dim_cfg)["value"] == "25×10×15cm"
+    assert parse_decimal_measure("底长30", dim_cfg)["status"] == "missing"
+
+    ring_cfg = jwl_br.effective_attrs_by_code["ring_or_size"]["parseConfig"]
+    assert parse_pattern_value("45", ring_cfg, span="45cm")["value"] == "45cm"
+    assert parse_pattern_value("18", ring_cfg, span="18in")["value"] == "18in"
+    assert parse_pattern_value("12", ring_cfg, span="12号")["value"] == "12号"
+    assert parse_pattern_value("F", ring_cfg, span="F", source_field="title")["status"] == "missing"
+    assert parse_pattern_value("F", ring_cfg, span="F", source_field="properties_map.大小")["value"] == "均码"
+
+    # --- End-to-end 9B audit checks: unit hallucination blocked, span-first canonicalization, fallback scan, apparel guards ---
+    def _mock_9b_injector(body: dict[str, Any], _n: int) -> httpx.Response:
+        user_txt = str((body.get("messages") or [{}])[-1].get("content") or "")
+        if "风衣" in user_txt:
+            return _json_completion_response(
+                {
+                    "series": {"source_field": "", "span": "", "value": None},
+                    "model_code": {"source_field": "title", "span": "80457741", "value": "80457741"},
+                    "color": {"source_field": "title", "span": "卡其色", "value": "米色"},
+                    "material": {"source_field": "material_name", "span": "丝", "value": "桑蚕丝"},
+                    "apparel_style": {"source_field": "title", "span": "风衣", "value": "外套"},
+                    "sex": {"source_field": "title", "span": "女款", "value": "女款"},
+                    "season": {"source_field": "title", "span": "SS22", "value": "SS22"},
+                }
+            )
+        if "连裤袜" in user_txt:
+            return _json_completion_response(
+                {
+                    "series": {"source_field": "", "span": "", "value": None},
+                    "model_code": {"source_field": "title", "span": "FXZ528", "value": "FXZ528"},
+                    "color": {"source_field": "title", "span": "肉色", "value": "米色"},
+                    "material": {"source_field": "title", "span": "连裤袜", "value": "连裤袜"},
+                    "apparel_style": {"source_field": "title", "span": "连裤袜", "value": "连体裤"},
+                    "sex": {"source_field": "title", "span": "女款", "value": "女款"},
+                    "season": {"source_field": "title", "span": "SS22", "value": "SS22"},
+                }
+            )
+        if "H202179Z J8" in user_txt:
+            return _json_completion_response(
+                {
+                    "series": {"source_field": "", "span": "", "value": None},
+                    "model_code": {"source_field": "title", "span": "H202179Z", "value": "H202179Z"},
+                    "color": {"source_field": "title", "span": "黑棕", "value": "棕色"},
+                    "material": {"source_field": "", "span": "", "value": None},
+                    "shoe_style": {"source_field": "", "span": "", "value": None},
+                    "sex": {"source_field": "title", "span": "女款", "value": "女款"},
+                }
+            )
+        # Bag with unitless "30*23" where 9B tries to hallucinate "cm", plus Totem name guard
+        return _json_completion_response(
+            {
+                "series": {"source_field": "", "span": "", "value": None},
+                "model_code": {"source_field": "title", "span": "505342CWGEX", "value": "505342CWGEX"},
+                "color": {"source_field": "title", "span": "黑色", "value": "黑色"},
+                "material": {"source_field": "title", "span": "牛皮", "value": "牛皮"},
+                "bag_style": {"source_field": "", "span": "", "value": None},
+                "size_class": {"source_field": "title", "span": "25", "value": "25"},
+                "dimensions_cm": {"source_field": "title", "span": "30*23", "value": "30×23cm"},
+                "hardware_color": {"source_field": "", "span": "", "value": None},
+                "season_year": {"source_field": "", "span": "", "value": None},
+            }
+        )
+
+    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport(fault_injector=_mock_9b_injector))
+
+    # 1. Apparel: 风衣->大衣 override + blocked 丝->桑蚕丝 hallucination!
+    r_app1 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "app_1",
+                "sourceDataset": "lxa_market_products",
+                "item": {"category_name": "服装", "brand_name": "Burberry", "material_name": "丝", "title": "Burberry SS22 长款纯色风衣 女款 卡其色 80457741"},
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_app1["attributes"]["apparel_style"]["value"] == "大衣"
+    assert r_app1["attributes"]["material"]["value"] == "丝"
+
+    # 2. Apparel: 连裤袜->袜子 override + style-word material rejected!
+    r_app2 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "app_2",
+                "sourceDataset": "lxa_market_products",
+                "item": {"category_name": "服装", "brand_name": "FENDI", "title": "FENDI SS22 满印花连裤袜 女款 肉色 FXZ528"},
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_app2["attributes"]["apparel_style"]["value"] == "袜子"
+    assert r_app2["attributes"]["material"]["status"] == "missing"
+
+    # 3. Shoes: space-separated model_code extension + fallback shoe_style scan + 黑棕->拼色
+    r_shoe = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "shoe_1",
+                "sourceDataset": "lxa_market_products",
+                "item": {"category_name": "鞋靴", "brand_name": "HERMES", "series_name": "高跟鞋", "title": "HERMES 高跟凉鞋 女款 黑棕 H202179Z J8"},
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_shoe["attributes"]["model_code"]["value"] == "H202179Z J8"
+    assert r_shoe["attributes"]["shoe_style"]["value"] == "凉鞋"
+    assert r_shoe["attributes"]["color"]["value"] == "拼色"
+    assert r_shoe["attributes"]["series"]["status"] == "missing"
+
+    # 4. Bag: unitless dimensions hallucination blocked, bare size_class blocked, Totem never matches tote!
+    r_bag = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "bag_1",
+                "sourceDataset": "ahs_unmapped_sku_products",
+                "item": {"category_name": "箱包", "brand_name": "GUCCI", "title": "GUCCI Totem 25 30*23 黑色 牛皮 手提包 505342CWGEX"},
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_bag["attributes"]["dimensions_cm"]["status"] == "missing"
+    assert r_bag["attributes"]["size_class"]["status"] == "missing"
+    assert r_bag["attributes"]["bag_style"]["value"] == "手提包"

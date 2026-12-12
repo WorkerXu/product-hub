@@ -9,8 +9,8 @@
     {
       "code": "shoe_style",
       "label": "鞋靴款式",
-      "description": "鞋靴款式类型（运动鞋/板鞋/靴子/拖鞋/凉鞋/单鞋等）",
-      "extractionHint": "提取鞋靴款式（如运动鞋、板鞋、老爹鞋、跑步鞋、靴子、短靴、长靴、高筒靴、马丁靴、切尔西靴、拖鞋、凉鞋、单鞋、乐福鞋、玛丽珍鞋、穆勒鞋、高跟鞋、平底鞋、帆布鞋；若有具体款式名如「玛丽珍鞋/板鞋/高筒靴」优先取具体款式而非泛称「休闲鞋」；无文本依据留空）。",
+      "description": "鞋靴款式类型（7 个标准大类之一：单鞋/运动鞋/板鞋/高跟鞋/凉鞋/拖鞋/靴子）",
+      "extractionHint": "提取鞋靴款式并归入 7 个标准大类之一：单鞋（含平底鞋/乐福鞋/莫卡辛鞋/牛津鞋/德比鞋/玛丽珍鞋/穆勒鞋/豆豆鞋/渔夫鞋/皮鞋）、运动鞋（含跑步鞋/老爹鞋/针织运动鞋/篮球鞋/训练鞋/德训鞋）、板鞋（含低帮/高帮/时尚板鞋/小白鞋/脏脏鞋/帆布鞋）、高跟鞋（含浅口高跟鞋/细跟鞋/粗跟鞋/坡跟鞋）、凉鞋（含一字带凉鞋/高跟凉鞋/平底凉鞋）、拖鞋（含凉拖/一字拖鞋/人字拖/橡胶拖鞋/勃肯鞋）、靴子（含短靴/长靴/高筒靴/马丁靴/切尔西靴/雪地靴/袜靴）；注意「休闲鞋/生活休闲鞋」属于跨类泛称，不能直接输出，若原文仅写「休闲鞋」且无更具体鞋款词则留空（null）！",
       "required": false,
       "multiValue": false,
       "enabled": true,
@@ -22,7 +22,7 @@
         "regionDescription": "entire shoe silhouette",
         "valueField": "shoeStyle",
         "visualSchema": {
-          "shoeStyle": ["运动鞋", "板鞋", "靴子", "拖鞋", "凉鞋", "单鞋", "高跟鞋", "乐福鞋", "不确定"]
+          "shoeStyle": ["单鞋", "运动鞋", "板鞋", "高跟鞋", "凉鞋", "拖鞋", "靴子", "不确定"]
         },
         "observationValueRules": [
           {"when": {"shoeStyle": "不确定"}, "abstain": true}
@@ -37,16 +37,31 @@
         "vocabFile": "styles.json"
       },
       "parseConfig": {
-        "structuredMode": "none",
-        "nestedKeyAliases": ["款式", "鞋款", "鞋靴款式"],
-        "rejectDigits": true
+        "structuredMode": "refinable",
+        "canonicalizeToCoarse": true,
+        "nestedKeyAliases": ["款式", "鞋款", "鞋靴款式", "类别"],
+        "rejectDigits": true,
+        "rejectExactValues": ["休闲鞋", "生活休闲鞋", "鞋", "鞋子"],
+        "coarseCategoryRules": [
+          {"category": "靴子", "patterns": ["靴"]},
+          {"category": "凉鞋", "patterns": ["凉鞋"]},
+          {"category": "拖鞋", "patterns": ["拖鞋", "凉拖", "人字拖", "勃肯鞋"]},
+          {"category": "高跟鞋", "patterns": ["高跟鞋", "细跟鞋", "粗跟鞋", "坡跟鞋"]},
+          {"category": "板鞋", "patterns": ["板鞋", "小白鞋", "脏脏鞋", "帆布鞋"]},
+          {"category": "运动鞋", "patterns": ["运动鞋", "跑步鞋", "慢跑鞋", "老爹鞋", "篮球鞋", "网球鞋", "训练鞋", "户外鞋", "德训鞋"]},
+          {"category": "单鞋", "patterns": ["单鞋", "平底鞋", "乐福鞋", "莫卡辛鞋", "牛津鞋", "德比鞋", "布洛克鞋", "玛丽珍鞋", "穆勒鞋", "芭蕾舞鞋", "豆豆鞋", "渔夫鞋", "船鞋", "一脚蹬", "皮鞋", "正装鞋"]}
+        ],
+        "fallbackScan": {
+          "fields": ["title", "sku_name"],
+          "mode": "coarse_rules"
+        }
       }
     },
     {
       "code": "sex",
       "label": "适用性别",
       "description": "鞋靴适用性别（男/女/中性）",
-      "extractionHint": "提取鞋靴适用性别（男款/男士、女款/女士、中性/男女同款；无明确表述留空）。",
+      "extractionHint": "提取鞋靴适用性别（男款/男士、女款/女士、中性/男女同款、儿童/童装；无明确表述留空）。",
       "required": false,
       "multiValue": false,
       "enabled": true,
@@ -60,7 +75,7 @@
       "groupingConfig": {
         "archetype": "taxonomic",
         "granularity": "coarse",
-        "vocabFile": "styles.json"
+        "vocabFile": "watch_vocab.json"
       },
       "parseConfig": {
         "structuredMode": "lock",
@@ -79,8 +94,10 @@
           "女款": "女款",
           "中性": "中性",
           "中性款": "中性",
+          "男女": "中性",
           "男女同款": "中性",
           "男女通用": "中性",
+          "男女鞋": "中性",
           "情侣款": "中性"
         }
       }

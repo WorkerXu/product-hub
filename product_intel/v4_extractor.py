@@ -17,6 +17,7 @@ from product_intel.v4_parsers import (
     apply_text_cleaners,
     check_refinement_relation,
     derive_coarse_category,
+    extract_narrative_terms_from_text,
     is_coarse_value,
     is_explicit_other,
     is_unknown_value,
@@ -27,6 +28,7 @@ from product_intel.v4_parsers import (
     parse_identifier_value,
     parse_multi_value_slot,
     parse_pattern_value,
+    text_has_declared_unit,
     verify_span_in_fields,
 )
 from product_intel.v4_profile import CompiledBranch, CompiledV4Profile
@@ -86,7 +88,13 @@ def _parse_slot_value(
         return {"status": "missing", "value": None, "values": [], "parsedValue": None, "warning": res.get("warning")}
 
     if measure_kind == "pattern":
-        res = parse_pattern_value(raw_val, pcfg)
+        res = parse_pattern_value(
+            raw_val,
+            pcfg,
+            span=span,
+            source_field=source_field,
+            from_structured=from_structured,
+        )
         if res["status"] == "ok":
             return {
                 "status": "ok",
@@ -109,7 +117,14 @@ def _parse_slot_value(
             }
         return {"status": "missing", "value": None, "values": [], "parsedValue": None, "warning": res.get("warning")}
 
-    res = apply_text_cleaners(raw_val, pcfg, parent_values=parent_values, span=span, source_field=source_field)
+    res = apply_text_cleaners(
+        raw_val,
+        pcfg,
+        parent_values=parent_values,
+        span=span,
+        source_field=source_field,
+        unknown_sentinels=compiled.unknown_sentinels,
+    )
     if res["status"] != "ok" or not res.get("value"):
         return {"status": "missing", "value": None, "values": [], "parsedValue": None, "warning": res.get("warning")}
     if is_unknown_value(
@@ -245,7 +260,8 @@ def _extract_structured_candidates(
 
         consumed_fields.add(found_field)
         val_out = parsed["value"]
-        # Determine lock vs refinable purely from config (`coarseValues` keeps coarse terms open for text refinement)
+        # Determine lock vs refinable/merge purely from config (`coarseValues` keeps coarse terms open for text refinement;
+        # `structuredMode == "merge"` keeps multi-value slots open so text cues can merge into structured items).
         is_scalar_str = isinstance(val_out, str)
         coarse_flag = is_scalar_str and is_coarse_value(val_out, pcfg)
         should_lock = (struct_mode in ("lock", "refinable")) and not coarse_flag
@@ -264,6 +280,8 @@ def _extract_structured_candidates(
         }
 
     # Pass 2 on structured candidates: strip parent prefix (e.g. scoped child entity)
+    # If stripping the parent prefix leaves a sentinel/rejected token, drop the candidate cleanly!
+    rejected_struct_fields: set[str] = set()
     for attr in branch.effective_attrs:
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
@@ -280,23 +298,40 @@ def _extract_structured_candidates(
                 if pc.get("span"):
                     parent_vals.append(str(pc["span"]))
         if parent_vals:
-            re_parsed = _parse_slot_value(attr, cand["value"], compiled, span=cand.get("span", ""), parent_values=parent_vals)
+            re_parsed = _parse_slot_value(
+                attr,
+                cand["value"],
+                compiled,
+                span=cand.get("span", ""),
+                source_field=str(cand.get("sourceField") or ""),
+                parent_values=parent_vals,
+                from_structured=True,
+            )
             if re_parsed["status"] == "ok" and re_parsed.get("value"):
                 cand["value"] = re_parsed["value"]
                 cand["values"] = re_parsed["values"]
+            else:
+                src_fk = str(cand.get("sourceField") or "")
+                candidates.pop(code, None)
+                if src_fk:
+                    consumed_fields.discard(src_fk)
+                    rejected_struct_fields.add(src_fk)
 
-    # Also track structured fields whose raw value was explicitly rejected as noise/placeholder
-    rejected_struct_fields: set[str] = set()
+    # Also track structured fields whose raw value was rejected as noise/placeholder across ALL referencing attributes
+    field_ref_counts: dict[str, int] = {}
+    field_reject_counts: dict[str, int] = {}
+    desc_field_set = set(contracts.get("descriptiveTextFields") or [])
     if isinstance(raw_item, dict):
         for attr in branch.effective_attrs:
             code = str(attr["code"])
-            if code in candidates:
-                continue
             pcfg = attr.get("parseConfig") or {}
             hint_fields = list(pcfg.get("preferFieldOrder") or attr.get("sourceFieldHints") or [])
             for hf in hint_fields:
                 fk = str(hf).strip()
-                if not fk or fk not in raw_item or fk in (contracts.get("descriptiveTextFields") or []):
+                if not fk or fk not in raw_item or fk in desc_field_set:
+                    continue
+                field_ref_counts[fk] = field_ref_counts.get(fk, 0) + 1
+                if code in candidates and candidates[code].get("sourceField") == fk:
                     continue
                 rv = raw_item.get(fk)
                 if rv is None or nfkc_clean(rv) == "":
@@ -307,11 +342,14 @@ def _extract_structured_candidates(
                     default_negative_sentinels=compiled.default_negative_sentinels,
                     attr_parse_cfg=pcfg,
                 ) or is_explicit_other(rv, compiled.explicit_other_tokens):
-                    rejected_struct_fields.add(fk)
+                    field_reject_counts[fk] = field_reject_counts.get(fk, 0) + 1
                     continue
-                chk = _parse_slot_value(attr, rv, compiled, span=nfkc_clean(rv))
-                if chk["status"] != "ok" and str(chk.get("warning") or "").startswith(("rejected_exact", "rejected_pattern")):
-                    rejected_struct_fields.add(fk)
+                chk = _parse_slot_value(attr, rv, compiled, span=nfkc_clean(rv), source_field=fk, from_structured=True)
+                if chk["status"] != "ok":
+                    field_reject_counts[fk] = field_reject_counts.get(fk, 0) + 1
+        for fk, rcnt in field_reject_counts.items():
+            if rcnt >= field_ref_counts.get(fk, 1) and fk not in consumed_fields:
+                rejected_struct_fields.add(fk)
 
     return candidates, consumed_fields, rejected_struct_fields
 
@@ -333,16 +371,24 @@ def _has_unconsumed_text(
 
     explained_tokens: list[str] = []
     for code, cand in candidates.items():
-        if isinstance(cand.get("value"), str) and cand["value"]:
-            explained_tokens.append(cand["value"])
-        if isinstance(cand.get("span"), str) and cand["span"]:
-            explained_tokens.append(cand["span"])
-            for part in re.split(r"[\s/|｜,，、;；]+", cand["span"]):
+        val_str = cand["value"] if isinstance(cand.get("value"), str) else ""
+        span_str = cand["span"] if isinstance(cand.get("span"), str) else ""
+        if val_str:
+            explained_tokens.append(val_str)
+        attr = branch.effective_attrs_by_code.get(code)
+        pcfg = (attr.get("parseConfig") or {}) if attr else {}
+        # Include raw span tokens when bilingual splitting was applied (e.g. BrandEN/BrandCN) or span wasn't suffix-stripped;
+        # avoid erasing stripped trailing category/style suffixes from descriptive text so style slots can still read them!
+        if span_str and (
+            pcfg.get("preferBilingualChinese")
+            or (val_str and normalize_loose(val_str) == normalize_loose(span_str))
+        ):
+            explained_tokens.append(span_str)
+            for part in re.split(r"[\s/|｜,，、;；]+", span_str):
                 if len(normalize_loose(part)) >= 2:
                     explained_tokens.append(part)
-        attr = branch.effective_attrs_by_code.get(code)
-        if attr:
-            for sfx in (attr.get("parseConfig") or {}).get("stripSuffixes") or []:
+        if attr and pcfg.get("preferBilingualChinese"):
+            for sfx in pcfg.get("stripSuffixes") or []:
                 if len(normalize_loose(str(sfx))) >= 2:
                     explained_tokens.append(str(sfx))
     explained_norms = sorted(
@@ -447,8 +493,9 @@ def build_v4_text_extract_prompt_and_schema(
         "(or `\"values\": []` for multi=true).\n"
         "4. NEVER guess, infer from brand/model alone, invent missing units, or stitch quotes across different fields.\n"
         "5. Ignore gift/packaging/bonus/compatibility clauses that do not describe the primary offered product.\n"
-        "6. When a structured field gives a coarse term while the title/description gives a more specific grade, purity, or subtype, extract the MORE SPECIFIC verbatim term and cite its exact `source_field` and `span`.\n"
-        "7. Keep exact original units for measurements and exact original alphanumeric codes for identifiers.\n\n"
+        "6. When a structured field gives a coarse term while the title/description gives a more specific grade, purity, process, inlay, or subtype, extract the MORE SPECIFIC verbatim term and cite its exact `source_field` and `span`.\n"
+        "7. Keep exact original units for measurements (NEVER invent a unit for a bare number!) and preserve ALL contiguous and space-separated valid code segments for `valueType=identifier` (NEVER truncate trailing code segments, and NEVER copy brand/series/style names or name+size phrases into identifier slots).\n"
+        "8. For specific-granularity spec slots, preserve ALL modifiers/qualifiers/settings verbatim without generalizing to a hypernym. For coarse-granularity slots whose `rule=` lists standard classes, output the exact matching standard class name while citing the exact verbatim `span` from the listing.\n\n"
         "Target attribute slots:\n"
         + "\n".join(slot_lines)
         + "\n\nReturn strict JSON matching the schema with no extra keys or text."
@@ -480,16 +527,52 @@ def _value_consistent_with_span(
     is_numeric_or_pattern: bool = False,
 ) -> bool:
     """Verify `value` is faithfully derived from `span` via direct match, declared rules, or vocab."""
+    pcfg = attr.get("parseConfig") or {}
+    vtype = str(attr.get("valueType") or "text").strip().lower()
+    measure_kind = str(pcfg.get("measureKind") or "").strip().lower()
+
     if is_numeric_or_pattern:
-        return True
+        # Strict numeric unit provenance: never allow 9B to fabricate units for unitless bare numbers!
+        if measure_kind in ("scalar", "multi_axis") or vtype == "numeric":
+            if pcfg.get("requireUnit", True) and not text_has_declared_unit(span, pcfg):
+                return False
+            # Ensure the numbers parsed from span exist (prevents citing an unrelated span)
+            span_digits = re.findall(r"\d+(?:\.\d+)?", nfkc_clean(span))
+            if not span_digits:
+                return False
+            return True
+        # Pattern & identifier slots must actually appear in span (or map via valueMap)
+        loose_val = normalize_loose(val)
+        loose_span = normalize_loose(span)
+        if not loose_val or not loose_span:
+            return False
+        if loose_val in loose_span or loose_span in loose_val:
+            return True
+        val_map = pcfg.get("valueMap") or {}
+        if isinstance(val_map, dict):
+            norm_val_k = normalize_alias_key(val)
+            for mk, mv in val_map.items():
+                if normalize_alias_key(str(mv)) == norm_val_k and normalize_loose(str(mk)) in loose_span:
+                    return True
+        return False
+
     loose_val = normalize_loose(val)
     loose_span = normalize_loose(span)
     if not loose_val or not loose_span:
         return False
-    if loose_val in loose_span or loose_span in loose_val:
-        return True
+
+    granularity = str((attr.get("groupingConfig") or {}).get("granularity") or "").strip().lower()
+    canon_coarse = bool(pcfg.get("canonicalizeToCoarse"))
+
+    # For specific/composite granularity slots, prevent hallucinating extra specificity not present in `span`
+    # (e.g. turning a 1-char coarse span into a longer specific subtype not in `span`).
+    if granularity in ("specific", "composite"):
+        if loose_val in loose_span:
+            return True
+    else:
+        if loose_val in loose_span or loose_span in loose_val:
+            return True
     # Check declared valueMap
-    pcfg = attr.get("parseConfig") or {}
     val_map = pcfg.get("valueMap") or {}
     if isinstance(val_map, dict):
         norm_val_k = normalize_alias_key(val)
@@ -502,6 +585,13 @@ def _value_consistent_with_span(
         for nt in pcfg.get("negativeEvidenceTokens") or []:
             if normalize_loose(str(nt)) in loose_span:
                 return True
+    # Check narrativeTermRules / titleCueRules (allows cleaned canonical atomic terms backed by narrative span)
+    for rkey in ("narrativeTermRules", "titleCueRules"):
+        nrules = pcfg.get(rkey) or []
+        if nrules:
+            extracted_from_span = extract_narrative_terms_from_text(span, nrules)
+            if any(normalize_alias_key(x) == normalize_alias_key(val) for x in extracted_from_span):
+                return True
     # Check approved vocabulary equivalence for this attribute
     vocab_bucket = compiled.vocab_by_attr_scope.get((str(attr["code"]), "")) or {}
     if vocab_bucket:
@@ -509,21 +599,116 @@ def _value_consistent_with_span(
         s_ent = vocab_bucket.get(normalize_alias_key(span))
         if v_ent is not None and s_ent is not None and v_ent.group_code == s_ent.group_code:
             return True
+        if canon_coarse and s_ent is not None:
+            # Span itself is a valid approved vocab term; post-pass will canonicalize from span
+            return True
         # Also allow when any alias belonging to v_ent's group appears inside span
         if v_ent is not None:
             for norm_a, ent in vocab_bucket.items():
                 if ent.group_code == v_ent.group_code and normalize_loose(ent.raw_alias) in loose_span:
                     return True
-    # Check coarseCategoryRules mapping (e.g. purity span -> coarse category value)
+    # Check coarseCategoryRules mapping (e.g. purity span -> coarse category value, or subtype -> standard class)
     derived = derive_coarse_category(span, pcfg)
-    if derived and normalize_alias_key(derived) == normalize_alias_key(val):
-        return True
-    # Allow token overlap >= 50% when value is concise normalized wording of span
+    if derived:
+        if normalize_alias_key(derived) == normalize_alias_key(val):
+            return True
+        if canon_coarse:
+            # Span itself deterministically maps to a declared coarse class; post-pass will canonicalize from span
+            return True
+    # Disallow fuzzy char-overlap fallback on coarse/enum or strict specific attributes
+    if canon_coarse or granularity in ("specific", "composite"):
+        return False
+    # Allow token overlap >= 60% when value is concise normalized wording of span
     val_chars = set(loose_val)
     span_chars = set(loose_span)
     if val_chars and (len(val_chars & span_chars) / len(val_chars)) >= 0.6:
         return True
     return False
+
+
+def _extend_unbroken_identifier_in_field(
+    code_val: str,
+    field_text: str,
+    parse_cfg: dict[str, Any] | None = None,
+) -> str:
+    """Restore truncated mid-token segments (and optional space-separated trailing code segments) from `field_text`."""
+    if not code_val or not field_text:
+        return code_val
+    clean_ft = nfkc_clean(field_text)
+    out = code_val
+    if " " not in out:
+        m = re.search(rf"(?<![A-Za-z0-9]){re.escape(out)}((?:[-_./][A-Za-z0-9]+)+)(?![A-Za-z0-9])", clean_ft, flags=re.IGNORECASE)
+        if m:
+            out = f"{out}{m.group(1)}"
+
+    pcfg = parse_cfg or {}
+    if pcfg.get("extendSpaceCodeSegments"):
+        seg_pat = str(pcfg.get("spaceSegmentPattern") or r"^[A-Z0-9]{2,6}$")
+        req_digit = bool(pcfg.get("spaceSegmentRequireDigit", True))
+        max_extra = int(pcfg.get("spaceSegmentMaxExtra") or 2)
+        reject_pats = [str(p) for p in (pcfg.get("spaceSegmentRejectPatterns") or []) if str(p).strip()]
+        trailing_toks = {str(t).strip().casefold() for t in (pcfg.get("stripTrailingTokens") or []) if str(t).strip()}
+
+        # Locate `out` in `clean_ft` and inspect immediately following space-separated tokens
+        m_pos = re.search(rf"(?<![A-Za-z0-9]){re.escape(out)}(?![A-Za-z0-9])", clean_ft, flags=re.IGNORECASE)
+        if m_pos:
+            tail = clean_ft[m_pos.end():]
+            added = 0
+            cur_tail = tail
+            while added < max_extra:
+                m_next = re.match(r"^\s+([A-Za-z0-9]+)(?=$|\s|[^A-Za-z0-9])", cur_tail)
+                if not m_next:
+                    break
+                tok = m_next.group(1)
+                after_tok = cur_tail[m_next.end():]
+                # Skip if followed immediately by decimal/dimension/unit punctuation or lowercase alpha
+                if after_tok and after_tok[0] in ".*×x/":
+                    break
+                if tok.casefold() in trailing_toks:
+                    break
+                if not re.fullmatch(seg_pat, tok):
+                    break
+                if req_digit and not re.search(r"\d", tok):
+                    break
+                if any(re.search(rp, tok, flags=re.IGNORECASE) for rp in reject_pats):
+                    break
+                out = f"{out} {tok}"
+                cur_tail = after_tok
+                added += 1
+    return out
+
+
+def _extend_attached_modifier_in_field(
+    val_str: str,
+    span_str: str,
+    field_text: str,
+    parse_cfg: dict[str, Any],
+) -> tuple[str, str]:
+    """If a text-extracted spec value is immediately followed in `field_text` by a declared attached modifier, include it."""
+    mods = [str(m).strip() for m in (parse_cfg.get("extendAttachedModifiers") or []) if str(m).strip()]
+    if not mods or not val_str or not span_str or not field_text:
+        return val_str, span_str
+    clean_ft = nfkc_clean(field_text)
+    stop_follows = [str(sf).strip() for sf in (parse_cfg.get("extendStopFollows") or []) if str(sf).strip()]
+    cur_val = val_str
+    cur_span = span_str
+    for mod in sorted(mods, key=len, reverse=True):
+        if mod.casefold() in cur_val.casefold():
+            continue
+        pat = re.escape(cur_span) + re.escape(mod)
+        m = re.search(pat, clean_ft, flags=re.IGNORECASE)
+        if not m:
+            continue
+        after = clean_ft[m.end():].lstrip()
+        if stop_follows and any(after.startswith(sf) for sf in stop_follows):
+            continue
+        cur_span = clean_ft[m.start():m.end()]
+        if cur_val.casefold() == span_str.casefold():
+            cur_val = f"{cur_val}{mod}"
+        else:
+            cur_val = f"{cur_val}{mod}"
+        break
+    return cur_val, cur_span
 
 
 async def extract_branch_attributes_v4(
@@ -704,16 +889,44 @@ async def extract_branch_attributes_v4(
                         audit_warnings.append({"attr": code, "reason": "value_inconsistent_with_span", "span": span, "value": parsed_single["value"]})
                     else:
                         _bump_span(code, "fallbackHit" if fb_used else "directHit")
+                        final_single_val = parsed_single["value"]
+                        final_single_vals = parsed_single["values"]
+                        final_single_parsed = parsed_single.get("parsedValue")
+                        if vtype == "identifier" and pcfg.get("extendUnbrokenTokenInField") and isinstance(final_single_val, str):
+                            extended = _extend_unbroken_identifier_in_field(
+                                final_single_val,
+                                field_texts.get(matched_field or src_field, ""),
+                                pcfg,
+                            )
+                            if extended != final_single_val:
+                                re_ext = parse_identifier_value(extended, pcfg, from_structured=False)
+                                if re_ext["status"] == "ok" and re_ext.get("value"):
+                                    final_single_val = re_ext["value"]
+                                    final_single_vals = [re_ext["value"]]
+                                    final_single_parsed = re_ext.get("parsedValue")
+                        final_span = span
+                        if pcfg.get("extendAttachedModifiers") and isinstance(final_single_val, str):
+                            ext_v, ext_s = _extend_attached_modifier_in_field(
+                                final_single_val,
+                                final_span,
+                                field_texts.get(matched_field or src_field, ""),
+                                pcfg,
+                            )
+                            if ext_v != final_single_val:
+                                final_single_val = ext_v
+                                final_single_vals = [ext_v]
+                                final_single_parsed = ext_v
+                                final_span = ext_s
                         text_accepted = {
                             "code": code,
                             "status": "ok",
                             "rawValue": raw_val,
-                            "value": parsed_single["value"],
-                            "values": parsed_single["values"],
-                            "parsedValue": parsed_single.get("parsedValue"),
+                            "value": final_single_val,
+                            "values": final_single_vals,
+                            "parsedValue": final_single_parsed,
                             "source": "text",
                             "sourceField": matched_field or src_field,
-                            "span": span,
+                            "span": final_span,
                             "spanFallbackField": fb_used,
                         }
                 elif parsed_single["status"] == "missing" and raw_val is not None and nfkc_clean(raw_val) != "":
@@ -745,36 +958,75 @@ async def extract_branch_attributes_v4(
                     else:
                         audit_warnings.append({"attr": code, "reason": parsed_single.get("warning"), "value": raw_val})
 
-        # Merge refinable structured candidate with text extraction result
+        # Merge structured candidate with text extraction result
         if cand is not None and text_accepted is not None:
-            s_val = str(cand["value"])
-            t_val = str(text_accepted["value"])
-            rel = check_refinement_relation(s_val, t_val, pcfg)
-            if rel in ("refines", "same"):
-                text_accepted["refinedFromStructured"] = s_val if rel == "refines" else None
-                final_attrs[code] = text_accepted
-            else:
-                # Preserve structured value when text value is not a refinement of the coarse structured value
-                audit_warnings.append(
-                    {
-                        "attr": code,
-                        "reason": "structured_text_conflict_kept_structured",
-                        "structuredValue": s_val,
-                        "textValue": t_val,
-                    }
-                )
+            if multi:
+                merged_vals: list[str] = []
+                seen_mv: set[str] = set()
+                for mv in [*(cand.get("values") or []), *(text_accepted.get("values") or [])]:
+                    mk = normalize_alias_key(str(mv), strip_punctuation=True)
+                    if mk and mk not in seen_mv:
+                        seen_mv.add(mk)
+                        merged_vals.append(str(mv))
                 final_attrs[code] = {
                     "code": code,
                     "status": "ok",
                     "rawValue": cand["rawValue"],
-                    "value": cand["value"],
-                    "values": cand["values"],
-                    "parsedValue": cand.get("parsedValue"),
-                    "source": "structured",
-                    "sourceField": cand.get("sourceField") or "",
-                    "span": cand.get("span") or "",
-                    "conflictingTextValue": t_val,
+                    "value": merged_vals,
+                    "values": merged_vals,
+                    "parsedValue": merged_vals,
+                    "source": "structured+text",
+                    "sourceField": cand.get("sourceField") or text_accepted.get("sourceField") or "",
+                    "span": cand.get("span") or text_accepted.get("span") or "",
                 }
+            else:
+                s_val = str(cand["value"])
+                t_val = str(text_accepted["value"])
+                # Guard against hallucinated refinement citing the exact same structured field/span with no new text evidence
+                same_unrefined_span = (
+                    str(text_accepted.get("sourceField") or "") == str(cand.get("sourceField") or "")
+                    and normalize_loose(str(text_accepted.get("span") or "")) == normalize_loose(s_val)
+                    and normalize_loose(t_val) != normalize_loose(s_val)
+                )
+                rel = "conflict" if same_unrefined_span else check_refinement_relation(s_val, t_val, pcfg)
+                if rel == "refines":
+                    text_accepted["refinedFromStructured"] = s_val
+                    final_attrs[code] = text_accepted
+                elif rel == "same":
+                    # Keep clean structured value (avoids replacing base value with adjectival variant)
+                    final_attrs[code] = {
+                        "code": code,
+                        "status": "ok",
+                        "rawValue": cand["rawValue"],
+                        "value": cand["value"],
+                        "values": cand["values"],
+                        "parsedValue": cand.get("parsedValue"),
+                        "source": "structured",
+                        "sourceField": cand.get("sourceField") or "",
+                        "span": cand.get("span") or "",
+                    }
+                else:
+                    # Preserve structured value when text value is not a refinement of the coarse structured value
+                    audit_warnings.append(
+                        {
+                            "attr": code,
+                            "reason": "structured_text_conflict_kept_structured",
+                            "structuredValue": s_val,
+                            "textValue": t_val,
+                        }
+                    )
+                    final_attrs[code] = {
+                        "code": code,
+                        "status": "ok",
+                        "rawValue": cand["rawValue"],
+                        "value": cand["value"],
+                        "values": cand["values"],
+                        "parsedValue": cand.get("parsedValue"),
+                        "source": "structured",
+                        "sourceField": cand.get("sourceField") or "",
+                        "span": cand.get("span") or "",
+                        "conflictingTextValue": t_val,
+                    }
         elif text_accepted is not None:
             final_attrs[code] = text_accepted
         elif cand is not None:
@@ -802,7 +1054,52 @@ async def extract_branch_attributes_v4(
                 "span": "",
             }
 
-    # Post-pass 1: strip parent attribute prefix (e.g. scoped child entity)
+        # Deterministic multi-value cue extraction from declared text/title fields (e.g. explicit title/series feature names)
+        if multi and pcfg.get("titleCueRules") and pcfg.get("cueExtractFromFields"):
+            cue_hits: list[str] = []
+            cue_field = ""
+            cue_span = ""
+            for cf in pcfg.get("cueExtractFromFields") or []:
+                ftxt = field_texts.get(str(cf), "")
+                if not ftxt:
+                    continue
+                found_cues = extract_narrative_terms_from_text(ftxt, pcfg["titleCueRules"])
+                if found_cues:
+                    if not cue_field:
+                        cue_field = str(cf)
+                        cue_span = ftxt
+                    for fc in found_cues:
+                        if fc not in cue_hits:
+                            cue_hits.append(fc)
+            if cue_hits:
+                cur = final_attrs[code]
+                existing = list(cur.get("values") or []) if cur.get("status") == "ok" else []
+                merged_cues: list[str] = []
+                seen_ck: set[str] = set()
+                for mv in [*existing, *cue_hits]:
+                    ck = normalize_alias_key(str(mv), strip_punctuation=True)
+                    if ck and ck not in seen_ck:
+                        seen_ck.add(ck)
+                        merged_cues.append(str(mv))
+                if merged_cues:
+                    if cur.get("status") == "ok":
+                        cur["value"] = merged_cues
+                        cur["values"] = merged_cues
+                        cur["parsedValue"] = merged_cues
+                    else:
+                        final_attrs[code] = {
+                            "code": code,
+                            "status": "ok",
+                            "rawValue": cue_hits,
+                            "value": merged_cues,
+                            "values": merged_cues,
+                            "parsedValue": merged_cues,
+                            "source": "text",
+                            "sourceField": cue_field,
+                            "span": cue_span,
+                        }
+
+    # Post-pass 1: strip parent attribute prefix (e.g. scoped child entity); drop slot if result becomes unknown/rejected
     for attr in branch.effective_attrs:
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
@@ -813,11 +1110,19 @@ async def extract_branch_attributes_v4(
             continue
         parent_vals: list[str] = []
         for sc in attr.get("scopeAttrCodes") or []:
-            ps = final_attrs.get(str(sc))
+            sc_code = str(sc)
+            ps = final_attrs.get(sc_code)
             if ps and ps.get("status") == "ok" and isinstance(ps.get("value"), str):
                 parent_vals.append(ps["value"])
                 if ps.get("span"):
                     parent_vals.append(str(ps["span"]))
+                # Include approved vocab aliases belonging to the parent's group (e.g. short brand alias prefix)
+                p_vocab = compiled.vocab_by_attr_scope.get((sc_code, "")) or {}
+                p_ent = p_vocab.get(normalize_alias_key(ps["value"]))
+                if p_ent is not None:
+                    for ent in p_vocab.values():
+                        if ent.group_code == p_ent.group_code and ent.raw_alias:
+                            parent_vals.append(ent.raw_alias)
         if parent_vals:
             re_clean = apply_text_cleaners(
                 slot["value"],
@@ -825,22 +1130,94 @@ async def extract_branch_attributes_v4(
                 parent_values=parent_vals,
                 span=slot.get("span", ""),
                 source_field=str(slot.get("sourceField") or ""),
+                unknown_sentinels=compiled.unknown_sentinels,
             )
-            if re_clean["status"] == "ok" and re_clean.get("value"):
+            if re_clean["status"] == "ok" and re_clean.get("value") and not is_unknown_value(
+                re_clean["value"],
+                unknown_sentinels=compiled.unknown_sentinels,
+                default_negative_sentinels=compiled.default_negative_sentinels,
+                attr_parse_cfg=pcfg,
+            ):
                 slot["value"] = re_clean["value"]
                 slot["values"] = [re_clean["value"]]
+            else:
+                audit_warnings.append({"attr": code, "reason": "invalid_after_parent_prefix_strip", "value": slot["value"]})
+                final_attrs[code] = {
+                    "code": code,
+                    "status": "missing",
+                    "rawValue": None,
+                    "value": None,
+                    "values": [],
+                    "parsedValue": None,
+                    "source": "none",
+                    "sourceField": "",
+                    "span": "",
+                }
 
-    # Post-pass 2: deterministic attribute derivation & coarse-category mapping (e.g. purity -> coarse material)
+    # Post-pass 1.5: cross-attribute collision guard (e.g. prevent text-extracted identifier from duplicating series/brand or series+size)
+    for attr in branch.effective_attrs:
+        code = str(attr["code"])
+        pcfg = attr.get("parseConfig") or {}
+        slot = final_attrs.get(code)
+        if not slot or slot.get("status") != "ok" or not isinstance(slot.get("value"), str):
+            continue
+        if slot.get("source") != "text":
+            continue
+        val_norm = normalize_loose(slot["value"])
+        if not val_norm:
+            continue
+        dropped = False
+        for ref_code in pcfg.get("rejectMatchesAttr") or []:
+            other = final_attrs.get(str(ref_code))
+            if not other or other.get("status") != "ok" or not isinstance(other.get("value"), str):
+                continue
+            other_norms = {normalize_loose(other["value"])}
+            if other.get("span"):
+                other_norms.add(normalize_loose(str(other["span"])))
+            other_norms.discard("")
+            if val_norm in other_norms:
+                dropped = True
+                break
+        if not dropped:
+            for ref_code in pcfg.get("rejectAttrPlusShortNum") or []:
+                other = final_attrs.get(str(ref_code))
+                if not other or other.get("status") != "ok" or not isinstance(other.get("value"), str):
+                    continue
+                on = normalize_loose(other["value"])
+                if len(on) >= 2 and (
+                    re.fullmatch(rf"{re.escape(on)}\d{{1,2}}", val_norm)
+                    or re.fullmatch(rf"\d{{1,2}}{re.escape(on)}", val_norm)
+                ):
+                    dropped = True
+                    break
+        if dropped:
+            audit_warnings.append({"attr": code, "reason": "cross_attr_collision_rejected", "value": slot["value"]})
+            final_attrs[code] = {
+                "code": code,
+                "status": "missing",
+                "rawValue": None,
+                "value": None,
+                "values": [],
+                "parsedValue": None,
+                "source": "none",
+                "sourceField": "",
+                "span": "",
+            }
+
+    # Post-pass 2: deterministic attribute derivation & coarse-category canonicalization
+    all_listing_text = " ".join(field_texts.values())
     for attr in branch.effective_attrs:
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
         deriv_src = str(pcfg.get("deriveFromAttr") or "").strip()
+        deriv_if_missing_src = str(pcfg.get("deriveIfMissingFromAttr") or "").strip()
         coarse_rules = pcfg.get("coarseCategoryRules") or []
-        if not deriv_src and not coarse_rules:
+        canon_coarse = bool(pcfg.get("canonicalizeToCoarse"))
+        if not deriv_src and not deriv_if_missing_src and not coarse_rules and not canon_coarse:
             continue
 
         cur_slot = final_attrs.get(code)
-        # First try deterministic derivation from `deriveFromAttr` when present and populated
+        # 1. Deterministic derivation from `deriveFromAttr` when present and populated
         if deriv_src:
             src_slot = final_attrs.get(deriv_src)
             if src_slot and src_slot.get("status") == "ok" and isinstance(src_slot.get("value"), str):
@@ -859,14 +1236,211 @@ async def extract_branch_attributes_v4(
                     }
                     continue
 
-        # Otherwise, if this attribute itself has a value and declares coarseCategoryRules, normalize to its coarse category
-        if coarse_rules and cur_slot and cur_slot.get("status") == "ok" and isinstance(cur_slot.get("value"), str):
-            mapped_cat = derive_coarse_category(cur_slot["value"], pcfg)
+        # 2. Optional fallback derivation when current slot is missing and no blocking context patterns appear
+        if deriv_if_missing_src and (not cur_slot or cur_slot.get("status") != "ok"):
+            src_slot = final_attrs.get(deriv_if_missing_src)
+            if src_slot and src_slot.get("status") == "ok" and isinstance(src_slot.get("value"), str):
+                block_pats = pcfg.get("deriveIfMissingBlockPatterns") or []
+                blocked = any(re.search(str(bp), all_listing_text, flags=re.IGNORECASE) for bp in block_pats if bp)
+                if not blocked:
+                    d_rules = pcfg.get("deriveIfMissingRules") or []
+                    derived_fb = derive_coarse_category(src_slot["value"], {"coarseCategoryRules": d_rules})
+                    if derived_fb:
+                        final_attrs[code] = {
+                            "code": code,
+                            "status": "ok",
+                            "rawValue": src_slot["value"],
+                            "value": derived_fb,
+                            "values": [derived_fb],
+                            "parsedValue": {"derivedFrom": deriv_if_missing_src, "sourceValue": src_slot["value"], "category": derived_fb},
+                            "source": "derived",
+                            "sourceField": src_slot.get("sourceField") or "",
+                            "span": src_slot.get("span") or "",
+                        }
+                        continue
+
+        # 3. Canonicalize coarse taxonomic attributes to approved standard class.
+        #    Keep 9B's valid coarse class when `span` genuinely matches that class's rule/vocab;
+        #    otherwise override from `span` (fixes cross-class mis-mappings like subtype -> wrong class).
+        if cur_slot and cur_slot.get("status") == "ok" and isinstance(cur_slot.get("value"), str):
+            mapped_cat: str | None = None
+            span_str = str(cur_slot.get("span") or "").strip()
+            if canon_coarse:
+                vocab_bucket = compiled.vocab_by_attr_scope.get((code, "")) or {}
+                v_ent = vocab_bucket.get(normalize_alias_key(cur_slot["value"]))
+                val_canon = v_ent.canonical_name if v_ent is not None else None
+                if span_str and cur_slot.get("source") == "text":
+                    s_ent = vocab_bucket.get(normalize_alias_key(span_str))
+                    if s_ent is not None:
+                        mapped_cat = s_ent.canonical_name
+                    else:
+                        span_supports_val = False
+                        if val_canon:
+                            # Check if compound span contains any pattern of val_canon's coarse rule or any alias in val_canon's vocab group
+                            for rule in coarse_rules:
+                                if str(rule.get("category") or "").strip() == val_canon:
+                                    if any(re.search(str(pat), span_str, flags=re.IGNORECASE) for pat in (rule.get("patterns") or []) if pat):
+                                        span_supports_val = True
+                                        break
+                            if not span_supports_val and v_ent is not None:
+                                loose_sp = normalize_loose(span_str)
+                                for ent in vocab_bucket.values():
+                                    if ent.group_code == v_ent.group_code and normalize_loose(ent.raw_alias) in loose_sp:
+                                        span_supports_val = True
+                                        break
+                        if span_supports_val and val_canon:
+                            mapped_cat = val_canon
+                        elif coarse_rules:
+                            mapped_cat = derive_coarse_category(span_str, pcfg)
+                if mapped_cat is None and val_canon is not None:
+                    mapped_cat = val_canon
+            if mapped_cat is None and coarse_rules:
+                mapped_cat = derive_coarse_category(cur_slot["value"], pcfg)
             if mapped_cat:
                 cur_slot["rawValue"] = cur_slot.get("rawValue") or cur_slot["value"]
                 cur_slot["value"] = mapped_cat
                 cur_slot["values"] = [mapped_cat]
                 cur_slot["parsedValue"] = {"category": mapped_cat, "sourceValue": cur_slot["rawValue"]}
+
+    # Post-pass 2.5: deterministic CPU coarse->fine refinement scan & config-driven missing-slot fallback scan
+    for attr in branch.effective_attrs:
+        code = str(attr["code"])
+        pcfg = attr.get("parseConfig") or {}
+        cur_slot = final_attrs.get(code)
+
+        # (a) Deterministic CPU refinement from declared text fields for coarse structured values
+        refine_fields = [str(f) for f in (pcfg.get("cpuRefineFromFields") or []) if str(f)]
+        if (
+            refine_fields
+            and cur_slot
+            and cur_slot.get("status") == "ok"
+            and cur_slot.get("source") == "structured"
+            and isinstance(cur_slot.get("value"), str)
+            and is_coarse_value(cur_slot["value"], pcfg)
+        ):
+            s_norm = normalize_loose(cur_slot["value"])
+            families = pcfg.get("refinementFamilies") or {}
+            cand_children: list[str] = []
+            for fh, chs in families.items():
+                if normalize_loose(str(fh)) == s_norm:
+                    for ch in chs or []:
+                        cs = nfkc_clean(ch)
+                        if cs and normalize_loose(cs) != s_norm:
+                            cand_children.append(cs)
+            if cand_children:
+                cand_children = sorted(set(cand_children), key=len, reverse=True)
+                matched_ref: tuple[str, str] | None = None
+                for rf in refine_fields:
+                    ftxt = field_texts.get(rf, "")
+                    if not ftxt:
+                        continue
+                    clean_ft = nfkc_clean(ftxt)
+                    for ch in cand_children:
+                        m = re.search(re.escape(ch), clean_ft, flags=re.IGNORECASE)
+                        if m:
+                            chk = _parse_slot_value(attr, ch, compiled, span=m.group(0), source_field=rf)
+                            if chk["status"] == "ok" and chk.get("value"):
+                                matched_ref = (str(chk["value"]), rf)
+                                break
+                    if matched_ref:
+                        break
+                if matched_ref:
+                    ref_val, ref_fk = matched_ref
+                    cur_slot["refinedFromStructured"] = cur_slot["value"]
+                    cur_slot["rawValue"] = ref_val
+                    cur_slot["value"] = ref_val
+                    cur_slot["values"] = [ref_val]
+                    cur_slot["parsedValue"] = ref_val
+                    cur_slot["source"] = "text"
+                    cur_slot["sourceField"] = ref_fk
+                    cur_slot["span"] = ref_val
+
+        # (b) Config-driven deterministic fallback scan when a slot is still MISSING after structured + 9B
+        fb_cfg = pcfg.get("fallbackScan")
+        if isinstance(fb_cfg, dict) and (not cur_slot or cur_slot.get("status") != "ok"):
+            fb_fields = [str(f) for f in (fb_cfg.get("fields") or []) if str(f)]
+            fb_mode = str(fb_cfg.get("mode") or "coarse_rules").strip().lower()
+            mask_terms = sorted([str(m).strip() for m in (fb_cfg.get("maskTerms") or []) if str(m).strip()], key=len, reverse=True)
+            fb_excludes = [str(p) for p in (fb_cfg.get("excludePatterns") or []) if str(p).strip()]
+
+            def _mask_text(txt: str) -> str:
+                masked = nfkc_clean(txt)
+                for mt in mask_terms:
+                    masked = re.sub(re.escape(mt), lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
+                return masked
+
+            found_fb: tuple[str, str, str] | None = None  # (canonical_val, span, field)
+            for fk in fb_fields:
+                ftxt = field_texts.get(fk, "")
+                if not ftxt:
+                    continue
+                masked = _mask_text(ftxt)
+                if fb_mode == "coarse_rules":
+                    rules = pcfg.get("coarseCategoryRules") or []
+                    for rule in rules:
+                        cat = str(rule.get("category") or "").strip()
+                        if not cat:
+                            continue
+                        pats = sorted([str(p) for p in (rule.get("patterns") or []) if str(p).strip()], key=len, reverse=True)
+                        for pat in pats:
+                            m = re.search(pat, masked, flags=re.IGNORECASE)
+                            if not m:
+                                continue
+                            sp = m.group(0).strip()
+                            if not sp:
+                                continue
+                            if fb_excludes and any(re.search(ep, sp, flags=re.IGNORECASE) for ep in fb_excludes):
+                                continue
+                            chk = _parse_slot_value(attr, cat, compiled, span=sp, source_field=fk)
+                            if chk["status"] == "ok" and chk.get("value"):
+                                found_fb = (str(chk["value"]), sp, fk)
+                                break
+                        if found_fb:
+                            break
+                elif fb_mode == "terms":
+                    terms = sorted([str(t).strip() for t in (fb_cfg.get("terms") or []) if str(t).strip()], key=len, reverse=True)
+                    term_map = fb_cfg.get("termMap") or {}
+                    for term in terms:
+                        m = re.search(re.escape(term), masked, flags=re.IGNORECASE)
+                        if not m:
+                            continue
+                        sp = m.group(0).strip()
+                        # Check wider local context for excludeSpanPatterns (e.g. prevent matching inside electroplating/color compound)
+                        ctx_start = max(0, m.start() - 3)
+                        ctx_end = min(len(masked), m.end() + 2)
+                        local_ctx = masked[ctx_start:ctx_end]
+                        if fb_excludes and any(re.search(ep, local_ctx, flags=re.IGNORECASE) for ep in fb_excludes):
+                            continue
+                        target_val = str(term_map.get(term) or sp)
+                        chk = _parse_slot_value(attr, target_val, compiled, span=sp, source_field=fk)
+                        if chk["status"] == "ok" and chk.get("value"):
+                            final_v = str(chk["value"])
+                            if pcfg.get("canonicalizeToCoarse"):
+                                v_ent = (compiled.vocab_by_attr_scope.get((code, "")) or {}).get(normalize_alias_key(final_v))
+                                if v_ent is not None:
+                                    final_v = v_ent.canonical_name
+                                else:
+                                    dc = derive_coarse_category(final_v, pcfg)
+                                    if dc:
+                                        final_v = dc
+                            found_fb = (final_v, sp, fk)
+                            break
+                if found_fb:
+                    break
+
+            if found_fb:
+                fb_val, fb_span, fb_fk = found_fb
+                final_attrs[code] = {
+                    "code": code,
+                    "status": "ok",
+                    "rawValue": fb_span,
+                    "value": fb_val,
+                    "values": [fb_val],
+                    "parsedValue": {"category": fb_val, "sourceValue": fb_span} if pcfg.get("canonicalizeToCoarse") else fb_val,
+                    "source": "text",
+                    "sourceField": fb_fk,
+                    "span": fb_span,
+                }
 
     return {
         "attributes": final_attrs,

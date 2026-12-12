@@ -150,12 +150,43 @@ def _find_non_overlapping_term_matches(
     text: str,
     terms_by_cat: dict[str, list[str]],
     series_suffixes: list[str],
+    *,
+    modifier_ignore_terms: list[str] | None = None,
+    non_series_demotable_cats: set[str] | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    """Longest-first non-overlapping term scan separating primary hits from series-context hits."""
+    """Longest-first non-overlapping term scan separating primary hits from series-context hits.
+
+    First masks any declared `modifier_ignore_terms` (compound design modifiers that mention
+    another category as a detail rather than the primary sale object). Never demotes hits
+    belonging to `non_series_demotable_cats` (such as the terminal out-of-scope category)
+    into `series_hits` even when followed by a series suffix.
+    """
     clean = nfkc_clean(text)
     if not clean:
         return {}, {}
     low = clean.casefold()
+    used = [False] * len(low)
+
+    # Mask compound modifier phrases longest-first before scanning primary sale-object terms
+    ignore_cands = sorted(
+        {nfkc_clean(m).casefold() for m in (modifier_ignore_terms or []) if nfkc_clean(m)},
+        key=len,
+        reverse=True,
+    )
+    for m_low in ignore_cands:
+        mlen = len(m_low)
+        pos = 0
+        while True:
+            hit = low.find(m_low, pos)
+            if hit == -1:
+                break
+            end = hit + mlen
+            pos = hit + 1
+            if any(used[hit:end]):
+                continue
+            for i in range(hit, end):
+                used[i] = True
+
     candidates: list[tuple[int, str, str, str]] = []
     for cat, terms in terms_by_cat.items():
         for t in terms or []:
@@ -164,10 +195,10 @@ def _find_non_overlapping_term_matches(
                 candidates.append((len(tc), tc.casefold(), tc, cat))
     candidates.sort(key=lambda x: (-x[0], x[2]))
 
-    used = [False] * len(low)
     primary_hits: dict[str, list[str]] = {}
     series_hits: dict[str, list[str]] = {}
     suffix_lows = [nfkc_clean(s).casefold() for s in series_suffixes if nfkc_clean(s)]
+    no_demote = non_series_demotable_cats or set()
 
     for length, t_low, t_orig, cat in candidates:
         start = 0
@@ -188,7 +219,7 @@ def _find_non_overlapping_term_matches(
             for i in range(pos, end):
                 used[i] = True
             after = low[end:].lstrip(" ")
-            is_series_ctx = any(after.startswith(sfx) for sfx in suffix_lows)
+            is_series_ctx = (cat not in no_demote) and any(after.startswith(sfx) for sfx in suffix_lows)
             bucket = series_hits if is_series_ctx else primary_hits
             bucket.setdefault(cat, [])
             if t_orig not in bucket[cat]:
@@ -318,7 +349,30 @@ def route_cpu(
 
     sale_terms = route_cfg.get("saleObjectTerms") or {}
     series_suffixes = [str(s) for s in (route_cfg.get("seriesContextSuffixes") or [])]
-    primary_hits, series_hits = _find_non_overlapping_term_matches(desc_text, sale_terms, series_suffixes)
+    modifier_ignores = [str(s) for s in (route_cfg.get("modifierIgnoreTerms") or [])]
+    primary_hits, series_hits = _find_non_overlapping_term_matches(
+        desc_text,
+        sale_terms,
+        series_suffixes,
+        modifier_ignore_terms=modifier_ignores,
+        non_series_demotable_cats={terminal_cat},
+    )
+
+    direct_terminal_set = {
+        normalize_alias_key(str(t))
+        for t in (route_cfg.get("directTerminalTerms") or [])
+        if str(t).strip()
+    }
+    gift_cues = [
+        nfkc_clean(x)
+        for x in (route_cfg.get("giftContextCues") or [])
+        if nfkc_clean(x) and nfkc_clean(x).casefold() in desc_low
+    ]
+    override_source_cats = {
+        str(c).strip()
+        for c in (route_cfg.get("overrideSourceCategories") or [])
+        if str(c).strip()
+    }
 
     # Check which branches pass their structural signature threshold
     sigs = route_cfg.get("branchStructuralSignatures") or {}
@@ -341,7 +395,13 @@ def route_cpu(
         "wholeProductCueHits": cue_hits_by_cat,
         "alwaysEscalateHits": always_escalate,
         "standalonePartCues": part_cues,
+        "giftContextCues": gift_cues,
     }
+
+    primary_cats = list(primary_hits.keys())
+    primary_target_cats = [c for c in primary_cats if c in target_set]
+    terminal_hit_terms = list(primary_hits.get(terminal_cat) or [])
+    has_terminal_hit = bool(terminal_hit_terms)
 
     # 1. Always-escalate boundary substrings (containers/boxes/compatibility parts) -> 4B
     if always_escalate:
@@ -350,14 +410,27 @@ def route_cpu(
             "category": None,
             "reason": "always_escalate_cue",
             "needImage": True,
+            "hideSourceCategory": True,
             "trace": trace,
         }
 
-    primary_cats = list(primary_hits.keys())
-    primary_target_cats = [c for c in primary_cats if c in target_set]
-    has_terminal_hit = terminal_cat in primary_hits
+    # 2. Unambiguous out-of-scope terminal sale-object hit (zero target nouns, zero gift cues) -> CPU resolves directly!
+    if (
+        has_terminal_hit
+        and not primary_target_cats
+        and not gift_cues
+        and direct_terminal_set
+        and all(normalize_alias_key(t) in direct_terminal_set for t in terminal_hit_terms)
+    ):
+        return {
+            "resolved": True,
+            "category": terminal_cat,
+            "reason": "cpu_unambiguous_terminal_object",
+            "needImage": False,
+            "trace": trace,
+        }
 
-    # 2. If standalone-part cues appear in text:
+    # 3. If standalone-part cues appear in text:
     if part_cues:
         # Complete product backed by strong structural signature OR whole-product cues with no conflicting category
         if (
@@ -387,37 +460,38 @@ def route_cpu(
                 "needImage": False,
                 "trace": trace,
             }
-        # Otherwise escalate: if clear non-part target noun also exists in long text, text-only 4B can decide;
-        # if no clear target noun exists, include image!
         return {
             "resolved": False,
             "category": None,
             "reason": "standalone_part_or_container_cue",
             "needImage": not bool(primary_target_cats),
+            "hideSourceCategory": True,
             "trace": trace,
         }
 
-    # 3. Terminal category hit -> escalate to 4B to double-check boundary (with image if available)
+    # 4. Remaining terminal category hit (ambiguous container/gift/conflict) -> escalate to 4B without noisy source category
     if has_terminal_hit:
         return {
             "resolved": False,
             "category": None,
             "reason": "terminal_term_hit",
             "needImage": True,
+            "hideSourceCategory": True,
             "trace": trace,
         }
 
-    # 4. Multi-category conflict in primary terms -> escalate to 4B
+    # 5. Multi-category conflict in primary terms -> escalate to 4B (with image when available, hiding noisy source category)
     if len(primary_target_cats) >= 2:
         return {
             "resolved": False,
             "category": None,
             "reason": "multi_category_conflict",
-            "needImage": False,
+            "needImage": True,
+            "hideSourceCategory": True,
             "trace": trace,
         }
 
-    # 5. Strong exclusive structural signature (e.g. >=2 branch-specific spec fields) with zero conflicts
+    # 6. Strong exclusive structural signature (e.g. >=2 branch-specific spec fields) with zero conflicts
     if len(struct_matched_cats) == 1:
         chosen = struct_matched_cats[0]
         if not primary_target_cats or primary_target_cats == [chosen]:
@@ -430,10 +504,9 @@ def route_cpu(
                     "trace": trace,
                 }
 
-    # 6. Single unambiguous primary sale-object term hit
+    # 7. Single unambiguous primary sale-object term hit
     if len(primary_target_cats) == 1:
         chosen = primary_target_cats[0]
-        # If series-context terms mentioned a DIFFERENT category, escalate to 4B (text-only is enough when primary noun is explicit)
         other_series_cats = [c for c in series_hits.keys() if c != chosen]
         if other_series_cats:
             return {
@@ -441,10 +514,17 @@ def route_cpu(
                 "category": None,
                 "reason": "series_context_conflict",
                 "needImage": False,
+                "hideSourceCategory": False,
                 "trace": trace,
             }
-        # If agrees with source category clue, or no source clue, or source category is a known mixed bucket -> CPU resolves!
-        if source_clue is None or source_clue == chosen or source_is_mixed:
+        # Explicit primary sale-object resolves on CPU when agreeing with source, source is missing/mixed,
+        # OR chosen category is configured to override platform source category misfiling.
+        if (
+            source_clue is None
+            or source_clue == chosen
+            or source_is_mixed
+            or chosen in override_source_cats
+        ):
             return {
                 "resolved": True,
                 "category": chosen,
@@ -452,16 +532,17 @@ def route_cpu(
                 "needImage": False,
                 "trace": trace,
             }
-        # Contradicts a non-mixed source category -> escalate to 4B with image
+        # Contradicts a non-mixed source category -> escalate to 4B with image and hide noisy source category
         return {
             "resolved": False,
             "category": None,
             "reason": "source_category_conflict",
             "needImage": True,
+            "hideSourceCategory": True,
             "trace": trace,
         }
 
-    # 7. Whole-product cues without explicit sale-object noun (e.g. title has spec markers + agreeing source category)
+    # 8. Whole-product cues without explicit sale-object noun (e.g. title has spec markers + agreeing source category)
     if len(whole_cue_matched_cats) == 1 and source_clue == whole_cue_matched_cats[0] and not source_is_mixed:
         return {
             "resolved": True,
@@ -471,12 +552,14 @@ def route_cpu(
             "trace": trace,
         }
 
-    # 8. No sale-object noun in text (e.g., brand + model only, or mixed/broad source category) -> 4B WITH image!
+    # 9. No sale-object noun in text (e.g., brand + model only, or mixed/broad source category) -> 4B WITH image!
+    # Keep source category visible when text-only; hide mixed source category only when an image is actually attached.
     return {
         "resolved": False,
         "category": None,
         "reason": "no_sale_object_text",
         "needImage": True,
+        "hideSourceCategory": False,
         "trace": trace,
     }
 
@@ -504,9 +587,13 @@ def build_v4_route_prompt_and_schema(compiled: CompiledV4Profile) -> tuple[str, 
         + "\n\nOUTPUT CONTRACT:\n"
         "1. `saleObject`: concise generic noun of the actual physical product being sold — NEVER copy the brand name, model code, or full title! When an image is attached and text only has brand/model, identify the physical product directly from the image.\n"
         "2. `evidence`: brief exact text phrase or visual description of the physical object supporting `saleObject`.\n"
-        "3. `relation`: one of `whole_product`, `standalone_part_or_container`, `out_of_scope`, `unknown`.\n"
-        f"4. `category`: exact category name from {json.dumps(allowed_enum, ensure_ascii=False)}, determined strictly from `saleObject` and the Routing Rules above. "
-        f"Use \"{terminal_cat}\" when `relation` is `standalone_part_or_container` or `out_of_scope`. "
+        f"3. `relation`: `whole_product` if the item belongs to ANY declared target category (including standalone items explicitly listed inside a target category's description or Routing Rules above); "
+        f"`standalone_part_or_container` ONLY if it is a standalone part/box/container explicitly assigned to \"{terminal_cat}\"; "
+        f"`out_of_scope` if it is an unrelated product belonging to \"{terminal_cat}\"; "
+        "`unknown` ONLY if neither text nor image identifies the object.\n"
+        f"4. `category`: exact category name from {json.dumps(allowed_enum, ensure_ascii=False)}, determined STRICTLY from `saleObject` and the Routing Rules above (NEVER blindly follow source category metadata!). "
+        "ALWAYS check every declared target category's description and Routing Rules FIRST — if `saleObject` is explicitly listed under a declared target category, output THAT target category (NEVER "
+        f"\"{terminal_cat}\"). Use \"{terminal_cat}\" ONLY for items explicitly assigned to \"{terminal_cat}\" or outside all target categories. "
         "Use \"MISSING\" ONLY when neither text nor image gives enough evidence to recognize the item.\n"
         "5. `textImageConflict`: true ONLY if explicit text title and main image clearly depict two completely unrelated product types; otherwise false.\n"
         "6. `confidence`: `high`, `medium`, or `low`.\n"
@@ -578,15 +665,20 @@ async def route_record_v4(
     image_used = False
     image_note: str | None = None
 
-    # When routing visually on a sparse record from a known mixed/untrusted source category bucket,
-    # omit raw source category fields so the model classifies from the actual pictured product rather than copying the noisy bucket.
+    # Omit noisy raw source category fields whenever routing escalated on a boundary/conflict,
+    # or when an image is actually attached for a mixed no-sale-object bucket.
     source_is_mixed = bool((cpu_res.get("trace") or {}).get("sourceIsMixed"))
     route_hints_set = {str(h) for h in (compiled.route_attr.get("sourceFieldHints") or []) if str(h)}
-    if use_image and source_is_mixed and cpu_res.get("reason") == "no_sale_object_text":
-        prompt_fields = {k: v for k, v in field_texts.items() if k not in route_hints_set}
-    else:
-        prompt_fields = field_texts
-    listing_str = format_listing_for_prompt(prompt_fields)
+
+    def _build_listing(hide_src: bool) -> str:
+        if hide_src:
+            pf = {k: v for k, v in field_texts.items() if k not in route_hints_set}
+            if pf:
+                return format_listing_for_prompt(pf)
+        return format_listing_for_prompt(field_texts)
+
+    base_hide_source_cat = bool(cpu_res.get("hideSourceCategory"))
+    listing_str = _build_listing(base_hide_source_cat)
     user_content: str | list[dict[str, Any]] = f"Product listing:\n{listing_str}"
 
     if use_image:
@@ -603,13 +695,15 @@ async def route_record_v4(
                     output_format="JPEG",
                     jpeg_quality=88,
                 )
+                img_hide = base_hide_source_cat or (source_is_mixed and cpu_res.get("reason") == "no_sale_object_text")
+                img_listing_str = _build_listing(img_hide)
                 user_content = [
                     {"type": "image_url", "image_url": {"url": prep.dataUrl}},
                     {
                         "type": "text",
                         "text": (
                             "Look carefully at the product image FIRST to identify the actual physical item being sold (never copy brand/model into saleObject), then combine with the listing text to choose the exact declared category.\n"
-                            f"Product listing:\n{listing_str}"
+                            f"Product listing:\n{img_listing_str}"
                         ),
                     },
                 ]
@@ -618,9 +712,9 @@ async def route_record_v4(
             else:
                 image_note = f"skipped_small_image({rgb.size[0]}x{rgb.size[1]})"
         except Exception as exc:
-            # Image unavailable or corrupted: fall back to text-only routing with full listing fields.
+            # Image unavailable or corrupted: fall back to text-only routing.
             image_note = f"image_load_error({exc})"
-            user_content = f"Product listing:\n{format_listing_for_prompt(field_texts)}"
+            user_content = f"Product listing:\n{_build_listing(base_hide_source_cat)}"
 
     async def _invoke_4b() -> Any:
         return await model_client.chat_completion(
