@@ -1,0 +1,8301 @@
+{
+  "schema_version": "attr-lexicon-v3",
+  "lexicon_version": "3.0.0-synthetic",
+  "normalization_version": "norm-v3",
+  "spec_commit": "2663e9a",
+  "category_attributes": {
+    "腕表": [
+      "brand",
+      "series",
+      "model_code",
+      "sex",
+      "movement_type",
+      "movement_model",
+      "case_diameter_mm",
+      "case_thickness_mm",
+      "case_material",
+      "bezel_material",
+      "crystal_material",
+      "dial_color",
+      "dial_shape",
+      "strap_material",
+      "buckle_type",
+      "water_resistance",
+      "power_reserve",
+      "functions"
+    ],
+    "箱包": [
+      "brand",
+      "series",
+      "model_code",
+      "color",
+      "material",
+      "bag_style",
+      "size_class",
+      "dimensions_cm",
+      "hardware_color",
+      "season_year"
+    ],
+    "首饰/饰品": [
+      "brand",
+      "series",
+      "model_code",
+      "color",
+      "material",
+      "jewelry_style",
+      "metal",
+      "gemstone",
+      "ring_or_size"
+    ],
+    "服装": [
+      "brand",
+      "series",
+      "model_code",
+      "color",
+      "material",
+      "apparel_style",
+      "sex",
+      "season"
+    ],
+    "鞋靴": [
+      "brand",
+      "series",
+      "model_code",
+      "color",
+      "material",
+      "shoe_style",
+      "sex"
+    ],
+    "配饰": [
+      "brand",
+      "series",
+      "model_code",
+      "color",
+      "material",
+      "accessory_style"
+    ]
+  },
+  "vision_allowed_attributes": {
+    "腕表": [
+      "dial_color",
+      "dial_shape",
+      "strap_material"
+    ],
+    "箱包": [
+      "bag_style",
+      "color",
+      "hardware_color"
+    ],
+    "首饰/饰品": [
+      "color",
+      "gemstone",
+      "jewelry_style"
+    ],
+    "服装": [
+      "apparel_style",
+      "color"
+    ],
+    "鞋靴": [
+      "color",
+      "shoe_style"
+    ],
+    "配饰": [
+      "accessory_style",
+      "color"
+    ]
+  },
+  "attribute_rules": {
+    "category": {
+      "value_mode": "concept",
+      "granularity": "coarse",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "brand": {
+      "value_mode": "concept",
+      "granularity": "exact",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "series": {
+      "value_mode": "concept",
+      "granularity": "exact",
+      "brand_scoped": true,
+      "unique_series_export_global": true,
+      "multi_value": false,
+      "hard_param": false
+    },
+    "color": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "coarse_family": "color_16",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "dial_color": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "coarse_family": "color_16_plus_dial_craft",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "hardware_color": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "coarse_family": "color_16",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "material": {
+      "value_mode": "concept",
+      "granularity": "exact_spec",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "case_material": {
+      "value_mode": "concept",
+      "granularity": "exact_spec",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "bezel_material": {
+      "value_mode": "concept",
+      "granularity": "exact_spec",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "strap_material": {
+      "value_mode": "concept",
+      "granularity": "exact_spec",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "crystal_material": {
+      "value_mode": "concept",
+      "granularity": "exact_spec",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "movement_type": {
+      "value_mode": "concept",
+      "granularity": "exact_spec",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "dial_shape": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "buckle_type": {
+      "value_mode": "concept",
+      "granularity": "exact_spec",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "functions": {
+      "value_mode": "concept",
+      "granularity": "exact",
+      "multi_value": true,
+      "hard_param": false
+    },
+    "bag_style": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "size_class": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "jewelry_style": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "metal": {
+      "value_mode": "concept",
+      "granularity": "exact_spec",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "gemstone": {
+      "value_mode": "concept",
+      "granularity": "exact_spec",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "apparel_style": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "shoe_style": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "accessory_style": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "sex": {
+      "value_mode": "concept",
+      "granularity": "coarse_group",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "case_diameter_mm": {
+      "value_mode": "open_value",
+      "parser": "case_diameter_mm",
+      "key_prefix": "open:case_diameter_mm:",
+      "granularity": "exact_measure",
+      "multi_value": false,
+      "hard_param": true
+    },
+    "case_thickness_mm": {
+      "value_mode": "open_value",
+      "parser": "case_thickness_mm",
+      "key_prefix": "open:case_thickness_mm:",
+      "granularity": "exact_measure",
+      "multi_value": false,
+      "hard_param": true
+    },
+    "water_resistance": {
+      "value_mode": "open_value",
+      "parser": "water_resistance",
+      "key_prefix": "open:water_resistance:",
+      "granularity": "exact_measure",
+      "multi_value": false,
+      "hard_param": true
+    },
+    "power_reserve": {
+      "value_mode": "open_value",
+      "parser": "power_reserve",
+      "key_prefix": "open:power_reserve:",
+      "granularity": "exact_measure",
+      "multi_value": false,
+      "hard_param": true
+    },
+    "dimensions_cm": {
+      "value_mode": "open_value",
+      "parser": "dimensions_cm",
+      "key_prefix": "open:dimensions_cm:",
+      "granularity": "exact_measure",
+      "multi_value": false,
+      "hard_param": true
+    },
+    "season_year": {
+      "value_mode": "open_value",
+      "parser": "season_year",
+      "key_prefix": "open:season_year:",
+      "granularity": "exact_measure",
+      "multi_value": false,
+      "hard_param": true
+    },
+    "season": {
+      "value_mode": "open_value",
+      "parser": "season",
+      "key_prefix": "open:season:",
+      "granularity": "exact_measure",
+      "multi_value": false,
+      "hard_param": true
+    },
+    "ring_or_size": {
+      "value_mode": "open_value",
+      "parser": "ring_or_size",
+      "key_prefix": "open:ring_or_size:",
+      "granularity": "exact_measure",
+      "multi_value": false,
+      "hard_param": true
+    },
+    "model_code": {
+      "value_mode": "open_value",
+      "parser": "model_code",
+      "key_prefix": "open:model_code:",
+      "granularity": "exact_identifier",
+      "multi_value": false,
+      "hard_param": false
+    },
+    "movement_model": {
+      "value_mode": "open_value",
+      "parser": "movement_model",
+      "key_prefix": "open:movement_model:",
+      "granularity": "exact_identifier",
+      "multi_value": false,
+      "hard_param": false
+    }
+  },
+  "concepts": [
+    {
+      "concept_id": "cat:watch",
+      "canonical_label": "腕表",
+      "attributes": [
+        "category"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "target:watch",
+      "parent_concept_id": null,
+      "granularity": "coarse",
+      "deprecated": false
+    },
+    {
+      "concept_id": "cat:bag",
+      "canonical_label": "箱包",
+      "attributes": [
+        "category"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "target:bag",
+      "parent_concept_id": null,
+      "granularity": "coarse",
+      "deprecated": false
+    },
+    {
+      "concept_id": "cat:jewelry",
+      "canonical_label": "首饰/饰品",
+      "attributes": [
+        "category"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "target:jewelry",
+      "parent_concept_id": null,
+      "granularity": "coarse",
+      "deprecated": false
+    },
+    {
+      "concept_id": "cat:apparel",
+      "canonical_label": "服装",
+      "attributes": [
+        "category"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "target:apparel",
+      "parent_concept_id": null,
+      "granularity": "coarse",
+      "deprecated": false
+    },
+    {
+      "concept_id": "cat:shoe",
+      "canonical_label": "鞋靴",
+      "attributes": [
+        "category"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "target:shoe",
+      "parent_concept_id": null,
+      "granularity": "coarse",
+      "deprecated": false
+    },
+    {
+      "concept_id": "cat:accessory",
+      "canonical_label": "配饰",
+      "attributes": [
+        "category"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "target:accessory",
+      "parent_concept_id": null,
+      "granularity": "coarse",
+      "deprecated": false
+    },
+    {
+      "concept_id": "cat:non_target",
+      "canonical_label": "非主品类",
+      "attributes": [
+        "category"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "non_target",
+      "parent_concept_id": null,
+      "granularity": "coarse",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:black",
+      "canonical_label": "黑色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:black",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:white",
+      "canonical_label": "白色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:white",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:grey",
+      "canonical_label": "灰色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:grey",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:blue",
+      "canonical_label": "蓝色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:blue",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:red",
+      "canonical_label": "红色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:red",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:pink",
+      "canonical_label": "粉色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:pink",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:purple",
+      "canonical_label": "紫色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:purple",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:green",
+      "canonical_label": "绿色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:green",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:yellow",
+      "canonical_label": "黄色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:yellow",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:orange",
+      "canonical_label": "橙色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:orange",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:brown",
+      "canonical_label": "棕色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:brown",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:beige",
+      "canonical_label": "米色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:beige",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:gold",
+      "canonical_label": "金色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:gold",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:rose_gold",
+      "canonical_label": "玫瑰金色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:rose_gold",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:silver",
+      "canonical_label": "银色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:silver",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "color:multicolor",
+      "canonical_label": "拼色",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "color:multicolor",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "dial_craft:skeleton",
+      "canonical_label": "镂空",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "dial_craft:skeleton",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "dial_craft:patterned",
+      "canonical_label": "图案",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "dial_craft:patterned",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:shoulder",
+      "canonical_label": "单肩包",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:shoulder",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:crossbody",
+      "canonical_label": "斜挎包",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:crossbody",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:handbag",
+      "canonical_label": "手提包",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:handbag",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:tote",
+      "canonical_label": "托特包",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:tote",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:backpack",
+      "canonical_label": "双肩包",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:backpack",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:clutch",
+      "canonical_label": "手拿包",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:clutch",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:wallet",
+      "canonical_label": "钱包",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:wallet",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:cardholder",
+      "canonical_label": "卡包",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:cardholder",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:briefcase",
+      "canonical_label": "公文包",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:briefcase",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:luggage",
+      "canonical_label": "拉杆箱",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:luggage",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:bag:storage_case",
+      "canonical_label": "收纳箱",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:bag:storage_case",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:jewelry:necklace",
+      "canonical_label": "项链",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:jewelry:necklace",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:jewelry:pendant",
+      "canonical_label": "吊坠",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:jewelry:pendant",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:jewelry:earring",
+      "canonical_label": "耳环",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:jewelry:earring",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:jewelry:ring",
+      "canonical_label": "戒指",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:jewelry:ring",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:jewelry:bangle",
+      "canonical_label": "手镯",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:jewelry:bangle",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:jewelry:bracelet",
+      "canonical_label": "手链",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:jewelry:bracelet",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:jewelry:brooch",
+      "canonical_label": "胸针",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:jewelry:brooch",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:tshirt",
+      "canonical_label": "T恤",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:tshirt",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:polo",
+      "canonical_label": "Polo衫",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:polo",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:shirt",
+      "canonical_label": "衬衫",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:shirt",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:hoodie",
+      "canonical_label": "卫衣",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:hoodie",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:knitwear",
+      "canonical_label": "针织衫",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:knitwear",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:jacket",
+      "canonical_label": "外套",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:jacket",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:coat",
+      "canonical_label": "大衣",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:coat",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:down",
+      "canonical_label": "羽绒服",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:down",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:cape",
+      "canonical_label": "斗篷",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:cape",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:dress",
+      "canonical_label": "连衣裙",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:dress",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:skirt",
+      "canonical_label": "半身裙",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:skirt",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:shorts",
+      "canonical_label": "短裤",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:shorts",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:pants",
+      "canonical_label": "长裤",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:pants",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:jumpsuit",
+      "canonical_label": "连体裤",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:jumpsuit",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:bra",
+      "canonical_label": "文胸",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:bra",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:apparel:socks",
+      "canonical_label": "袜子",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:apparel:socks",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:shoe:flats",
+      "canonical_label": "单鞋",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:shoe:flats",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:shoe:sneaker",
+      "canonical_label": "运动鞋",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:shoe:sneaker",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:shoe:skate",
+      "canonical_label": "板鞋",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:shoe:skate",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:shoe:heels",
+      "canonical_label": "高跟鞋",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:shoe:heels",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:shoe:sandals",
+      "canonical_label": "凉鞋",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:shoe:sandals",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:shoe:slippers",
+      "canonical_label": "拖鞋",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:shoe:slippers",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:shoe:boots",
+      "canonical_label": "靴子",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:shoe:boots",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:acc:scarf",
+      "canonical_label": "围巾",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:acc:scarf",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:acc:eyewear",
+      "canonical_label": "眼镜",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:acc:eyewear",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:acc:belt",
+      "canonical_label": "腰带",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:acc:belt",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:acc:hat",
+      "canonical_label": "帽子",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:acc:hat",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:acc:tie",
+      "canonical_label": "领带",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:acc:tie",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:acc:pen",
+      "canonical_label": "笔",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:acc:pen",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "style:acc:bag_charm",
+      "canonical_label": "包挂件",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "style:acc:bag_charm",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "sex:male",
+      "canonical_label": "男",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "sex:male",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "sex:female",
+      "canonical_label": "女",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "sex:female",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "sex:unisex",
+      "canonical_label": "中性",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "sex:unisex",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "sex:kids",
+      "canonical_label": "儿童",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "sex:kids",
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "size_class:mini",
+      "canonical_label": "迷你",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "size_class:mini",
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "size_class:small",
+      "canonical_label": "小号",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "size_class:small",
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "size_class:medium",
+      "canonical_label": "中号",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "size_class:medium",
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "size_class:large",
+      "canonical_label": "大号",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": "size_class:large",
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:steel",
+      "canonical_label": "精钢",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:316l_steel",
+      "canonical_label": "316L精钢",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "material:steel",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:904l_steel",
+      "canonical_label": "904L精钢",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "material:steel",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:steel_gold_plated",
+      "canonical_label": "不锈钢镀金",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "material:steel",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:leather",
+      "canonical_label": "皮革",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:cowhide",
+      "canonical_label": "牛皮",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "material:leather",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:calfskin",
+      "canonical_label": "小牛皮",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "material:cowhide",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:grained_cowhide",
+      "canonical_label": "粒面牛皮",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "material:cowhide",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:lambskin",
+      "canonical_label": "羊皮",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "material:leather",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:alligator",
+      "canonical_label": "鳄鱼皮",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "material:leather",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:wool",
+      "canonical_label": "羊毛",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:merino_wool",
+      "canonical_label": "美利奴羊毛",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "material:wool",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:cotton",
+      "canonical_label": "棉",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:silk",
+      "canonical_label": "真丝",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:nylon",
+      "canonical_label": "尼龙",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:polyester",
+      "canonical_label": "涤纶",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:pu",
+      "canonical_label": "PU",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:pvc",
+      "canonical_label": "PVC",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:pc",
+      "canonical_label": "PC",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:canvas",
+      "canonical_label": "帆布",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:titanium",
+      "canonical_label": "钛",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:ceramic",
+      "canonical_label": "陶瓷",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:rubber",
+      "canonical_label": "橡胶",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:precious_metal",
+      "canonical_label": "贵金属",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:silver",
+      "canonical_label": "银",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:alloy",
+      "canonical_label": "合金",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:brass",
+      "canonical_label": "黄铜",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:rose_gold_plated",
+      "canonical_label": "镀玫瑰金",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "material:rhodium_plated_metal",
+      "canonical_label": "镀铑金属",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "material:alloy",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "metal:18k_gold",
+      "canonical_label": "18K金",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "metal:rose_gold",
+      "canonical_label": "玫瑰金",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "metal:18k_rose_gold",
+      "canonical_label": "18K玫瑰金",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "metal:rose_gold",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "metal:18k_white_gold",
+      "canonical_label": "18K白金",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "metal:18k_gold",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "metal:18k_yellow_gold",
+      "canonical_label": "18K黄金",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "metal:18k_gold",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "metal:platinum",
+      "canonical_label": "铂金",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "metal:pt950",
+      "canonical_label": "950铂金",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "metal:platinum",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "metal:silver",
+      "canonical_label": "银",
+      "attributes": [
+        "metal"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "metal:s925",
+      "canonical_label": "925银",
+      "attributes": [
+        "metal"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "metal:silver",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "movement:mech",
+      "canonical_label": "机械",
+      "attributes": [
+        "movement_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "movement:auto_mech",
+      "canonical_label": "自动机械",
+      "attributes": [
+        "movement_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "movement:mech",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "movement:manual_mech",
+      "canonical_label": "手动机械",
+      "attributes": [
+        "movement_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "movement:mech",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "movement:quartz",
+      "canonical_label": "石英",
+      "attributes": [
+        "movement_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "crystal:sapphire",
+      "canonical_label": "蓝宝石水晶玻璃",
+      "attributes": [
+        "crystal_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "crystal:sapphire_ar",
+      "canonical_label": "防眩蓝宝石水晶玻璃",
+      "attributes": [
+        "crystal_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": "crystal:sapphire",
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "crystal:mineral",
+      "canonical_label": "矿物玻璃",
+      "attributes": [
+        "crystal_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "shape:round",
+      "canonical_label": "圆形",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "shape:square",
+      "canonical_label": "方形",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "shape:rectangle",
+      "canonical_label": "长方形",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "shape:cushion",
+      "canonical_label": "枕形",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "shape:tonneau",
+      "canonical_label": "酒桶形",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "coarse_group",
+      "deprecated": false
+    },
+    {
+      "concept_id": "buckle:folding",
+      "canonical_label": "折叠扣",
+      "attributes": [
+        "buckle_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "buckle:pin",
+      "canonical_label": "针扣",
+      "attributes": [
+        "buckle_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "buckle:butterfly",
+      "canonical_label": "蝴蝶扣",
+      "attributes": [
+        "buckle_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "fn:date",
+      "canonical_label": "日期显示",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "fn:chrono",
+      "canonical_label": "计时",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "fn:lume",
+      "canonical_label": "夜光",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "fn:moonphase",
+      "canonical_label": "月相",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "fn:gmt",
+      "canonical_label": "双时区",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "fn:power_indicator",
+      "canonical_label": "动力储备显示",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "fn:tourbillon",
+      "canonical_label": "陀飞轮",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "fn:day",
+      "canonical_label": "星期显示",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "gem:diamond",
+      "canonical_label": "钻石",
+      "attributes": [
+        "gemstone"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "gem:pearl",
+      "canonical_label": "珍珠",
+      "attributes": [
+        "gemstone"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "gem:mother_of_pearl",
+      "canonical_label": "珍珠母贝",
+      "attributes": [
+        "gemstone"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "gem:none",
+      "canonical_label": "无",
+      "attributes": [
+        "gemstone"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact_spec",
+      "deprecated": false
+    },
+    {
+      "concept_id": "brand:starshore",
+      "canonical_label": "星岸",
+      "attributes": [
+        "brand"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "brand:moonbay",
+      "canonical_label": "月湾",
+      "attributes": [
+        "brand"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "brand:orbitcraft",
+      "canonical_label": "奥比特",
+      "attributes": [
+        "brand"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "series:starshore:yuezhou",
+      "canonical_label": "月舟",
+      "attributes": [
+        "series"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": "brand:starshore",
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "series:moonbay:yuezhou",
+      "canonical_label": "月舟",
+      "attributes": [
+        "series"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": "brand:moonbay",
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "series:starshore:xingyun",
+      "canonical_label": "星云",
+      "attributes": [
+        "series"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": "brand:starshore",
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "series:moonbay:jiguang",
+      "canonical_label": "极光",
+      "attributes": [
+        "series"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": "brand:moonbay",
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "series:orbitcraft:orbit_tm_line",
+      "canonical_label": "Orbit™Line",
+      "attributes": [
+        "series"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": "brand:orbitcraft",
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    },
+    {
+      "concept_id": "series:orbitcraft:new_wave",
+      "canonical_label": "New Wave",
+      "attributes": [
+        "series"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": "brand:orbitcraft",
+      "coarse_group": null,
+      "parent_concept_id": null,
+      "granularity": "exact",
+      "deprecated": false
+    }
+  ],
+  "expressions": [
+    {
+      "surface": "黑",
+      "concept_id": "color:black",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "黑色表盘",
+      "concept_id": "color:black",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "黑盘",
+      "concept_id": "color:black",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "黑色五金",
+      "concept_id": "color:black",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "黑扣",
+      "concept_id": "color:black",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "黑色扣",
+      "concept_id": "color:black",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "白",
+      "concept_id": "color:white",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "米白色",
+      "concept_id": "color:white",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "米白",
+      "concept_id": "color:white",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "奶油白",
+      "concept_id": "color:white",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "乳白",
+      "concept_id": "color:white",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "象牙白",
+      "concept_id": "color:white",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "象牙色",
+      "concept_id": "color:white",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "白色表盘",
+      "concept_id": "color:white",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "白盘",
+      "concept_id": "color:white",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "米白盘",
+      "concept_id": "color:white",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "白色五金",
+      "concept_id": "color:white",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "白扣",
+      "concept_id": "color:white",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "灰",
+      "concept_id": "color:grey",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "深灰色",
+      "concept_id": "color:grey",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "深灰",
+      "concept_id": "color:grey",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "浅灰色",
+      "concept_id": "color:grey",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "浅灰",
+      "concept_id": "color:grey",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "银灰",
+      "concept_id": "color:grey",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "银灰色",
+      "concept_id": "color:grey",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "灰黑",
+      "concept_id": "color:grey",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "灰黑色",
+      "concept_id": "color:grey",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "灰色表盘",
+      "concept_id": "color:grey",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "灰盘",
+      "concept_id": "color:grey",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "深灰盘",
+      "concept_id": "color:grey",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "灰黑盘",
+      "concept_id": "color:grey",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "灰色五金",
+      "concept_id": "color:grey",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "枪灰色五金",
+      "concept_id": "color:grey",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "枪灰扣",
+      "concept_id": "color:grey",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "枪灰色",
+      "concept_id": "color:grey",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "深灰色五金",
+      "concept_id": "color:grey",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "蓝",
+      "concept_id": "color:blue",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "深蓝色",
+      "concept_id": "color:blue",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "深蓝",
+      "concept_id": "color:blue",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "浅蓝色",
+      "concept_id": "color:blue",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "浅蓝",
+      "concept_id": "color:blue",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "海军蓝",
+      "concept_id": "color:blue",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "藏青色",
+      "concept_id": "color:blue",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "宝蓝色",
+      "concept_id": "color:blue",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "天蓝色",
+      "concept_id": "color:blue",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "蓝色表盘",
+      "concept_id": "color:blue",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "蓝盘",
+      "concept_id": "color:blue",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "深蓝盘",
+      "concept_id": "color:blue",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "蓝色五金",
+      "concept_id": "color:blue",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "蓝扣",
+      "concept_id": "color:blue",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "红",
+      "concept_id": "color:red",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "酒红色",
+      "concept_id": "color:red",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "酒红",
+      "concept_id": "color:red",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "深红色",
+      "concept_id": "color:red",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "勃艮第红",
+      "concept_id": "color:red",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "棕红色",
+      "concept_id": "color:red",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "红色表盘",
+      "concept_id": "color:red",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "红盘",
+      "concept_id": "color:red",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "酒红盘",
+      "concept_id": "color:red",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "红色五金",
+      "concept_id": "color:red",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "红扣",
+      "concept_id": "color:red",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "粉",
+      "concept_id": "color:pink",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "粉红色",
+      "concept_id": "color:pink",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "浅粉色",
+      "concept_id": "color:pink",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "裸粉色",
+      "concept_id": "color:pink",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "玫红色",
+      "concept_id": "color:pink",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "玫红",
+      "concept_id": "color:pink",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "桃红色",
+      "concept_id": "color:pink",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "粉色表盘",
+      "concept_id": "color:pink",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "粉盘",
+      "concept_id": "color:pink",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "粉色五金",
+      "concept_id": "color:pink",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "粉扣",
+      "concept_id": "color:pink",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "紫",
+      "concept_id": "color:purple",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "丁香紫",
+      "concept_id": "color:purple",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "紫色表盘",
+      "concept_id": "color:purple",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "紫盘",
+      "concept_id": "color:purple",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "紫色五金",
+      "concept_id": "color:purple",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "紫扣",
+      "concept_id": "color:purple",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "绿",
+      "concept_id": "color:green",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "墨绿色",
+      "concept_id": "color:green",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "墨绿",
+      "concept_id": "color:green",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "翠绿色",
+      "concept_id": "color:green",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "祖母绿",
+      "concept_id": "color:green",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "薄荷绿",
+      "concept_id": "color:green",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "绿色表盘",
+      "concept_id": "color:green",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "绿盘",
+      "concept_id": "color:green",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "绿色五金",
+      "concept_id": "color:green",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "绿扣",
+      "concept_id": "color:green",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "黄",
+      "concept_id": "color:yellow",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "淡黄色",
+      "concept_id": "color:yellow",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "浅黄色",
+      "concept_id": "color:yellow",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "奶黄色",
+      "concept_id": "color:yellow",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "土黄色",
+      "concept_id": "color:yellow",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "黄色表盘",
+      "concept_id": "color:yellow",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "黄盘",
+      "concept_id": "color:yellow",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "黄色五金",
+      "concept_id": "color:yellow",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "橙",
+      "concept_id": "color:orange",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "橙红色",
+      "concept_id": "color:orange",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "橙红",
+      "concept_id": "color:orange",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "橙色表盘",
+      "concept_id": "color:orange",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "橙盘",
+      "concept_id": "color:orange",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "橙色五金",
+      "concept_id": "color:orange",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "棕",
+      "concept_id": "color:brown",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "褐色",
+      "concept_id": "color:brown",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "浅褐色",
+      "concept_id": "color:brown",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "焦糖色",
+      "concept_id": "color:brown",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "驼色",
+      "concept_id": "color:brown",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "铜色",
+      "concept_id": "color:brown",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "棕色表盘",
+      "concept_id": "color:brown",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "棕盘",
+      "concept_id": "color:brown",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "棕色五金",
+      "concept_id": "color:brown",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "古铜色五金",
+      "concept_id": "color:brown",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "古铜扣",
+      "concept_id": "color:brown",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "米",
+      "concept_id": "color:beige",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "深米色",
+      "concept_id": "color:beige",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "浅米色",
+      "concept_id": "color:beige",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "燕麦色",
+      "concept_id": "color:beige",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "卡其色",
+      "concept_id": "color:beige",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "卡其",
+      "concept_id": "color:beige",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "米色表盘",
+      "concept_id": "color:beige",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "米盘",
+      "concept_id": "color:beige",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "米色五金",
+      "concept_id": "color:beige",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "金",
+      "concept_id": "color:gold",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "香槟色",
+      "concept_id": "color:gold",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "香槟金",
+      "concept_id": "color:gold",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "浅金色",
+      "concept_id": "color:gold",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "浅金",
+      "concept_id": "color:gold",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "淡金色",
+      "concept_id": "color:gold",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "古金色",
+      "concept_id": "color:gold",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "金色表盘",
+      "concept_id": "color:gold",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "金盘",
+      "concept_id": "color:gold",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "香槟盘",
+      "concept_id": "color:gold",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "金色五金",
+      "concept_id": "color:gold",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "金扣",
+      "concept_id": "color:gold",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "浅金色五金",
+      "concept_id": "color:gold",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "古金色五金",
+      "concept_id": "color:gold",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "香槟金五金",
+      "concept_id": "color:gold",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "做旧金五金",
+      "concept_id": "color:gold",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "玫瑰金",
+      "concept_id": "color:rose_gold",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "玫瑰金色表盘",
+      "concept_id": "color:rose_gold",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "玫瑰金盘",
+      "concept_id": "color:rose_gold",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "玫瑰金色五金",
+      "concept_id": "color:rose_gold",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "玫瑰金五金",
+      "concept_id": "color:rose_gold",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "玫瑰金扣",
+      "concept_id": "color:rose_gold",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "银",
+      "concept_id": "color:silver",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "银白色",
+      "concept_id": "color:silver",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "银白",
+      "concept_id": "color:silver",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "白金色",
+      "concept_id": "color:silver",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "白银色",
+      "concept_id": "color:silver",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "钯金色",
+      "concept_id": "color:silver",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "银色表盘",
+      "concept_id": "color:silver",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "银盘",
+      "concept_id": "color:silver",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "银白盘",
+      "concept_id": "color:silver",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "银色五金",
+      "concept_id": "color:silver",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "银扣",
+      "concept_id": "color:silver",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "钯金色五金",
+      "concept_id": "color:silver",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "白金扣",
+      "concept_id": "color:silver",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "多色",
+      "concept_id": "color:multicolor",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "多彩色",
+      "concept_id": "color:multicolor",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "多彩",
+      "concept_id": "color:multicolor",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "格纹",
+      "concept_id": "color:multicolor",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "老花",
+      "concept_id": "color:multicolor",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "黑白拼色",
+      "concept_id": "color:multicolor",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "黑棕拼色",
+      "concept_id": "color:multicolor",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "红金拼",
+      "concept_id": "color:multicolor",
+      "attributes": [
+        "color",
+        "dial_color",
+        "hardware_color"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-COLOR-16"
+    },
+    {
+      "surface": "拼色表盘",
+      "concept_id": "color:multicolor",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-DIAL"
+    },
+    {
+      "surface": "拼色五金",
+      "concept_id": "color:multicolor",
+      "attributes": [
+        "hardware_color"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-HW-COLOR"
+    },
+    {
+      "surface": "镂空表盘",
+      "concept_id": "dial_craft:skeleton",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-DIAL-CRAFT"
+    },
+    {
+      "surface": "镂空盘",
+      "concept_id": "dial_craft:skeleton",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-DIAL-CRAFT"
+    },
+    {
+      "surface": "图案表盘",
+      "concept_id": "dial_craft:patterned",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-DIAL-CRAFT"
+    },
+    {
+      "surface": "图案盘",
+      "concept_id": "dial_craft:patterned",
+      "attributes": [
+        "dial_color"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-DIAL-CRAFT"
+    },
+    {
+      "surface": "单肩",
+      "concept_id": "style:bag:shoulder",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "腋下包",
+      "concept_id": "style:bag:shoulder",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "流浪包",
+      "concept_id": "style:bag:shoulder",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "链条单肩包",
+      "concept_id": "style:bag:shoulder",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "口盖单肩包",
+      "concept_id": "style:bag:shoulder",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "翻盖单肩包",
+      "concept_id": "style:bag:shoulder",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "斜挎",
+      "concept_id": "style:bag:crossbody",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "邮差包",
+      "concept_id": "style:bag:crossbody",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "马鞍包",
+      "concept_id": "style:bag:crossbody",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "相机包",
+      "concept_id": "style:bag:crossbody",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "盒子包",
+      "concept_id": "style:bag:crossbody",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "手机包",
+      "concept_id": "style:bag:crossbody",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "手提",
+      "concept_id": "style:bag:handbag",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "手拎",
+      "concept_id": "style:bag:handbag",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "手拎包",
+      "concept_id": "style:bag:handbag",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "波士顿包",
+      "concept_id": "style:bag:handbag",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "枕头包",
+      "concept_id": "style:bag:handbag",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "托特",
+      "concept_id": "style:bag:tote",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "购物袋",
+      "concept_id": "style:bag:tote",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "双肩",
+      "concept_id": "style:bag:backpack",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "背包",
+      "concept_id": "style:bag:backpack",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "迷你双肩包",
+      "concept_id": "style:bag:backpack",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "手拿",
+      "concept_id": "style:bag:clutch",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "化妆包",
+      "concept_id": "style:bag:clutch",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "手腕包",
+      "concept_id": "style:bag:clutch",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "长款钱包",
+      "concept_id": "style:bag:wallet",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "短款钱包",
+      "concept_id": "style:bag:wallet",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "对折钱包",
+      "concept_id": "style:bag:wallet",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "零钱包",
+      "concept_id": "style:bag:wallet",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "电脑包",
+      "concept_id": "style:bag:briefcase",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "旅行箱",
+      "concept_id": "style:bag:luggage",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "行李箱",
+      "concept_id": "style:bag:luggage",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "硬箱",
+      "concept_id": "style:bag:storage_case",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "化妆箱",
+      "concept_id": "style:bag:storage_case",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "收纳盒",
+      "concept_id": "style:bag:storage_case",
+      "attributes": [
+        "bag_style"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-BAG"
+    },
+    {
+      "surface": "颈链",
+      "concept_id": "style:jewelry:necklace",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-JEWELRY"
+    },
+    {
+      "surface": "耳饰",
+      "concept_id": "style:jewelry:earring",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-JEWELRY"
+    },
+    {
+      "surface": "耳钉",
+      "concept_id": "style:jewelry:earring",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-JEWELRY"
+    },
+    {
+      "surface": "耳圈",
+      "concept_id": "style:jewelry:earring",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-JEWELRY"
+    },
+    {
+      "surface": "耳坠",
+      "concept_id": "style:jewelry:earring",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-JEWELRY"
+    },
+    {
+      "surface": "指环",
+      "concept_id": "style:jewelry:ring",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-JEWELRY"
+    },
+    {
+      "surface": "手环",
+      "concept_id": "style:jewelry:bangle",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-JEWELRY"
+    },
+    {
+      "surface": "手绳",
+      "concept_id": "style:jewelry:bracelet",
+      "attributes": [
+        "jewelry_style"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-JEWELRY"
+    },
+    {
+      "surface": "短袖T恤",
+      "concept_id": "style:apparel:tshirt",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "长袖衬衫",
+      "concept_id": "style:apparel:shirt",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "短袖衬衫",
+      "concept_id": "style:apparel:shirt",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "套头卫衣",
+      "concept_id": "style:apparel:hoodie",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "连帽卫衣",
+      "concept_id": "style:apparel:hoodie",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "长袖卫衣",
+      "concept_id": "style:apparel:hoodie",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "运动服套装",
+      "concept_id": "style:apparel:hoodie",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "毛衣",
+      "concept_id": "style:apparel:knitwear",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "夹克",
+      "concept_id": "style:apparel:jacket",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "牛仔外套",
+      "concept_id": "style:apparel:jacket",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "皮衣外套",
+      "concept_id": "style:apparel:jacket",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "西装外套",
+      "concept_id": "style:apparel:jacket",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "马甲",
+      "concept_id": "style:apparel:jacket",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "风衣",
+      "concept_id": "style:apparel:coat",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "西装大衣",
+      "concept_id": "style:apparel:coat",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "毛呢大衣",
+      "concept_id": "style:apparel:coat",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "羽绒外套",
+      "concept_id": "style:apparel:down",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "羽绒派克大衣",
+      "concept_id": "style:apparel:down",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "无袖斗篷",
+      "concept_id": "style:apparel:cape",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "短袖连衣裙",
+      "concept_id": "style:apparel:dress",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "无袖连衣裙",
+      "concept_id": "style:apparel:dress",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "背带连衣裙",
+      "concept_id": "style:apparel:dress",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "半身长裙",
+      "concept_id": "style:apparel:skirt",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "牛仔短裤",
+      "concept_id": "style:apparel:shorts",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "直筒短裤",
+      "concept_id": "style:apparel:shorts",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "牛仔长裤",
+      "concept_id": "style:apparel:pants",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "休闲长裤",
+      "concept_id": "style:apparel:pants",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "工装裤",
+      "concept_id": "style:apparel:pants",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "卫裤",
+      "concept_id": "style:apparel:pants",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "打底裤",
+      "concept_id": "style:apparel:pants",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "内衣",
+      "concept_id": "style:apparel:bra",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "短袜",
+      "concept_id": "style:apparel:socks",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "中筒袜",
+      "concept_id": "style:apparel:socks",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "长袜",
+      "concept_id": "style:apparel:socks",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "高筒袜",
+      "concept_id": "style:apparel:socks",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "过膝袜",
+      "concept_id": "style:apparel:socks",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "连裤袜",
+      "concept_id": "style:apparel:socks",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "丝袜",
+      "concept_id": "style:apparel:socks",
+      "attributes": [
+        "apparel_style"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-APPAREL"
+    },
+    {
+      "surface": "平底鞋",
+      "concept_id": "style:shoe:flats",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "乐福鞋",
+      "concept_id": "style:shoe:flats",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "莫卡辛鞋",
+      "concept_id": "style:shoe:flats",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "牛津鞋",
+      "concept_id": "style:shoe:flats",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "穆勒鞋",
+      "concept_id": "style:shoe:flats",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "豆豆鞋",
+      "concept_id": "style:shoe:flats",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "渔夫鞋",
+      "concept_id": "style:shoe:flats",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "跑步鞋",
+      "concept_id": "style:shoe:sneaker",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "老爹鞋",
+      "concept_id": "style:shoe:sneaker",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "低帮板鞋",
+      "concept_id": "style:shoe:skate",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "高帮板鞋",
+      "concept_id": "style:shoe:skate",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "浅口高跟鞋",
+      "concept_id": "style:shoe:heels",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "一字带凉鞋",
+      "concept_id": "style:shoe:sandals",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "高跟凉鞋",
+      "concept_id": "style:shoe:sandals",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "凉拖",
+      "concept_id": "style:shoe:slippers",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "人字拖",
+      "concept_id": "style:shoe:slippers",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "橡胶拖鞋",
+      "concept_id": "style:shoe:slippers",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "短靴",
+      "concept_id": "style:shoe:boots",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "马丁靴",
+      "concept_id": "style:shoe:boots",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "切尔西靴",
+      "concept_id": "style:shoe:boots",
+      "attributes": [
+        "shoe_style"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-SHOE"
+    },
+    {
+      "surface": "丝巾",
+      "concept_id": "style:acc:scarf",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "方巾",
+      "concept_id": "style:acc:scarf",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "披肩",
+      "concept_id": "style:acc:scarf",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "墨镜",
+      "concept_id": "style:acc:eyewear",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "太阳镜",
+      "concept_id": "style:acc:eyewear",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "皮带",
+      "concept_id": "style:acc:belt",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "钢笔",
+      "concept_id": "style:acc:pen",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "圆珠笔",
+      "concept_id": "style:acc:pen",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "墨水笔",
+      "concept_id": "style:acc:pen",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "挂件",
+      "concept_id": "style:acc:bag_charm",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "钥匙扣",
+      "concept_id": "style:acc:bag_charm",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "包肩带",
+      "concept_id": "style:acc:bag_charm",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "手机挂绳",
+      "concept_id": "style:acc:bag_charm",
+      "attributes": [
+        "accessory_style"
+      ],
+      "categories": [
+        "配饰"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "coarse_bucket",
+      "rule_id": "R-STYLE-ACC"
+    },
+    {
+      "surface": "男士",
+      "concept_id": "sex:male",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-BASE"
+    },
+    {
+      "surface": "男款",
+      "concept_id": "sex:male",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-BASE"
+    },
+    {
+      "surface": "男表",
+      "concept_id": "sex:male",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-WATCH"
+    },
+    {
+      "surface": "男装",
+      "concept_id": "sex:male",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "腕表",
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-APPAREL"
+    },
+    {
+      "surface": "男鞋",
+      "concept_id": "sex:male",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-SHOE"
+    },
+    {
+      "surface": "女士",
+      "concept_id": "sex:female",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-BASE"
+    },
+    {
+      "surface": "女款",
+      "concept_id": "sex:female",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-BASE"
+    },
+    {
+      "surface": "女表",
+      "concept_id": "sex:female",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-WATCH"
+    },
+    {
+      "surface": "女装",
+      "concept_id": "sex:female",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "腕表",
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-APPAREL"
+    },
+    {
+      "surface": "女鞋",
+      "concept_id": "sex:female",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-SHOE"
+    },
+    {
+      "surface": "中性款",
+      "concept_id": "sex:unisex",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-BASE"
+    },
+    {
+      "surface": "男女",
+      "concept_id": "sex:unisex",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-BASE"
+    },
+    {
+      "surface": "男女同款",
+      "concept_id": "sex:unisex",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-BASE"
+    },
+    {
+      "surface": "男女通用",
+      "concept_id": "sex:unisex",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-BASE"
+    },
+    {
+      "surface": "中性表",
+      "concept_id": "sex:unisex",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-WATCH"
+    },
+    {
+      "surface": "男女表",
+      "concept_id": "sex:unisex",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-WATCH"
+    },
+    {
+      "surface": "男女装",
+      "concept_id": "sex:unisex",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-APPAREL"
+    },
+    {
+      "surface": "中性鞋",
+      "concept_id": "sex:unisex",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-SHOE"
+    },
+    {
+      "surface": "男女鞋",
+      "concept_id": "sex:unisex",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "鞋靴"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-SHOE"
+    },
+    {
+      "surface": "女童",
+      "concept_id": "sex:kids",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-KIDS"
+    },
+    {
+      "surface": "童装",
+      "concept_id": "sex:kids",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-KIDS"
+    },
+    {
+      "surface": "女童款",
+      "concept_id": "sex:kids",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-KIDS"
+    },
+    {
+      "surface": "女童装",
+      "concept_id": "sex:kids",
+      "attributes": [
+        "sex"
+      ],
+      "categories": [
+        "服装"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SEX-KIDS"
+    },
+    {
+      "surface": "迷你号",
+      "concept_id": "size_class:mini",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "迷你款",
+      "concept_id": "size_class:mini",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "mini",
+      "concept_id": "size_class:mini",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "小码",
+      "concept_id": "size_class:small",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "小",
+      "concept_id": "size_class:small",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "中码",
+      "concept_id": "size_class:medium",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "中",
+      "concept_id": "size_class:medium",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "大码",
+      "concept_id": "size_class:large",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "大",
+      "concept_id": "size_class:large",
+      "attributes": [
+        "size_class"
+      ],
+      "categories": [
+        "箱包"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "不锈钢",
+      "concept_id": "material:steel",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-MAT-STEEL"
+    },
+    {
+      "surface": "精钢表壳",
+      "concept_id": "material:steel",
+      "attributes": [
+        "case_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-CASE"
+    },
+    {
+      "surface": "不锈钢表壳",
+      "concept_id": "material:steel",
+      "attributes": [
+        "case_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-CASE"
+    },
+    {
+      "surface": "精钢表圈",
+      "concept_id": "material:steel",
+      "attributes": [
+        "bezel_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-BEZEL"
+    },
+    {
+      "surface": "精钢表带",
+      "concept_id": "material:steel",
+      "attributes": [
+        "strap_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-STRAP"
+    },
+    {
+      "surface": "精钢表链",
+      "concept_id": "material:steel",
+      "attributes": [
+        "strap_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-STRAP"
+    },
+    {
+      "surface": "316L不锈钢",
+      "concept_id": "material:316l_steel",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-MAT-STEEL"
+    },
+    {
+      "surface": "316L精钢表壳",
+      "concept_id": "material:316l_steel",
+      "attributes": [
+        "case_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-CASE"
+    },
+    {
+      "surface": "316L精钢表带",
+      "concept_id": "material:316l_steel",
+      "attributes": [
+        "strap_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-STRAP"
+    },
+    {
+      "surface": "904L不锈钢",
+      "concept_id": "material:904l_steel",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-MAT-STEEL"
+    },
+    {
+      "surface": "精钢镀金",
+      "concept_id": "material:steel_gold_plated",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-MAT-STEEL"
+    },
+    {
+      "surface": "皮质",
+      "concept_id": "material:leather",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-MAT-LEATHER"
+    },
+    {
+      "surface": "皮革表带",
+      "concept_id": "material:leather",
+      "attributes": [
+        "strap_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-STRAP"
+    },
+    {
+      "surface": "牛皮革",
+      "concept_id": "material:cowhide",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-MAT-LEATHER"
+    },
+    {
+      "surface": "牛皮表带",
+      "concept_id": "material:cowhide",
+      "attributes": [
+        "strap_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-STRAP"
+    },
+    {
+      "surface": "小牛皮革",
+      "concept_id": "material:calfskin",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-MAT-LEATHER"
+    },
+    {
+      "surface": "小牛皮表带",
+      "concept_id": "material:calfskin",
+      "attributes": [
+        "strap_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-STRAP"
+    },
+    {
+      "surface": "粒面牛皮革",
+      "concept_id": "material:grained_cowhide",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-MAT-LEATHER"
+    },
+    {
+      "surface": "羊皮革",
+      "concept_id": "material:lambskin",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-MAT-LEATHER"
+    },
+    {
+      "surface": "鳄鱼皮革",
+      "concept_id": "material:alligator",
+      "attributes": [
+        "material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-MAT-LEATHER"
+    },
+    {
+      "surface": "鳄鱼皮表带",
+      "concept_id": "material:alligator",
+      "attributes": [
+        "strap_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-STRAP"
+    },
+    {
+      "surface": "纯棉",
+      "concept_id": "material:cotton",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "桑蚕丝",
+      "concept_id": "material:silk",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "锦纶",
+      "concept_id": "material:nylon",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "聚酰胺纤维",
+      "concept_id": "material:nylon",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "聚酯纤维",
+      "concept_id": "material:polyester",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "聚氨酯",
+      "concept_id": "material:pu",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "聚氯乙烯",
+      "concept_id": "material:pvc",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "聚碳酸酯",
+      "concept_id": "material:pc",
+      "attributes": [
+        "material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "钛合金",
+      "concept_id": "material:titanium",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "钛金属",
+      "concept_id": "material:titanium",
+      "attributes": [
+        "material",
+        "case_material",
+        "bezel_material",
+        "strap_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "陶瓷表圈",
+      "concept_id": "material:ceramic",
+      "attributes": [
+        "bezel_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-BEZEL"
+    },
+    {
+      "surface": "陶瓷表链",
+      "concept_id": "material:ceramic",
+      "attributes": [
+        "strap_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-STRAP"
+    },
+    {
+      "surface": "橡胶表带",
+      "concept_id": "material:rubber",
+      "attributes": [
+        "strap_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-STRAP"
+    },
+    {
+      "surface": "18Kt金",
+      "concept_id": "metal:18k_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "750金",
+      "concept_id": "metal:18k_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "Au750",
+      "concept_id": "metal:18k_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "18Kt玫瑰金",
+      "concept_id": "metal:18k_rose_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "750玫瑰金",
+      "concept_id": "metal:18k_rose_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "Au750玫瑰金",
+      "concept_id": "metal:18k_rose_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "18K玫瑰金表壳",
+      "concept_id": "metal:18k_rose_gold",
+      "attributes": [
+        "case_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-CASE"
+    },
+    {
+      "surface": "18Kt白金",
+      "concept_id": "metal:18k_white_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "750白金",
+      "concept_id": "metal:18k_white_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "Au750白金",
+      "concept_id": "metal:18k_white_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "18K白金表圈",
+      "concept_id": "metal:18k_white_gold",
+      "attributes": [
+        "bezel_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-BEZEL"
+    },
+    {
+      "surface": "18Kt黄金",
+      "concept_id": "metal:18k_yellow_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "750黄金",
+      "concept_id": "metal:18k_yellow_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "Au750黄金",
+      "concept_id": "metal:18k_yellow_gold",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "铂金950",
+      "concept_id": "metal:pt950",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "Pt950",
+      "concept_id": "metal:pt950",
+      "attributes": [
+        "metal",
+        "case_material",
+        "bezel_material"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "S925",
+      "concept_id": "metal:s925",
+      "attributes": [
+        "metal"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "S925银",
+      "concept_id": "metal:s925",
+      "attributes": [
+        "metal"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "机械机芯",
+      "concept_id": "movement:mech",
+      "attributes": [
+        "movement_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-MOV"
+    },
+    {
+      "surface": "自动机械机芯",
+      "concept_id": "movement:auto_mech",
+      "attributes": [
+        "movement_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-MOV"
+    },
+    {
+      "surface": "手动机械机芯",
+      "concept_id": "movement:manual_mech",
+      "attributes": [
+        "movement_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-MOV"
+    },
+    {
+      "surface": "石英机芯",
+      "concept_id": "movement:quartz",
+      "attributes": [
+        "movement_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-MOV"
+    },
+    {
+      "surface": "蓝宝石玻璃",
+      "concept_id": "crystal:sapphire",
+      "attributes": [
+        "crystal_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-CRYSTAL"
+    },
+    {
+      "surface": "蓝宝石玻璃表镜",
+      "concept_id": "crystal:sapphire",
+      "attributes": [
+        "crystal_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-CRYSTAL"
+    },
+    {
+      "surface": "蓝宝石水晶玻璃表镜",
+      "concept_id": "crystal:sapphire",
+      "attributes": [
+        "crystal_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-CRYSTAL"
+    },
+    {
+      "surface": "防眩蓝宝石水晶玻璃表镜",
+      "concept_id": "crystal:sapphire_ar",
+      "attributes": [
+        "crystal_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-CRYSTAL"
+    },
+    {
+      "surface": "矿物玻璃表镜",
+      "concept_id": "crystal:mineral",
+      "attributes": [
+        "crystal_material"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "part_suffix_synonym",
+      "rule_id": "R-SUFFIX-CRYSTAL"
+    },
+    {
+      "surface": "圆型",
+      "concept_id": "shape:round",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "圆形表盘",
+      "concept_id": "shape:round",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "方型",
+      "concept_id": "shape:square",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "正方形",
+      "concept_id": "shape:square",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "长方型",
+      "concept_id": "shape:rectangle",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "矩形",
+      "concept_id": "shape:rectangle",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "枕型",
+      "concept_id": "shape:cushion",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "枕形表盘",
+      "concept_id": "shape:cushion",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "酒桶型",
+      "concept_id": "shape:tonneau",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "酒桶形表盘",
+      "concept_id": "shape:tonneau",
+      "attributes": [
+        "dial_shape"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "折叠表扣",
+      "concept_id": "buckle:folding",
+      "attributes": [
+        "buckle_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "针表扣",
+      "concept_id": "buckle:pin",
+      "attributes": [
+        "buckle_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "蝴蝶表扣",
+      "concept_id": "buckle:butterfly",
+      "attributes": [
+        "buckle_type"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "日历",
+      "concept_id": "fn:date",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "码表",
+      "concept_id": "fn:chrono",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "荧光",
+      "concept_id": "fn:lume",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "月相显示",
+      "concept_id": "fn:moonphase",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "GMT",
+      "concept_id": "fn:gmt",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "动储显示",
+      "concept_id": "fn:power_indicator",
+      "attributes": [
+        "functions"
+      ],
+      "categories": [
+        "腕表"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "母贝",
+      "concept_id": "gem:mother_of_pearl",
+      "attributes": [
+        "gemstone"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "无宝石",
+      "concept_id": "gem:none",
+      "attributes": [
+        "gemstone"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "无镶嵌",
+      "concept_id": "gem:none",
+      "attributes": [
+        "gemstone"
+      ],
+      "categories": [
+        "首饰/饰品"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "Starshore",
+      "concept_id": "brand:starshore",
+      "attributes": [
+        "brand"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "SS",
+      "concept_id": "brand:starshore",
+      "attributes": [
+        "brand"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "Moonbay",
+      "concept_id": "brand:moonbay",
+      "attributes": [
+        "brand"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "MB",
+      "concept_id": "brand:moonbay",
+      "attributes": [
+        "brand"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "OrbitCraft",
+      "concept_id": "brand:orbitcraft",
+      "attributes": [
+        "brand"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "Orbit™Craft",
+      "concept_id": "brand:orbitcraft",
+      "attributes": [
+        "brand"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": null,
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "月舟系列",
+      "concept_id": "series:starshore:yuezhou",
+      "attributes": [
+        "series"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": "brand:starshore",
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "月舟系列",
+      "concept_id": "series:moonbay:yuezhou",
+      "attributes": [
+        "series"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": "brand:moonbay",
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "星云系列",
+      "concept_id": "series:starshore:xingyun",
+      "attributes": [
+        "series"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": "brand:starshore",
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    },
+    {
+      "surface": "极光系列",
+      "concept_id": "series:moonbay:jiguang",
+      "attributes": [
+        "series"
+      ],
+      "categories": [
+        "*"
+      ],
+      "brand_concept_id": "brand:moonbay",
+      "relation_type": "strict_synonym",
+      "rule_id": "R-SYN"
+    }
+  ],
+  "content_sha256": "7abe48f7a75aaabbefda83ba1844d9445b1c2c18441e8da62d8d398735927bf2"
+}

@@ -39,14 +39,24 @@ import tempfile
 import time
 from typing import Any, Literal
 
+import httpx
+
 from product_intel.llm_replay import ENV_LLM_REPLAY_DB
 from product_intel.mock_model import MockModelTransport
 from product_intel.model_client import ModelClient
+from product_intel.replay_bundle import (
+    REPLAY_BUNDLE_FORMAT_VERSION,
+    ReplayBundle,
+    ReplayIntegrityError,
+    ReplayOfflineGuardError,
+    is_replay_bundle_v2_path,
+    sha256_json,
+)
 from product_intel.schemas import DEFAULT_MODEL_SETTINGS
 from product_intel.service import ProductIntelService, extract_text_and_images_from_record
 from product_intel.store import ProductIntelStore
 from product_intel.v3_engine import run_batch_v3
-from product_intel.v4_engine import run_batch_v4
+from product_intel.v4_engine import _compact_v4_semantic_result, run_batch_v4
 from product_intel.v4_export import export_v4_predictions_jsonl
 from product_intel.v4_profile import (
     DEFAULT_V4_PROFILE_DIR,
@@ -137,17 +147,22 @@ def load_record_ids_json(path: str | Path) -> list[str]:
 
 
 def _normalize_record_entry(raw: dict[str, Any], idx: int) -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    if isinstance(raw.get("images"), list):
+        extra["images"] = [str(x).strip() for x in raw["images"] if str(x or "").strip()]
+    if isinstance(raw.get("expectedImageSha256ByIndex"), dict):
+        extra["expectedImageSha256ByIndex"] = {int(k): str(v) for k, v in raw["expectedImageSha256ByIndex"].items()}
     if "payload" in raw and isinstance(raw["payload"], dict):
         rec_id = str(raw.get("id") or raw.get("recordId") or f"rec_{idx}").strip()
         ds = str(raw.get("datasetName") or raw.get("dataset_name") or raw.get("sourceDataset") or "").strip()
-        return {"id": rec_id, "datasetName": ds, "payload": raw["payload"]}
+        return {"id": rec_id, "datasetName": ds, "payload": raw["payload"], **extra}
     if "payload_json" in raw and isinstance(raw["payload_json"], str):
         rec_id = str(raw.get("id") or f"rec_{idx}").strip()
         ds = str(raw.get("dataset_name") or raw.get("datasetName") or "").strip()
-        return {"id": rec_id, "datasetName": ds, "payload": json.loads(raw["payload_json"])}
+        return {"id": rec_id, "datasetName": ds, "payload": json.loads(raw["payload_json"]), **extra}
     rec_id = str(raw.get("id") or raw.get("record_key") or f"rec_{idx}").strip()
     ds = str(raw.get("datasetName") or raw.get("dataset_name") or "").strip()
-    return {"id": rec_id, "datasetName": ds, "payload": raw}
+    return {"id": rec_id, "datasetName": ds, "payload": raw, **extra}
 
 
 def load_records_from_jsonl(
@@ -994,12 +1009,15 @@ def _collect_store_totals(store: ProductIntelStore, profile_id: str) -> dict[str
 
 async def run_offline_eval_v4(
     *,
-    records: list[dict[str, Any]],
+    records: list[dict[str, Any]] | None = None,
     mode: EvalMode,
     v4_profile_dir: str | Path | None = None,
     profile_bundle: dict[str, Any] | None = None,
     replay_db_path: str | Path | None = None,
     record_db_path: str | Path | None = None,
+    replay_format: Literal["auto", "v1", "v2"] = "v2",
+    shared_blob_dirs: list[str | Path] | None = None,
+    strict_manifest_records: bool = False,
     work_dir: str | Path | None = None,
     keep_work_dir: bool = False,
     allow_existing_work_dir: bool = False,
@@ -1014,6 +1032,8 @@ async def run_offline_eval_v4(
     export_predictions_path: str | Path | None = None,
     persist_result: bool = True,
     multi_group_format: str = "list",
+    transport: httpx.AsyncBaseTransport | None = None,
+    image_transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Run V4 M1 offline evaluation (mock, record, or strict replay) into an isolated temp SQLite dir."""
     if mode not in ("replay", "mock", "record"):
@@ -1037,6 +1057,36 @@ async def run_offline_eval_v4(
         if target_rec is None:
             raise ValueError("Record mode requires --record-db, --replay-db, or PRODUCT_INTEL_LLM_REPLAY_DB.")
         resolved_replay_db = Path(target_rec).expanduser().resolve()
+    elif mode == "mock" and record_db_path is not None:
+        resolved_replay_db = Path(record_db_path).expanduser().resolve()
+
+    # In replay mode, open & verify the v2 ReplayBundle FIRST before touching any store/client/network!
+    active_bundle: ReplayBundle | None = None
+    bundle_format_label: str = "off"
+    bundle_integrity: dict[str, Any] | None = None
+    bundle_seal: dict[str, Any] | None = None
+    effective_records: list[dict[str, Any]] = list(records or [])
+
+    if mode == "replay" and resolved_replay_db is not None:
+        if replay_format == "v2" or (replay_format == "auto" and is_replay_bundle_v2_path(resolved_replay_db)):
+            if is_replay_bundle_v2_path(resolved_replay_db):
+                active_bundle = ReplayBundle.open_readonly(
+                    resolved_replay_db, shared_blob_dirs=shared_blob_dirs, verify=True
+                )
+                bundle_integrity = active_bundle.verify_integrity()
+                bundle_format_label = REPLAY_BUNDLE_FORMAT_VERSION
+                if not effective_records:
+                    effective_records = active_bundle.load_frozen_input_records()
+            elif replay_format == "v2" and not resolved_replay_db.is_file():
+                # Raise ReplayIntegrityError cleanly on missing bundle
+                active_bundle = ReplayBundle.open_readonly(
+                    resolved_replay_db, shared_blob_dirs=shared_blob_dirs, verify=True
+                )
+            else:
+                # Legacy v1 cassette compatibility (never certified as v2)
+                bundle_format_label = "v1_legacy"
+        else:
+            bundle_format_label = "v1_legacy"
 
     auto_temp = work_dir is None
     target_dir = (
@@ -1075,27 +1125,64 @@ async def run_offline_eval_v4(
         profile, compiled = import_v4_bundle_to_store(store, bundle)
 
         if mode == "mock":
-            mock_transport = MockModelTransport()
-            mc_mode = "record" if record_db_path else "off"
-            model_client = ModelClient(
-                settings=settings,
-                transport=mock_transport,
-                replay_mode=mc_mode,
-                replay_db_path=record_db_path,
-                pool_transport=True,
-            )
+            mock_transport = transport if transport is not None else MockModelTransport()
+            if resolved_replay_db is not None and replay_format in ("v2", "auto"):
+                active_bundle = ReplayBundle.open_for_record(
+                    resolved_replay_db, shared_blob_dirs=shared_blob_dirs
+                )
+                bundle_format_label = REPLAY_BUNDLE_FORMAT_VERSION
+                model_client = ModelClient(
+                    settings=settings,
+                    transport=mock_transport,
+                    replay_bundle=active_bundle,
+                    pool_transport=True,
+                )
+            else:
+                mc_mode = "record" if record_db_path else "off"
+                if record_db_path:
+                    bundle_format_label = "v1_legacy"
+                model_client = ModelClient(
+                    settings=settings,
+                    transport=mock_transport,
+                    replay_mode=mc_mode,
+                    replay_db_path=record_db_path,
+                    replay_format="v1",
+                    pool_transport=True,
+                )
         elif mode == "record":
-            model_client = ModelClient(
-                settings=settings,
-                replay_mode="record",
-                replay_db_path=resolved_replay_db,
-            )
+            assert resolved_replay_db is not None
+            if replay_format in ("v2", "auto"):
+                active_bundle = ReplayBundle.open_for_record(
+                    resolved_replay_db, shared_blob_dirs=shared_blob_dirs
+                )
+                bundle_format_label = REPLAY_BUNDLE_FORMAT_VERSION
+                model_client = ModelClient(
+                    settings=settings,
+                    transport=transport,
+                    replay_bundle=active_bundle,
+                )
+            else:
+                bundle_format_label = "v1_legacy"
+                model_client = ModelClient(
+                    settings=settings,
+                    transport=transport,
+                    replay_mode="record",
+                    replay_db_path=resolved_replay_db,
+                    replay_format="v1",
+                )
         else:
-            model_client = ModelClient(
-                settings=settings,
-                replay_mode="replay",
-                replay_db_path=resolved_replay_db,
-            )
+            if active_bundle is not None:
+                model_client = ModelClient(
+                    settings=settings,
+                    replay_bundle=active_bundle,
+                )
+            else:
+                model_client = ModelClient(
+                    settings=settings,
+                    replay_mode="replay",
+                    replay_db_path=resolved_replay_db,
+                    replay_format="v1",
+                )
 
         all_results: list[dict[str, Any]] = []
         expected_ids: list[str] = []
@@ -1103,8 +1190,8 @@ async def run_offline_eval_v4(
         t_cpu0 = time.process_time()
 
         try:
-            for offset in range(0, len(records), chunk_sz):
-                raw_chunk = records[offset : offset + chunk_sz]
+            for offset in range(0, len(effective_records), chunk_sz):
+                raw_chunk = effective_records[offset : offset + chunk_sz]
                 v4_inputs: list[dict[str, Any]] = []
                 for idx_in_chunk, rec in enumerate(raw_chunk):
                     norm = _normalize_record_entry(rec, offset + idx_in_chunk)
@@ -1116,16 +1203,22 @@ async def run_offline_eval_v4(
                         text_fields=binding.get("textFields") or None,
                         image_fields=binding.get("imageFields") or None,
                     )
+                    explicit_imgs = norm.get("images") or []
+                    merged_imgs: list[str] = []
+                    for im in [*explicit_imgs, *imgs]:
+                        if im and im not in merged_imgs:
+                            merged_imgs.append(im)
                     expected_ids.append(norm["id"])
-                    v4_inputs.append(
-                        {
-                            "recordId": norm["id"],
-                            "sourceDataset": ds or "offline",
-                            "text": txt,
-                            "item": payload if isinstance(payload, dict) else None,
-                            "images": imgs if use_images else [],
-                        }
-                    )
+                    v4_rec_in: dict[str, Any] = {
+                        "recordId": norm["id"],
+                        "sourceDataset": ds or "offline",
+                        "text": txt,
+                        "item": payload if isinstance(payload, dict) else None,
+                        "images": merged_imgs if use_images else [],
+                    }
+                    if "expectedImageSha256ByIndex" in norm:
+                        v4_rec_in["expectedImageSha256ByIndex"] = norm["expectedImageSha256ByIndex"]
+                    v4_inputs.append(v4_rec_in)
 
                 batch_out = await run_batch_v4(
                     compiled=compiled,
@@ -1135,10 +1228,62 @@ async def run_offline_eval_v4(
                     allow_visual_routing=use_images,
                     store=store if persist_result else None,
                     persist_result=persist_result,
+                    image_transport=image_transport,
                 )
                 all_results.extend(batch_out["items"])
+
+            if active_bundle is not None and active_bundle.mode == "record":
+                bundle_seal = active_bundle.seal_manifest(
+                    expected_record_ids=expected_ids,
+                    config_digest=sha256_json(compiled.digests),
+                    prompt_digest=sha256_json(compiled.digests),
+                    models={
+                        "defaultModel": default_model_name,
+                        "advancedModel": advanced_model_name if use_secondary else None,
+                    },
+                    switches={
+                        "useSecondary": bool(use_secondary),
+                        "includeImages": bool(use_images),
+                        "engine": "v4",
+                    },
+                    prep_params=dict(compiled.pixel_params or {}),
+                )
+            elif active_bundle is not None and active_bundle.mode == "replay" and strict_manifest_records:
+                manifest_ids = [str(x) for x in (active_bundle.manifest.get("expected_record_ids") or [])]
+                if set(expected_ids) != set(manifest_ids):
+                    missing_m = sorted(set(manifest_ids) - set(expected_ids))[:10]
+                    extra_m = sorted(set(expected_ids) - set(manifest_ids))[:10]
+                    raise ReplayIntegrityError(
+                        f"Strict replay record set mismatch against sealed manifest: "
+                        f"missing={missing_m}, extra={extra_m}."
+                    )
         finally:
             await model_client.aclose()
+            if active_bundle is not None:
+                active_bundle.close()
+
+        replay_parity: dict[str, Any] | None = None
+        if mode == "replay" and bundle_format_label == REPLAY_BUNDLE_FORMAT_VERSION and resolved_replay_db is not None:
+            ro_check = ReplayBundle.open_readonly(resolved_replay_db, shared_blob_dirs=shared_blob_dirs, verify=False)
+            try:
+                matched_n = 0
+                mismatched_ids: list[str] = []
+                for res in all_results:
+                    rid = str(res.get("recordId") or "")
+                    rec_sem = ro_check.get_recorded_semantic_result(rid)
+                    cur_digest = sha256_json(_compact_v4_semantic_result(res))
+                    if rec_sem is not None and rec_sem["result_digest"] == cur_digest:
+                        matched_n += 1
+                    else:
+                        mismatched_ids.append(rid)
+                replay_parity = {
+                    "checkedRecords": len(all_results),
+                    "matchedRecords": matched_n,
+                    "mismatchedRecords": len(mismatched_ids),
+                    "mismatchedRecordIds": mismatched_ids,
+                }
+            finally:
+                ro_check.close()
 
         wall_sec = round(time.perf_counter() - t_wall0, 3)
         cpu_sec = round(time.process_time() - t_cpu0, 3)
@@ -1184,10 +1329,15 @@ async def run_offline_eval_v4(
                 "defaultModel": default_model_name,
                 "advancedModel": advanced_model_name if use_secondary else None,
                 "replayDb": str(resolved_replay_db) if resolved_replay_db else None,
+                "bundleFormat": bundle_format_label,
+                "v2IntegrityCertified": bundle_format_label == REPLAY_BUNDLE_FORMAT_VERSION,
+                "bundleIntegrity": bundle_integrity,
+                "bundleSeal": bundle_seal,
                 "exportPredictionsPath": str(Path(export_predictions_path).resolve()) if export_predictions_path else None,
                 "workDir": str(target_dir),
                 "workDirRetained": bool(keep_work_dir or not auto_temp),
             },
+            "replayParity": replay_parity,
             "summary": {
                 "totalRecords": total,
                 "succeededRecords": succeeded,
@@ -1537,8 +1687,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--v4-profile-dir", help="V4 profile config directory (default: product_intel/profiles/v4).")
     p.add_argument("--export-predictions", help="Optional output path for attr-eval v2 prediction JSONL (v4).")
     p.add_argument("--mode", choices=["replay", "mock", "record"], default="mock", help="Model mode: replay, mock, or record.")
-    p.add_argument("--replay-db", help="SQLite cassette path for replay/record mode (defaults to PRODUCT_INTEL_LLM_REPLAY_DB).")
-    p.add_argument("--record-db", help="Optional SQLite cassette path to record model responses.")
+    p.add_argument("--replay-db", help="SQLite cassette/v2 bundle path for replay/record mode (defaults to PRODUCT_INTEL_LLM_REPLAY_DB).")
+    p.add_argument("--record-db", help="Optional SQLite cassette/v2 bundle path to record model & image events.")
+    p.add_argument(
+        "--replay-format",
+        choices=["auto", "v1", "v2"],
+        default="v2",
+        help="Replay/record bundle format for v4 (default: v2).",
+    )
+    p.add_argument(
+        "--shared-blob-dir",
+        action="append",
+        default=[],
+        help="Optional external SHA-256 content-addressed image blob directory (repeatable).",
+    )
+    p.add_argument(
+        "--strict-manifest-records",
+        action="store_true",
+        help="Require exact record_id set match against sealed replay bundle manifest.",
+    )
     p.add_argument("--primary-url", default="http://127.0.0.1:18100/v1", help="Primary 9B endpoint base URL (record mode).")
     p.add_argument("--secondary-url", default="http://127.0.0.1:18101/v1", help="Secondary 4B endpoint base URL (record mode).")
     p.add_argument("--default-model", default="WeMM-Ecom-9B-FP8", help="Primary model name in request payloads.")
@@ -1578,7 +1745,44 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
 
-    if args.records_jsonl:
+    # Offline-first guard in replay mode: select local/bundle path BEFORE any SSH/MySQL/network clients!
+    if args.mode == "replay":
+        if args.clone_profile_from_india:
+            raise ReplayOfflineGuardError(
+                "Refusing --clone-profile-from-india in --mode replay; supply local --v4-profile-dir or --profile-json."
+            )
+        if not args.records_jsonl and not args.source_store_dir:
+            bundle_arg = args.replay_db or os.environ.get(ENV_LLM_REPLAY_DB, "").strip()
+            if bundle_arg and is_replay_bundle_v2_path(bundle_arg):
+                ro_b = ReplayBundle.open_readonly(
+                    bundle_arg, shared_blob_dirs=args.shared_blob_dir or None, verify=True
+                )
+                try:
+                    records = ro_b.load_frozen_input_records(record_ids=record_ids)
+                finally:
+                    ro_b.close()
+                if args.limit and args.limit > 0:
+                    records = records[: args.limit]
+            else:
+                raise ReplayOfflineGuardError(
+                    "Replay mode forbids SSH/MySQL remote fetch; supply --records-jsonl, --source-store-dir, "
+                    "or a v2 replay bundle containing frozen input snapshots."
+                )
+        elif args.records_jsonl:
+            records = load_records_from_jsonl(
+                args.records_jsonl,
+                record_ids=record_ids,
+                dataset=args.dataset,
+                limit=args.limit if args.limit > 0 else None,
+            )
+        else:
+            records = load_records_from_local_store(
+                args.source_store_dir,
+                record_ids=record_ids,
+                dataset=args.dataset,
+                limit=args.limit if args.limit > 0 else None,
+            )
+    elif args.records_jsonl:
         records = load_records_from_jsonl(
             args.records_jsonl,
             record_ids=record_ids,
@@ -1656,6 +1860,9 @@ def main(argv: list[str] | None = None) -> int:
                 profile_bundle=profile_snapshot,
                 replay_db_path=args.replay_db,
                 record_db_path=args.record_db,
+                replay_format=args.replay_format,
+                shared_blob_dirs=args.shared_blob_dir or None,
+                strict_manifest_records=args.strict_manifest_records,
                 work_dir=args.work_dir,
                 keep_work_dir=args.keep_work_dir,
                 allow_existing_work_dir=args.allow_existing_work_dir,

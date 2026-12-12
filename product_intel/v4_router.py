@@ -14,9 +14,16 @@ from typing import Any
 
 import httpx
 
-from product_intel.image_prep import decode_rgb_image, encode_pil_image, load_image_bytes
-from product_intel.model_client import ModelClient, ModelClientError
+from product_intel.image_prep import (
+    acquire_and_prepare_image,
+    decode_rgb_image,
+    encode_pil_image,
+    load_image_bytes,
+    record_image_not_attempted,
+)
+from product_intel.model_client import ModelClient, ModelClientError, ModelReplayMissError
 from product_intel.parsers import normalize_alias_key
+from product_intel.replay_bundle import ReplayError, get_active_replay_context, logical_call_scope
 from product_intel.v4_parsers import (
     is_explicit_other,
     is_unknown_value,
@@ -681,67 +688,96 @@ async def route_record_v4(
     listing_str = _build_listing(base_hide_source_cat)
     user_content: str | list[dict[str, Any]] = f"Product listing:\n{listing_str}"
 
-    if use_image:
-        max_px = int(compiled.pixel_params.get("maxModelPixels") or (256 * 28 * 28))
-        min_short = int(compiled.pixel_params.get("minOriginalShortEdgePx") or 100)
-        try:
-            raw_bytes = await load_image_bytes(images[0], http_client=http_client, timeout=15.0)
-            rgb = decode_rgb_image(raw_bytes)
-            if min(rgb.size) >= min_short:
-                prep = encode_pil_image(
-                    rgb,
+    image_processed_sha256: str | None = None
+    image_raw_sha256: str | None = None
+
+    with logical_call_scope("v4.route"):
+        if use_image:
+            max_px = int(compiled.pixel_params.get("maxModelPixels") or (256 * 28 * 28))
+            min_short = int(compiled.pixel_params.get("minOriginalShortEdgePx") or 100)
+            try:
+                acq = await acquire_and_prepare_image(
+                    images[0],
+                    image_index=0,
+                    http_client=http_client,
+                    timeout=15.0,
+                    budget_mode="standard",
                     max_pixels=max_px,
                     min_pixels=0,
+                    min_short_edge_px=min_short,
                     output_format="JPEG",
                     jpeg_quality=88,
+                    failure_branch="fallback_text_only",
+                    logical_call="v4.route",
                 )
-                img_hide = base_hide_source_cat or (source_is_mixed and cpu_res.get("reason") == "no_sale_object_text")
-                img_listing_str = _build_listing(img_hide)
-                user_content = [
-                    {"type": "image_url", "image_url": {"url": prep.dataUrl}},
-                    {
-                        "type": "text",
-                        "text": (
-                            "Look carefully at the product image FIRST to identify the actual physical item being sold (never copy brand/model into saleObject), then combine with the listing text to choose the exact declared category.\n"
-                            f"Product listing:\n{img_listing_str}"
-                        ),
-                    },
-                ]
-                image_used = True
-                image_note = f"attached({prep.processedSize[0]}x{prep.processedSize[1]})"
-            else:
-                image_note = f"skipped_small_image({rgb.size[0]}x{rgb.size[1]})"
-        except Exception as exc:
-            # Image unavailable or corrupted: fall back to text-only routing.
-            image_note = f"image_load_error({exc})"
-            user_content = f"Product listing:\n{_build_listing(base_hide_source_cat)}"
+                image_raw_sha256 = acq.rawSha256
+                image_processed_sha256 = acq.processedSha256
+                if acq.status == "attached" and acq.prepared is not None:
+                    prep = acq.prepared
+                    img_hide = base_hide_source_cat or (source_is_mixed and cpu_res.get("reason") == "no_sale_object_text")
+                    img_listing_str = _build_listing(img_hide)
+                    user_content = [
+                        {"type": "image_url", "image_url": {"url": prep.dataUrl}},
+                        {
+                            "type": "text",
+                            "text": (
+                                "Look carefully at the product image FIRST to identify the actual physical item being sold (never copy brand/model into saleObject), then combine with the listing text to choose the exact declared category.\n"
+                                f"Product listing:\n{img_listing_str}"
+                            ),
+                        },
+                    ]
+                    image_used = True
+                    image_note = f"attached({prep.processedSize[0]}x{prep.processedSize[1]})"
+                elif acq.status == "size_gate_skipped" and acq.originalSize is not None:
+                    image_note = f"skipped_small_image({acq.originalSize[0]}x{acq.originalSize[1]})"
+                else:
+                    image_note = f"image_load_error({acq.errorMessage or acq.status})"
+                    user_content = f"Product listing:\n{_build_listing(base_hide_source_cat)}"
+            except (ReplayError, ModelReplayMissError):
+                raise
+            except Exception as exc:
+                # Image unavailable or corrupted: fall back to text-only routing.
+                image_note = f"image_load_error({exc})"
+                user_content = f"Product listing:\n{_build_listing(base_hide_source_cat)}"
+        elif get_active_replay_context() is not None:
+            reason = (
+                "visual_disabled"
+                if not allow_visual_routing
+                else ("not_needed" if not cpu_res.get("needImage") else "no_image")
+            )
+            record_image_not_attempted(
+                image_index=0,
+                reason=reason,
+                branch="fallback_text_only",
+                logical_call="v4.route",
+            )
 
-    async def _invoke_4b() -> Any:
-        return await model_client.chat_completion(
-            static_system_prompt=sys_prompt,
-            user_content=user_content,
-            tier="advanced" if model_client.has_secondary_model() else "default",
-            thinking=False,
-            expect_json=True,
-            max_completion_tokens_override=220,
-            response_format=schema,
-            temperature_override=0.0,
-            strict_mode=True,
-            required_json_keys=[
-                "saleObject",
-                "evidence",
-                "relation",
-                "category",
-                "textImageConflict",
-                "confidence",
-            ],
-        )
+        async def _invoke_4b() -> Any:
+            return await model_client.chat_completion(
+                static_system_prompt=sys_prompt,
+                user_content=user_content,
+                tier="advanced" if model_client.has_secondary_model() else "default",
+                thinking=False,
+                expect_json=True,
+                max_completion_tokens_override=220,
+                response_format=schema,
+                temperature_override=0.0,
+                strict_mode=True,
+                required_json_keys=[
+                    "saleObject",
+                    "evidence",
+                    "relation",
+                    "category",
+                    "textImageConflict",
+                    "confidence",
+                ],
+            )
 
-    if sem_secondary is not None:
-        async with sem_secondary:
+        if sem_secondary is not None:
+            async with sem_secondary:
+                res = await _invoke_4b()
+        else:
             res = await _invoke_4b()
-    else:
-        res = await _invoke_4b()
 
     parsed = res.parsedJson
     valid_cats = set(compiled.target_categories) | {compiled.terminal_category}
@@ -774,6 +810,8 @@ async def route_record_v4(
             "cpu": cpu_res["trace"],
             "escalateReason": cpu_res["reason"],
             "imageNote": image_note,
+            "imageRawSha256": image_raw_sha256,
+            "imageProcessedSha256": image_processed_sha256,
             "model": res.model,
             "latencyMs": res.latencyMs,
             "decision": parsed,

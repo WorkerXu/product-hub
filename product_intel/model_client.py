@@ -25,22 +25,27 @@ import httpx
 from product_intel.llm_replay import (
     LLMReplayStore,
     ReplayMode,
+    canonicalize_chat_request,
     compute_chat_request_hash,
     resolve_replay_config,
+)
+from product_intel.replay_bundle import (
+    ReplayBundle,
+    get_active_replay_context,
+    is_replay_bundle_v2_path,
+)
+from product_intel.replay_errors import (
+    ModelClientError,
+    ModelReplayMissError,
+    ReplayError,
+    ReplayIntegrityError,
+    ReplayOfflineGuardError,
 )
 from product_intel.schemas import (
     DEFAULT_MODEL_SETTINGS,
     WEMM_INSTRUCT_STRUCTURED_SAMPLING,
     WEMM_THINKING_OCR_SAMPLING,
 )
-
-
-class ModelClientError(RuntimeError):
-    """Base error raised on LLM/Embedding transport or protocol failures."""
-
-    def __init__(self, message: str, *, error_type: str = "client_error") -> None:
-        super().__init__(message)
-        self.error_type = error_type
 
 
 class ModelTimeoutError(ModelClientError):
@@ -77,13 +82,6 @@ class ModelTruncationError(ModelClientError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, error_type="truncation")
-
-
-class ModelReplayMissError(ModelClientError):
-    """Raised in replay mode when a canonicalized chat request is not found in the cassette."""
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message, error_type="replay_miss")
 
 
 @dataclass(slots=True)
@@ -337,24 +335,52 @@ class ModelClient:
         transport: httpx.AsyncBaseTransport | None = None,
         replay_mode: str | None = None,
         replay_db_path: str | Path | None = None,
+        replay_bundle: ReplayBundle | None = None,
+        replay_format: Literal["auto", "v1", "v2"] = "auto",
+        shared_blob_dirs: list[str | Path] | None = None,
         pool_transport: bool = False,
     ) -> None:
         self._settings = settings or DEFAULT_MODEL_SETTINGS
         self._transport = transport
         self._pool_transport = bool(pool_transport)
         self._shared_client: httpx.AsyncClient | None = None
-        try:
-            self._replay_mode, self._replay_db_path = resolve_replay_config(
-                mode=replay_mode,
-                db_path=replay_db_path,
-            )
-        except ValueError as exc:
-            raise ModelClientError(str(exc)) from exc
         self._replay_store: LLMReplayStore | None = None
-        if self._replay_mode == "record" and self._replay_db_path is not None:
-            self._replay_store = LLMReplayStore(self._replay_db_path, read_only=False)
-        elif self._replay_mode == "replay" and self._replay_db_path is not None:
-            self._replay_store = LLMReplayStore(self._replay_db_path, read_only=True)
+        self._replay_bundle: ReplayBundle | None = None
+        self._owns_replay_bundle: bool = False
+
+        if replay_bundle is not None:
+            self._replay_bundle = replay_bundle
+            self._owns_replay_bundle = False
+            self._replay_mode: ReplayMode = replay_bundle.mode
+            self._replay_db_path: Path | None = replay_bundle.db_path
+        else:
+            try:
+                self._replay_mode, self._replay_db_path = resolve_replay_config(
+                    mode=replay_mode,
+                    db_path=replay_db_path,
+                )
+            except ValueError as exc:
+                raise ModelClientError(str(exc)) from exc
+            if self._replay_mode == "record" and self._replay_db_path is not None:
+                if replay_format == "v2" or (
+                    replay_format == "auto" and is_replay_bundle_v2_path(self._replay_db_path)
+                ):
+                    self._replay_bundle = ReplayBundle.open_for_record(
+                        self._replay_db_path, shared_blob_dirs=shared_blob_dirs
+                    )
+                    self._owns_replay_bundle = True
+                else:
+                    self._replay_store = LLMReplayStore(self._replay_db_path, read_only=False)
+            elif self._replay_mode == "replay" and self._replay_db_path is not None:
+                if replay_format == "v2" or (
+                    replay_format == "auto" and is_replay_bundle_v2_path(self._replay_db_path)
+                ):
+                    self._replay_bundle = ReplayBundle.open_readonly(
+                        self._replay_db_path, shared_blob_dirs=shared_blob_dirs, verify=True
+                    )
+                    self._owns_replay_bundle = True
+                else:
+                    self._replay_store = LLMReplayStore(self._replay_db_path, read_only=True)
 
     @property
     def replay_mode(self) -> ReplayMode:
@@ -363,6 +389,10 @@ class ModelClient:
     @property
     def replay_db_path(self) -> Path | None:
         return self._replay_db_path
+
+    @property
+    def replay_bundle(self) -> ReplayBundle | None:
+        return self._replay_bundle
 
     async def aclose(self) -> None:
         try:
@@ -374,6 +404,8 @@ class ModelClient:
         finally:
             if self._replay_store is not None:
                 self._replay_store.close()
+            if self._replay_bundle is not None and self._owns_replay_bundle:
+                self._replay_bundle.close()
 
     def has_secondary_model(self) -> bool:
         adv_cfg = self._settings.get("advancedModel") or {}
@@ -601,9 +633,52 @@ class ModelClient:
         if self._replay_mode != "replay":
             client, should_close = self._get_pooled_client(timeout)
 
+        def _extract_canonical_image_refs(req_payload: dict[str, Any]) -> list[str]:
+            canon = canonicalize_chat_request(req_payload)
+            refs: list[str] = []
+            for m in canon.get("messages") or []:
+                c = m.get("content")
+                if isinstance(c, list):
+                    for p in c:
+                        if isinstance(p, dict) and p.get("type") == "image_url" and p.get("image_sha256"):
+                            refs.append(str(p["image_sha256"]))
+            return refs
+
         async def _dispatch_chat_http(req_payload: dict[str, Any]) -> tuple[int, str]:
+            active_ctx = get_active_replay_context()
+
             if self._replay_mode == "replay":
                 req_hash, _ = compute_chat_request_hash(req_payload)
+                if self._replay_bundle is not None or (active_ctx is not None and active_ctx.mode == "replay"):
+                    if active_ctx is None:
+                        raise ReplayIntegrityError(
+                            f"v2 replay bundle requires an active record_scope for tier='{resolved_tier}', "
+                            f"model='{model}', request_hash='{req_hash}'."
+                        )
+                    ev = active_ctx.consume_event(expected_kind="llm", logical_call=None)
+                    p = ev.payload
+                    if str(p.get("request_hash") or "") != req_hash:
+                        raise ReplayIntegrityError(
+                            f"Replay LLM request_hash mismatch for record '{active_ctx.record_id}' "
+                            f"seq={ev.event_seq} (logical_call='{ev.logical_call}'): "
+                            f"expected={req_hash}, recorded={p.get('request_hash')}."
+                        )
+                    if str(p.get("model") or "") != model or str(p.get("tier") or "") != resolved_tier:
+                        raise ReplayIntegrityError(
+                            f"Replay LLM model/tier mismatch for record '{active_ctx.record_id}' "
+                            f"seq={ev.event_seq}: expected=({resolved_tier}, {model}), "
+                            f"recorded=({p.get('tier')}, {p.get('model')})."
+                        )
+                    outcome = str(p.get("outcome") or "http_response")
+                    if outcome == "timeout":
+                        raise ModelTimeoutError(str(p.get("error_message") or "Replayed upstream model timeout."))
+                    if outcome == "transport_error":
+                        raise ModelClientError(
+                            str(p.get("error_message") or "Replayed upstream transport error."),
+                            error_type="transport_error",
+                        )
+                    return int(p["http_status"]), str(p.get("response_text") or "")
+
                 recorded = self._replay_store.get_response(req_hash) if self._replay_store is not None else None
                 if recorded is None:
                     raise ModelReplayMissError(
@@ -614,22 +689,78 @@ class ModelClient:
 
             req_hash = ""
             canonical_req_json = ""
-            if self._replay_mode == "record":
+            img_refs: list[str] = []
+            recording_v2 = (
+                self._replay_mode == "record" and active_ctx is not None and active_ctx.mode == "record"
+            )
+            if self._replay_mode == "record" or recording_v2:
                 req_hash, canonical_req_json = compute_chat_request_hash(req_payload)
+                if recording_v2:
+                    img_refs = _extract_canonical_image_refs(req_payload)
 
             assert client is not None
             try:
                 resp = await client.post(url, headers=headers, json=req_payload, timeout=timeout)
             except httpx.TimeoutException as exc:
-                raise ModelTimeoutError(f"Timeout calling model endpoint {url}: {exc}") from exc
+                err_msg = f"Timeout calling model endpoint {url}: {exc}"
+                if recording_v2 and active_ctx is not None:
+                    active_ctx.stage_event(
+                        event_kind="llm",
+                        logical_call=None,
+                        payload={
+                            "tier": resolved_tier,
+                            "model": model,
+                            "request_hash": req_hash,
+                            "canonical_request_json": canonical_req_json,
+                            "image_refs": img_refs,
+                            "outcome": "timeout",
+                            "http_status": None,
+                            "response_text": "",
+                            "error_type": "timeout",
+                            "error_message": err_msg,
+                        },
+                    )
+                raise ModelTimeoutError(err_msg) from exc
             except httpx.HTTPError as exc:
-                raise ModelClientError(
-                    f"Failed to call model endpoint {url}: {exc}",
-                    error_type="transport_error",
-                ) from exc
+                err_msg = f"Failed to call model endpoint {url}: {exc}"
+                if recording_v2 and active_ctx is not None:
+                    active_ctx.stage_event(
+                        event_kind="llm",
+                        logical_call=None,
+                        payload={
+                            "tier": resolved_tier,
+                            "model": model,
+                            "request_hash": req_hash,
+                            "canonical_request_json": canonical_req_json,
+                            "image_refs": img_refs,
+                            "outcome": "transport_error",
+                            "http_status": None,
+                            "response_text": "",
+                            "error_type": "transport_error",
+                            "error_message": err_msg,
+                        },
+                    )
+                raise ModelClientError(err_msg, error_type="transport_error") from exc
 
             status_code = int(resp.status_code)
             resp_text = resp.text
+            if recording_v2 and active_ctx is not None:
+                active_ctx.stage_event(
+                    event_kind="llm",
+                    logical_call=None,
+                    payload={
+                        "tier": resolved_tier,
+                        "model": model,
+                        "request_hash": req_hash,
+                        "canonical_request_json": canonical_req_json,
+                        "image_refs": img_refs,
+                        "outcome": "http_response",
+                        "http_status": status_code,
+                        "response_text": resp_text,
+                        "error_type": None,
+                        "error_message": None,
+                    },
+                )
             if self._replay_mode == "record" and self._replay_store is not None:
                 self._replay_store.record_first(
                     request_hash=req_hash,
@@ -766,6 +897,8 @@ class ModelClient:
         override: dict[str, Any] | None = None,
     ) -> list[list[float]] | None:
         """Compute L2-normalized embeddings via OpenAI-compatible /embeddings (supports Matryoshka dims)."""
+        if self._replay_mode == "replay":
+            raise ReplayOfflineGuardError("Refusing live /embeddings network call during offline replay mode.")
         emb_cfg = dict(DEFAULT_MODEL_SETTINGS["embeddingModel"])
         emb_cfg.update(self._settings.get("embeddingModel") or {})
         if override:

@@ -1,0 +1,954 @@
+"""Versioned SQLite full-fidelity record & replay bundle (replay-bundle-v2).
+
+Captures the complete per-record execution trace from image acquisition through model dispatch:
+- Frozen input snapshot per record (`input_snapshots`)
+- Content-addressed SHA-256 deduplicated image bytes (`media_blobs`, optional external shared blob dirs):
+  both raw fetched bytes AND actual processed bytes sent to the model
+- Ordered per-record causal event stream (`record_events`) covering:
+  * Image fetch/decode/size-gate/attach/not_attempted outcomes & degradation branches
+  * Model HTTP responses (2xx/non-2xx, schema fallback, truncation retry) AND transport timeouts/errors
+- Atomic per-record commit marker (`record_commits`): blobs + events are persisted before the commit
+  flag is atomically committed; interrupted retries get a new `attempt_id`
+- Sealed manifest (`bundle_manifest`) with format version, digests, switches, and overall `bundle_sha256`
+
+Concurrency safety:
+- Uses `contextvars.ContextVar` so concurrent `asyncio.gather` tasks each read/write their own
+  isolated `(record_id, logical_call, event_seq)` stream without cross-record interference.
+- Supports subset / incremental (A8 50+50) and shuffled (A9) replay identically by `record_id`.
+- On replay, opens strictly read-only, validates format/manifest/digests/blobs upfront, injects
+  recorded image failures or stored processed bytes (zero Pillow re-encoding drift), and raises
+  `ReplayIntegrityError` on missing events, hash mismatches, corrupt blobs, or unconsumed events.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Any, Iterator, Literal
+
+from product_intel.replay_errors import (
+    ModelReplayMissError,
+    ReplayError,
+    ReplayInputConflictError,
+    ReplayIntegrityError,
+    ReplayOfflineGuardError,
+)
+
+REPLAY_BUNDLE_FORMAT_VERSION = "replay-bundle-v2"
+
+ReplayBundleMode = Literal["record", "replay"]
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def canonical_json_dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_json(obj: Any) -> str:
+    return hashlib.sha256(canonical_json_dumps(obj).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedEvent:
+    event_seq: int
+    event_kind: Literal["image", "llm"]
+    logical_call: str
+    attempt_seq: int
+    payload: dict[str, Any]
+
+
+@dataclass
+class _StagedBlob:
+    sha256: str
+    mime_type: str
+    data: bytes
+
+
+@dataclass
+class RecordReplayContext:
+    """Per-record isolated ContextVar state for recording or replaying one record's events."""
+
+    bundle: ReplayBundle
+    record_id: str
+    mode: ReplayBundleMode
+    input_record: dict[str, Any] | None = None
+    dataset_name: str = ""
+    expected_image_sha256_by_index: dict[int, str] = field(default_factory=dict)
+    logical_call_stack: list[str] = field(default_factory=list)
+    _attempt_counters: dict[tuple[str, str], int] = field(default_factory=dict)
+
+    # Record-mode staging buffers (flushed atomically on commit_record)
+    _staged_blobs: dict[str, _StagedBlob] = field(default_factory=dict)
+    _staged_events: list[RecordedEvent] = field(default_factory=list)
+    committed: bool = False
+
+    # Replay-mode cursor
+    _replay_events: list[RecordedEvent] = field(default_factory=list)
+    _replay_cursor: int = 0
+
+    @property
+    def current_logical_call(self) -> str:
+        return self.logical_call_stack[-1] if self.logical_call_stack else "default"
+
+    def next_attempt_seq(self, event_kind: str, logical_call: str) -> int:
+        key = (event_kind, logical_call)
+        val = self._attempt_counters.get(key, 0)
+        self._attempt_counters[key] = val + 1
+        return val
+
+    def stage_blob(self, data: bytes, *, mime_type: str = "") -> str:
+        digest = sha256_bytes(data)
+        if digest not in self._staged_blobs:
+            self._staged_blobs[digest] = _StagedBlob(sha256=digest, mime_type=mime_type, data=data)
+        return digest
+
+    def stage_event(
+        self,
+        *,
+        event_kind: Literal["image", "llm"],
+        logical_call: str | None,
+        payload: dict[str, Any],
+        attempt_seq: int | None = None,
+    ) -> RecordedEvent:
+        lcall = logical_call or self.current_logical_call
+        aseq = self.next_attempt_seq(event_kind, lcall) if attempt_seq is None else int(attempt_seq)
+        ev = RecordedEvent(
+            event_seq=len(self._staged_events),
+            event_kind=event_kind,
+            logical_call=lcall,
+            attempt_seq=aseq,
+            payload=dict(payload),
+        )
+        self._staged_events.append(ev)
+        return ev
+
+    def consume_event(
+        self,
+        *,
+        expected_kind: Literal["image", "llm"],
+        logical_call: str | None,
+    ) -> RecordedEvent:
+        if self.mode != "replay":
+            raise ReplayIntegrityError("consume_event called outside replay mode.")
+        lcall = logical_call or self.current_logical_call
+        if self._replay_cursor >= len(self._replay_events):
+            raise ReplayIntegrityError(
+                f"Replay missing {expected_kind} event for record '{self.record_id}' at seq={self._replay_cursor} "
+                f"(logical_call='{lcall}', total_recorded={len(self._replay_events)})."
+            )
+        ev = self._replay_events[self._replay_cursor]
+        if ev.event_kind != expected_kind:
+            raise ReplayIntegrityError(
+                f"Replay event kind mismatch for record '{self.record_id}' at seq={self._replay_cursor}: "
+                f"expected '{expected_kind}' (logical_call='{lcall}'), recorded '{ev.event_kind}' "
+                f"(logical_call='{ev.logical_call}')."
+            )
+        if ev.logical_call != lcall:
+            raise ReplayIntegrityError(
+                f"Replay logical_call mismatch for record '{self.record_id}' at seq={self._replay_cursor}: "
+                f"expected '{lcall}', recorded '{ev.logical_call}'."
+            )
+        self._replay_cursor += 1
+        return ev
+
+    def assert_all_consumed(self) -> None:
+        if self.mode != "replay":
+            return
+        if self._replay_cursor != len(self._replay_events):
+            remaining = [
+                f"{e.event_seq}:{e.event_kind}:{e.logical_call}"
+                for e in self._replay_events[self._replay_cursor :]
+            ]
+            raise ReplayIntegrityError(
+                f"Unconsumed replay events for record '{self.record_id}': "
+                f"consumed {self._replay_cursor}/{len(self._replay_events)}, remaining={remaining}."
+            )
+
+
+_ACTIVE_REPLAY_CONTEXT: ContextVar[RecordReplayContext | None] = ContextVar(
+    "product_intel_active_replay_context",
+    default=None,
+)
+
+
+def get_active_replay_context() -> RecordReplayContext | None:
+    return _ACTIVE_REPLAY_CONTEXT.get()
+
+
+@contextmanager
+def logical_call_scope(name: str) -> Iterator[None]:
+    """Push a logical call identifier onto the active record's ContextVar stack (no-op when off)."""
+    ctx = _ACTIVE_REPLAY_CONTEXT.get()
+    if ctx is None:
+        yield
+        return
+    ctx.logical_call_stack.append(str(name))
+    try:
+        yield
+    finally:
+        ctx.logical_call_stack.pop()
+
+
+def is_replay_bundle_v2_path(path: str | Path) -> bool:
+    """Return True iff `path` is an existing v2 replay bundle (SQLite file or directory with bundle.sqlite)."""
+    p = Path(path).expanduser().resolve()
+    db_file = (p / "bundle.sqlite") if p.is_dir() else p
+    if not db_file.is_file():
+        return False
+    try:
+        uri = f"{db_file.as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bundle_manifest'"
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def resolve_bundle_db_path(path: str | Path) -> tuple[Path, list[Path]]:
+    """Resolve either a single `.sqlite` file path or a bundle directory into `(db_path, auto_blob_dirs)`."""
+    p = Path(path).expanduser().resolve()
+    if p.is_dir() or (not p.exists() and p.suffix == ""):
+        return p / "bundle.sqlite", [p / "blobs"]
+    return p, []
+
+
+class ReplayBundle:
+    """Thread-safe SQLite v2 record & replay bundle with SHA-256 media store and atomic commits."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        mode: ReplayBundleMode,
+        shared_blob_dirs: list[str | Path] | None = None,
+        verify_on_open: bool = True,
+    ) -> None:
+        if mode not in ("record", "replay"):
+            raise ValueError(f"Invalid ReplayBundle mode={mode!r}; expected 'record' or 'replay'.")
+        db_file, auto_dirs = resolve_bundle_db_path(path)
+        self.db_path: Path = db_file
+        self.mode: ReplayBundleMode = mode
+        self.read_only: bool = mode == "replay"
+        self.shared_blob_dirs: list[Path] = [
+            *auto_dirs,
+            *(Path(d).expanduser().resolve() for d in (shared_blob_dirs or [])),
+        ]
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self.manifest: dict[str, Any] = {}
+        self.format_version: str = REPLAY_BUNDLE_FORMAT_VERSION
+
+        if self.read_only:
+            if not self.db_path.is_file():
+                raise ReplayIntegrityError(f"Replay bundle file does not exist: {self.db_path}")
+            self._open_ro()
+            if verify_on_open:
+                self.verify_integrity()
+        else:
+            self._ensure_initialized_rw()
+
+    @classmethod
+    def open_readonly(
+        cls,
+        path: str | Path,
+        *,
+        shared_blob_dirs: list[str | Path] | None = None,
+        verify: bool = True,
+    ) -> ReplayBundle:
+        return cls(path, mode="replay", shared_blob_dirs=shared_blob_dirs, verify_on_open=verify)
+
+    @classmethod
+    def open_for_record(
+        cls,
+        path: str | Path,
+        *,
+        shared_blob_dirs: list[str | Path] | None = None,
+    ) -> ReplayBundle:
+        return cls(path, mode="record", shared_blob_dirs=shared_blob_dirs, verify_on_open=False)
+
+    def _open_rw(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        self._conn = conn
+        return conn
+
+    def _open_ro(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        try:
+            uri = f"{self.db_path.as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON;")
+            conn.execute("PRAGMA busy_timeout = 15000;")
+        except sqlite3.Error:
+            # Fallback for strictly read-only filesystems / chmod 0444 files
+            uri = f"{self.db_path.as_uri()}?mode=ro&immutable=1"
+            conn = sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON;")
+        self._conn = conn
+        return conn
+
+    def _ensure_initialized_rw(self) -> None:
+        with self._lock:
+            conn = self._open_rw()
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS bundle_manifest (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    format_version TEXT NOT NULL,
+                    manifest_json TEXT NOT NULL,
+                    manifest_sha256 TEXT NOT NULL,
+                    bundle_sha256 TEXT NOT NULL DEFAULT '',
+                    sealed INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS input_snapshots (
+                    record_id TEXT PRIMARY KEY,
+                    dataset_name TEXT NOT NULL DEFAULT '',
+                    record_json TEXT NOT NULL,
+                    record_sha256 TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS media_blobs (
+                    sha256 TEXT PRIMARY KEY,
+                    byte_len INTEGER NOT NULL,
+                    mime_type TEXT NOT NULL DEFAULT '',
+                    data BLOB NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS record_commits (
+                    record_id TEXT PRIMARY KEY,
+                    attempt_id INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    event_count INTEGER NOT NULL,
+                    image_event_count INTEGER NOT NULL,
+                    llm_event_count INTEGER NOT NULL,
+                    semantic_result_json TEXT NOT NULL DEFAULT '{}',
+                    result_digest TEXT NOT NULL DEFAULT '',
+                    committed_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS record_events (
+                    record_id TEXT NOT NULL,
+                    attempt_id INTEGER NOT NULL,
+                    event_seq INTEGER NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    logical_call TEXT NOT NULL,
+                    attempt_seq INTEGER NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (record_id, attempt_id, event_seq)
+                );
+                CREATE INDEX IF NOT EXISTS idx_record_events_lookup
+                    ON record_events (record_id, attempt_id, event_seq);
+                """
+            )
+            now = _utc_now_iso()
+            existing = conn.execute("SELECT 1 FROM bundle_manifest WHERE id = 1").fetchone()
+            if existing is None:
+                init_manifest = {"format_version": REPLAY_BUNDLE_FORMAT_VERSION, "expected_record_ids": []}
+                mjson = canonical_json_dumps(init_manifest)
+                msha = hashlib.sha256(mjson.encode("utf-8")).hexdigest()
+                conn.execute(
+                    """
+                    INSERT INTO bundle_manifest (
+                        id, format_version, manifest_json, manifest_sha256,
+                        bundle_sha256, sealed, created_at, updated_at
+                    ) VALUES (1, ?, ?, ?, '', 0, ?, ?)
+                    """,
+                    (REPLAY_BUNDLE_FORMAT_VERSION, mjson, msha, now, now),
+                )
+            conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    if not self.read_only:
+                        # Checkpoint WAL and switch back to DELETE journal so bundle is a clean single file
+                        try:
+                            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                            self._conn.execute("PRAGMA journal_mode=DELETE;")
+                        except sqlite3.Error:
+                            pass
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    def _find_external_blob(self, digest: str) -> bytes | None:
+        for base in self.shared_blob_dirs:
+            for cand in (base / digest[:2] / digest, base / digest):
+                if cand.is_file():
+                    return cand.read_bytes()
+        return None
+
+    def read_blob_verified(self, expected_sha256: str) -> tuple[bytes, str]:
+        """Read media blob bytes and verify SHA-256 matches `expected_sha256`."""
+        with self._lock:
+            conn = self._open_ro() if self.read_only else self._open_rw()
+            row = conn.execute(
+                "SELECT byte_len, mime_type, data FROM media_blobs WHERE sha256 = ?",
+                (expected_sha256,),
+            ).fetchone()
+            if row is not None:
+                data = bytes(row["data"])
+                actual_sha = sha256_bytes(data)
+                if actual_sha != expected_sha256 or len(data) != int(row["byte_len"]):
+                    raise ReplayIntegrityError(
+                        f"Corrupted media blob in bundle: expected sha256={expected_sha256} "
+                        f"(len={row['byte_len']}), got sha256={actual_sha} (len={len(data)})."
+                    )
+                return data, str(row["mime_type"] or "")
+
+        ext_data = self._find_external_blob(expected_sha256)
+        if ext_data is not None:
+            actual_sha = sha256_bytes(ext_data)
+            if actual_sha != expected_sha256:
+                raise ReplayIntegrityError(
+                    f"Corrupted external shared blob: expected sha256={expected_sha256}, got {actual_sha}."
+                )
+            return ext_data, ""
+
+        raise ReplayIntegrityError(f"Missing media blob for sha256={expected_sha256}.")
+
+    def _compute_bundle_digest(self, conn: sqlite3.Connection, manifest_sha256: str) -> str:
+        commits = conn.execute(
+            """
+            SELECT record_id, attempt_id, event_count, image_event_count, llm_event_count, result_digest
+            FROM record_commits
+            ORDER BY record_id ASC
+            """
+        ).fetchall()
+        events_digest_rows: list[dict[str, Any]] = []
+        for c in commits:
+            evs = conn.execute(
+                """
+                SELECT event_seq, event_kind, logical_call, attempt_seq, payload_json
+                FROM record_events
+                WHERE record_id = ? AND attempt_id = ?
+                ORDER BY event_seq ASC
+                """,
+                (c["record_id"], int(c["attempt_id"])),
+            ).fetchall()
+            ev_hash = sha256_json(
+                [
+                    [int(e["event_seq"]), str(e["event_kind"]), str(e["logical_call"]), int(e["attempt_seq"]), str(e["payload_json"])]
+                    for e in evs
+                ]
+            )
+            events_digest_rows.append(
+                {
+                    "record_id": str(c["record_id"]),
+                    "attempt_id": int(c["attempt_id"]),
+                    "event_count": int(c["event_count"]),
+                    "image_event_count": int(c["image_event_count"]),
+                    "llm_event_count": int(c["llm_event_count"]),
+                    "result_digest": str(c["result_digest"]),
+                    "events_sha256": ev_hash,
+                }
+            )
+        blob_shas = [
+            str(r["sha256"])
+            for r in conn.execute("SELECT sha256 FROM media_blobs ORDER BY sha256 ASC").fetchall()
+        ]
+        return sha256_json(
+            {
+                "format_version": REPLAY_BUNDLE_FORMAT_VERSION,
+                "manifest_sha256": manifest_sha256,
+                "commits": events_digest_rows,
+                "blobs": blob_shas,
+            }
+        )
+
+    def verify_integrity(self) -> dict[str, Any]:
+        """Verify format version, manifest SHA-256, committed record event sequences, blobs, and bundle seal."""
+        with self._lock:
+            conn = self._open_ro() if self.read_only else self._open_rw()
+            try:
+                mrow = conn.execute("SELECT * FROM bundle_manifest WHERE id = 1").fetchone()
+            except sqlite3.Error as exc:
+                raise ReplayIntegrityError(f"Invalid replay bundle SQLite schema: {exc}") from exc
+            if mrow is None:
+                raise ReplayIntegrityError("Replay bundle missing manifest row.")
+            fver = str(mrow["format_version"] or "")
+            if fver != REPLAY_BUNDLE_FORMAT_VERSION:
+                raise ReplayIntegrityError(
+                    f"Unsupported replay bundle format_version={fver!r}; expected {REPLAY_BUNDLE_FORMAT_VERSION!r}."
+                )
+            mjson = str(mrow["manifest_json"] or "")
+            declared_msha = str(mrow["manifest_sha256"] or "")
+            actual_msha = hashlib.sha256(mjson.encode("utf-8")).hexdigest()
+            if actual_msha != declared_msha:
+                raise ReplayIntegrityError(
+                    f"Replay bundle manifest SHA-256 mismatch: declared={declared_msha}, actual={actual_msha}."
+                )
+            try:
+                manifest = json.loads(mjson)
+            except json.JSONDecodeError as exc:
+                raise ReplayIntegrityError(f"Corrupt manifest_json in replay bundle: {exc}") from exc
+            self.manifest = manifest
+
+            commits = conn.execute("SELECT * FROM record_commits ORDER BY record_id ASC").fetchall()
+            committed_ids: set[str] = set()
+            referenced_blobs: set[str] = set()
+
+            for c in commits:
+                rid = str(c["record_id"])
+                aid = int(c["attempt_id"])
+                if str(c["status"]) != "committed":
+                    raise ReplayIntegrityError(f"Record '{rid}' is not committed (status={c['status']!r}).")
+                committed_ids.add(rid)
+                ev_rows = conn.execute(
+                    """
+                    SELECT event_seq, event_kind, logical_call, attempt_seq, payload_json
+                    FROM record_events
+                    WHERE record_id = ? AND attempt_id = ?
+                    ORDER BY event_seq ASC
+                    """,
+                    (rid, aid),
+                ).fetchall()
+                exp_cnt = int(c["event_count"])
+                if len(ev_rows) != exp_cnt:
+                    raise ReplayIntegrityError(
+                        f"Event count mismatch for record '{rid}': committed={exp_cnt}, actual={len(ev_rows)}."
+                    )
+                img_cnt = 0
+                llm_cnt = 0
+                for idx, er in enumerate(ev_rows):
+                    if int(er["event_seq"]) != idx:
+                        raise ReplayIntegrityError(
+                            f"Non-contiguous event_seq for record '{rid}': expected {idx}, got {er['event_seq']}."
+                        )
+                    kind = str(er["event_kind"])
+                    try:
+                        payload = json.loads(str(er["payload_json"]))
+                    except json.JSONDecodeError as exc:
+                        raise ReplayIntegrityError(f"Corrupt event payload for '{rid}' seq={idx}: {exc}") from exc
+                    if kind == "image":
+                        img_cnt += 1
+                        for bkey in ("raw_sha256", "processed_sha256"):
+                            bsha = payload.get(bkey)
+                            if bsha:
+                                referenced_blobs.add(str(bsha))
+                    elif kind == "llm":
+                        llm_cnt += 1
+                    else:
+                        raise ReplayIntegrityError(f"Unknown event_kind={kind!r} in record '{rid}'.")
+                if img_cnt != int(c["image_event_count"]) or llm_cnt != int(c["llm_event_count"]):
+                    raise ReplayIntegrityError(
+                        f"Event kind count mismatch for record '{rid}': "
+                        f"image {img_cnt}!={c['image_event_count']} or llm {llm_cnt}!={c['llm_event_count']}."
+                    )
+
+            # Verify every referenced blob exists and matches SHA-256!
+            for bsha in sorted(referenced_blobs):
+                self.read_blob_verified(bsha)
+
+            # Verify all media_blobs rows stored in DB aren't corrupted
+            for brow in conn.execute("SELECT sha256, byte_len, data FROM media_blobs").fetchall():
+                bdata = bytes(brow["data"])
+                b_actual = sha256_bytes(bdata)
+                if b_actual != str(brow["sha256"]) or len(bdata) != int(brow["byte_len"]):
+                    raise ReplayIntegrityError(
+                        f"Corrupted media_blobs row: key={brow['sha256']}, actual={b_actual}."
+                    )
+
+            # Verify expected_record_ids if sealed
+            sealed = bool(mrow["sealed"])
+            if sealed:
+                exp_ids = [str(x) for x in (manifest.get("expected_record_ids") or [])]
+                missing_commits = [rid for rid in exp_ids if rid not in committed_ids]
+                if missing_commits:
+                    raise ReplayIntegrityError(
+                        f"Sealed replay bundle missing committed records: {missing_commits[:10]}."
+                    )
+                declared_bsha = str(mrow["bundle_sha256"] or "")
+                actual_bsha = self._compute_bundle_digest(conn, declared_msha)
+                if actual_bsha != declared_bsha:
+                    raise ReplayIntegrityError(
+                        f"Replay bundle overall SHA-256 mismatch: declared={declared_bsha}, actual={actual_bsha}."
+                    )
+
+            return {
+                "format_version": fver,
+                "sealed": sealed,
+                "manifest_sha256": declared_msha,
+                "bundle_sha256": str(mrow["bundle_sha256"] or ""),
+                "committed_records": len(committed_ids),
+                "verified_blobs": len(referenced_blobs),
+            }
+
+    def load_frozen_input_records(self, *, record_ids: list[str] | None = None) -> list[dict[str, Any]]:
+        """Load frozen input records stored inside the bundle (strictly offline, zero DB/SSH)."""
+        with self._lock:
+            conn = self._open_ro() if self.read_only else self._open_rw()
+            rows = conn.execute(
+                "SELECT record_id, dataset_name, record_json, record_sha256 FROM input_snapshots ORDER BY rowid ASC"
+            ).fetchall()
+        by_id: dict[str, dict[str, Any]] = {}
+        ordered: list[dict[str, Any]] = []
+        for r in rows:
+            raw_json = str(r["record_json"])
+            if hashlib.sha256(raw_json.encode("utf-8")).hexdigest() != str(r["record_sha256"]):
+                raise ReplayIntegrityError(f"Corrupted input_snapshot for record '{r['record_id']}'.")
+            obj = json.loads(raw_json)
+            by_id[str(r["record_id"])] = obj
+            ordered.append(obj)
+        if record_ids is not None:
+            missing = [rid for rid in record_ids if rid not in by_id]
+            if missing:
+                raise ReplayIntegrityError(f"Frozen input_snapshots missing records: {missing[:10]}.")
+            return [by_id[rid] for rid in record_ids]
+        exp_ids = self.manifest.get("expected_record_ids") or []
+        if exp_ids:
+            return [by_id[str(rid)] for rid in exp_ids if str(rid) in by_id]
+        return ordered
+
+    def get_recorded_semantic_result(self, record_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._open_ro() if self.read_only else self._open_rw()
+            row = conn.execute(
+                "SELECT semantic_result_json, result_digest FROM record_commits WHERE record_id = ?",
+                (record_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "semantic_result": json.loads(str(row["semantic_result_json"] or "{}")),
+                "result_digest": str(row["result_digest"] or ""),
+            }
+
+    def get_committed_record_events(self, record_id: str) -> list[RecordedEvent]:
+        with self._lock:
+            conn = self._open_ro() if self.read_only else self._open_rw()
+            crow = conn.execute(
+                "SELECT attempt_id, status, event_count FROM record_commits WHERE record_id = ?",
+                (record_id,),
+            ).fetchone()
+            if crow is None or str(crow["status"]) != "committed":
+                raise ReplayIntegrityError(
+                    f"Record '{record_id}' has no committed recording in replay bundle '{self.db_path}'."
+                )
+            aid = int(crow["attempt_id"])
+            rows = conn.execute(
+                """
+                SELECT event_seq, event_kind, logical_call, attempt_seq, payload_json
+                FROM record_events
+                WHERE record_id = ? AND attempt_id = ?
+                ORDER BY event_seq ASC
+                """,
+                (record_id, aid),
+            ).fetchall()
+            if len(rows) != int(crow["event_count"]):
+                raise ReplayIntegrityError(
+                    f"Record '{record_id}' committed event_count={crow['event_count']} != stored {len(rows)}."
+                )
+            out: list[RecordedEvent] = []
+            for idx, r in enumerate(rows):
+                if int(r["event_seq"]) != idx:
+                    raise ReplayIntegrityError(
+                        f"Record '{record_id}' non-contiguous event_seq: expected {idx}, got {r['event_seq']}."
+                    )
+                out.append(
+                    RecordedEvent(
+                        event_seq=idx,
+                        event_kind=str(r["event_kind"]),  # type: ignore[arg-type]
+                        logical_call=str(r["logical_call"]),
+                        attempt_seq=int(r["attempt_seq"]),
+                        payload=json.loads(str(r["payload_json"])),
+                    )
+                )
+            return out
+
+    def commit_record(
+        self,
+        ctx: RecordReplayContext,
+        *,
+        semantic_result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Persist media blobs and events FIRST, then atomically commit the record completion marker."""
+        if self.read_only:
+            raise ReplayIntegrityError("Cannot commit record into a read-only replay bundle.")
+        if ctx.committed:
+            return {"record_id": ctx.record_id, "already_committed": True}
+
+        now = _utc_now_iso()
+        sem_obj = semantic_result if semantic_result is not None else {}
+        sem_json = canonical_json_dumps(sem_obj)
+        res_digest = hashlib.sha256(sem_json.encode("utf-8")).hexdigest()
+
+        with self._lock:
+            conn = self._open_rw()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # 1. Persist all staged media blobs FIRST (SHA-256 deduplicated)
+                for blob in ctx._staged_blobs.values():
+                    actual_sha = sha256_bytes(blob.data)
+                    if actual_sha != blob.sha256:
+                        raise ReplayIntegrityError(f"Staged blob SHA-256 mismatch before commit: {blob.sha256}")
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO media_blobs (sha256, byte_len, mime_type, data, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (blob.sha256, len(blob.data), blob.mime_type, sqlite3.Binary(blob.data), now),
+                    )
+
+                # 2. Persist frozen input snapshot if provided
+                if ctx.input_record is not None:
+                    rec_json = canonical_json_dumps(ctx.input_record)
+                    rec_sha = hashlib.sha256(rec_json.encode("utf-8")).hexdigest()
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO input_snapshots (
+                            record_id, dataset_name, record_json, record_sha256, created_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (ctx.record_id, ctx.dataset_name, rec_json, rec_sha, now),
+                    )
+
+                # 3. Allocate a new attempt_id (clean retry isolation) and write all staged events
+                prev = conn.execute(
+                    "SELECT MAX(attempt_id) AS max_aid FROM record_events WHERE record_id = ?",
+                    (ctx.record_id,),
+                ).fetchone()
+                prev_commit = conn.execute(
+                    "SELECT attempt_id FROM record_commits WHERE record_id = ?",
+                    (ctx.record_id,),
+                ).fetchone()
+                max_prev = max(
+                    int(prev["max_aid"]) if (prev is not None and prev["max_aid"] is not None) else 0,
+                    int(prev_commit["attempt_id"]) if prev_commit is not None else 0,
+                )
+                attempt_id = max_prev + 1
+
+                img_cnt = 0
+                llm_cnt = 0
+                for seq, ev in enumerate(ctx._staged_events):
+                    if ev.event_kind == "image":
+                        img_cnt += 1
+                    elif ev.event_kind == "llm":
+                        llm_cnt += 1
+                    conn.execute(
+                        """
+                        INSERT INTO record_events (
+                            record_id, attempt_id, event_seq, event_kind, logical_call,
+                            attempt_seq, payload_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ctx.record_id,
+                            attempt_id,
+                            seq,
+                            ev.event_kind,
+                            ev.logical_call,
+                            ev.attempt_seq,
+                            canonical_json_dumps(ev.payload),
+                            now,
+                        ),
+                    )
+
+                # 4. Atomically commit completion marker LAST
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO record_commits (
+                        record_id, attempt_id, status, event_count, image_event_count,
+                        llm_event_count, semantic_result_json, result_digest, committed_at
+                    ) VALUES (?, ?, 'committed', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ctx.record_id,
+                        attempt_id,
+                        len(ctx._staged_events),
+                        img_cnt,
+                        llm_cnt,
+                        sem_json,
+                        res_digest,
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        ctx.committed = True
+        return {
+            "record_id": ctx.record_id,
+            "attempt_id": attempt_id,
+            "event_count": len(ctx._staged_events),
+            "image_event_count": img_cnt,
+            "llm_event_count": llm_cnt,
+            "result_digest": res_digest,
+        }
+
+    def seal_manifest(
+        self,
+        *,
+        expected_record_ids: list[str],
+        config_digest: str = "",
+        prompt_digest: str = "",
+        models: dict[str, Any] | None = None,
+        switches: dict[str, Any] | None = None,
+        prep_params: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Verify all expected records are committed and atomically seal the bundle manifest."""
+        if self.read_only:
+            raise ReplayIntegrityError("Cannot seal a read-only replay bundle.")
+        now = _utc_now_iso()
+        exp_list = list(dict.fromkeys(str(x) for x in expected_record_ids))
+        with self._lock:
+            conn = self._open_rw()
+            committed_set = {
+                str(r["record_id"])
+                for r in conn.execute("SELECT record_id FROM record_commits WHERE status = 'committed'").fetchall()
+            }
+            missing = [rid for rid in exp_list if rid not in committed_set]
+            if missing:
+                raise ReplayIntegrityError(
+                    f"Cannot seal replay bundle: missing committed records {missing[:10]}."
+                )
+
+            manifest_obj: dict[str, Any] = {
+                "format_version": REPLAY_BUNDLE_FORMAT_VERSION,
+                "expected_record_ids": exp_list,
+                "expected_record_count": len(exp_list),
+                "config_digest": str(config_digest),
+                "prompt_digest": str(prompt_digest),
+                "models": models or {},
+                "switches": switches or {},
+                "prep_params": prep_params or {},
+                "sealed_at": now,
+            }
+            if extra:
+                manifest_obj["extra"] = extra
+
+            mjson = canonical_json_dumps(manifest_obj)
+            msha = hashlib.sha256(mjson.encode("utf-8")).hexdigest()
+            bsha = self._compute_bundle_digest(conn, msha)
+
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE bundle_manifest
+                    SET format_version = ?, manifest_json = ?, manifest_sha256 = ?,
+                        bundle_sha256 = ?, sealed = 1, updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (REPLAY_BUNDLE_FORMAT_VERSION, mjson, msha, bsha, now),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+            # Switch journal mode cleanly so the sealed file is immediately read-only safe
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.execute("PRAGMA journal_mode=DELETE;")
+            except sqlite3.Error:
+                pass
+
+            self.manifest = manifest_obj
+            return {
+                "format_version": REPLAY_BUNDLE_FORMAT_VERSION,
+                "manifest_sha256": msha,
+                "bundle_sha256": bsha,
+                "expected_record_count": len(exp_list),
+            }
+
+    @contextmanager
+    def record_scope(
+        self,
+        record_id: str,
+        *,
+        input_record: dict[str, Any] | None = None,
+        dataset_name: str = "",
+        expected_image_sha256_by_index: dict[int, str] | None = None,
+        auto_commit: bool = True,
+        commit_on_transport_error: bool = True,
+    ) -> Iterator[RecordReplayContext]:
+        """Bind an isolated per-record replay/record context via ContextVar."""
+        rid = str(record_id or "").strip()
+        if not rid:
+            raise ReplayIntegrityError("Replay record_scope requires a non-empty record_id.")
+
+        if self.mode == "replay":
+            events = self.get_committed_record_events(rid)
+            ctx = RecordReplayContext(
+                bundle=self,
+                record_id=rid,
+                mode="replay",
+                _replay_events=events,
+                _replay_cursor=0,
+            )
+        else:
+            ctx = RecordReplayContext(
+                bundle=self,
+                record_id=rid,
+                mode="record",
+                input_record=input_record,
+                dataset_name=dataset_name,
+                expected_image_sha256_by_index=dict(expected_image_sha256_by_index or {}),
+            )
+
+        token = _ACTIVE_REPLAY_CONTEXT.set(ctx)
+        try:
+            yield ctx
+        except BaseException as exc:
+            if self.mode == "record" and auto_commit and not ctx.committed:
+                # Commit cleanly on recorded upstream model transport errors (e.g. timeout),
+                # never commit on ReplayError or unexpected interruptions.
+                err_type = getattr(exc, "error_type", "")
+                if commit_on_transport_error and not isinstance(exc, ReplayError) and err_type in (
+                    "timeout",
+                    "transport_error",
+                    "http_error",
+                    "json_parse_error",
+                    "schema_error",
+                    "truncation",
+                ):
+                    self.commit_record(ctx, semantic_result={"status": "failed", "errorType": err_type})
+            elif self.mode == "replay" and not isinstance(exc, ReplayError):
+                # Even if a recorded transport error propagated, verify all recorded events were consumed!
+                err_type = getattr(exc, "error_type", "")
+                if err_type in ("timeout", "transport_error", "http_error", "json_parse_error", "schema_error", "truncation"):
+                    ctx.assert_all_consumed()
+            raise
+        else:
+            if self.mode == "replay":
+                ctx.assert_all_consumed()
+            elif self.mode == "record" and auto_commit and not ctx.committed:
+                self.commit_record(ctx)
+        finally:
+            _ACTIVE_REPLAY_CONTEXT.reset(token)

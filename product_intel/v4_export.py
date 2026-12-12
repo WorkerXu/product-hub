@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import Any
 
 
-_FAILED_STATUSES = frozenset({"failed", "error", "timeout", "json_parse_error", "schema_error", "truncation", "http_error"})
+# Only explicit "failed" marks a record/slot as FAILED; never rewrite "timeout"/"other" into FAILED (A11).
+_EXPLICIT_FAILED_STATUSES = frozenset({"failed"})
+_OK_STATUSES = frozenset({"ok", "completed"})
+_MISSING_STATUSES = frozenset({"missing", ""})
 
 
 def _project_groups_entry(
@@ -81,26 +84,34 @@ def result_to_prediction_record(
     multi_group_format: str = "list",
     placeholder_groups: bool = False,
 ) -> dict[str, Any]:
-    """Convert one V4 run item result into an attr-eval v2 prediction record."""
+    """Convert one V4 run item result into an attr-eval v3 prediction record.
+
+    Preserves non-ok, non-failed statuses (e.g. `timeout`, `other`) verbatim instead of
+    rewriting them to `FAILED` so A11 fault scoring never hides unmapped engine faults.
+    """
     record_id = str(item_result.get("recordId") or item_result.get("record_id") or "").strip()
-    raw_status = str(item_result.get("status") or "ok").strip().lower()
-    is_failed = raw_status in _FAILED_STATUSES
+    raw_status_orig = str(item_result.get("status") if item_result.get("status") is not None else "ok").strip()
+    raw_status = raw_status_orig.lower()
+    is_failed = raw_status in _EXPLICIT_FAILED_STATUSES
 
     if is_failed:
         attrs_failed: dict[str, Any] = {}
         raw_attrs = item_result.get("attributes") or {}
         if isinstance(raw_attrs, dict):
             for code, slot in raw_attrs.items():
-                if isinstance(slot, dict) and str(slot.get("status") or "").lower() in _FAILED_STATUSES:
+                if isinstance(slot, dict) and str(slot.get("status") or "").strip().lower() in _EXPLICIT_FAILED_STATUSES:
                     attrs_failed[str(code)] = "FAILED"
+        raw_cat = item_result.get("category")
+        cat_failed = str(raw_cat).strip() if raw_cat is not None and str(raw_cat).strip() else "FAILED"
         return {
             "record_id": record_id,
-            "category": "FAILED",
+            "category": cat_failed,
             "item_status": "FAILED",
             "attributes": attrs_failed,
             "groups": {},
         }
 
+    item_status_out = "ok" if raw_status in _OK_STATUSES else (raw_status_orig or "ok")
     category = str(item_result.get("category") or "MISSING").strip() or "MISSING"
     raw_attrs = item_result.get("attributes") or {}
     raw_groups = item_result.get("groups") or {}
@@ -113,14 +124,21 @@ def result_to_prediction_record(
             acode = str(code)
             if not isinstance(slot, dict):
                 continue
-            st = str(slot.get("status") or "missing").strip().lower()
+            st_orig = str(slot.get("status") if slot.get("status") is not None else "missing").strip()
+            st = st_orig.lower()
             is_multi = isinstance(slot.get("value"), list) or bool(slot.get("multiValue"))
-            if st in _FAILED_STATUSES:
+            if st in _EXPLICIT_FAILED_STATUSES:
                 attrs_out[acode] = "FAILED"
                 groups_out[acode] = None
                 continue
-            if st != "ok":
+            if st in _MISSING_STATUSES:
                 attrs_out[acode] = "MISSING"
+                groups_out[acode] = None
+                continue
+            if st not in _OK_STATUSES:
+                # Preserve non-failed fault/other status verbatim (never rewrite timeout/other -> FAILED)
+                raw_v = slot.get("value")
+                attrs_out[acode] = raw_v if raw_v not in (None, "") else st_orig
                 groups_out[acode] = None
                 continue
             val = slot.get("value")
@@ -149,14 +167,14 @@ def result_to_prediction_record(
     return {
         "record_id": record_id,
         "category": category,
-        "item_status": "ok",
+        "item_status": item_status_out,
         "attributes": attrs_out,
         "groups": groups_out,
     }
 
 
 def validate_v4_prediction_record(rec: dict[str, Any]) -> list[str]:
-    """Validate an exported prediction record against attr-eval v2 schema and multi-value group rules."""
+    """Validate an exported prediction record against attr-eval v2/v3 schema and multi-value group rules."""
     errs: list[str] = []
     if not isinstance(rec, dict):
         return ["Record is not a JSON object"]
@@ -164,8 +182,8 @@ def validate_v4_prediction_record(rec: dict[str, Any]) -> list[str]:
         errs.append("Missing or non-string record_id")
     if "category" not in rec or not isinstance(rec["category"], str):
         errs.append("Missing or non-string category")
-    if "item_status" in rec and rec["item_status"] not in ("ok", "FAILED"):
-        errs.append(f"Unexpected item_status: {rec['item_status']!r}")
+    if "item_status" in rec and (not isinstance(rec["item_status"], str) or not rec["item_status"].strip()):
+        errs.append(f"Invalid item_status: {rec['item_status']!r}")
     attrs = rec.get("attributes")
     if not isinstance(attrs, dict):
         errs.append("Missing or non-dict attributes")

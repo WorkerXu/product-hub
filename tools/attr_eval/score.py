@@ -1,0 +1,1828 @@
+"""Concept-based scoring engine for attr-spec A1–A11 (M0 redesign).
+
+Design invariants:
+- Gates are STRICTLY limited to docs/attr-spec.md Section 2 (A1–A11). Diagnostic metrics
+  (coverage, OOV counts, "other" counts, per-subset error rates) NEVER create extra gates.
+- All ratio thresholds use exact big-integer cross-multiplication (`check_rate_gate`), with an
+  additional float helper (`compare_float_rate`, abs_tol=1e-12 on [0, 1]) for float callers.
+- JSON and Markdown outputs render from the exact same `gates` decision table object.
+- OOV / scope-mismatch / invalid open-value predictions are scored WRONG in the current run
+  and aggregated into a pending-review list (`pending_review`).
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Literal, Mapping
+
+from tools.attr_eval.lexicon import ConceptLexicon, LookupResult
+from tools.attr_eval.normalize import (
+    HARD_PARAM_ATTRS,
+    NORMALIZATION_VERSION,
+    detect_status_sentinel,
+    normalize_format,
+)
+from tools.attr_eval.schema import (
+    FaultInjection,
+    GoldRecord,
+    GoldSlot,
+    LedgerSnapshot,
+    PredictionRecord,
+    get_category_attributes,
+    get_vision_allowed_attributes,
+)
+
+RateOp = Literal[">=", "<=", "=="]
+FLOAT_RATE_ABS_TOL = 1e-12
+MIN_CELL_SUPPORT = 10
+
+
+def check_rate_gate(
+    num: int,
+    den: int,
+    op: RateOp,
+    target_num: int,
+    target_den: int,
+) -> bool:
+    """Authoritative exact integer cross-multiplication rate gate check.
+
+    Avoids all IEEE-754 rounding issues (e.g. `1 - 49/50 = 0.020000000000000018 > 0.02`).
+    """
+    if den <= 0 or target_den <= 0:
+        raise ValueError(f"Denominators must be positive: den={den}, target_den={target_den}")
+    lhs = int(num) * int(target_den)
+    rhs = int(target_num) * int(den)
+    if op == ">=":
+        return lhs >= rhs
+    if op == "<=":
+        return lhs <= rhs
+    if op == "==":
+        return lhs == rhs
+    raise ValueError(f"Unsupported gate operator: {op!r}")
+
+
+def compare_float_rate(
+    rate: float,
+    op: RateOp,
+    threshold: float,
+    *,
+    abs_tol: float = FLOAT_RATE_ABS_TOL,
+) -> bool:
+    """Float-entry rate comparator on [0, 1] with absolute tolerance 1e-12 (rel_tol=0)."""
+    r = float(rate)
+    t = float(threshold)
+    tol = float(abs_tol)
+    if op == ">=":
+        return r >= t - tol
+    if op == "<=":
+        return r <= t + tol
+    if op == "==":
+        return abs(r - t) <= tol
+    raise ValueError(f"Unsupported gate operator: {op!r}")
+
+
+def _safe_rate(num: int, den: int) -> float | None:
+    if den <= 0:
+        return None
+    return num / den
+
+
+@dataclass
+class _PendingBucket:
+    lexicon_version: str
+    normalization_version: str
+    attr_code: str
+    category_scope: str
+    brand_scope: str | None
+    normalized_key: str
+    reason: str
+    count: int = 0
+    raw_examples: list[str] = field(default_factory=list)
+    record_ids: list[str] = field(default_factory=list)
+
+
+class PendingReviewCollector:
+    """Collects OOV, scope-mismatch, ambiguous-brand, and invalid-open-value predictions."""
+
+    def __init__(self, lexicon: ConceptLexicon) -> None:
+        self._lexicon_version = lexicon.lexicon_version
+        self._normalization_version = lexicon.normalization_version or NORMALIZATION_VERSION
+        self._buckets: dict[tuple[str, str, str | None, str, str], _PendingBucket] = {}
+
+    def add(
+        self,
+        *,
+        attr_code: str,
+        category_scope: str,
+        brand_scope: str | None,
+        raw_value: str,
+        lookup: LookupResult,
+        record_id: str,
+    ) -> None:
+        if lookup.matched:
+            return
+        key = (attr_code, category_scope, brand_scope, lookup.normalized_key, lookup.reason)
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            bucket = _PendingBucket(
+                lexicon_version=self._lexicon_version,
+                normalization_version=self._normalization_version,
+                attr_code=attr_code,
+                category_scope=category_scope,
+                brand_scope=brand_scope,
+                normalized_key=lookup.normalized_key,
+                reason=lookup.reason,
+            )
+            self._buckets[key] = bucket
+        bucket.count += 1
+        raw_s = str(raw_value)
+        if raw_s not in bucket.raw_examples and len(bucket.raw_examples) < 5:
+            bucket.raw_examples.append(raw_s)
+        if record_id not in bucket.record_ids:
+            bucket.record_ids.append(record_id)
+
+    def to_list(self, *, include_record_ids: bool = True) -> list[dict[str, Any]]:
+        items = sorted(
+            self._buckets.values(),
+            key=lambda b: (-b.count, b.attr_code, b.category_scope, b.normalized_key, b.reason),
+        )
+        out: list[dict[str, Any]] = []
+        for b in items:
+            row: dict[str, Any] = {
+                "lexicon_version": b.lexicon_version,
+                "normalization_version": b.normalization_version,
+                "attr_code": b.attr_code,
+                "category_scope": b.category_scope,
+                "brand_scope": b.brand_scope,
+                "normalized_key": b.normalized_key,
+                "reason": b.reason,
+                "count": b.count,
+                "raw_examples": list(b.raw_examples),
+            }
+            if include_record_ids:
+                row["record_ids"] = list(b.record_ids)
+            out.append(row)
+        return out
+
+
+def _is_pred_record_failed(pred: PredictionRecord | None) -> bool:
+    if pred is None:
+        return False
+    return normalize_format(pred.item_status) == "failed"
+
+
+def _gold_brand_scope(gold_rec: GoldRecord) -> str | None:
+    """Return text/structured-evidenced gold brand concept_id for series disambiguation (review risk #3)."""
+    bslot = gold_rec.attributes.get("brand")
+    if bslot is None:
+        return None
+    if bslot.status == "value" and bslot.is_text_or_structured and bslot.concept_id:
+        return bslot.concept_id
+    return None
+
+
+def _is_multi_attr(attr_code: str, lexicon: ConceptLexicon) -> bool:
+    rule = lexicon.attribute_rules.get(attr_code) or {}
+    if "multi_value" in rule:
+        return bool(rule["multi_value"])
+    return attr_code == "functions"
+
+
+def _classify_scalar_prediction(
+    pred: PredictionRecord | None,
+    attr_code: str,
+    *,
+    lexicon: ConceptLexicon,
+    category_label: str,
+    brand_scope: str | None,
+    pending: PendingReviewCollector | None,
+    record_id: str,
+) -> tuple[str, LookupResult | None, Any]:
+    """Return `(state, lookup_result, raw_val)`.
+
+    state is one of: `"missing_row"`, `"record_failed"`, `"slot_failed"`, `"abstain"`, `"answered"`.
+    """
+    if pred is None:
+        return "missing_row", None, None
+    if _is_pred_record_failed(pred):
+        return "record_failed", None, None
+    if attr_code not in pred.attributes:
+        return "abstain", None, None
+    raw_val = pred.attributes[attr_code]
+    sentinel = detect_status_sentinel(raw_val)
+    if sentinel == "MISSING":
+        return "abstain", None, raw_val
+    if sentinel == "FAILED":
+        return "slot_failed", None, raw_val
+
+    lookup = lexicon.lookup(
+        attr_code,
+        raw_val,
+        category=category_label,
+        brand_concept_id=brand_scope if attr_code == "series" else None,
+    )
+    if not lookup.matched and pending is not None:
+        pending.add(
+            attr_code=attr_code,
+            category_scope=category_label,
+            brand_scope=brand_scope if attr_code == "series" else None,
+            raw_value=str(raw_val),
+            lookup=lookup,
+            record_id=record_id,
+        )
+    return "answered", lookup, raw_val
+
+
+def _classify_multivalue_prediction(
+    pred: PredictionRecord | None,
+    attr_code: str,
+    *,
+    lexicon: ConceptLexicon,
+    category_label: str,
+    pending: PendingReviewCollector | None,
+    record_id: str,
+) -> tuple[str, list[tuple[str, LookupResult]]]:
+    """Classify a multi-value prediction slot (e.g. `functions`)."""
+    if pred is None:
+        return "missing_row", []
+    if _is_pred_record_failed(pred):
+        return "record_failed", []
+    if attr_code not in pred.attributes:
+        return "abstain", []
+    raw_val = pred.attributes[attr_code]
+    sentinel = detect_status_sentinel(raw_val)
+    if sentinel == "MISSING":
+        return "abstain", []
+    if sentinel == "FAILED":
+        return "slot_failed", []
+
+    if isinstance(raw_val, list):
+        items = [str(x) for x in raw_val if detect_status_sentinel(x) != "MISSING"]
+        if any(detect_status_sentinel(x) == "FAILED" for x in raw_val):
+            return "slot_failed", []
+        if not items:
+            return "abstain", []
+    else:
+        items = [str(raw_val)]
+
+    resolved: list[tuple[str, LookupResult]] = []
+    for elem in items:
+        lk = lexicon.lookup(attr_code, elem, category=category_label, brand_concept_id=None)
+        if not lk.matched and pending is not None:
+            pending.add(
+                attr_code=attr_code,
+                category_scope=category_label,
+                brand_scope=None,
+                raw_value=elem,
+                lookup=lk,
+                record_id=record_id,
+            )
+        resolved.append((elem, lk))
+    return "answered", resolved
+
+
+# ------------------------------------------------------------------------------
+# A1: Primary Category Routing
+# ------------------------------------------------------------------------------
+
+
+def score_a1(
+    gold_records: list[GoldRecord],
+    predictions: Mapping[str, PredictionRecord],
+    lexicon: ConceptLexicon,
+    *,
+    pending: PendingReviewCollector | None = None,
+) -> dict[str, Any]:
+    """Score A1: overall accuracy >= 98% AND hard-negative false-target rate <= 2%."""
+    target_cats = lexicon.target_category_ids()
+    non_target_id = lexicon.non_target_category_id()
+
+    total = len(gold_records)
+    correct = 0
+    missing_rows = 0
+    failed_rows = 0
+    abstain_rows = 0
+    other_rows = 0
+    oov_rows = 0
+
+    hn_total = 0
+    hn_correct = 0
+    hn_false_target = 0
+    hn_other = 0
+    hn_nontarget_total = 0
+    hn_nontarget_false_target = 0
+
+    per_cat: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "correct": 0})
+
+    for g in gold_records:
+        gold_cat = g.category_concept_id
+        gold_label = lexicon.get_category_label(gold_cat)
+        per_cat[gold_label]["total"] += 1
+
+        is_hn = g.role == "hard_negative"
+        if is_hn:
+            hn_total += 1
+            if gold_cat == non_target_id:
+                hn_nontarget_total += 1
+
+        pred = predictions.get(g.record_id)
+        pred_cat_id: str | None = None
+        is_other = False
+
+        if pred is None:
+            missing_rows += 1
+        elif _is_pred_record_failed(pred):
+            failed_rows += 1
+        else:
+            raw_cat = pred.category
+            sent = detect_status_sentinel(raw_cat)
+            if sent == "MISSING":
+                abstain_rows += 1
+            elif sent == "FAILED":
+                failed_rows += 1
+            else:
+                norm_cat = normalize_format(raw_cat)
+                if norm_cat in ("其他", "other"):
+                    is_other = True
+                    other_rows += 1
+                lk = lexicon.lookup("category", str(raw_cat), category="*", brand_concept_id=None)
+                if lk.matched and lk.concept_id is not None:
+                    pred_cat_id = lk.concept_id
+                else:
+                    oov_rows += 1
+                    if pending is not None:
+                        pending.add(
+                            attr_code="category",
+                            category_scope="*",
+                            brand_scope=None,
+                            raw_value=str(raw_cat),
+                            lookup=lk,
+                            record_id=g.record_id,
+                        )
+
+        is_correct = pred_cat_id is not None and pred_cat_id == gold_cat
+        if is_correct:
+            correct += 1
+            per_cat[gold_label]["correct"] += 1
+            if is_hn:
+                hn_correct += 1
+        elif is_hn:
+            if is_other:
+                hn_other += 1
+            # Misrouted into ONE of the 6 target categories (and != gold_cat)
+            if pred_cat_id is not None and pred_cat_id in target_cats and pred_cat_id != gold_cat:
+                hn_false_target += 1
+                if gold_cat == non_target_id:
+                    hn_nontarget_false_target += 1
+
+    if total == 0:
+        status = "unverifiable"
+        overall_pass = None
+        hn_pass = None
+    else:
+        overall_pass = check_rate_gate(correct, total, ">=", 98, 100)
+        if hn_total == 0:
+            hn_pass = None
+            status = "unverifiable"
+        else:
+            hn_pass = check_rate_gate(hn_false_target, hn_total, "<=", 2, 100)
+            status = "pass" if (overall_pass and hn_pass) else "fail"
+
+    return {
+        "metric": "A1",
+        "status": status,
+        "overall": {
+            "correct": correct,
+            "errors": total - correct,
+            "total": total,
+            "rate": _safe_rate(correct, total),
+            "threshold": ">= 98%",
+            "passed": overall_pass,
+        },
+        "hard_negative_false_target": {
+            "false_target_count": hn_false_target,
+            "total": hn_total,
+            "rate": _safe_rate(hn_false_target, hn_total),
+            "threshold": "<= 2%",
+            "passed": hn_pass,
+        },
+        "diagnostics": {
+            "missing_rows": missing_rows,
+            "failed_rows": failed_rows,
+            "abstain_rows": abstain_rows,
+            "other_rows": other_rows,
+            "oov_rows": oov_rows,
+            "hn_all_errors": hn_total - hn_correct,
+            "hn_all_error_rate": _safe_rate(hn_total - hn_correct, hn_total),
+            "hn_other_count": hn_other,
+            "hn_other_rate": _safe_rate(hn_other, hn_total),
+            "nontarget_hn_false_target": hn_nontarget_false_target,
+            "nontarget_hn_total": hn_nontarget_total,
+            "nontarget_hn_false_target_rate": _safe_rate(hn_nontarget_false_target, hn_nontarget_total),
+            "per_category": {
+                k: {**v, "rate": _safe_rate(v["correct"], v["total"])}
+                for k, v in sorted(per_cat.items())
+            },
+        },
+    }
+
+
+# ------------------------------------------------------------------------------
+# A2 (Text/Structured Precision), A3 (Evidenced Recall), A5 (Visual Completion)
+# ------------------------------------------------------------------------------
+
+
+def score_a2_a3_a5(
+    gold_records: list[GoldRecord],
+    predictions: Mapping[str, PredictionRecord],
+    lexicon: ConceptLexicon,
+    *,
+    pending: PendingReviewCollector | None = None,
+    min_support: int = MIN_CELL_SUPPORT,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Score A2, A3, and A5 independently per (category x attribute) with support >= 10 gating."""
+    target_cats = lexicon.target_category_ids()
+
+    # Cell accumulators keyed by (cat_label, attr_code)
+    text_cells: dict[tuple[str, str], dict[str, int]] = defaultdict(
+        lambda: {
+            "evidenced_support": 0,
+            "text_pool_answered": 0,
+            "correct": 0,
+            "errors": 0,
+            "hallucinated_on_missing": 0,
+            "answered_on_evidenced": 0,
+            "abstain": 0,
+            "failed": 0,
+            "missing_row": 0,
+            "oov_errors": 0,
+            "hierarchy_errors": 0,
+        }
+    )
+    vis_cells: dict[tuple[str, str], dict[str, int]] = defaultdict(
+        lambda: {
+            "judgeable_support": 0,
+            "visual_pool_answered": 0,
+            "correct": 0,
+            "errors": 0,
+            "hallucinated_on_missing": 0,
+            "coverage_answered": 0,
+            "excluded_unverifiable": 0,
+            "abstain": 0,
+            "failed": 0,
+            "missing_row": 0,
+            "oov_errors": 0,
+            "hierarchy_errors": 0,
+        }
+    )
+
+    for g in gold_records:
+        if g.role != "positive" or g.category_concept_id not in target_cats:
+            continue
+        cat_label = lexicon.get_category_label(g.category_concept_id)
+        applicable_attrs = get_category_attributes(cat_label, lexicon)
+        if not applicable_attrs:
+            applicable_attrs = tuple(sorted(a for a in g.attributes.keys() if a != "category"))
+        vision_allowed = get_vision_allowed_attributes(cat_label, lexicon)
+        brand_scope = _gold_brand_scope(g)
+        pred = predictions.get(g.record_id)
+
+        for attr in applicable_attrs:
+            if attr == "category":
+                continue
+            gslot = g.attributes.get(attr)
+            if gslot is None:
+                # Default unspecified slot on a positive record as MISSING with no evidence
+                gslot = GoldSlot(status="MISSING", evidence_type="none")
+
+            is_vis_allowed = attr in vision_allowed
+            is_multi = _is_multi_attr(attr, lexicon)
+            cell_key = (cat_label, attr)
+
+            # Determine pool strictly by gold evidence & vision whitelist
+            in_visual_pool = is_vis_allowed and not gslot.is_text_or_structured
+
+            if in_visual_pool:
+                vc = vis_cells[cell_key]
+                if gslot.status == "unverifiable":
+                    vc["excluded_unverifiable"] += 1
+                    continue
+
+                is_judgeable = gslot.status == "value" and gslot.is_visual
+                if is_judgeable:
+                    vc["judgeable_support"] += 1
+
+                if is_multi:
+                    state, mv_res = _classify_multivalue_prediction(
+                        pred, attr, lexicon=lexicon, category_label=cat_label, pending=pending, record_id=g.record_id
+                    )
+                else:
+                    state, lk, _ = _classify_scalar_prediction(
+                        pred,
+                        attr,
+                        lexicon=lexicon,
+                        category_label=cat_label,
+                        brand_scope=brand_scope,
+                        pending=pending,
+                        record_id=g.record_id,
+                    )
+
+                if state == "missing_row":
+                    vc["missing_row"] += 1
+                elif state in ("record_failed", "slot_failed"):
+                    vc["failed"] += 1
+                elif state == "abstain":
+                    vc["abstain"] += 1
+                elif state == "answered":
+                    vc["visual_pool_answered"] += 1
+                    if is_judgeable:
+                        vc["coverage_answered"] += 1
+                        if is_multi:
+                            all_hit = all(r.matched and r.concept_id is not None for _, r in mv_res)
+                            pred_set = {r.concept_id for _, r in mv_res if r.matched and r.concept_id is not None}
+                            if all_hit and pred_set == set(gslot.concept_ids):
+                                vc["correct"] += 1
+                            else:
+                                vc["errors"] += 1
+                                if not all_hit:
+                                    vc["oov_errors"] += 1
+                        else:
+                            assert lk is not None
+                            if lk.matched and lk.concept_id == gslot.concept_id:
+                                vc["correct"] += 1
+                            else:
+                                vc["errors"] += 1
+                                if not lk.matched:
+                                    vc["oov_errors"] += 1
+                                elif lk.concept_id and gslot.concept_id and lexicon.are_hierarchically_related(
+                                    lk.concept_id, gslot.concept_id
+                                ):
+                                    vc["hierarchy_errors"] += 1
+                    else:
+                        # gslot.status == "MISSING" in visual pool: guessing enters error denominator!
+                        vc["errors"] += 1
+                        vc["hallucinated_on_missing"] += 1
+                continue
+
+            # Text/structured pool (evidenced text/structured OR text-only MISSING)
+            tc = text_cells[cell_key]
+            is_evidenced = gslot.status == "value" and gslot.is_text_or_structured
+            if is_evidenced:
+                tc["evidenced_support"] += 1
+
+            if is_multi:
+                state, mv_res = _classify_multivalue_prediction(
+                    pred, attr, lexicon=lexicon, category_label=cat_label, pending=pending, record_id=g.record_id
+                )
+            else:
+                state, lk, _ = _classify_scalar_prediction(
+                    pred,
+                    attr,
+                    lexicon=lexicon,
+                    category_label=cat_label,
+                    brand_scope=brand_scope,
+                    pending=pending,
+                    record_id=g.record_id,
+                )
+
+            if state == "missing_row":
+                tc["missing_row"] += 1
+            elif state in ("record_failed", "slot_failed"):
+                tc["failed"] += 1
+            elif state == "abstain":
+                tc["abstain"] += 1
+            elif state == "answered":
+                tc["text_pool_answered"] += 1
+                if is_evidenced:
+                    tc["answered_on_evidenced"] += 1
+                    if is_multi:
+                        all_hit = all(r.matched and r.concept_id is not None for _, r in mv_res)
+                        pred_set = {r.concept_id for _, r in mv_res if r.matched and r.concept_id is not None}
+                        if all_hit and pred_set == set(gslot.concept_ids):
+                            tc["correct"] += 1
+                        else:
+                            tc["errors"] += 1
+                            if not all_hit:
+                                tc["oov_errors"] += 1
+                    else:
+                        assert lk is not None
+                        if lk.matched and lk.concept_id == gslot.concept_id:
+                            tc["correct"] += 1
+                        else:
+                            tc["errors"] += 1
+                            if not lk.matched:
+                                tc["oov_errors"] += 1
+                            elif lk.concept_id and gslot.concept_id and lexicon.are_hierarchically_related(
+                                lk.concept_id, gslot.concept_id
+                            ):
+                                tc["hierarchy_errors"] += 1
+                else:
+                    # Text-only MISSING slot guessed -> error in A2 precision!
+                    tc["errors"] += 1
+                    tc["hallucinated_on_missing"] += 1
+
+    # Assemble A2 & A3 cell results
+    a2_cells_out: dict[str, dict[str, Any]] = {}
+    a3_cells_out: dict[str, dict[str, Any]] = {}
+    a2_failed_cells: list[str] = []
+    a2_gated_cells = 0
+    a2_no_pred_cells: list[str] = []
+    a3_failed_cells: list[str] = []
+    a3_gated_cells = 0
+
+    for (cat_label, attr), tc in sorted(text_cells.items()):
+        ckey = f"{cat_label}.{attr}"
+        support = tc["evidenced_support"]
+        answered = tc["text_pool_answered"]
+        correct = tc["correct"]
+        gated = support >= min_support
+
+        # A2
+        if not gated:
+            a2_cell_status = "report_only"
+            a2_pass: bool | None = None
+        elif answered == 0:
+            a2_cell_status = "no_prediction"
+            a2_pass = None
+            a2_no_pred_cells.append(ckey)
+        else:
+            a2_gated_cells += 1
+            a2_pass = check_rate_gate(correct, answered, ">=", 95, 100)
+            a2_cell_status = "pass" if a2_pass else "fail"
+            if not a2_pass:
+                a2_failed_cells.append(ckey)
+
+        a2_cells_out[ckey] = {
+            "category": cat_label,
+            "attribute": attr,
+            "support": support,
+            "gated": gated,
+            "correct": correct,
+            "errors": tc["errors"],
+            "answered": answered,
+            "rate": _safe_rate(correct, answered),
+            "status": a2_cell_status,
+            "passed": a2_pass,
+            "hallucinated_on_missing": tc["hallucinated_on_missing"],
+            "abstain": tc["abstain"],
+            "failed": tc["failed"],
+            "missing_row": tc["missing_row"],
+            "oov_errors": tc["oov_errors"],
+            "hierarchy_errors": tc["hierarchy_errors"],
+        }
+
+        # A3
+        if not gated:
+            a3_cell_status = "report_only"
+            a3_pass: bool | None = None
+        else:
+            a3_gated_cells += 1
+            a3_pass = check_rate_gate(correct, support, ">=", 90, 100)
+            a3_cell_status = "pass" if a3_pass else "fail"
+            if not a3_pass:
+                a3_failed_cells.append(ckey)
+
+        a3_cells_out[ckey] = {
+            "category": cat_label,
+            "attribute": attr,
+            "support": support,
+            "gated": gated,
+            "correct": correct,
+            "evidenced": support,
+            "rate": _safe_rate(correct, support),
+            "answered_coverage_num": tc["answered_on_evidenced"],
+            "answered_coverage_rate": _safe_rate(tc["answered_on_evidenced"], support),
+            "status": a3_cell_status,
+            "passed": a3_pass,
+            "abstain": tc["abstain"],
+            "failed": tc["failed"],
+            "missing_row": tc["missing_row"],
+        }
+
+    # Assemble A5 cell results
+    a5_cells_out: dict[str, dict[str, Any]] = {}
+    a5_failed_cells: list[str] = []
+    a5_gated_cells = 0
+    a5_no_pred_cells: list[str] = []
+
+    for (cat_label, attr), vc in sorted(vis_cells.items()):
+        ckey = f"{cat_label}.{attr}"
+        support = vc["judgeable_support"]
+        answered = vc["visual_pool_answered"]
+        correct = vc["correct"]
+        gated = support >= min_support
+
+        if not gated:
+            a5_cell_status = "report_only"
+            a5_pass: bool | None = None
+        elif answered == 0:
+            a5_cell_status = "no_prediction"
+            a5_pass = None
+            a5_no_pred_cells.append(ckey)
+        else:
+            a5_gated_cells += 1
+            a5_pass = check_rate_gate(correct, answered, ">=", 90, 100)
+            a5_cell_status = "pass" if a5_pass else "fail"
+            if not a5_pass:
+                a5_failed_cells.append(ckey)
+
+        a5_cells_out[ckey] = {
+            "category": cat_label,
+            "attribute": attr,
+            "support": support,
+            "gated": gated,
+            "correct": correct,
+            "errors": vc["errors"],
+            "answered": answered,
+            "rate": _safe_rate(correct, answered),
+            "coverage_num": vc["coverage_answered"],
+            "coverage_den": support,
+            "coverage_rate": _safe_rate(vc["coverage_answered"], support),
+            "excluded_unverifiable": vc["excluded_unverifiable"],
+            "status": a5_cell_status,
+            "passed": a5_pass,
+            "hallucinated_on_missing": vc["hallucinated_on_missing"],
+            "abstain": vc["abstain"],
+            "failed": vc["failed"],
+            "missing_row": vc["missing_row"],
+            "oov_errors": vc["oov_errors"],
+            "hierarchy_errors": vc["hierarchy_errors"],
+        }
+
+    if a2_failed_cells:
+        a2_status = "fail"
+    elif a2_gated_cells > 0:
+        a2_status = "pass"
+    elif a2_no_pred_cells:
+        a2_status = "no_prediction"
+    else:
+        a2_status = "unverifiable"
+
+    if a3_failed_cells:
+        a3_status = "fail"
+    elif a3_gated_cells > 0:
+        a3_status = "pass"
+    else:
+        a3_status = "unverifiable"
+
+    if a5_failed_cells:
+        a5_status = "fail"
+    elif a5_gated_cells > 0:
+        a5_status = "pass"
+    elif a5_no_pred_cells:
+        a5_status = "no_prediction"
+    else:
+        a5_status = "unverifiable"
+
+    a2_report = {
+        "metric": "A2",
+        "status": a2_status,
+        "threshold": ">= 95% per (category x attribute) with support >= 10",
+        "min_support": min_support,
+        "gated_cells": a2_gated_cells,
+        "failed_cells": a2_failed_cells,
+        "no_prediction_cells": a2_no_pred_cells,
+        "cells": a2_cells_out,
+    }
+    a3_report = {
+        "metric": "A3",
+        "status": a3_status,
+        "threshold": ">= 90% per (category x attribute) with support >= 10",
+        "min_support": min_support,
+        "gated_cells": a3_gated_cells,
+        "failed_cells": a3_failed_cells,
+        "cells": a3_cells_out,
+    }
+    a5_report = {
+        "metric": "A5",
+        "status": a5_status,
+        "threshold": ">= 90% per vision-allowed (category x attribute) with support >= 10; coverage report-only",
+        "min_support": min_support,
+        "gated_cells": a5_gated_cells,
+        "failed_cells": a5_failed_cells,
+        "no_prediction_cells": a5_no_pred_cells,
+        "cells": a5_cells_out,
+    }
+    return a2_report, a3_report, a5_report
+
+
+# ------------------------------------------------------------------------------
+# A4: Hard Parameter Precision (8 declared attrs only; excludes model_code & movement_model)
+# ------------------------------------------------------------------------------
+
+
+def score_a4(
+    gold_records: list[GoldRecord],
+    predictions: Mapping[str, PredictionRecord],
+    lexicon: ConceptLexicon,
+    *,
+    pending: PendingReviewCollector | None = None,
+) -> dict[str, Any]:
+    """Score A4 globally over the 8 hard parameters (>= 98%)."""
+    target_cats = lexicon.target_category_ids()
+    hard_set = set(HARD_PARAM_ATTRS)
+
+    total_answered = 0
+    total_correct = 0
+    total_errors = 0
+    total_abstain = 0
+    total_failed = 0
+    total_missing_row = 0
+    per_attr: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"answered": 0, "correct": 0, "errors": 0, "hallucinated_on_missing": 0, "abstain": 0, "failed": 0}
+    )
+
+    for g in gold_records:
+        if g.role != "positive" or g.category_concept_id not in target_cats:
+            continue
+        cat_label = lexicon.get_category_label(g.category_concept_id)
+        applicable = get_category_attributes(cat_label, lexicon)
+        if not applicable:
+            applicable = tuple(g.attributes.keys())
+        pred = predictions.get(g.record_id)
+
+        for attr in applicable:
+            if attr not in hard_set:
+                continue
+            gslot = g.attributes.get(attr) or GoldSlot(status="MISSING", evidence_type="none")
+            pa = per_attr[attr]
+
+            state, lk, _ = _classify_scalar_prediction(
+                pred,
+                attr,
+                lexicon=lexicon,
+                category_label=cat_label,
+                brand_scope=None,
+                pending=pending,
+                record_id=g.record_id,
+            )
+            if state == "missing_row":
+                total_missing_row += 1
+            elif state in ("record_failed", "slot_failed"):
+                total_failed += 1
+                pa["failed"] += 1
+            elif state == "abstain":
+                total_abstain += 1
+                pa["abstain"] += 1
+            elif state == "answered":
+                total_answered += 1
+                pa["answered"] += 1
+                assert lk is not None
+                if (
+                    gslot.status == "value"
+                    and gslot.is_text_or_structured
+                    and lk.matched
+                    and lk.concept_id == gslot.concept_id
+                ):
+                    total_correct += 1
+                    pa["correct"] += 1
+                else:
+                    total_errors += 1
+                    pa["errors"] += 1
+                    if gslot.status != "value":
+                        pa["hallucinated_on_missing"] += 1
+
+    if total_answered == 0:
+        status = "no_prediction"
+        passed: bool | None = None
+    else:
+        passed = check_rate_gate(total_correct, total_answered, ">=", 98, 100)
+        status = "pass" if passed else "fail"
+
+    return {
+        "metric": "A4",
+        "status": status,
+        "correct": total_correct,
+        "errors": total_errors,
+        "answered": total_answered,
+        "rate": _safe_rate(total_correct, total_answered),
+        "threshold": ">= 98%",
+        "passed": passed,
+        "hard_param_attributes": list(HARD_PARAM_ATTRS),
+        "diagnostics": {
+            "abstain": total_abstain,
+            "failed": total_failed,
+            "missing_row": total_missing_row,
+            "per_attribute": {
+                k: {**v, "rate": _safe_rate(v["correct"], v["answered"])}
+                for k, v in sorted(per_attr.items())
+            },
+        },
+    }
+
+
+# ------------------------------------------------------------------------------
+# A6 (Wrong Merge = 0) & A7 (Synonym Split <= 5%)
+# ------------------------------------------------------------------------------
+
+
+def score_a6_a7(
+    gold_records: list[GoldRecord],
+    predictions: Mapping[str, PredictionRecord],
+    lexicon: ConceptLexicon,
+    *,
+    pending: PendingReviewCollector | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Score A6 & A7 globally per attribute across all categories.
+
+    Implements review risk #3 multi-value 3-state handling:
+    1. `v_i` hits lexicon concept `c` AND `c in gold_set`: enters A6 group concept set AND A7 pairs.
+    2. `v_i` hits lexicon concept `c` AND `c not in gold_set`: enters A6 group concept set only (extra_lexicon).
+    3. `v_i` is OOV: logged to `oov_grouped_members` (not fabricated); scalar collapse triggers A6 directly.
+    """
+    target_cats = lexicon.target_category_ids()
+
+    # A6 structures: attr -> group_id -> ...
+    group_true_concepts: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    group_pred_concepts: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    group_categories: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    group_member_records: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+
+    # A7 structures: attr -> true_concept_id -> set of unique (record_id, group_id)
+    concept_members: dict[str, dict[str, set[tuple[str, str]]]] = defaultdict(lambda: defaultdict(set))
+
+    total_grouped_members = 0
+    ungrouped_members = 0
+    oov_grouped_members = 0
+    extra_lexicon_grouped_members = 0
+    missing_gold_grouped_members = 0
+    scalar_collapse_events: list[dict[str, Any]] = []
+
+    for g in gold_records:
+        if g.role != "positive" or g.category_concept_id not in target_cats:
+            continue
+        pred = predictions.get(g.record_id)
+        if pred is None or _is_pred_record_failed(pred):
+            continue
+
+        cat_label = lexicon.get_category_label(g.category_concept_id)
+        applicable = get_category_attributes(cat_label, lexicon)
+        if not applicable:
+            applicable = tuple(sorted(a for a in g.attributes.keys() if a != "category"))
+        brand_scope = _gold_brand_scope(g)
+
+        for attr in applicable:
+            if attr == "category":
+                continue
+            gslot = g.attributes.get(attr)
+            if attr not in pred.attributes:
+                continue
+            raw_val = pred.attributes[attr]
+            if detect_status_sentinel(raw_val) is not None:
+                continue
+
+            is_multi = _is_multi_attr(attr, lexicon) or isinstance(raw_val, list)
+
+            if is_multi:
+                gold_set = set(gslot.concept_ids) if (gslot is not None and gslot.status == "value") else set()
+                # Check scalar collapse of multiple gold concepts onto a single scalar group_id
+                if attr in pred.scalar_group_collapsed_multivalue:
+                    collapsed_gid = pred.scalar_group_collapsed_multivalue[attr]
+                    scalar_collapse_events.append(
+                        {"record_id": g.record_id, "attr_code": attr, "group_id": collapsed_gid}
+                    )
+                    if len(gold_set) >= 2:
+                        for gc in gold_set:
+                            group_true_concepts[attr][collapsed_gid].add(gc)
+                        group_categories[attr][collapsed_gid].add(cat_label)
+                        group_member_records[attr][collapsed_gid].add(g.record_id)
+
+                pairs = pred.paired_multivalue.get(attr, ())
+                seen_item_concept_group: set[tuple[str, str]] = set()
+                for elem_val, gid in pairs:
+                    if detect_status_sentinel(elem_val) is not None:
+                        continue
+                    if not gid:
+                        ungrouped_members += 1
+                        continue
+                    total_grouped_members += 1
+                    lk = lexicon.lookup(attr, elem_val, category=cat_label, brand_concept_id=None)
+                    if lk.matched and lk.concept_id is not None:
+                        cid = lk.concept_id
+                        if (cid, gid) in seen_item_concept_group:
+                            continue
+                        seen_item_concept_group.add((cid, gid))
+
+                        # Both State 1 (in gold_set) and State 2 (extra valid lexicon concept) enter A6!
+                        group_true_concepts[attr][gid].add(cid)
+                        group_pred_concepts[attr][gid].add(cid)
+                        group_categories[attr][gid].add(cat_label)
+                        group_member_records[attr][gid].add(g.record_id)
+
+                        if cid in gold_set:
+                            # State 1: enters A7 true-concept synonym pair stats
+                            concept_members[attr][cid].add((g.record_id, gid))
+                        else:
+                            # State 2: valid lexicon concept not in this record's gold
+                            extra_lexicon_grouped_members += 1
+                    else:
+                        # State 3: OOV grouped member
+                        oov_grouped_members += 1
+                        if pending is not None:
+                            pending.add(
+                                attr_code=attr,
+                                category_scope=cat_label,
+                                brand_scope=None,
+                                raw_value=elem_val,
+                                lookup=lk,
+                                record_id=g.record_id,
+                            )
+                continue
+
+            # Scalar attribute
+            raw_gid = pred.groups.get(attr)
+            gid = raw_gid.strip() if isinstance(raw_gid, str) and raw_gid.strip() else None
+            if gid is None:
+                ungrouped_members += 1
+                continue
+
+            total_grouped_members += 1
+            lk = lexicon.lookup(
+                attr,
+                raw_val,
+                category=cat_label,
+                brand_concept_id=brand_scope if attr == "series" else None,
+            )
+            pred_tag = lk.concept_id if (lk.matched and lk.concept_id is not None) else f"OOV:{lk.normalized_key}"
+
+            if gslot is None or gslot.status != "value" or not gslot.concept_id:
+                missing_gold_grouped_members += 1
+                continue
+
+            gold_cid = gslot.concept_id
+            group_true_concepts[attr][gid].add(gold_cid)
+            group_pred_concepts[attr][gid].add(pred_tag)
+            group_categories[attr][gid].add(cat_label)
+            group_member_records[attr][gid].add(g.record_id)
+            concept_members[attr][gold_cid].add((g.record_id, gid))
+
+    # Compute A6 wrong merges
+    wrong_merge_details: list[dict[str, Any]] = []
+    per_attr_a6: dict[str, dict[str, int]] = {}
+    true_grouping_merges = 0
+    upstream_spillover_merges = 0
+
+    for attr, grp_map in sorted(group_true_concepts.items()):
+        wm_cnt = 0
+        for gid, cset in sorted(grp_map.items()):
+            if len(cset) >= 2:
+                wm_cnt += 1
+                sorted_cs = sorted(cset)
+                pred_cs = sorted(group_pred_concepts[attr].get(gid, set()))
+                cats = sorted(group_categories[attr].get(gid, set()))
+                has_hierarchy = any(
+                    lexicon.are_hierarchically_related(sorted_cs[i], sorted_cs[j])
+                    for i in range(len(sorted_cs))
+                    for j in range(i + 1, len(sorted_cs))
+                )
+                is_cross_cat = len(cats) >= 2
+                if len(pred_cs) <= 1:
+                    attribution = "upstream_extraction_misprediction_spillover"
+                    upstream_spillover_merges += 1
+                else:
+                    attribution = "true_grouping_wrong_merge"
+                    true_grouping_merges += 1
+                wrong_merge_details.append(
+                    {
+                        "attr_code": attr,
+                        "group_id": gid,
+                        "true_concepts": sorted_cs,
+                        "predicted_concepts": pred_cs,
+                        "categories": cats,
+                        "record_count": len(group_member_records[attr].get(gid, set())),
+                        "has_hierarchy_collapse": has_hierarchy,
+                        "is_cross_category": is_cross_cat,
+                        "attribution": attribution,
+                    }
+                )
+        per_attr_a6[attr] = {"total_groups": len(grp_map), "wrong_merge_groups": wm_cnt}
+
+    wrong_merge_total = len(wrong_merge_details)
+    if total_grouped_members == 0 and not scalar_collapse_events:
+        a6_status = "unverifiable"
+        a6_passed: bool | None = None
+    else:
+        a6_passed = wrong_merge_total == 0
+        a6_status = "pass" if a6_passed else "fail"
+
+    a6_report = {
+        "metric": "A6",
+        "status": a6_status,
+        "wrong_merge_groups": wrong_merge_total,
+        "total_grouped_members": total_grouped_members,
+        "threshold": "= 0",
+        "passed": a6_passed,
+        "per_attribute": per_attr_a6,
+        "wrong_merge_details": wrong_merge_details,
+        "diagnostics": {
+            "true_grouping_wrong_merges": true_grouping_merges,
+            "upstream_misprediction_spillover_merges": upstream_spillover_merges,
+            "ungrouped_members": ungrouped_members,
+            "oov_grouped_members": oov_grouped_members,
+            "extra_lexicon_grouped_members": extra_lexicon_grouped_members,
+            "missing_gold_grouped_members": missing_gold_grouped_members,
+            "scalar_collapse_events": scalar_collapse_events,
+        },
+    }
+
+    # Compute A7 synonym splits: C(n, 2) - sum C(n_i, 2)
+    total_syn_pairs = 0
+    total_split_pairs = 0
+    per_attr_a7: dict[str, dict[str, Any]] = {}
+
+    for attr, cmap in sorted(concept_members.items()):
+        attr_total_pairs = 0
+        attr_split_pairs = 0
+        for cid, members in sorted(cmap.items()):
+            n = len(members)
+            if n < 2:
+                continue
+            by_gid: dict[str, int] = defaultdict(int)
+            for _rid, gid in members:
+                by_gid[gid] += 1
+            c_n_2 = n * (n - 1) // 2
+            same_pairs = sum(cnt * (cnt - 1) // 2 for cnt in by_gid.values())
+            attr_total_pairs += c_n_2
+            attr_split_pairs += c_n_2 - same_pairs
+        total_syn_pairs += attr_total_pairs
+        total_split_pairs += attr_split_pairs
+        per_attr_a7[attr] = {
+            "split_pairs": attr_split_pairs,
+            "total_pairs": attr_total_pairs,
+            "rate": _safe_rate(attr_split_pairs, attr_total_pairs),
+        }
+
+    if total_syn_pairs == 0:
+        a7_status = "unverifiable"
+        a7_passed: bool | None = None
+    else:
+        a7_passed = check_rate_gate(total_split_pairs, total_syn_pairs, "<=", 5, 100)
+        a7_status = "pass" if a7_passed else "fail"
+
+    a7_report = {
+        "metric": "A7",
+        "status": a7_status,
+        "split_pairs": total_split_pairs,
+        "total_synonym_pairs": total_syn_pairs,
+        "rate": _safe_rate(total_split_pairs, total_syn_pairs),
+        "threshold": "<= 5%",
+        "passed": a7_passed,
+        "per_attribute": per_attr_a7,
+        "diagnostics": {
+            "ungrouped_members": ungrouped_members,
+            "oov_grouped_members": oov_grouped_members,
+            "extra_lexicon_grouped_members": extra_lexicon_grouped_members,
+        },
+    }
+
+    return a6_report, a7_report
+
+
+# ------------------------------------------------------------------------------
+# A8 (Incremental 50+50 vs 100) & A9 (Order Invariance)
+# ------------------------------------------------------------------------------
+
+
+def _extract_attr_partition(
+    run_preds: Mapping[str, PredictionRecord],
+    expected_ids: list[str],
+    attr_code: str,
+    lexicon: ConceptLexicon,
+    gold_by_id: Mapping[str, GoldRecord] | None = None,
+) -> tuple[frozenset[frozenset[Any]], frozenset[Any]]:
+    """Build group-ID-invariant partition `(blocks, ungrouped)` for one attribute."""
+    groups_map: dict[str, set[Any]] = defaultdict(set)
+    ungrouped: set[Any] = set()
+    is_multi = _is_multi_attr(attr_code, lexicon)
+
+    for rid in expected_ids:
+        pred = run_preds.get(rid)
+        if pred is None or _is_pred_record_failed(pred):
+            continue
+        if attr_code not in pred.attributes:
+            continue
+        raw_val = pred.attributes[attr_code]
+        if detect_status_sentinel(raw_val) is not None:
+            continue
+
+        g_rec = gold_by_id.get(rid) if gold_by_id else None
+        cat_label = (
+            lexicon.get_category_label(g_rec.category_concept_id)
+            if g_rec is not None
+            else (pred.category or "*")
+        )
+        brand_scope = _gold_brand_scope(g_rec) if g_rec is not None else None
+
+        if is_multi or isinstance(raw_val, list):
+            pairs = pred.paired_multivalue.get(attr_code, ())
+            for elem_val, gid in pairs:
+                if detect_status_sentinel(elem_val) is not None:
+                    continue
+                lk = lexicon.lookup(attr_code, elem_val, category=cat_label, brand_concept_id=None)
+                if lk.matched and lk.concept_id is not None:
+                    member_id: Any = (rid, attr_code, f"concept:{lk.concept_id}")
+                else:
+                    member_id = (rid, attr_code, f"oov:{cat_label}:{brand_scope or ''}:{lk.normalized_key}")
+                if gid:
+                    groups_map[gid].add(member_id)
+                else:
+                    ungrouped.add(member_id)
+        else:
+            raw_gid = pred.groups.get(attr_code)
+            gid = raw_gid.strip() if isinstance(raw_gid, str) and raw_gid.strip() else None
+            member_id = rid
+            if gid:
+                groups_map[gid].add(member_id)
+            else:
+                ungrouped.add(member_id)
+
+    blocks = frozenset(frozenset(members) for members in groups_map.values() if members)
+    return blocks, frozenset(ungrouped)
+
+
+def score_a8_or_a9(
+    metric: Literal["A8", "A9"],
+    run_a: Mapping[str, PredictionRecord],
+    run_b: Mapping[str, PredictionRecord],
+    expected_record_ids: Iterable[str],
+    lexicon: ConceptLexicon,
+    *,
+    gold_records: list[GoldRecord] | None = None,
+    attributes: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Score partition consistency across two runs (invariant to group ID renaming)."""
+    exp_ids = list(dict.fromkeys(str(x) for x in expected_record_ids))
+    missing_a = sorted(rid for rid in exp_ids if rid not in run_a)
+    missing_b = sorted(rid for rid in exp_ids if rid not in run_b)
+
+    gold_by_id = {g.record_id: g for g in (gold_records or [])}
+
+    if attributes is not None:
+        attr_list = sorted({str(a) for a in attributes if str(a) != "category"})
+    else:
+        seen_attrs: set[str] = set()
+        for rid in exp_ids:
+            for run in (run_a, run_b):
+                p = run.get(rid)
+                if p is not None:
+                    seen_attrs.update(k for k in p.attributes.keys() if k != "category")
+        attr_list = sorted(seen_attrs)
+
+    comparable = 0
+    consistent = 0
+    unobserved_attrs: list[str] = []
+    divergent_attrs: list[str] = []
+    per_attr: dict[str, dict[str, Any]] = {}
+
+    for attr in attr_list:
+        blocks_a, ung_a = _extract_attr_partition(run_a, exp_ids, attr, lexicon, gold_by_id)
+        blocks_b, ung_b = _extract_attr_partition(run_b, exp_ids, attr, lexicon, gold_by_id)
+        if not blocks_a and not blocks_b and not ung_a and not ung_b:
+            unobserved_attrs.append(attr)
+            per_attr[attr] = {"status": "unobserved", "consistent": None}
+            continue
+        comparable += 1
+        same = (blocks_a == blocks_b) and (ung_a == ung_b)
+        if same:
+            consistent += 1
+        else:
+            divergent_attrs.append(attr)
+        per_attr[attr] = {
+            "status": "consistent" if same else "divergent",
+            "consistent": same,
+            "groups_a": len(blocks_a),
+            "groups_b": len(blocks_b),
+            "ungrouped_a": len(ung_a),
+            "ungrouped_b": len(ung_b),
+        }
+
+    manifest_ok = (len(missing_a) == 0) and (len(missing_b) == 0) and (len(exp_ids) > 0)
+
+    if not exp_ids:
+        status = "unverifiable"
+        passed: bool | None = None
+    elif not manifest_ok:
+        status = "fail"
+        passed = False
+    elif comparable == 0:
+        status = "unverifiable"
+        passed = None
+    else:
+        passed = check_rate_gate(consistent, comparable, ">=", 95, 100)
+        status = "pass" if passed else "fail"
+
+    return {
+        "metric": metric,
+        "status": status,
+        "consistent_attributes": consistent,
+        "comparable_attributes": comparable,
+        "rate": _safe_rate(consistent, comparable),
+        "threshold": ">= 95%",
+        "passed": passed,
+        "expected_record_count": len(exp_ids),
+        "manifest_complete": manifest_ok,
+        "missing_expected_ids_a": missing_a,
+        "missing_expected_ids_b": missing_b,
+        "divergent_attributes": divergent_attrs,
+        "unobserved_attributes": unobserved_attrs,
+        "per_attribute": per_attr,
+    }
+
+
+# ------------------------------------------------------------------------------
+# A10: hitCount Ledger Accuracy (Deviation = 0)
+# ------------------------------------------------------------------------------
+
+
+def _is_valid_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def score_a10(snapshot: LedgerSnapshot) -> dict[str, Any]:
+    """Score A10 ledger integrity across all active/pending groups including 0-member groups."""
+    invalid_sources = {"", "missing", "self_backfilled", "none"}
+    if snapshot.recorded_source.strip().lower() in invalid_sources:
+        return {
+            "metric": "A10",
+            "status": "unverifiable",
+            "reason": f"No independent recorded hitCount source ({snapshot.recorded_source!r}).",
+            "recorded_source": snapshot.recorded_source,
+            "actual_source": snapshot.actual_source,
+            "total_groups": len(snapshot.groups),
+            "drift_groups": 0,
+            "incomplete_groups": 0,
+            "material_conflict_groups": 0,
+            "missing_groups": len(snapshot.actual_only_group_ids) + len(snapshot.recorded_only_group_ids),
+            "threshold": "deviation = 0",
+            "passed": None,
+        }
+
+    drift_details: list[dict[str, Any]] = []
+    incomplete_details: list[dict[str, Any]] = []
+    conflict_details: list[dict[str, Any]] = []
+    zero_zero_groups = 0
+
+    for g in snapshot.groups:
+        # 1. Validate recorded_hit_count (0 IS valid; missing/NULL/negative/bool is incomplete!)
+        if not g.has_recorded_field or not _is_valid_nonneg_int(g.recorded_hit_count):
+            incomplete_details.append(
+                {
+                    "group_id": g.group_id,
+                    "attr_code": g.attr_code,
+                    "reason": "recorded_hit_count_null_or_missing",
+                    "recorded_hit_count": g.recorded_hit_count,
+                }
+            )
+            continue
+
+        rec_cnt = int(g.recorded_hit_count)
+
+        # 2. Validate actual side (item_keys and/or distinct_item_count)
+        if not g.has_item_keys and not g.has_distinct_item_count:
+            incomplete_details.append(
+                {
+                    "group_id": g.group_id,
+                    "attr_code": g.attr_code,
+                    "reason": "actual_membership_missing",
+                }
+            )
+            continue
+
+        keys_cnt: int | None = None
+        if g.has_item_keys:
+            if not isinstance(g.item_keys, list):
+                incomplete_details.append(
+                    {
+                        "group_id": g.group_id,
+                        "attr_code": g.attr_code,
+                        "reason": "invalid_item_keys_type",
+                    }
+                )
+                continue
+            keys_cnt = len({str(k) for k in g.item_keys})
+
+        decl_cnt: int | None = None
+        if g.has_distinct_item_count:
+            if not _is_valid_nonneg_int(g.distinct_item_count):
+                incomplete_details.append(
+                    {
+                        "group_id": g.group_id,
+                        "attr_code": g.attr_code,
+                        "reason": "invalid_distinct_item_count",
+                        "distinct_item_count": g.distinct_item_count,
+                    }
+                )
+                continue
+            decl_cnt = int(g.distinct_item_count)
+
+        if keys_cnt is not None and decl_cnt is not None and keys_cnt != decl_cnt:
+            conflict_details.append(
+                {
+                    "group_id": g.group_id,
+                    "attr_code": g.attr_code,
+                    "item_keys_distinct_count": keys_cnt,
+                    "declared_distinct_item_count": decl_cnt,
+                }
+            )
+            continue
+
+        actual_cnt = keys_cnt if keys_cnt is not None else decl_cnt
+        assert actual_cnt is not None
+
+        if rec_cnt == 0 and actual_cnt == 0:
+            zero_zero_groups += 1
+        elif rec_cnt != actual_cnt:
+            drift_details.append(
+                {
+                    "group_id": g.group_id,
+                    "attr_code": g.attr_code,
+                    "recorded_hit_count": rec_cnt,
+                    "actual_distinct_items": actual_cnt,
+                    "drift": rec_cnt - actual_cnt,
+                }
+            )
+
+    missing_group_details = [
+        {"group_id": gid, "reason": "present_in_actual_missing_from_recorded"}
+        for gid in snapshot.actual_only_group_ids
+    ] + [
+        {"group_id": gid, "reason": "present_in_recorded_missing_from_actual"}
+        for gid in snapshot.recorded_only_group_ids
+    ]
+
+    total_checked = len(snapshot.groups) + len(missing_group_details)
+    if total_checked == 0:
+        status = "unverifiable"
+        passed: bool | None = None
+    else:
+        passed = (
+            len(drift_details) == 0
+            and len(incomplete_details) == 0
+            and len(conflict_details) == 0
+            and len(missing_group_details) == 0
+        )
+        status = "pass" if passed else "fail"
+
+    return {
+        "metric": "A10",
+        "status": status,
+        "recorded_source": snapshot.recorded_source,
+        "actual_source": snapshot.actual_source,
+        "total_groups": total_checked,
+        "zero_zero_groups": zero_zero_groups,
+        "drift_groups": len(drift_details),
+        "incomplete_groups": len(incomplete_details),
+        "material_conflict_groups": len(conflict_details),
+        "missing_groups": len(missing_group_details),
+        "threshold": "deviation = 0",
+        "passed": passed,
+        "drift_details": drift_details,
+        "incomplete_details": incomplete_details,
+        "conflict_details": conflict_details,
+        "missing_group_details": missing_group_details,
+    }
+
+
+# ------------------------------------------------------------------------------
+# A11: Fault Handling (100% explicit FAILED)
+# ------------------------------------------------------------------------------
+
+
+def score_a11(
+    injections: list[FaultInjection],
+    predictions: Mapping[str, PredictionRecord],
+) -> dict[str, Any]:
+    """Score A11: 100% of injected faults must be explicitly marked FAILED at injected scope."""
+    total = len(injections)
+    if total == 0:
+        return {
+            "metric": "A11",
+            "status": "unverifiable",
+            "marked_failed": 0,
+            "total_injected": 0,
+            "rate": None,
+            "threshold": "= 100%",
+            "passed": None,
+            "missed_injections": [],
+            "by_fault_type": {},
+        }
+
+    marked = 0
+    missed: list[dict[str, Any]] = []
+    by_type: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "marked_failed": 0})
+
+    for inj in injections:
+        by_type[inj.fault_type]["total"] += 1
+        pred = predictions.get(inj.record_id)
+        if pred is None:
+            missed.append(
+                {
+                    "record_id": inj.record_id,
+                    "fault_type": inj.fault_type,
+                    "scope": inj.scope,
+                    "attr_code": inj.attr_code,
+                    "reason": "missing_record",
+                }
+            )
+            continue
+
+        if inj.scope == "record":
+            st_ok = normalize_format(pred.item_status) == "failed"
+            cat_ok = (pred.category is None) or (normalize_format(pred.category) == "failed")
+            if st_ok and cat_ok:
+                marked += 1
+                by_type[inj.fault_type]["marked_failed"] += 1
+            else:
+                missed.append(
+                    {
+                        "record_id": inj.record_id,
+                        "fault_type": inj.fault_type,
+                        "scope": inj.scope,
+                        "attr_code": None,
+                        "observed_item_status": pred.item_status,
+                        "observed_category": pred.category,
+                        "reason": "record_not_marked_failed",
+                    }
+                )
+        else:
+            assert inj.attr_code is not None
+            if inj.attr_code not in pred.attributes:
+                missed.append(
+                    {
+                        "record_id": inj.record_id,
+                        "fault_type": inj.fault_type,
+                        "scope": inj.scope,
+                        "attr_code": inj.attr_code,
+                        "reason": "missing_attribute_slot",
+                    }
+                )
+                continue
+            val = pred.attributes[inj.attr_code]
+            if isinstance(val, str) and normalize_format(val) == "failed":
+                marked += 1
+                by_type[inj.fault_type]["marked_failed"] += 1
+            else:
+                missed.append(
+                    {
+                        "record_id": inj.record_id,
+                        "fault_type": inj.fault_type,
+                        "scope": inj.scope,
+                        "attr_code": inj.attr_code,
+                        "observed_value": val,
+                        "reason": "attribute_not_marked_failed",
+                    }
+                )
+
+    passed = marked == total
+    return {
+        "metric": "A11",
+        "status": "pass" if passed else "fail",
+        "marked_failed": marked,
+        "total_injected": total,
+        "rate": _safe_rate(marked, total),
+        "threshold": "= 100%",
+        "passed": passed,
+        "missed_injections": missed,
+        "by_fault_type": {
+            k: {**v, "rate": _safe_rate(v["marked_failed"], v["total"])}
+            for k, v in sorted(by_type.items())
+        },
+    }
+
+
+# ------------------------------------------------------------------------------
+# Unified Suite Evaluation & Shared-Object Markdown Renderer
+# ------------------------------------------------------------------------------
+
+
+def _gate_entry(metric: str, threshold: str, status: str, summary: str) -> dict[str, Any]:
+    return {
+        "metric": metric,
+        "threshold": threshold,
+        "status": status,  # "pass" | "fail" | "no_prediction" | "unverifiable" | "not_evaluated"
+        "summary": summary,
+    }
+
+
+def _fmt_pct(rate: float | None) -> str:
+    if rate is None:
+        return "N/A"
+    return f"{rate * 100:.2f}%"
+
+
+def evaluate_suite(
+    *,
+    lexicon: ConceptLexicon,
+    gold_records: list[GoldRecord] | None = None,
+    predictions: Mapping[str, PredictionRecord] | None = None,
+    a8_runs: tuple[Mapping[str, PredictionRecord], Mapping[str, PredictionRecord], list[str]] | None = None,
+    a9_runs: tuple[Mapping[str, PredictionRecord], Mapping[str, PredictionRecord], list[str]] | None = None,
+    ledger_snapshot: LedgerSnapshot | None = None,
+    fault_injections: list[FaultInjection] | None = None,
+    fault_predictions: Mapping[str, PredictionRecord] | None = None,
+    min_support: int = MIN_CELL_SUPPORT,
+    include_pending_record_ids: bool = True,
+) -> dict[str, Any]:
+    """Run all provided A1–A11 evaluations and emit one canonical decision table."""
+    pending = PendingReviewCollector(lexicon)
+    metrics: dict[str, Any] = {}
+    gates: list[dict[str, Any]] = []
+
+    if gold_records is not None and predictions is not None:
+        a1 = score_a1(gold_records, predictions, lexicon, pending=pending)
+        a2, a3, a5 = score_a2_a3_a5(gold_records, predictions, lexicon, pending=pending, min_support=min_support)
+        a4 = score_a4(gold_records, predictions, lexicon, pending=pending)
+        a6, a7 = score_a6_a7(gold_records, predictions, lexicon, pending=pending)
+
+        metrics.update({"A1": a1, "A2": a2, "A3": a3, "A4": a4, "A5": a5, "A6": a6, "A7": a7})
+
+        gates.append(
+            _gate_entry(
+                "A1",
+                ">= 98% overall, <= 2% HN false-target",
+                a1["status"],
+                f"overall={a1['overall']['correct']}/{a1['overall']['total']} ({_fmt_pct(a1['overall']['rate'])}), "
+                f"HN_false_target={a1['hard_negative_false_target']['false_target_count']}/"
+                f"{a1['hard_negative_false_target']['total']} ({_fmt_pct(a1['hard_negative_false_target']['rate'])})",
+            )
+        )
+        gates.append(
+            _gate_entry(
+                "A2",
+                ">= 95% per (cat x attr), support >= 10",
+                a2["status"],
+                f"gated={a2['gated_cells']}, failed={len(a2['failed_cells'])}, no_pred={len(a2['no_prediction_cells'])}",
+            )
+        )
+        gates.append(
+            _gate_entry(
+                "A3",
+                ">= 90% per (cat x attr), support >= 10",
+                a3["status"],
+                f"gated={a3['gated_cells']}, failed={len(a3['failed_cells'])}",
+            )
+        )
+        gates.append(
+            _gate_entry(
+                "A4",
+                ">= 98% hard params",
+                a4["status"],
+                f"{a4['correct']}/{a4['answered']} ({_fmt_pct(a4['rate'])})",
+            )
+        )
+        gates.append(
+            _gate_entry(
+                "A5",
+                ">= 90% visual per (cat x attr), support >= 10",
+                a5["status"],
+                f"gated={a5['gated_cells']}, failed={len(a5['failed_cells'])}, no_pred={len(a5['no_prediction_cells'])}",
+            )
+        )
+        gates.append(
+            _gate_entry(
+                "A6",
+                "= 0 wrong merges",
+                a6["status"],
+                f"wrong_merges={a6['wrong_merge_groups']}, members={a6['total_grouped_members']}",
+            )
+        )
+        gates.append(
+            _gate_entry(
+                "A7",
+                "<= 5% synonym split pairs",
+                a7["status"],
+                f"split={a7['split_pairs']}/{a7['total_synonym_pairs']} ({_fmt_pct(a7['rate'])})",
+            )
+        )
+    else:
+        for m, th in (
+            ("A1", ">= 98% overall, <= 2% HN false-target"),
+            ("A2", ">= 95% per (cat x attr), support >= 10"),
+            ("A3", ">= 90% per (cat x attr), support >= 10"),
+            ("A4", ">= 98% hard params"),
+            ("A5", ">= 90% visual per (cat x attr), support >= 10"),
+            ("A6", "= 0 wrong merges"),
+            ("A7", "<= 5% synonym split pairs"),
+        ):
+            gates.append(_gate_entry(m, th, "not_evaluated", "gold/predictions not supplied"))
+
+    if a8_runs is not None:
+        a8 = score_a8_or_a9("A8", a8_runs[0], a8_runs[1], a8_runs[2], lexicon, gold_records=gold_records)
+        metrics["A8"] = a8
+        gates.append(
+            _gate_entry(
+                "A8",
+                ">= 95% attributes consistent",
+                a8["status"],
+                f"{a8['consistent_attributes']}/{a8['comparable_attributes']} ({_fmt_pct(a8['rate'])})",
+            )
+        )
+    else:
+        gates.append(_gate_entry("A8", ">= 95% attributes consistent", "not_evaluated", "incremental runs not supplied"))
+
+    if a9_runs is not None:
+        a9 = score_a8_or_a9("A9", a9_runs[0], a9_runs[1], a9_runs[2], lexicon, gold_records=gold_records)
+        metrics["A9"] = a9
+        gates.append(
+            _gate_entry(
+                "A9",
+                ">= 95% attributes consistent",
+                a9["status"],
+                f"{a9['consistent_attributes']}/{a9['comparable_attributes']} ({_fmt_pct(a9['rate'])})",
+            )
+        )
+    else:
+        gates.append(_gate_entry("A9", ">= 95% attributes consistent", "not_evaluated", "shuffled runs not supplied"))
+
+    if ledger_snapshot is not None:
+        a10 = score_a10(ledger_snapshot)
+        metrics["A10"] = a10
+        gates.append(
+            _gate_entry(
+                "A10",
+                "deviation = 0",
+                a10["status"],
+                f"groups={a10['total_groups']}, drift={a10['drift_groups']}, "
+                f"incomplete={a10['incomplete_groups']}, conflict={a10['material_conflict_groups']}, "
+                f"missing={a10['missing_groups']}",
+            )
+        )
+    else:
+        gates.append(_gate_entry("A10", "deviation = 0", "not_evaluated", "ledger snapshot not supplied"))
+
+    if fault_injections is not None:
+        f_preds = fault_predictions if fault_predictions is not None else (predictions or {})
+        a11 = score_a11(fault_injections, f_preds)
+        metrics["A11"] = a11
+        gates.append(
+            _gate_entry(
+                "A11",
+                "= 100% explicit FAILED",
+                a11["status"],
+                f"{a11['marked_failed']}/{a11['total_injected']} ({_fmt_pct(a11['rate'])})",
+            )
+        )
+    else:
+        gates.append(_gate_entry("A11", "= 100% explicit FAILED", "not_evaluated", "fault manifest not supplied"))
+
+    evaluated_statuses = [g["status"] for g in gates if g["status"] != "not_evaluated"]
+    if any(s == "fail" for s in evaluated_statuses):
+        overall_status = "fail"
+    elif evaluated_statuses and all(s in ("pass", "no_prediction") for s in evaluated_statuses):
+        overall_status = "pass"
+    else:
+        overall_status = "unverifiable"
+
+    pending_list = pending.to_list(include_record_ids=include_pending_record_ids)
+
+    return {
+        "schema_version": "attr-eval-report-v3",
+        "lexicon_version": lexicon.lexicon_version,
+        "lexicon_sha256": lexicon.content_sha256,
+        "normalization_version": lexicon.normalization_version,
+        "overall_status": overall_status,
+        "gates": gates,
+        "metrics": metrics,
+        "pending_review": pending_list,
+    }
+
+
+def render_markdown_report(report: dict[str, Any]) -> str:
+    """Render Markdown directly from the exact same `report['gates']` decision table as JSON."""
+    lines: list[str] = [
+        "# Product Hub Attribute Evaluation Report (v3)",
+        "",
+        f"- Lexicon version: `{report.get('lexicon_version')}`",
+        f"- Lexicon SHA-256: `{report.get('lexicon_sha256')}`",
+        f"- Normalization version: `{report.get('normalization_version')}`",
+        f"- Overall status: **{report.get('overall_status')}**",
+        "",
+        "## Official Gate Table (attr-spec Section 2)",
+        "",
+        "| Metric | Threshold | Status | Summary |",
+        "|---|---|---|---|",
+    ]
+    for g in report.get("gates") or []:
+        lines.append(f"| {g['metric']} | {g['threshold']} | {g['status']} | {g['summary']} |")
+
+    pending = report.get("pending_review") or []
+    lines.extend(
+        [
+            "",
+            f"## Pending Review List (OOV / Unmatched: {len(pending)} unique keys)",
+            "",
+        ]
+    )
+    if pending:
+        lines.append("| Attr | Category | Brand | Normalized Key | Reason | Count |")
+        lines.append("|---|---|---|---|---|---|")
+        for item in pending[:50]:
+            lines.append(
+                f"| {item['attr_code']} | {item['category_scope']} | {item['brand_scope'] or '-'} | "
+                f"{item['normalized_key']} | {item['reason']} | {item['count']} |"
+            )
+    else:
+        lines.append("None.")
+
+    return "\n".join(lines) + "\n"

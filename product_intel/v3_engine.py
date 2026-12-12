@@ -50,6 +50,7 @@ from product_intel.image_prep import (
 )
 from product_intel.model_client import ModelClient, ModelClientError, ModelReplayMissError
 from product_intel.parsers import normalize_alias_key, parse_attribute_value
+from product_intel.replay_bundle import ReplayError
 from product_intel.store import ProductIntelStore
 
 logger = logging.getLogger(__name__)
@@ -603,7 +604,7 @@ async def _classify_route_node_v3(
                 )
             visual_dec = _parse_route_decision(vres.parsedJson, anchor_key_map)
             final_dec = visual_dec
-        except ModelReplayMissError:
+        except (ReplayError, ModelReplayMissError):
             raise
         except Exception as exc:
             visual_dec = {"error": str(exc)}
@@ -1364,6 +1365,8 @@ async def _supplement_visual_v3(
     try:
         raw_bytes = await load_image_bytes(images[0], http_client=http_client, timeout=15.0)
         full_rgb = decode_rgb_image(raw_bytes)
+    except (ReplayError, ModelReplayMissError):
+        raise
     except Exception as exc:
         return extracted, {"triggered": True, "abstainedAll": True, "reason": f"image_load_failed: {exc}", "perAttr": {}}, 0
 
@@ -1415,7 +1418,7 @@ async def _supplement_visual_v3(
                 temperature_override=0.0,
             )
         grounding_data = gres.parsedJson if isinstance(gres.parsedJson, dict) else {}
-    except ModelReplayMissError:
+    except (ReplayError, ModelReplayMissError):
         raise
     except Exception as exc:
         grounding_data = {"error": str(exc)}

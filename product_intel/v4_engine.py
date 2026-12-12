@@ -8,6 +8,7 @@ and coarse derivation dictionaries come strictly from the compiled V4 profile.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import time
 from typing import Any
 
@@ -15,10 +16,37 @@ import httpx
 
 from product_intel.extractor import compute_content_hash
 from product_intel.model_client import ModelClient, ModelClientError, ModelReplayMissError
+from product_intel.replay_bundle import (
+    ReplayError,
+    get_active_replay_context,
+    logical_call_scope,
+)
 from product_intel.store import ProductIntelStore
 from product_intel.v4_extractor import extract_branch_attributes_v4
 from product_intel.v4_profile import CompiledV4Profile
 from product_intel.v4_router import extract_record_fields, route_record_v4
+
+
+def _compact_v4_semantic_result(res: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic, timing-free semantic summary for replay parity checks."""
+    route_trace = (res.get("trace") or {}).get("route") or {}
+    return {
+        "recordId": res.get("recordId"),
+        "status": res.get("status"),
+        "category": res.get("category"),
+        "attributes": res.get("attributes") or {},
+        "groups": res.get("groups") or {},
+        "calls": res.get("calls") or {},
+        "errorType": res.get("errorType"),
+        "failedStep": res.get("failedStep"),
+        "routeMethod": route_trace.get("method"),
+        "imageNote": ((route_trace.get("trace") or {}).get("imageNote") if isinstance(route_trace.get("trace"), dict) else None),
+        "imageProcessedSha256": (
+            (route_trace.get("trace") or {}).get("imageProcessedSha256")
+            if isinstance(route_trace.get("trace"), dict)
+            else None
+        ),
+    }
 
 
 async def run_single_v4(
@@ -56,38 +84,90 @@ async def run_single_v4(
     calls_9b_text = 0
     failed_step: str | None = None
 
-    try:
-        # Stage 1: Primary sale-object routing (CPU first, at most 1x 4B)
-        failed_step = "route"
-        route_res = await route_record_v4(
-            compiled=compiled,
-            record=record,
-            field_texts=field_texts,
-            nested_kv=nested_kv,
-            images=images,
-            binding=binding,
-            model_client=model_client,
-            http_client=http_client,
-            sem_secondary=sem_secondary,
-            allow_visual_routing=allow_visual_routing,
+    bundle = getattr(model_client, "replay_bundle", None)
+    need_scope = bundle is not None and get_active_replay_context() is None
+    scope_cm = (
+        bundle.record_scope(
+            record_id or content_hash,
+            input_record={
+                "id": record_id or content_hash,
+                "datasetName": source_dataset,
+                "payload": raw_item if isinstance(raw_item, dict) else {"text": record.get("text") or ""},
+                "images": list(images),
+            },
+            dataset_name=source_dataset,
+            expected_image_sha256_by_index=(
+                record.get("expectedImageSha256ByIndex")
+                if isinstance(record.get("expectedImageSha256ByIndex"), dict)
+                else None
+            ),
+            auto_commit=False,
         )
-        calls_4b = int(route_res.get("calls4b") or 0)
-        calls_4b_text = int(route_res.get("calls4bText") or 0)
-        calls_4b_image = int(route_res.get("calls4bImage") or 0)
-        category = str(route_res["category"])
+        if need_scope
+        else nullcontext(None)
+    )
 
-        # Stage 2: Branch selection & single-pass structured + 9B pure-text extraction
-        branch = compiled.branches_by_category.get(category)
-        if branch is None or branch.terminal:
-            extract_res: dict[str, Any] = {
-                "attributes": {},
-                "calls9bText": 0,
-                "textSkipped": True,
-                "spanStats": {"checked": 0, "directHit": 0, "fallbackHit": 0, "rejected": 0, "byAttr": {}},
-                "trace": {"terminal": bool(branch and branch.terminal), "branchMatched": branch is not None},
-            }
-            node_path = (
-                [
+    with scope_cm as replay_ctx:
+        try:
+            # Stage 1: Primary sale-object routing (CPU first, at most 1x 4B)
+            failed_step = "route"
+            route_res = await route_record_v4(
+                compiled=compiled,
+                record=record,
+                field_texts=field_texts,
+                nested_kv=nested_kv,
+                images=images,
+                binding=binding,
+                model_client=model_client,
+                http_client=http_client,
+                sem_secondary=sem_secondary,
+                allow_visual_routing=allow_visual_routing,
+            )
+            calls_4b = int(route_res.get("calls4b") or 0)
+            calls_4b_text = int(route_res.get("calls4bText") or 0)
+            calls_4b_image = int(route_res.get("calls4bImage") or 0)
+            category = str(route_res["category"])
+
+            # Stage 2: Branch selection & single-pass structured + 9B pure-text extraction
+            branch = compiled.branches_by_category.get(category)
+            if branch is None or branch.terminal:
+                extract_res: dict[str, Any] = {
+                    "attributes": {},
+                    "calls9bText": 0,
+                    "textSkipped": True,
+                    "spanStats": {"checked": 0, "directHit": 0, "fallbackHit": 0, "rejected": 0, "byAttr": {}},
+                    "trace": {"terminal": bool(branch and branch.terminal), "branchMatched": branch is not None},
+                }
+                node_path = (
+                    [
+                        {"nodeId": compiled.root_node_id, "name": "root", "depth": 0},
+                        {
+                            "nodeId": branch.node_id,
+                            "name": branch.name,
+                            "depth": 1,
+                            "routeAttrCode": branch.route_attr_code,
+                            "routeGroupName": branch.route_canonical_name,
+                            "terminal": True,
+                        },
+                    ]
+                    if branch is not None
+                    else [{"nodeId": compiled.root_node_id, "name": "root", "depth": 0}]
+                )
+            else:
+                failed_step = "text_extract"
+                with logical_call_scope("v4.text_extract"):
+                    extract_res = await extract_branch_attributes_v4(
+                        compiled=compiled,
+                        branch=branch,
+                        record=record,
+                        field_texts=field_texts,
+                        nested_kv=nested_kv,
+                        binding=binding,
+                        model_client=model_client,
+                        sem_primary=sem_primary,
+                    )
+                calls_9b_text = int(extract_res.get("calls9bText") or 0)
+                node_path = [
                     {"nodeId": compiled.root_node_id, "name": "root", "depth": 0},
                     {
                         "nodeId": branch.node_id,
@@ -95,148 +175,128 @@ async def run_single_v4(
                         "depth": 1,
                         "routeAttrCode": branch.route_attr_code,
                         "routeGroupName": branch.route_canonical_name,
-                        "terminal": True,
+                        "terminal": False,
                     },
                 ]
-                if branch is not None
-                else [{"nodeId": compiled.root_node_id, "name": "root", "depth": 0}]
-            )
-        else:
-            failed_step = "text_extract"
-            extract_res = await extract_branch_attributes_v4(
-                compiled=compiled,
-                branch=branch,
-                record=record,
-                field_texts=field_texts,
-                nested_kv=nested_kv,
-                binding=binding,
-                model_client=model_client,
-                sem_primary=sem_primary,
-            )
-            calls_9b_text = int(extract_res.get("calls9bText") or 0)
-            node_path = [
-                {"nodeId": compiled.root_node_id, "name": "root", "depth": 0},
-                {
-                    "nodeId": branch.node_id,
-                    "name": branch.name,
-                    "depth": 1,
-                    "routeAttrCode": branch.route_attr_code,
-                    "routeGroupName": branch.route_canonical_name,
-                    "terminal": False,
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            result: dict[str, Any] = {
+                "recordId": record_id,
+                "sourceDataset": source_dataset,
+                "status": "ok",
+                "category": category,
+                "attributes": extract_res["attributes"],
+                "groups": {},
+                "matchedNodePath": node_path,
+                "calls": {
+                    "calls9bText": calls_9b_text,
+                    "calls9bVisual": 0,
+                    "calls4b": calls_4b,
+                    "calls4bText": calls_4b_text,
+                    "calls4bImage": calls_4b_image,
                 },
-            ]
+                "spanStats": extract_res["spanStats"],
+                "contentHash": content_hash,
+                "latencyMs": elapsed_ms,
+                "trace": {
+                    "engine": "v4",
+                    "profileDigests": compiled.digests,
+                    "route": route_res,
+                    "extract": extract_res["trace"],
+                },
+            }
 
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        result: dict[str, Any] = {
-            "recordId": record_id,
-            "sourceDataset": source_dataset,
-            "status": "ok",
-            "category": category,
-            "attributes": extract_res["attributes"],
-            "groups": {},
-            "matchedNodePath": node_path,
-            "calls": {
-                "calls9bText": calls_9b_text,
-                "calls9bVisual": 0,
-                "calls4b": calls_4b,
-                "calls4bText": calls_4b_text,
-                "calls4bImage": calls_4b_image,
-            },
-            "spanStats": extract_res["spanStats"],
-            "contentHash": content_hash,
-            "latencyMs": elapsed_ms,
-            "trace": {
-                "engine": "v4",
-                "profileDigests": compiled.digests,
-                "route": route_res,
-                "extract": extract_res["trace"],
-            },
-        }
+            if persist_result and store is not None:
+                saved = store.save_item(
+                    profile_id=compiled.profile_id,
+                    profile_version=compiled.profile_version,
+                    input_text="\n".join(f"{k}: {v}" for k, v in field_texts.items()),
+                    input_images=images,
+                    attributes=result["attributes"],
+                    groups=result["groups"],
+                    discovered_attributes=[],
+                    trace=result["trace"],
+                    content_hash=content_hash,
+                    image_triggered=bool(calls_4b_image > 0),
+                    matched_node_path=node_path,
+                    source_dataset=source_dataset or None,
+                    source_record_id=record_id or None,
+                    status="completed",
+                    error_message=None,
+                )
+                result["itemId"] = saved["id"]
 
-        if persist_result and store is not None:
-            saved = store.save_item(
-                profile_id=compiled.profile_id,
-                profile_version=compiled.profile_version,
-                input_text="\n".join(f"{k}: {v}" for k, v in field_texts.items()),
-                input_images=images,
-                attributes=result["attributes"],
-                groups=result["groups"],
-                discovered_attributes=[],
-                trace=result["trace"],
-                content_hash=content_hash,
-                image_triggered=bool(calls_4b_image > 0),
-                matched_node_path=node_path,
-                source_dataset=source_dataset or None,
-                source_record_id=record_id or None,
-                status="completed",
-                error_message=None,
-            )
-            result["itemId"] = saved["id"]
+            if replay_ctx is not None and bundle is not None and bundle.mode == "record":
+                bundle.commit_record(replay_ctx, semantic_result=_compact_v4_semantic_result(result))
 
-        return result
+            return result
 
-    except ModelReplayMissError:
-        # Replay misses must abort offline experiments immediately rather than masquerading as model faults
-        raise
-    except ModelClientError as exc:
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        err_type = getattr(exc, "error_type", "client_error")
-        err_msg = str(exc)
-        if failed_step == "route":
-            calls_4b = max(calls_4b, 1)
-        elif failed_step == "text_extract":
-            calls_9b_text = max(calls_9b_text, 1)
+        except (ReplayError, ModelReplayMissError):
+            # Replay misses & integrity failures must abort offline experiments immediately
+            raise
+        except ModelClientError as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            err_type = getattr(exc, "error_type", "client_error")
+            err_msg = str(exc)
+            if failed_step == "route":
+                calls_4b = max(calls_4b, 1)
+            elif failed_step == "text_extract":
+                calls_9b_text = max(calls_9b_text, 1)
 
-        failed_result: dict[str, Any] = {
-            "recordId": record_id,
-            "sourceDataset": source_dataset,
-            "status": "failed",
-            "category": "FAILED",
-            "attributes": {},
-            "groups": {},
-            "matchedNodePath": [],
-            "errorType": err_type,
-            "failedStep": failed_step or "unknown",
-            "errorMessage": err_msg,
-            "calls": {
-                "calls9bText": calls_9b_text,
-                "calls9bVisual": 0,
-                "calls4b": calls_4b,
-                "calls4bText": calls_4b_text,
-                "calls4bImage": calls_4b_image,
-            },
-            "spanStats": {"checked": 0, "directHit": 0, "fallbackHit": 0, "rejected": 0, "byAttr": {}},
-            "contentHash": content_hash,
-            "latencyMs": elapsed_ms,
-            "trace": {
-                "engine": "v4",
-                "profileDigests": compiled.digests,
-                "jobId": job_id,
-                "failedStep": failed_step,
+            failed_result: dict[str, Any] = {
+                "recordId": record_id,
+                "sourceDataset": source_dataset,
+                "status": "failed",
+                "category": "FAILED",
+                "attributes": {},
+                "groups": {},
+                "matchedNodePath": [],
                 "errorType": err_type,
+                "failedStep": failed_step or "unknown",
                 "errorMessage": err_msg,
-            },
-        }
-        if persist_result and store is not None:
-            saved = store.save_item(
-                profile_id=compiled.profile_id,
-                profile_version=compiled.profile_version,
-                input_text="\n".join(f"{k}: {v}" for k, v in field_texts.items()),
-                input_images=images,
-                attributes={},
-                groups={},
-                discovered_attributes=[],
-                trace=failed_result["trace"],
-                content_hash=content_hash,
-                image_triggered=False,
-                matched_node_path=[],
-                source_dataset=source_dataset or None,
-                source_record_id=record_id or None,
-                status="failed",
-                error_message=f"[{failed_step}:{err_type}] {err_msg}",
-            )
-            failed_result["itemId"] = saved["id"]
-        return failed_result
+                "calls": {
+                    "calls9bText": calls_9b_text,
+                    "calls9bVisual": 0,
+                    "calls4b": calls_4b,
+                    "calls4bText": calls_4b_text,
+                    "calls4bImage": calls_4b_image,
+                },
+                "spanStats": {"checked": 0, "directHit": 0, "fallbackHit": 0, "rejected": 0, "byAttr": {}},
+                "contentHash": content_hash,
+                "latencyMs": elapsed_ms,
+                "trace": {
+                    "engine": "v4",
+                    "profileDigests": compiled.digests,
+                    "jobId": job_id,
+                    "failedStep": failed_step,
+                    "errorType": err_type,
+                    "errorMessage": err_msg,
+                },
+            }
+            if persist_result and store is not None:
+                saved = store.save_item(
+                    profile_id=compiled.profile_id,
+                    profile_version=compiled.profile_version,
+                    input_text="\n".join(f"{k}: {v}" for k, v in field_texts.items()),
+                    input_images=images,
+                    attributes={},
+                    groups={},
+                    discovered_attributes=[],
+                    trace=failed_result["trace"],
+                    content_hash=content_hash,
+                    image_triggered=False,
+                    matched_node_path=[],
+                    source_dataset=source_dataset or None,
+                    source_record_id=record_id or None,
+                    status="failed",
+                    error_message=f"[{failed_step}:{err_type}] {err_msg}",
+                )
+                failed_result["itemId"] = saved["id"]
+
+            if replay_ctx is not None and bundle is not None and bundle.mode == "record":
+                bundle.commit_record(replay_ctx, semantic_result=_compact_v4_semantic_result(failed_result))
+
+            return failed_result
 
 
 async def run_batch_v4(
@@ -249,6 +309,7 @@ async def run_batch_v4(
     store: ProductIntelStore | None = None,
     persist_result: bool = False,
     job_id: str | None = None,
+    image_transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Run V4 M1 extraction across a batch of records with shared semaphores and aggregated stats."""
     t_wall0 = time.perf_counter()
@@ -257,17 +318,14 @@ async def run_batch_v4(
     sem_primary = asyncio.Semaphore(max(1, int(concurrency)))
     sem_secondary = asyncio.Semaphore(max(1, int(concurrency)))
 
-    async with httpx.AsyncClient(
-        timeout=20.0,
-        follow_redirects=True,
-        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
-    ) as http_client:
+    if getattr(model_client, "replay_mode", "off") == "replay":
+        # Strictly offline path: never instantiate httpx.AsyncClient in replay mode!
         tasks = [
             run_single_v4(
                 compiled=compiled,
                 record=rec,
                 model_client=model_client,
-                http_client=http_client,
+                http_client=None,
                 sem_primary=sem_primary,
                 sem_secondary=sem_secondary,
                 allow_visual_routing=allow_visual_routing,
@@ -278,6 +336,31 @@ async def run_batch_v4(
             for rec in records
         ]
         results = await asyncio.gather(*tasks)
+    else:
+        client_kwargs: dict[str, Any] = {
+            "timeout": 20.0,
+            "follow_redirects": True,
+            "limits": httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        }
+        if image_transport is not None:
+            client_kwargs["transport"] = image_transport
+        async with httpx.AsyncClient(**client_kwargs) as http_client:
+            tasks = [
+                run_single_v4(
+                    compiled=compiled,
+                    record=rec,
+                    model_client=model_client,
+                    http_client=http_client,
+                    sem_primary=sem_primary,
+                    sem_secondary=sem_secondary,
+                    allow_visual_routing=allow_visual_routing,
+                    store=store,
+                    persist_result=persist_result,
+                    job_id=job_id,
+                )
+                for rec in records
+            ]
+            results = await asyncio.gather(*tasks)
 
     wall_ms = round((time.perf_counter() - t_wall0) * 1000.0, 2)
     cpu_ms = round((time.process_time() - t_cpu0) * 1000.0, 2)
