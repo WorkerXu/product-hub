@@ -1,6 +1,6 @@
 {
-  "version": "3.0.0",
-  "generated_at": "2026-12-12T18:23:24.925977+00:00",
+  "version": "3.0.1",
+  "generated_at": "2026-12-12T22:23:46.595563+00:00",
   "source_provenance": [
     "product-hub/docs/attr-spec.md",
     "product-hub/docs/attr-spec-conventions.md",
@@ -8,14 +8,17 @@
     "product-hub/docs/design/attr-m0-redesign-review.md",
     "Public brand/series/category catalogs and complete unlabeled candidate vocabulary (~608k rows, zero sealed-sample exposure)"
   ],
+  "id_mappings": {
+    "series_qeelin_bobo": "series_qeelin_bo_bo"
+  },
   "counts_by_attr": {
-    "accessory_style": 7,
-    "apparel_style": 16,
+    "accessory_style": 8,
+    "apparel_style": 18,
     "bag_style": 11,
-    "bezel_material": 76,
+    "bezel_material": 113,
     "brand": 202,
-    "buckle_type": 15,
-    "case_material": 76,
+    "buckle_type": 16,
+    "case_material": 113,
     "category": 7,
     "color": 16,
     "crystal_material": 13,
@@ -25,31 +28,34 @@
     "gemstone": 42,
     "hardware_color": 7,
     "jewelry_style": 7,
-    "material": 108,
+    "material": 134,
     "metal": 20,
     "movement_type": 9,
-    "series": 9432,
+    "series": 9481,
     "sex": 4,
     "shoe_style": 7,
     "size_class": 6,
-    "strap_material": 86
+    "strap_material": 130
   },
-  "total_concepts": 10003,
-  "total_hierarchy_edges": 176,
+  "total_concepts": 10111,
+  "total_hierarchy_edges": 232,
   "total_open_attributes": 10,
   "total_rules": 33,
   "files": {
     "concepts.json": {
-      "sha256": "ee338b565ef10d85b5f9e3319fc2da921011b372e46203c3d227d931415a8fb8"
+      "sha256": "58042bb6d41c8b87d20bea9df50536027286981ce33bd8b413bfcd707adcfae2"
     },
     "open_value_rules.json": {
-      "sha256": "14ad11d06af50d618a6e4a2465938bbed6a414b5db5ff2346e60d4c0e1fb29d4"
+      "sha256": "6e3f6b67976d2b92460d4476055f6d3a1208b0de082ce72fbe8c3188b93026aa"
     },
     "normalization_and_rules.json": {
-      "sha256": "30c4c13a44ea64bbcfe91e6442c241646dfd2764f0ecb45433cc6e1949bf705e"
+      "sha256": "49f1f6c8075c433b1960b85578af86873c5d17151c0b0e43a2d04b4a3c715ffc"
     },
     "conventions_v3.md": {
-      "sha256": "193583857ff71744e3773f2c3574154c930925b5879e4fa6ecfee2dab2b03cb9"
+      "sha256": "ed1c5a46adc6a552d42e8291e5d9e293b74a5d97bcb4f63d47a6e74414a9ea5a"
+    },
+    "truth_schema_v3.json": {
+      "sha256": "55a7e4523f02f2a588c48cc10e4be913db8f455f208712913fe117672d2821b3"
     }
   }
 }

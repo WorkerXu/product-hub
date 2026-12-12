@@ -2,17 +2,41 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ProductHub Attr Sealed Ground Truth v3",
   "type": "object",
-  "required": ["schema_version", "record_id", "dataset_name", "is_hard_negative", "category", "attributes"],
+  "required": [
+    "schema_version",
+    "record_id",
+    "dataset_name",
+    "is_hard_negative",
+    "category",
+    "attributes"
+  ],
   "additionalProperties": false,
   "properties": {
-    "schema_version": { "const": "3.0.0" },
-    "record_id": { "type": "string", "pattern": "^rec_[0-9a-f]{8,}$" },
+    "schema_version": {
+      "const": "3.0.0"
+    },
+    "record_id": {
+      "type": "string",
+      "pattern": "^rec_[0-9a-f]{8,}$"
+    },
     "dataset_name": {
       "type": "string",
-      "enum": ["xbiao_watch_products", "std_sku_products", "lxa_market_products", "ahs_unmapped_sku_products"]
+      "enum": [
+        "xbiao_watch_products",
+        "std_sku_products",
+        "lxa_market_products",
+        "ahs_unmapped_sku_products"
+      ]
     },
-    "is_hard_negative": { "type": "boolean" },
-    "hard_negative_stratum": { "type": ["string", "null"] },
+    "is_hard_negative": {
+      "type": "boolean"
+    },
+    "hard_negative_stratum": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "category": {
       "$ref": "#/$defs/concept_slot"
     },
@@ -20,35 +44,75 @@
       "type": "object",
       "additionalProperties": {
         "oneOf": [
-          { "$ref": "#/$defs/concept_slot" },
-          { "$ref": "#/$defs/multi_concept_slot" },
-          { "$ref": "#/$defs/open_value_slot" }
+          {
+            "$ref": "#/$defs/concept_slot"
+          },
+          {
+            "$ref": "#/$defs/multi_concept_slot"
+          },
+          {
+            "$ref": "#/$defs/open_value_slot"
+          },
+          {
+            "$ref": "#/$defs/missing_slot"
+          }
         ]
       }
     },
     "annotation_meta": {
       "type": "object",
       "properties": {
-        "annotator": { "type": "string" },
-        "annotated_at": { "type": "string" },
-        "notes": { "type": "string" }
+        "annotator": {
+          "type": "string"
+        },
+        "annotated_at": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        }
       }
     }
   },
   "$defs": {
     "text_evidence": {
       "type": "object",
-      "required": ["source_type", "json_pointer", "verbatim_fragment", "occurrence_index"],
+      "required": [
+        "source_type",
+        "json_pointer",
+        "verbatim_fragment",
+        "occurrence_index"
+      ],
       "additionalProperties": false,
       "properties": {
-        "source_type": { "type": "string", "enum": ["text", "structured"] },
-        "json_pointer": { "type": "string", "pattern": "^/" },
-        "verbatim_fragment": { "type": "string", "minLength": 1 },
-        "occurrence_index": { "type": "integer", "minimum": 0 },
-        "part": { "type": "string" },
+        "source_type": {
+          "type": "string",
+          "enum": [
+            "text",
+            "structured"
+          ]
+        },
+        "json_pointer": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "verbatim_fragment": {
+          "type": "string",
+          "minLength": 1
+        },
+        "occurrence_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "part": {
+          "type": "string"
+        },
         "span_codepoints": {
           "type": "array",
-          "items": { "type": "integer", "minimum": 0 },
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
           "minItems": 2,
           "maxItems": 2
         }
@@ -56,63 +120,271 @@
     },
     "image_evidence": {
       "type": "object",
-      "required": ["image_index", "image_sha256", "part"],
+      "required": [
+        "image_index",
+        "image_sha256",
+        "part"
+      ],
       "additionalProperties": false,
       "properties": {
-        "image_index": { "type": "integer", "minimum": 0 },
-        "image_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "image_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "image_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
         "part": {
           "type": "string",
-          "enum": ["overall", "dial", "case", "bezel", "strap", "bag_body", "hardware", "jewelry_body", "stone_setting", "garment", "shoe", "accessory_body"]
+          "enum": [
+            "overall",
+            "dial",
+            "case",
+            "bezel",
+            "strap",
+            "bag_body",
+            "hardware",
+            "jewelry_body",
+            "stone_setting",
+            "garment",
+            "shoe",
+            "accessory_body"
+          ]
         },
         "bbox_norm": {
           "type": "array",
-          "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "items": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+          },
           "minItems": 4,
           "maxItems": 4
         },
-        "is_disputed_visual": { "type": "boolean" }
+        "is_disputed_visual": {
+          "type": "boolean"
+        }
       }
     },
     "concept_slot": {
       "type": "object",
-      "required": ["status", "text_evidences", "image_evidences"],
+      "required": [
+        "status",
+        "concept_id",
+        "text_evidences",
+        "image_evidences"
+      ],
       "additionalProperties": false,
       "properties": {
-        "status": { "type": "string", "enum": ["ok", "MISSING", "无法判定"] },
-        "concept_id": { "type": ["string", "null"] },
-        "text_evidences": { "type": "array", "items": { "$ref": "#/$defs/text_evidence" } },
-        "image_evidences": { "type": "array", "items": { "$ref": "#/$defs/image_evidence" } },
-        "rule_refs": { "type": "array", "items": { "type": "string" } },
-        "missing_reason": { "type": ["string", "null"] }
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "MISSING",
+            "无法判定"
+          ]
+        },
+        "concept_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text_evidences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text_evidence"
+          }
+        },
+        "image_evidences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/image_evidence"
+          }
+        },
+        "rule_refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "missing_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "multi_concept_slot": {
       "type": "object",
-      "required": ["status", "text_evidences", "image_evidences"],
+      "required": [
+        "status",
+        "concept_ids",
+        "text_evidences",
+        "image_evidences"
+      ],
       "additionalProperties": false,
       "properties": {
-        "status": { "type": "string", "enum": ["ok", "MISSING", "无法判定"] },
-        "concept_ids": { "type": "array", "items": { "type": "string" } },
-        "text_evidences": { "type": "array", "items": { "$ref": "#/$defs/text_evidence" } },
-        "image_evidences": { "type": "array", "items": { "$ref": "#/$defs/image_evidence" } },
-        "rule_refs": { "type": "array", "items": { "type": "string" } },
-        "missing_reason": { "type": ["string", "null"] }
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "MISSING",
+            "无法判定"
+          ]
+        },
+        "concept_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text_evidences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text_evidence"
+          }
+        },
+        "image_evidences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/image_evidence"
+          }
+        },
+        "rule_refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "missing_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "open_value_slot": {
       "type": "object",
-      "required": ["status", "text_evidences", "image_evidences"],
+      "required": [
+        "status",
+        "text_evidences",
+        "image_evidences"
+      ],
       "additionalProperties": false,
       "properties": {
-        "status": { "type": "string", "enum": ["ok", "MISSING", "无法判定"] },
-        "raw_value": { "type": ["string", "null"] },
-        "canonical_value": { "type": ["string", "null"] },
-        "open_rule_id": { "type": ["string", "null"] },
-        "text_evidences": { "type": "array", "items": { "$ref": "#/$defs/text_evidence" } },
-        "image_evidences": { "type": "array", "items": { "$ref": "#/$defs/image_evidence" } },
-        "rule_refs": { "type": "array", "items": { "type": "string" } },
-        "missing_reason": { "type": ["string", "null"] }
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "MISSING",
+            "无法判定"
+          ]
+        },
+        "raw_value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "canonical_value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open_rule_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text_evidences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text_evidence"
+          }
+        },
+        "image_evidences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/image_evidence"
+          }
+        },
+        "rule_refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "missing_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "canonical_value"
+          ]
+        },
+        {
+          "required": [
+            "raw_value"
+          ]
+        },
+        {
+          "required": [
+            "open_rule_id"
+          ]
+        }
+      ]
+    },
+    "missing_slot": {
+      "type": "object",
+      "required": [
+        "status",
+        "text_evidences",
+        "image_evidences"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "MISSING",
+            "无法判定"
+          ]
+        },
+        "text_evidences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text_evidence"
+          }
+        },
+        "image_evidences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/image_evidence"
+          }
+        },
+        "rule_refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "missing_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     }
   }
