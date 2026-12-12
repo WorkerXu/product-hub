@@ -600,6 +600,47 @@ class ModelClient:
         should_close = False
         if self._replay_mode != "replay":
             client, should_close = self._get_pooled_client(timeout)
+
+        async def _dispatch_chat_http(req_payload: dict[str, Any]) -> tuple[int, str]:
+            if self._replay_mode == "replay":
+                req_hash, _ = compute_chat_request_hash(req_payload)
+                recorded = self._replay_store.get_response(req_hash) if self._replay_store is not None else None
+                if recorded is None:
+                    raise ModelReplayMissError(
+                        f"Replay cache miss for tier='{resolved_tier}', model='{model}', "
+                        f"request_hash='{req_hash}'."
+                    )
+                return recorded.http_status, recorded.response_text
+
+            req_hash = ""
+            canonical_req_json = ""
+            if self._replay_mode == "record":
+                req_hash, canonical_req_json = compute_chat_request_hash(req_payload)
+
+            assert client is not None
+            try:
+                resp = await client.post(url, headers=headers, json=req_payload, timeout=timeout)
+            except httpx.TimeoutException as exc:
+                raise ModelTimeoutError(f"Timeout calling model endpoint {url}: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise ModelClientError(
+                    f"Failed to call model endpoint {url}: {exc}",
+                    error_type="transport_error",
+                ) from exc
+
+            status_code = int(resp.status_code)
+            resp_text = resp.text
+            if self._replay_mode == "record" and self._replay_store is not None:
+                self._replay_store.record_first(
+                    request_hash=req_hash,
+                    model=model,
+                    tier=resolved_tier,
+                    canonical_request_json=canonical_req_json,
+                    response_text=resp_text,
+                    http_status=status_code,
+                )
+            return status_code, resp_text
+
         try:
             for attempt in range(max_attempts):
                 payload = self.build_chat_request_body(
@@ -614,75 +655,33 @@ class ModelClient:
                     temperature_override=temperature_override,
                 )
 
-                if self._replay_mode == "replay":
-                    req_hash, _ = compute_chat_request_hash(payload)
-                    recorded = self._replay_store.get(req_hash) if self._replay_store is not None else None
-                    if recorded is None:
-                        raise ModelReplayMissError(
-                            f"Replay cache miss for tier='{resolved_tier}', model='{model}', "
-                            f"request_hash='{req_hash}'."
-                        )
-                    data = recorded
-                else:
-                    req_hash = ""
-                    canonical_req_json = ""
-                    if self._replay_mode == "record":
-                        req_hash, canonical_req_json = compute_chat_request_hash(payload)
+                status_code, resp_text = await _dispatch_chat_http(payload)
 
-                    assert client is not None
-                    try:
-                        resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
-                    except httpx.TimeoutException as exc:
-                        raise ModelTimeoutError(f"Timeout calling model endpoint {url}: {exc}") from exc
-                    except httpx.HTTPError as exc:
-                        raise ModelClientError(
-                            f"Failed to call model endpoint {url}: {exc}",
-                            error_type="transport_error",
-                        ) from exc
+                # Graceful fallback if backend rejects json_schema response_format (DISABLED in strict_mode!)
+                if not strict_mode and status_code == 400 and active_response_format is not None:
+                    active_response_format = None
+                    payload = self.build_chat_request_body(
+                        messages=messages,
+                        model=model,
+                        max_completion_tokens=attempt_tokens,
+                        thinking=use_thinking,
+                        sampling_override=sampling_override,
+                        response_format=None,
+                        logprobs=logprobs,
+                        top_logprobs=top_logprobs,
+                        temperature_override=temperature_override,
+                    )
+                    status_code, resp_text = await _dispatch_chat_http(payload)
 
-                    # Graceful fallback if backend rejects json_schema response_format (DISABLED in strict_mode!)
-                    if not strict_mode and resp.status_code == 400 and active_response_format is not None:
-                        active_response_format = None
-                        payload = self.build_chat_request_body(
-                            messages=messages,
-                            model=model,
-                            max_completion_tokens=attempt_tokens,
-                            thinking=use_thinking,
-                            sampling_override=sampling_override,
-                            response_format=None,
-                            logprobs=logprobs,
-                            top_logprobs=top_logprobs,
-                            temperature_override=temperature_override,
-                        )
-                        try:
-                            resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
-                        except httpx.TimeoutException as exc:
-                            raise ModelTimeoutError(f"Timeout calling model endpoint {url}: {exc}") from exc
-                        except httpx.HTTPError as exc:
-                            raise ModelClientError(
-                                f"Failed to call model endpoint {url}: {exc}",
-                                error_type="transport_error",
-                            ) from exc
-
-                    if resp.status_code < 200 or resp.status_code >= 300:
-                        raise ModelHttpError(
-                            f"Model endpoint returned HTTP {resp.status_code}: {resp.text[:500]}",
-                            status_code=resp.status_code,
-                        )
-                    try:
-                        data = resp.json()
-                    except Exception as exc:
-                        raise ModelJsonParseError(f"Invalid JSON response from model endpoint: {exc}") from exc
-
-                    if self._replay_mode == "record" and self._replay_store is not None and isinstance(data, dict):
-                        self._replay_store.record_first(
-                            request_hash=req_hash,
-                            model=model,
-                            tier=resolved_tier,
-                            canonical_request_json=canonical_req_json,
-                            response_data=data,
-                            http_status=resp.status_code,
-                        )
+                if status_code < 200 or status_code >= 300:
+                    raise ModelHttpError(
+                        f"Model endpoint returned HTTP {status_code}: {resp_text[:500]}",
+                        status_code=status_code,
+                    )
+                try:
+                    data = json.loads(resp_text)
+                except Exception as exc:
+                    raise ModelJsonParseError(f"Invalid JSON response from model endpoint: {exc}") from exc
 
                 if not isinstance(data, dict):
                     raise ModelJsonParseError("Model response payload is not a JSON object.")

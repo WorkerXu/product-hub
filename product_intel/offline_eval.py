@@ -3,10 +3,11 @@
 Features:
 - Loads records from:
   1. Local JSONL export (`--records-jsonl`), optionally filtered by `--record-ids` or `--dataset`/`--limit`.
-  2. Local `DesktopStore` directory (`--source-store-dir`).
-  3. Read-only `ssh india` MySQL query via `/opt/product-hub/.venv/bin/python` and
-     `backend.store.DesktopStore(data_dir="/opt/product-hub/data")` with remote MySQL
-     `timeout_sec` raised to 900.
+  2. Local store directory (`--source-store-dir`, read-only SQLite or configured MySQL/PG).
+  3. Read-only `ssh india` MySQL query via `/opt/product-hub/.venv/bin/python` using
+     `backend.db_adapter.load_storage_config` + a `READ ONLY` transaction (never constructs
+     `DesktopStore`, never triggers DB initialization or shared module materialization), with
+     remote MySQL `timeout_sec` set to 900.
 - Runs the complete v3 pipeline (Extraction -> Normalization -> Grouping -> Ledger)
   in a single process using either:
   - `replay`: offline SQLite cassette replay (zero network/GPU calls)
@@ -190,28 +191,67 @@ def load_records_from_jsonl(
     return ordered
 
 
+def _open_readonly_emitted_connection(
+    data_dir: str | Path,
+    *,
+    timeout_sec: int = 900,
+) -> tuple[Any, str]:
+    """Open a strictly read-only DBConnection for `emitted_records` without constructing DesktopStore.
+
+    Never runs DDL/migrations, never commits, never creates files, and never materializes shared modules.
+    """
+    import backend.db_adapter as dba
+
+    resolved_dir = Path(data_dir).expanduser().resolve()
+    cfg = dba.load_storage_config(resolved_dir)
+    adapter = dba.DatabaseAdapter(resolved_dir, cfg)
+    tbl = adapter.t("emitted_records")
+    engine = adapter.engine
+
+    if engine == "sqlite":
+        db_path = resolved_dir / "desktop.db"
+        if not db_path.is_file():
+            raise FileNotFoundError(f"Local desktop.db not found at {db_path}")
+        uri = f"{db_path.as_uri()}?mode=ro"
+        raw_conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+        raw_conn.row_factory = sqlite3.Row
+        raw_conn.execute("PRAGMA query_only = ON;")
+        return dba.DBConnection(raw_conn, engine="sqlite"), tbl
+
+    raw_conn = dba._open_remote_connection(cfg, timeout_sec=max(int(timeout_sec), 15))
+    conn = dba.DBConnection(raw_conn, engine=engine)
+    try:
+        if engine == "mysql":
+            conn.execute("SET SESSION TRANSACTION READ ONLY")
+            conn.execute("START TRANSACTION READ ONLY")
+        elif engine == "postgresql":
+            conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+            conn.execute("START TRANSACTION READ ONLY")
+    except Exception:
+        conn.close()
+        raise
+    return conn, tbl
+
+
 def load_records_from_local_store(
     store_dir: str | Path,
     *,
     record_ids: list[str] | None = None,
     dataset: str | None = None,
     limit: int | None = None,
+    timeout_sec: int = 900,
 ) -> list[dict[str, Any]]:
-    """Read emitted records read-only from a local `DesktopStore` SQLite directory."""
-    db_path = Path(store_dir).expanduser().resolve() / "desktop.db"
-    if not db_path.is_file():
-        raise FileNotFoundError(f"Local desktop.db not found at {db_path}")
-    uri = f"{db_path.as_uri()}?mode=ro"
+    """Read emitted records read-only from a local store directory without constructing DesktopStore."""
+    conn, tbl = _open_readonly_emitted_connection(store_dir, timeout_sec=timeout_sec)
     out: list[dict[str, Any]] = []
-    with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as conn:
-        conn.row_factory = sqlite3.Row
+    try:
         if record_ids is not None:
             found: dict[str, dict[str, Any]] = {}
             for start in range(0, len(record_ids), 400):
                 chunk = record_ids[start : start + 400]
                 ph = ",".join("?" for _ in chunk)
                 rows = conn.execute(
-                    f"SELECT id, dataset_name, payload_json FROM emitted_records WHERE id IN ({ph})",
+                    f"SELECT id, dataset_name, payload_json FROM {tbl} WHERE id IN ({ph})",
                     chunk,
                 ).fetchall()
                 for row in rows:
@@ -236,7 +276,7 @@ def load_records_from_local_store(
             lim_sql = " LIMIT ?"
             params.append(int(limit))
         rows = conn.execute(
-            f"SELECT id, dataset_name, payload_json FROM emitted_records {where} ORDER BY emitted_at ASC, record_index ASC, id ASC{lim_sql}",
+            f"SELECT id, dataset_name, payload_json FROM {tbl} {where} ORDER BY emitted_at ASC, record_index ASC, id ASC{lim_sql}",
             params,
         ).fetchall()
         for row in rows:
@@ -245,6 +285,12 @@ def load_records_from_local_store(
                 "datasetName": str(row["dataset_name"] or ""),
                 "payload": json.loads(row["payload_json"]),
             })
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
     return out
 
 
@@ -276,47 +322,18 @@ def parse_dataset_specs(
     return specs
 
 
-def fetch_records_from_india_ssh(
-    *,
-    record_ids: list[str] | None = None,
-    dataset_specs: list[tuple[str, int]] | None = None,
-    export_jsonl_path: str | Path | None = None,
-    ssh_host: str = "india",
-    remote_python: str = "/opt/product-hub/.venv/bin/python",
-    remote_app_dir: str = "/opt/product-hub",
-    remote_data_dir: str = "/opt/product-hub/data",
-    mysql_timeout_sec: int = 900,
-    category_filter: list[str] | None = None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Read-only fetch of emitted records from `india` MySQL via SSH into local JSONL or memory.
-
-    Strictly read-only: only executes `SELECT` queries against `emitted_records` via
-    `backend.store.DesktopStore` with `_open_remote_connection` timeout raised to `mysql_timeout_sec`.
-    """
-    if not record_ids and not dataset_specs:
-        raise ValueError("Either record_ids or dataset_specs must be provided to fetch from india.")
-
-    req_cfg = {
-        "data_dir": remote_data_dir,
-        "timeout_sec": int(mysql_timeout_sec),
-        "record_ids": list(record_ids or []),
-        "dataset_specs": [[ds, int(n)] for ds, n in (dataset_specs or [])],
-        "category_filter": [str(c).strip() for c in (category_filter or []) if str(c).strip()],
-    }
-
-    remote_script = r"""
-import json, sys
+_INDIA_READONLY_FETCH_SCRIPT = r"""
+import json, sqlite3, sys
+from pathlib import Path
 import backend.db_adapter as dba
 
 req = json.loads(sys.stdin.read())
-t_sec = max(int(req.get("timeout_sec") or 900), 900)
-_orig_open = dba._open_remote_connection
-dba._open_remote_connection = lambda cfg, timeout_sec=8: _orig_open(cfg, timeout_sec=max(int(timeout_sec), t_sec))
-
-from backend.store import DesktopStore
-
-store = DesktopStore(data_dir=req["data_dir"])
-tbl = store._db.t("emitted_records")
+data_dir = Path(req["data_dir"]).expanduser().resolve()
+t_sec = max(int(req.get("timeout_sec") or 900), 15)
+cfg = dba.load_storage_config(data_dir)
+adapter = dba.DatabaseAdapter(data_dir, cfg)
+tbl = adapter.t("emitted_records")
+engine = adapter.engine
 out = sys.stdout
 cat_filter = set(req.get("category_filter") or [])
 
@@ -329,7 +346,29 @@ def _matches_cat(payload_obj):
     c2 = str(payload_obj.get("parent_category_name") or "").strip()
     return (c1 in cat_filter) or (c2 in cat_filter)
 
-with store._db.connect() as conn:
+if engine == "sqlite":
+    db_path = data_dir / "desktop.db"
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Local desktop.db not found at {db_path}")
+    raw_conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=30.0)
+    raw_conn.row_factory = sqlite3.Row
+    raw_conn.execute("PRAGMA query_only = ON;")
+    conn = dba.DBConnection(raw_conn, engine="sqlite")
+else:
+    raw_conn = dba._open_remote_connection(cfg, timeout_sec=t_sec)
+    conn = dba.DBConnection(raw_conn, engine=engine)
+    try:
+        if engine == "mysql":
+            conn.execute("SET SESSION TRANSACTION READ ONLY")
+            conn.execute("START TRANSACTION READ ONLY")
+        elif engine == "postgresql":
+            conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+            conn.execute("START TRANSACTION READ ONLY")
+    except Exception:
+        conn.close()
+        raise
+
+try:
     rids = req.get("record_ids") or []
     if rids:
         found = {}
@@ -403,9 +442,46 @@ with store._db.connect() as conn:
                 out.flush()
                 if len(rows) < fetch_n:
                     break
+finally:
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+    conn.close()
 """
 
-    b64_script = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
+
+def fetch_records_from_india_ssh(
+    *,
+    record_ids: list[str] | None = None,
+    dataset_specs: list[tuple[str, int]] | None = None,
+    export_jsonl_path: str | Path | None = None,
+    ssh_host: str = "india",
+    remote_python: str = "/opt/product-hub/.venv/bin/python",
+    remote_app_dir: str = "/opt/product-hub",
+    remote_data_dir: str = "/opt/product-hub/data",
+    mysql_timeout_sec: int = 900,
+    category_filter: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Read-only fetch of emitted records from `india` MySQL via SSH into local JSONL or memory.
+
+    Strictly read-only: loads `storage-config.json` via `backend.db_adapter` and opens a direct
+    read-only DB connection (`SET SESSION TRANSACTION READ ONLY` + `START TRANSACTION READ ONLY`
+    for MySQL/PostgreSQL, or `?mode=ro` + `PRAGMA query_only = ON` for SQLite) without ever
+    instantiating `DesktopStore`, initializing tables, writing files, or materializing shared modules.
+    """
+    if not record_ids and not dataset_specs:
+        raise ValueError("Either record_ids or dataset_specs must be provided to fetch from india.")
+
+    req_cfg = {
+        "data_dir": remote_data_dir,
+        "timeout_sec": int(mysql_timeout_sec),
+        "record_ids": list(record_ids or []),
+        "dataset_specs": [[ds, int(n)] for ds, n in (dataset_specs or [])],
+        "category_filter": [str(c).strip() for c in (category_filter or []) if str(c).strip()],
+    }
+
+    b64_script = base64.b64encode(_INDIA_READONLY_FETCH_SCRIPT.encode("utf-8")).decode("ascii")
     cmd = [
         "ssh",
         ssh_host,
@@ -1297,6 +1373,7 @@ async def run_offline_eval(
                     persist_result=True,
                     use_secondary=use_secondary,
                     profile_lock=profile_lock,
+                    include_timing_ms=True,
                 )
 
                 t_ms = v3_out.get("timingMs") or {}

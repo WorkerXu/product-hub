@@ -5,6 +5,7 @@ from product_intel.llm_replay import (
     ENV_LLM_MODE,
     ENV_LLM_REPLAY_DB,
     LLMReplayStore,
+    RecordedResponse,
     canonicalize_chat_request,
     compute_chat_request_hash,
 )
@@ -62,6 +63,7 @@ __all__ = [
     "PreparedImage",
     "ProductIntelService",
     "ProductIntelStore",
+    "RecordedResponse",
     "V4ProfileValidationError",
     "canonicalize_chat_request",
     "compile_v4_bundle",

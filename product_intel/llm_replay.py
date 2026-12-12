@@ -18,6 +18,7 @@ response (`INSERT OR IGNORE`) to guarantee deterministic replay.
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -34,6 +35,14 @@ ENV_LLM_MODE = "PRODUCT_INTEL_LLM_MODE"
 ENV_LLM_REPLAY_DB = "PRODUCT_INTEL_LLM_REPLAY_DB"
 
 _VALID_MODES: frozenset[str] = frozenset({"off", "record", "replay"})
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedResponse:
+    """Raw HTTP response captured for a canonicalized chat completion request."""
+
+    http_status: int
+    response_text: str
 
 
 def _utc_now_iso() -> str:
@@ -274,22 +283,32 @@ class LLMReplayStore:
                 finally:
                     self._conn = None
 
-    def get(self, request_hash: str) -> dict[str, Any] | None:
-        """Fetch recorded OpenAI JSON response for `request_hash`, or None on cache miss."""
+    def get_response(self, request_hash: str) -> RecordedResponse | None:
+        """Fetch recorded `(http_status, response_text)` for `request_hash`, or None on cache miss."""
         with self._lock:
             conn = self._connect_ro() if self.read_only else self._connect_rw()
             if conn is None:
                 return None
             try:
                 row = conn.execute(
-                    "SELECT response_json FROM llm_recordings WHERE request_hash = ?",
+                    "SELECT http_status, response_json FROM llm_recordings WHERE request_hash = ?",
                     (request_hash,),
                 ).fetchone()
             except sqlite3.OperationalError:
                 return None
             if row is None:
                 return None
-            return json.loads(row["response_json"])
+            return RecordedResponse(
+                http_status=int(row["http_status"]),
+                response_text=str(row["response_json"]),
+            )
+
+    def get(self, request_hash: str) -> dict[str, Any] | None:
+        """Fetch recorded OpenAI JSON response for `request_hash`, or None on cache miss."""
+        rec = self.get_response(request_hash)
+        if rec is None:
+            return None
+        return json.loads(rec.response_text)
 
     def record_first(
         self,
@@ -298,16 +317,22 @@ class LLMReplayStore:
         model: str,
         tier: str,
         canonical_request_json: str,
-        response_data: dict[str, Any],
+        response_data: Any = None,
+        response_text: str | None = None,
         http_status: int = 200,
     ) -> bool:
         """Insert a recording if `request_hash` is not already present (first response wins).
 
+        Records both 2xx (including truncated/malformed) and non-2xx HTTP responses along with
+        their status codes so replay reproduces the exact downgrade and retry path.
         Returns True if inserted, False if an existing recording was preserved.
         """
         if self.read_only:
             raise RuntimeError("Cannot record into a read-only LLMReplayStore.")
-        response_json = json.dumps(response_data, ensure_ascii=False, separators=(",", ":"))
+        if response_text is not None:
+            serialized_body = str(response_text)
+        else:
+            serialized_body = json.dumps(response_data, ensure_ascii=False, separators=(",", ":"))
         with self._lock:
             conn = self._connect_rw()
             cur = conn.execute(
@@ -322,7 +347,7 @@ class LLMReplayStore:
                     str(model or ""),
                     str(tier or ""),
                     canonical_request_json,
-                    response_json,
+                    serialized_body,
                     int(http_status),
                     _utc_now_iso(),
                 ),

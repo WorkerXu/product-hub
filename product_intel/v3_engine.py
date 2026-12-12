@@ -31,6 +31,7 @@ from collections import Counter, defaultdict
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from typing import Any
@@ -52,6 +53,8 @@ from product_intel.parsers import normalize_alias_key, parse_attribute_value
 from product_intel.store import ProductIntelStore
 
 logger = logging.getLogger(__name__)
+
+ENV_INCLUDE_TIMING_MS = "PRODUCT_INTEL_INCLUDE_TIMING_MS"
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
@@ -2873,8 +2876,14 @@ async def run_batch_v3(
     persist_result: bool = True,
     use_secondary: bool = True,
     profile_lock: asyncio.Lock | None = None,
+    include_timing_ms: bool | None = None,
 ) -> dict[str, Any]:
     """Execute full Two-Phase Concurrent, Order-Invariant Extraction & Cold-Start Canonicalization."""
+    emit_timing_ms = (
+        bool(include_timing_ms)
+        if include_timing_ms is not None
+        else os.environ.get(ENV_INCLUDE_TIMING_MS, "").strip().lower() in ("1", "true", "yes", "on")
+    )
     t_start = time.perf_counter()
     cpu_start = time.process_time()
     profile_id = profile["id"]
@@ -3686,7 +3695,7 @@ async def run_batch_v3(
         cpu_end = time.process_time()
 
         total_elapsed = round(t_end - t_start, 2)
-        return {
+        batch_out: dict[str, Any] = {
             "engine": "v3_two_phase",
             "profileId": profile_id,
             "profileVersion": profile_version,
@@ -3696,19 +3705,6 @@ async def run_batch_v3(
             "extractElapsedSec": round(t_after_extract - t_start, 2),
             "canonicalizeElapsedSec": round(t_after_canon - t_after_extract, 2),
             "totalElapsedSec": total_elapsed,
-            "timingMs": {
-                "extractWallMs": round((t_after_extract - t_start) * 1000.0, 3),
-                "extractCpuMs": round((cpu_after_extract - cpu_start) * 1000.0, 3),
-                "canonicalizeWallMs": round((t_after_canon - t_phase3_start) * 1000.0, 3),
-                "canonicalizeCpuMs": round((cpu_after_canon - cpu_phase3_start) * 1000.0, 3),
-                "phase4WallMs": round((t_end - t_after_canon) * 1000.0, 3),
-                "phase4CpuMs": round((cpu_end - cpu_after_canon) * 1000.0, 3),
-                "ledgerCommitWallMs": round((t_ledger_end - t_ledger_start) * 1000.0, 3),
-                "groupingAndLedgerWallMs": round((t_end - t_phase3_start) * 1000.0, 3),
-                "groupingAndLedgerCpuMs": round((cpu_end - cpu_phase3_start) * 1000.0, 3),
-                "totalWallMs": round((t_end - t_start) * 1000.0, 3),
-                "totalCpuMs": round((cpu_end - cpu_start) * 1000.0, 3),
-            },
             "avgSecPerItem": round(total_elapsed / max(1, len(records)), 3),
             "extractLlmCalls": total_extract_calls,
             "canonicalizeLlmCalls": canon_llm_calls,
@@ -3720,6 +3716,21 @@ async def run_batch_v3(
             "canonicalizationTrace": canon_traces,
             "results": results,
         }
+        if emit_timing_ms:
+            batch_out["timingMs"] = {
+                "extractWallMs": round((t_after_extract - t_start) * 1000.0, 3),
+                "extractCpuMs": round((cpu_after_extract - cpu_start) * 1000.0, 3),
+                "canonicalizeWallMs": round((t_after_canon - t_phase3_start) * 1000.0, 3),
+                "canonicalizeCpuMs": round((cpu_after_canon - cpu_phase3_start) * 1000.0, 3),
+                "phase4WallMs": round((t_end - t_after_canon) * 1000.0, 3),
+                "phase4CpuMs": round((cpu_end - cpu_after_canon) * 1000.0, 3),
+                "ledgerCommitWallMs": round((t_ledger_end - t_ledger_start) * 1000.0, 3),
+                "groupingAndLedgerWallMs": round((t_end - t_phase3_start) * 1000.0, 3),
+                "groupingAndLedgerCpuMs": round((cpu_end - cpu_phase3_start) * 1000.0, 3),
+                "totalWallMs": round((t_end - t_start) * 1000.0, 3),
+                "totalCpuMs": round((cpu_end - cpu_start) * 1000.0, 3),
+            }
+        return batch_out
 
     if profile_lock is not None:
         async with profile_lock:

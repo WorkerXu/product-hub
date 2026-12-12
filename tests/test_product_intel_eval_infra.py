@@ -17,12 +17,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
+import sqlite3
+import stat
+import sys
 import threading
 from typing import Any, Callable, Iterator
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from PIL import Image, ImageDraw
 
+from backend.product_intel_routes import create_product_intel_router
 from product_intel.llm_replay import (
     ENV_LLM_MODE,
     ENV_LLM_REPLAY_DB,
@@ -33,18 +39,24 @@ from product_intel.mock_model import MockModelTransport, generate_mock_chat_resp
 from product_intel.model_client import (
     ModelClient,
     ModelClientError,
+    ModelHttpError,
+    ModelJsonParseError,
     ModelReplayMissError,
+    ModelSchemaError,
+    ModelTruncationError,
 )
 from product_intel.offline_eval import (
+    _INDIA_READONLY_FETCH_SCRIPT,
     _guard_temp_work_dir,
     export_profile_snapshot_from_sqlite,
+    load_records_from_local_store,
     main as offline_eval_main,
     run_offline_eval,
 )
 from product_intel.schemas import DEFAULT_MODEL_SETTINGS
 from product_intel.service import ProductIntelService
 from product_intel.store import ProductIntelStore
-from product_intel.v3_engine import run_batch_v3
+from product_intel.v3_engine import ENV_INCLUDE_TIMING_MS, run_batch_v3
 
 
 def _make_test_image_bytes(
@@ -69,9 +81,16 @@ def _make_data_url(raw_bytes: bytes, mime: str = "image/png") -> str:
 
 
 class _FakeOpenAIServer:
-    """Thread-safe local fake OpenAI-compatible HTTP server on an ephemeral loopback port."""
+    """Thread-safe local fake OpenAI-compatible HTTP server on an ephemeral loopback port.
 
-    def __init__(self, responder: Callable[[dict[str, Any], int], dict[str, Any]]) -> None:
+    Responder returns either a JSON-serializable dict (HTTP 200) or a `(status_code, body)`
+    tuple where `body` may be a dict (JSON) or raw str/bytes (`text/plain`).
+    """
+
+    def __init__(
+        self,
+        responder: Callable[[dict[str, Any], int], dict[str, Any] | tuple[int, Any]],
+    ) -> None:
         self._responder = responder
         self._lock = threading.Lock()
         self.requests: list[dict[str, Any]] = []
@@ -105,10 +124,24 @@ class _FakeOpenAIServer:
                 with parent._lock:
                     call_idx = len(parent.requests)
                     parent.requests.append(payload)
-                resp_obj = parent._responder(payload, call_idx)
-                body = json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                resp_spec = parent._responder(payload, call_idx)
+                status = 200
+                content_type = "application/json"
+                if isinstance(resp_spec, tuple) and len(resp_spec) == 2:
+                    status = int(resp_spec[0])
+                    raw_body = resp_spec[1]
+                    if isinstance(raw_body, bytes):
+                        body = raw_body
+                        content_type = "text/plain; charset=utf-8"
+                    elif isinstance(raw_body, str):
+                        body = raw_body.encode("utf-8")
+                        content_type = "text/plain; charset=utf-8"
+                    else:
+                        body = json.dumps(raw_body, ensure_ascii=False).encode("utf-8")
+                else:
+                    body = json.dumps(resp_spec, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -131,7 +164,7 @@ class _FakeOpenAIServer:
 
 @contextmanager
 def _running_fake_server(
-    responder: Callable[[dict[str, Any], int], dict[str, Any]],
+    responder: Callable[[dict[str, Any], int], dict[str, Any] | tuple[int, Any]],
 ) -> Iterator[_FakeOpenAIServer]:
     srv = _FakeOpenAIServer(responder)
     srv.start()
@@ -952,3 +985,563 @@ def test_offline_eval_cli_record_ids_and_replay(tmp_path: Path) -> None:
     rep_ds = json.loads(out_ds_json.read_text(encoding="utf-8"))
     assert rep_ds["s4"]["processedRecords"] == 10
     assert rep_ds["s3"]["measuredFullChunksCount"] == 2
+
+
+@pytest.mark.asyncio
+async def test_replay_reproduces_400_schema_downgrade_and_truncation_retry_chain(
+    tmp_path: Path,
+) -> None:
+    """Verify non-2xx (400 schema rejection) + truncated (finish_reason=length) retry chain
+    records every hop with status code & body, keeps first response on duplicates, and replays
+    identically with zero HTTP calls."""
+    schema_format = {
+        "type": "json_schema",
+        "json_schema": {"name": "audit_schema", "schema": {"type": "object"}},
+    }
+    call_kwargs = dict(
+        static_system_prompt="Return JSON",
+        user_content="Audit fallback chain",
+        max_completion_tokens_override=32,
+        response_format=schema_format,
+    )
+
+    for truncated in (False, True):
+        cassette = tmp_path / f"retry_chain_{truncated}.db"
+        invoked: list[tuple[bool, int]] = []
+
+        def responder(payload: dict[str, Any], _call_idx: int) -> dict[str, Any] | tuple[int, Any]:
+            invoked.append((bool(payload.get("response_format")), int(payload["max_completion_tokens"])))
+            if payload.get("response_format"):
+                return 400, {"error": "json_schema unsupported"}
+            if truncated and len(invoked) == 2:
+                return 200, {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}
+            return 200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]}
+
+        with _running_fake_server(responder) as srv:
+            settings = _make_settings(srv.base_url, enable_secondary=False)
+            rec_client = ModelClient(settings=settings, replay_mode="record", replay_db_path=cassette)
+            try:
+                live = await rec_client.chat_completion(**call_kwargs)
+            finally:
+                await rec_client.aclose()
+
+        expected_hops = [(True, 32), (False, 32), (False, 2080)] if truncated else [(True, 32), (False, 32)]
+        assert invoked == expected_hops
+        assert live.parsedJson == {"ok": True}
+        assert live.retriedForTruncation is truncated
+
+        # Verify SQLite cassette recorded every hop including the HTTP 400 response
+        with sqlite3.connect(str(cassette)) as conn:
+            statuses = sorted(int(r[0]) for r in conn.execute("SELECT http_status FROM llm_recordings").fetchall())
+        assert statuses == ([200, 200, 400] if truncated else [200, 400])
+
+        # Second record pass returning a different 200 response MUST preserve FIRST recorded results
+        def second_responder(_payload: dict[str, Any], _call_idx: int) -> tuple[int, Any]:
+            return 200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": "second"}'}}]}
+
+        with _running_fake_server(second_responder) as srv2:
+            settings2 = _make_settings(srv2.base_url, enable_secondary=False)
+            rec_client2 = ModelClient(settings=settings2, replay_mode="record", replay_db_path=cassette)
+            try:
+                second_live = await rec_client2.chat_completion(**call_kwargs)
+                assert second_live.parsedJson == {"ok": "second"}
+            finally:
+                await rec_client2.aclose()
+
+        # Server is stopped: replay must follow the FIRST recorded 400 -> (length ->) stop chain
+        replay_client = ModelClient(settings=settings, replay_mode="replay", replay_db_path=cassette)
+        try:
+            replayed = await replay_client.chat_completion(**call_kwargs)
+        finally:
+            await replay_client.aclose()
+
+        assert replayed.parsedJson == live.parsedJson == {"ok": True}
+        assert replayed.requestPayload == live.requestPayload
+        assert "response_format" not in replayed.requestPayload
+        assert replayed.retriedForTruncation is truncated
+
+    # Also verify unrecoverable plain-text non-2xx (HTTP 502) replays identically as ModelHttpError
+    err_cassette = tmp_path / "http_502.db"
+    with _running_fake_server(lambda _p, _i: (502, "Bad Gateway Upstream")) as srv_err:
+        err_settings = _make_settings(srv_err.base_url, enable_secondary=False)
+        rec_err = ModelClient(settings=err_settings, replay_mode="record", replay_db_path=err_cassette)
+        try:
+            with pytest.raises(ModelHttpError) as live_exc:
+                await rec_err.chat_completion(static_system_prompt="s", user_content="u")
+        finally:
+            await rec_err.aclose()
+        assert live_exc.value.status_code == 502
+
+    rep_err = ModelClient(settings=err_settings, replay_mode="replay", replay_db_path=err_cassette)
+    try:
+        with pytest.raises(ModelHttpError) as rep_exc:
+            await rep_err.chat_completion(static_system_prompt="s", user_content="u")
+    finally:
+        await rep_err.aclose()
+    assert rep_exc.value.status_code == 502
+    assert "Bad Gateway Upstream" in str(rep_exc.value)
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_record_and_replay_parity(tmp_path: Path) -> None:
+    """Verify V4 strict_mode (no fallback, no retry, no JSON auto-repair) has exact record/replay parity."""
+    cassette = tmp_path / "strict_parity.db"
+    schema_format = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "strict_item",
+            "schema": {
+                "type": "object",
+                "required": ["brand"],
+                "properties": {"brand": {"type": "string"}},
+                "additionalProperties": False,
+            },
+        },
+    }
+
+    def responder(payload: dict[str, Any], _call_idx: int) -> tuple[int, Any]:
+        user_msg = str(payload["messages"][-1]["content"])
+        if user_msg == "ok":
+            return 200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"brand":"OMEGA"}'}}]}
+        if user_msg == "err400":
+            return 400, {"error": "schema unsupported"}
+        if user_msg == "truncated":
+            return 200, {"choices": [{"finish_reason": "length", "message": {"content": '{"brand":"OME'}}]}
+        if user_msg == "bad_json":
+            return 200, {"choices": [{"finish_reason": "stop", "message": {"content": '```json\n{"brand":"OMEGA"}\n```'}}]}
+        if user_msg == "bad_schema":
+            return 200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"wrong":1}'}}]}
+        return 500, "unexpected"
+
+    with _running_fake_server(responder) as srv:
+        settings = _make_settings(srv.base_url, enable_secondary=False)
+        rec = ModelClient(settings=settings, replay_mode="record", replay_db_path=cassette)
+        try:
+            ok_live = await rec.chat_completion(
+                static_system_prompt="Strict",
+                user_content="ok",
+                response_format=schema_format,
+                strict_mode=True,
+                required_json_keys=["brand"],
+            )
+            with pytest.raises(ModelHttpError) as e400_live:
+                await rec.chat_completion(
+                    static_system_prompt="Strict",
+                    user_content="err400",
+                    response_format=schema_format,
+                    strict_mode=True,
+                )
+            with pytest.raises(ModelTruncationError):
+                await rec.chat_completion(
+                    static_system_prompt="Strict",
+                    user_content="truncated",
+                    response_format=schema_format,
+                    strict_mode=True,
+                )
+            with pytest.raises(ModelJsonParseError):
+                await rec.chat_completion(
+                    static_system_prompt="Strict",
+                    user_content="bad_json",
+                    response_format=schema_format,
+                    strict_mode=True,
+                )
+            with pytest.raises(ModelSchemaError):
+                await rec.chat_completion(
+                    static_system_prompt="Strict",
+                    user_content="bad_schema",
+                    response_format=schema_format,
+                    strict_mode=True,
+                    required_json_keys=["brand"],
+                )
+        finally:
+            await rec.aclose()
+
+        # Strict mode MUST NOT retry on 400 or truncation: exactly 5 HTTP calls for 5 prompts
+        assert len(srv.requests) == 5
+        assert e400_live.value.status_code == 400
+
+    assert LLMReplayStore(cassette, read_only=True).count() == 5
+
+    # Replay with fake server completely shut down: every outcome must match record mode
+    rep = ModelClient(settings=settings, replay_mode="replay", replay_db_path=cassette)
+    try:
+        ok_rep = await rep.chat_completion(
+            static_system_prompt="Strict",
+            user_content="ok",
+            response_format=schema_format,
+            strict_mode=True,
+            required_json_keys=["brand"],
+        )
+        assert ok_rep.parsedJson == ok_live.parsedJson == {"brand": "OMEGA"}
+        assert ok_rep.content == ok_live.content
+        assert ok_rep.requestPayload == ok_live.requestPayload
+        assert ok_rep.retriedForTruncation is False
+
+        with pytest.raises(ModelHttpError) as e400_rep:
+            await rep.chat_completion(
+                static_system_prompt="Strict",
+                user_content="err400",
+                response_format=schema_format,
+                strict_mode=True,
+            )
+        assert e400_rep.value.status_code == 400
+
+        with pytest.raises(ModelTruncationError):
+            await rep.chat_completion(
+                static_system_prompt="Strict",
+                user_content="truncated",
+                response_format=schema_format,
+                strict_mode=True,
+            )
+        with pytest.raises(ModelJsonParseError):
+            await rep.chat_completion(
+                static_system_prompt="Strict",
+                user_content="bad_json",
+                response_format=schema_format,
+                strict_mode=True,
+            )
+        with pytest.raises(ModelSchemaError):
+            await rep.chat_completion(
+                static_system_prompt="Strict",
+                user_content="bad_schema",
+                response_format=schema_format,
+                strict_mode=True,
+                required_json_keys=["brand"],
+            )
+        with pytest.raises(ModelReplayMissError):
+            await rep.chat_completion(
+                static_system_prompt="Strict",
+                user_content="unrecorded_strict",
+                response_format=schema_format,
+                strict_mode=True,
+            )
+    finally:
+        await rep.aclose()
+
+
+@pytest.mark.asyncio
+async def test_online_run_batch_response_omits_timing_ms_when_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify online POST /desktop/product-intel/run-batch returns exact pre-9d1e613 schema
+    (no timingMs) when replay/timing flags are off, and emits timingMs only when explicitly enabled."""
+    monkeypatch.delenv(ENV_LLM_MODE, raising=False)
+    monkeypatch.delenv(ENV_LLM_REPLAY_DB, raising=False)
+    monkeypatch.delenv(ENV_INCLUDE_TIMING_MS, raising=False)
+
+    expected_pre_9d1e613_keys = {
+        "engine",
+        "profileId",
+        "profileVersion",
+        "totalItems",
+        "succeededItems",
+        "failedItems",
+        "extractElapsedSec",
+        "canonicalizeElapsedSec",
+        "totalElapsedSec",
+        "avgSecPerItem",
+        "extractLlmCalls",
+        "canonicalizeLlmCalls",
+        "totalLlmCalls",
+        "dictHitCount",
+        "newGroupsCreated",
+        "newAliasesCreated",
+        "mergedGroupsCount",
+        "canonicalizationTrace",
+        "results",
+    }
+
+    with _running_fake_server(lambda payload, _: generate_mock_chat_response(payload)) as srv:
+        svc = ProductIntelService(tmp_path / "online_store")
+        settings = _make_settings(srv.base_url, enable_secondary=False)
+        svc.store.update_settings(settings)
+        prof = _setup_test_profile(svc.store)
+
+        app = FastAPI()
+        app.include_router(create_product_intel_router(svc))
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api_client:
+            resp = await api_client.post(
+                "/desktop/product-intel/run-batch",
+                json={
+                    "profileId": prof["id"],
+                    "items": [
+                        {
+                            "recordId": "online_1",
+                            "sourceDataset": "xbiao_watch_products",
+                            "text": "OMEGA 碟飞 Ref.424.13.40 40mm 精钢 黑色",
+                            "item": {
+                                "category_name": "腕表",
+                                "brand_name": "OMEGA/欧米茄",
+                                "series_name": "碟飞",
+                                "model": "424.13.40",
+                                "case_diameter_raw": "40mm",
+                                "case_material": "精钢",
+                                "dial_color": "黑色",
+                            },
+                        }
+                    ],
+                    "concurrency": 2,
+                    "persistResult": True,
+                    "useSecondary": False,
+                },
+            )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "timingMs" not in body
+        assert set(body.keys()) == expected_pre_9d1e613_keys
+        assert body["succeededItems"] == 1
+
+        # Explicit opt-in via parameter enables timingMs (used by offline_eval)
+        mc = ModelClient(settings=settings, replay_mode="off")
+        try:
+            out_opt_in = await run_batch_v3(
+                store=svc.store,
+                model_client=mc,
+                profile=prof,
+                records=[{"recordId": "opt_1", "text": "OMEGA 碟飞 40mm", "item": {"category_name": "腕表"}, "images": []}],
+                concurrency=2,
+                persist_result=False,
+                use_secondary=False,
+                include_timing_ms=True,
+            )
+            assert "timingMs" in out_opt_in
+            assert "groupingAndLedgerCpuMs" in out_opt_in["timingMs"]
+            assert "totalWallMs" in out_opt_in["timingMs"]
+
+            # Explicit opt-in via env var also enables timingMs, while include_timing_ms=False overrides it
+            monkeypatch.setenv(ENV_INCLUDE_TIMING_MS, "1")
+            out_env = await run_batch_v3(
+                store=svc.store,
+                model_client=mc,
+                profile=prof,
+                records=[{"recordId": "opt_2", "text": "OMEGA 碟飞 40mm", "item": {"category_name": "腕表"}, "images": []}],
+                concurrency=2,
+                persist_result=False,
+                use_secondary=False,
+            )
+            assert "timingMs" in out_env
+
+            out_explicit_off = await run_batch_v3(
+                store=svc.store,
+                model_client=mc,
+                profile=prof,
+                records=[{"recordId": "opt_3", "text": "OMEGA 碟飞 40mm", "item": {"category_name": "腕表"}, "images": []}],
+                concurrency=2,
+                persist_result=False,
+                use_secondary=False,
+                include_timing_ms=False,
+            )
+            assert "timingMs" not in out_explicit_off
+        finally:
+            await mc.aclose()
+
+
+def test_offline_readonly_fetch_does_not_initialize_or_construct_desktop_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify offline MySQL & SQLite emitted_records fetch is strictly read-only:
+    never constructs DesktopStore, never runs DDL/migrations, never commits, and never writes files."""
+    import backend.db_adapter as dba
+    import backend.store as backend_store_mod
+
+    # Remote fetch script must not reference DesktopStore or backend.store at all
+    assert "DesktopStore" not in _INDIA_READONLY_FETCH_SCRIPT
+    assert "backend.store" not in _INDIA_READONLY_FETCH_SCRIPT
+
+    # Poison DesktopStore so any accidental instantiation fails loudly
+    def _forbid_desktop_store(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("DesktopStore must NOT be instantiated during offline read-only fetch")
+
+    monkeypatch.setattr(backend_store_mod, "DesktopStore", _forbid_desktop_store)
+
+    # 1. Fake MySQL backend backed by in-memory SQLite table `ph_emitted_records`
+    mem_db = sqlite3.connect(":memory:")
+    mem_db.execute(
+        """
+        CREATE TABLE ph_emitted_records (
+            id TEXT PRIMARY KEY,
+            dataset_name TEXT NOT NULL,
+            emitted_at TEXT NOT NULL,
+            record_index INTEGER NOT NULL,
+            payload_json TEXT NOT NULL
+        )
+        """
+    )
+    sample_rows = [
+        ("r_1", "std_sku_products", "2026-12-01T00:00:01Z", 0, json.dumps({"category_name": "腕表", "title": "OMEGA 1"}, ensure_ascii=False)),
+        ("r_2", "std_sku_products", "2026-12-01T00:00:02Z", 1, json.dumps({"category_name": "箱包", "title": "LV 2"}, ensure_ascii=False)),
+        ("r_3", "std_sku_products", "2026-12-01T00:00:03Z", 2, json.dumps({"category_name": "腕表", "title": "Rolex 3"}, ensure_ascii=False)),
+    ]
+    mem_db.executemany("INSERT INTO ph_emitted_records VALUES (?, ?, ?, ?, ?)", sample_rows)
+    mem_db.commit()
+
+    recorded_connections: list[dict[str, Any]] = []
+
+    class _FakeMySQLCursor:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self._state = state
+            self.description: Any = None
+            self.rowcount: int = 0
+            self._rows: list[tuple[Any, ...]] = []
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            norm = " ".join(sql.strip().split()).upper()
+            self._state["sqls"].append(sql)
+            if norm == "SET SESSION TRANSACTION READ ONLY":
+                self._state["session_read_only"] = True
+                return
+            if norm == "START TRANSACTION READ ONLY":
+                self._state["tx_read_only"] = True
+                return
+            assert norm.startswith("SELECT "), f"Non-SELECT SQL forbidden on read-only connection: {sql}"
+            assert self._state["session_read_only"] and self._state["tx_read_only"], (
+                "SELECT executed before READ ONLY transaction mode was enabled"
+            )
+            sqlite_sql = sql.replace("%s", "?").replace("%%", "%")
+            cur = mem_db.execute(sqlite_sql, params)
+            self.description = cur.description
+            self._rows = cur.fetchall()
+            self.rowcount = len(self._rows)
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._rows)
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            return self._rows[0] if self._rows else None
+
+    class _FakeMySQLConn:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self._state = state
+
+        def cursor(self) -> _FakeMySQLCursor:
+            return _FakeMySQLCursor(self._state)
+
+        def commit(self) -> None:
+            self._state["commit_calls"] += 1
+            raise AssertionError("commit() must NEVER be called on a read-only fetch connection")
+
+        def rollback(self) -> None:
+            self._state["rollback_calls"] += 1
+
+        def close(self) -> None:
+            self._state["closed"] = True
+
+    def _fake_open_remote(cfg: dict[str, Any], *, timeout_sec: int = 8) -> _FakeMySQLConn:
+        state = {
+            "cfg": dict(cfg),
+            "timeout_sec": int(timeout_sec),
+            "sqls": [],
+            "session_read_only": False,
+            "tx_read_only": False,
+            "commit_calls": 0,
+            "rollback_calls": 0,
+            "closed": False,
+        }
+        recorded_connections.append(state)
+        return _FakeMySQLConn(state)
+
+    monkeypatch.setattr(dba, "_open_remote_connection", _fake_open_remote)
+
+    mysql_dir = tmp_path / "mysql_data_dir"
+    mysql_dir.mkdir()
+    (mysql_dir / "storage-config.json").write_text(
+        json.dumps({
+            "engine": "mysql",
+            "host": "127.0.0.1",
+            "port": 3306,
+            "database": "product_hub_test",
+            "username": "ro_reader",
+            "password": "secret",
+            "tablePrefix": "ph_",
+        }),
+        encoding="utf-8",
+    )
+
+    def _run_remote_script(req_payload: dict[str, Any]) -> list[dict[str, Any]]:
+        buf_in = io.StringIO(json.dumps(req_payload))
+        buf_out = io.StringIO()
+        old_in, old_out = sys.stdin, sys.stdout
+        sys.stdin, sys.stdout = buf_in, buf_out
+        try:
+            exec(compile(_INDIA_READONLY_FETCH_SCRIPT, "<india_readonly_fetch>", "exec"), {"__name__": "__main__"})
+        finally:
+            sys.stdin, sys.stdout = old_in, old_out
+        return [json.loads(line) for line in buf_out.getvalue().splitlines() if line.strip()]
+
+    # Execute remote script for record_ids & dataset_specs + category_filter
+    recs_by_id = _run_remote_script({
+        "data_dir": str(mysql_dir),
+        "timeout_sec": 900,
+        "record_ids": ["r_3", "r_1"],
+        "dataset_specs": [],
+        "category_filter": [],
+    })
+    assert [r["id"] for r in recs_by_id] == ["r_3", "r_1"]
+
+    recs_by_ds = _run_remote_script({
+        "data_dir": str(mysql_dir),
+        "timeout_sec": 900,
+        "record_ids": [],
+        "dataset_specs": [["std_sku_products", 10]],
+        "category_filter": ["腕表"],
+    })
+    assert [r["id"] for r in recs_by_ds] == ["r_1", "r_3"]
+
+    # Also test local load_records_from_local_store against the MySQL-configured data dir
+    local_mysql_recs = load_records_from_local_store(mysql_dir, dataset="std_sku_products", limit=2)
+    assert [r["id"] for r in local_mysql_recs] == ["r_1", "r_2"]
+
+    assert len(recorded_connections) == 3
+    for st in recorded_connections:
+        assert st["session_read_only"] is True
+        assert st["tx_read_only"] is True
+        assert st["commit_calls"] == 0
+        assert st["rollback_calls"] == 1
+        assert st["closed"] is True
+        assert st["timeout_sec"] == 900
+
+    # Zero files created inside data_dir (no desktop.db, no secret.key, no shared_modules/)
+    assert sorted(p.name for p in mysql_dir.iterdir()) == ["storage-config.json"]
+    mem_db.close()
+
+    # 2. SQLite read-only path against a read-only file & directory (no WAL/SHM/init possible)
+    sqlite_dir = tmp_path / "sqlite_ro_dir"
+    sqlite_dir.mkdir()
+    sqlite_db = sqlite_dir / "desktop.db"
+    with sqlite3.connect(str(sqlite_db)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE emitted_records (
+                id TEXT PRIMARY KEY,
+                dataset_name TEXT NOT NULL,
+                emitted_at TEXT NOT NULL,
+                record_index INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.executemany("INSERT INTO emitted_records VALUES (?, ?, ?, ?, ?)", sample_rows)
+        conn.commit()
+
+    sqlite_db.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+    sqlite_dir.chmod(stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    try:
+        ro_local = load_records_from_local_store(sqlite_dir, record_ids=["r_2", "r_1"])
+        assert [r["id"] for r in ro_local] == ["r_2", "r_1"]
+
+        ro_remote = _run_remote_script({
+            "data_dir": str(sqlite_dir),
+            "timeout_sec": 900,
+            "record_ids": [],
+            "dataset_specs": [["std_sku_products", 2]],
+            "category_filter": [],
+        })
+        assert [r["id"] for r in ro_remote] == ["r_1", "r_2"]
+        assert sorted(p.name for p in sqlite_dir.iterdir()) == ["desktop.db"]
+    finally:
+        sqlite_dir.chmod(0o755)
+        sqlite_db.chmod(0o644)
