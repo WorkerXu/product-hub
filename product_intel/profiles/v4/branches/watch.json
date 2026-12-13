@@ -114,7 +114,7 @@
       "code": "movement_model",
       "label": "机芯型号",
       "description": "机芯具体编号（仅文本/结构化抽取，禁止看图）",
-      "extractionHint": "提取机芯具体型号编号（优先从机芯型号或包含编号的机芯类型字段提取；去掉 Cal./Cal/Calibre/机芯型号前缀及品牌中文前缀，保留完整编号如 3235、L888.5、Cal.537/3->537/3、12.1、G10.962 BH PRECIDRIVE，绝不填自动机械/石英等类型词或整表型号）。",
+      "extractionHint": "提取机芯具体型号编号（优先从机芯型号或包含编号的机芯类型字段提取；去掉 Cal./Cal/Calibre/机芯型号前缀、英分号「'''」及品牌中文前缀，保留完整编号如 3235、ETA、L888.5、Cal.537/3->537/3、11 1/2'''->11 1/2、13''' 200->13 200、G10.962 BH PRECIDRIVE，绝不填自动机械/石英等类型词或整表型号）。",
       "required": false,
       "multiValue": false,
       "enabled": true,
@@ -133,6 +133,20 @@
         "structuredMode": "lock",
         "textOnly": true,
         "nestedKeyAliases": ["机芯型号", "机芯编号", "机芯类型"],
+        "preReplaceRegexes": [
+          {"pattern": "(\\d)½", "replacement": "\\1 1/2"},
+          {"pattern": "½", "replacement": "1/2"},
+          {"pattern": "(\\d)¼", "replacement": "\\1 1/4"},
+          {"pattern": "¼", "replacement": "1/4"},
+          {"pattern": "(\\d)¾", "replacement": "\\1 3/4"},
+          {"pattern": "¾", "replacement": "3/4"},
+          {"pattern": "(\\d)⅓", "replacement": "\\1 1/3"},
+          {"pattern": "(\\d)⅔", "replacement": "\\1 2/3"}
+        ],
+        "replaceRegexes": [
+          {"pattern": "⁄", "replacement": "/"},
+          {"pattern": "[′″‴'’‘`´]+", "replacement": ""}
+        ],
         "stripLeadingCjkPrefix": true,
         "stripTrailingCjkSuffixes": [
           "自动上链机械机芯", "手动上链机械机芯", "自动机械机芯", "手动机械机芯",
@@ -149,9 +163,12 @@
         "rejectMatchesAttrAllSources": true,
         "rejectSubstringOfAttr": ["model_code"],
         "rejectSubstringMinLen": 4,
+        "rejectExactValues": ["QUARTZ", "AUTOMATIC", "MANUAL", "MECHANICAL", "SOLAR", "KINETIC", "AUTO", "NONE", "NULL", "NA", "UNKNOWN"],
         "rejectPatterns": [
           "^\\d+(?:\\.\\d+)?\\s*(?:MM|CM|M|IN|INCH|英寸|寸|H|HR|HRS|小时|ATM|BAR|米|毫米|厘米|G|克|CT|克拉)$",
-          "^\\d+(?:\\.\\d+)?\\s*[xX×*]\\s*\\d+(?:\\.\\d+)?",
+          "^\\d+(?:\\.\\d+)?\\s*[xX×*]\\s*\\d+(?:\\.\\d+)?"
+        ],
+        "rejectPatternsTextOnly": [
           "^(?:19|20)\\d{2}$"
         ],
         "minLen": 1,
@@ -159,7 +176,9 @@
         "uppercase": true,
         "stripSpaces": false,
         "rejectCjk": true,
-        "requireDigit": true
+        "requireDigit": true,
+        "allowAlphaWhenStructured": true,
+        "allowAlphaWhenStructuredMinLen": 2
       }
     },
     {
@@ -277,6 +296,14 @@
         "lexiconResolvePolicy": {
           "enablePhraseResolution": true,
           "stripParentheticals": true,
+          "preNormalizePatterns": [
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:黄金|黄K金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K黄金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)黄\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K黄金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:白金|白K金|K白金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K白金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)白\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K白金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:玫瑰金|玫瑰K金|粉红金|红金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K玫瑰金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:玫瑰|粉红|红)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K玫瑰金"}
+          ],
           "secondaryPartPatterns": ["表带", "表链", "表圈", "外圈", "表扣", "表镜", "表底", "表冠", "衬里", "内衬"],
           "stripNoisePatterns": [
             "经?缎面(?:和|与)?抛光处理", "全?抛光处理", "拉丝处理", "喷砂处理", "磨砂处理",
@@ -465,15 +492,32 @@
         "nestedKeyAliases": ["表盘颜色", "盘面颜色", "表盘"],
         "stripSuffixes": ["表盘", "盘面", "盘"],
         "rejectExactValues": ["镶钻", "满钻", "密镶钻", "钻盘", "带钻", "钻石", "珍珠母贝", "贝母", "天然珍珠母贝", "珍珠贝母"],
-        "excludeLocalContextPatterns": ["表壳", "表圈", "表带", "表链", "表扣", "指针", "时标", "刻度"],
-        "localContextWindowChars": 6,
+        "bypassLocalExcludeIfSpanPatterns": ["盘", "表盘", "盘面", "镂空"],
+        "excludeLocalPrefixPatterns": ["(?:表壳|表圈|外圈|字圈|表带|表链|表扣|指针|时标|刻度)[:：\\s]*$"],
+        "excludeLocalSuffixPatterns": ["^(?:色)?(?:表壳|表圈|外圈|字圈|表带|表链|皮带|胶带|钢带|表扣|指针|时标|刻度)"],
+        "localPrefixWindowChars": 6,
+        "localSuffixWindowChars": 6,
         "lexiconResolvePolicy": {
           "enablePhraseResolution": true,
           "multiDistinctTargetConceptId": "color_multicolor",
           "multiSplitRegex": "[/／、,，;；+＋&＆与和及配拼撞]+",
+          "preNormalizePatterns": [
+            {"pattern": "(黑|白|蓝|绿|灰|银|金|红|棕|粉|紫|米|黄|橙)面(?![料质])", "replacement": "\\1盘"}
+          ],
           "rejectPatterns": ["^(?:天然)?(?:珍珠)?母贝(?:表?盘)?$", "^(?:密?镶|满|带)钻(?:表?盘)?$"],
           "allowSubstringScan": true,
           "minScanSurfaceLen": 2
+        },
+        "fallbackScan": {
+          "fields": ["title", "sku_name", "properties_text", "arguments_text"],
+          "mode": "lexicon_scan",
+          "minScanSurfaceLen": 2,
+          "requireMatchPatterns": ["(?:表?盘|盘面|镂空|熊猫)"],
+          "maskRegexes": [
+            "(?<![黑白粉蓝绿黄红紫灰银金])(?:天然)?(?:珍珠)?母贝(?:表?盘)?",
+            "(?:密?镶|满|带)钻(?:表?盘)?",
+            "[^,，;；\\s]{0,6}(?:表壳|表圈|外圈|字圈|表带|表链|表扣|指针|时标|刻度)"
+          ]
         },
         "coarseCategoryRules": [
           {"category": "镂空", "patterns": ["镂空"]},
@@ -760,7 +804,7 @@
       "code": "functions",
       "label": "功能",
       "description": "腕表附加功能列表（原子功能词数组）",
-      "extractionHint": "完整扫描功能字段、标题、系列名与全部规格（含表底背透、天文台认证、时标夜光），拆分为标准独立原子功能概念列表（如日期显示、大日历、星期显示、双日历、月份显示、年历、万年历、全自动日历、计时、飞返计时、逆跳、双追针计时、测速计、测距仪、两地时、世界时间、24小时显示、昼夜显示、月相、动力储备显示、陀飞轮、三问报时、自鸣报时、响闹、夜光、防磁、防震、天文台认证、透底、小秒针、停秒、日出日落时间、时间等式、低电量提示、背光照明、蓝牙连接、电波校时、GPS卫星校时）；严禁把多个功能拼成一个字符串，严禁输出词表外写法或机芯类型词。",
+      "extractionHint": "仅在功能字段、标题、系列名或规格（含表底背透、技术认证天文台认证、时标夜光）中明确出现词表标准功能或其同义写法时提取原子功能列表（如日期显示/日历、大日历、星期显示、双日历、月份显示、年历、万年历、全自动日历、计时/计时码表、飞返计时、逆跳、双追针计时、测速计、测距仪、两地时/双时区、世界时间、24小时显示、昼夜显示、月相、动力储备显示、陀飞轮、三问报时、自鸣报时、响闹、夜光、防磁、防震、天文台认证、透底/背透、小秒针、停秒、日出日落时间、时间等式、低电量提示、背光照明、蓝牙连接、电波校时、GPS卫星校时）；严格遵守 R8.3：绝不用非同义词的系列名推断功能（例如「日志型」「格林尼治」「宇宙计型」不是功能同义写法，原文无明确功能词时必须输出空列表 []！）；严禁把上市年份/发售日期等元信息或机芯类型词当作功能。",
       "required": false,
       "multiValue": true,
       "enabled": true,
@@ -786,11 +830,20 @@
           "functions", "title", "series_name", "properties_text", "arguments_text",
           "raw_specs.*", "properties_map.*", "arguments_map.*"
         ],
+        "skipLabeledTextScanWhenNestedPresent": true,
+        "lexiconScanExcludeKeyPatterns": [
+          "上市", "发售", "保卡", "出厂", "生产", "发布", "购买", "价格", "公价", "编号", "型号", "品牌", "表镜", "尺寸", "表径", "厚度"
+        ],
+        "lexiconScanMaskRegexes": [
+          "(?:上市|发售|出厂|生产|购买|保卡|发布|采集|更新)?(?:年份|日期|月份|时间)\\s*[:：][^;；,\\n]*",
+          "(?:上市|发售|出厂|生产|购买|保卡|发布)(?:年份|日期|月份)"
+        ],
         "lexiconResolvePolicy": {
           "enablePhraseResolution": true,
           "allowSubstringScan": true,
           "minScanSurfaceLen": 2,
-          "negativePrefixPatterns": ["(?:无|不带|非)$"]
+          "negativePrefixPatterns": ["(?:无|不带|不含|非|上市|发售|保卡|出厂|生产|发布)$"],
+          "negativeSuffixPatterns": ["^[:：]"]
         },
         "fieldKvTriggerRules": [
           {"keyPattern": "表底|底盖", "valuePattern": "背透|透底|透明|蓝宝石.*底", "excludeValuePattern": "密底|不透", "canonical": "透底"},
@@ -907,28 +960,7 @@
           {"canonical": "电波校时", "patterns": ["电波校时", "电波对时", "电波接收", "六局电波", "多局电波"]},
           {"canonical": "GPS卫星校时", "patterns": ["GPS"]}
         ],
-        "titleCueRules": [
-          {"canonical": "日期显示", "patterns": ["日志型", "星期日历型"]},
-          {"canonical": "星期显示", "patterns": ["星期日历型"]},
-          {"canonical": "两地时", "patterns": ["格林尼治", "两地时", "双时区", "\\bGMT\\b"]},
-          {"canonical": "大日历", "patterns": ["大日期", "大日历"]},
-          {"canonical": "月相", "patterns": ["月相"]},
-          {"canonical": "万年历", "patterns": ["万年历"]},
-          {"canonical": "年历", "patterns": ["(?<!万)年历"]},
-          {"canonical": "计时", "patterns": ["计时码表", "计时腕表", "计时表", "宇宙计型", "机械计时"]},
-          {"canonical": "陀飞轮", "patterns": ["陀飞轮"]},
-          {"canonical": "三问报时", "patterns": ["三问"]},
-          {"canonical": "世界时间", "patterns": ["世界时"]},
-          {"canonical": "动力储备显示", "patterns": ["动储显示", "动力储备显示", "动力储存显示"]},
-          {"canonical": "飞返计时", "patterns": ["飞返"]},
-          {"canonical": "逆跳", "patterns": ["逆跳"]},
-          {"canonical": "双追针计时", "patterns": ["追针"]},
-          {"canonical": "夜光", "patterns": ["夜光"]},
-          {"canonical": "小秒针", "patterns": ["小三针", "小秒针"]},
-          {"canonical": "防磁", "patterns": ["防磁"]},
-          {"canonical": "天文台认证", "patterns": ["天文台"]},
-          {"canonical": "透底", "patterns": ["背透", "透底"]}
-        ]
+        "titleCueRules": []
       }
     }
   ]

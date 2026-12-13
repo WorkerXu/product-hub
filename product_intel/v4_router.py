@@ -35,6 +35,56 @@ from product_intel.v4_profile import CompiledV4Profile
 
 _NESTED_SEG_SPLIT_RE = re.compile(r"[;；\n]+")
 _NESTED_KV_RE = re.compile(r"^([^:：]{1,32})\s*[:：]\s*(.+)$")
+_THRESHOLD_NUM_UNIT_RE = re.compile(r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*([A-Za-z\u4e00-\u9fff]*)")
+_IMAGE_FETCH_FAULT_STATUSES = frozenset(
+    {
+        "download_timeout",
+        "download_http_error",
+        "download_transport_error",
+        "download_empty",
+        "download_too_large",
+        "decode_error",
+        "file_not_found",
+    }
+)
+
+
+def _extract_max_converted_measure(
+    raw_val: Any,
+    unit_conversions: dict[str, float],
+    default_unit: str = "",
+) -> float | None:
+    """Parse one or more numeric axes from a structured field and return max converted scalar."""
+    s = nfkc_clean(raw_val)
+    if not s:
+        return None
+    conv_map = {nfkc_clean(k).casefold(): float(v) for k, v in (unit_conversions or {}).items() if nfkc_clean(k)}
+    matches = list(_THRESHOLD_NUM_UNIT_RE.finditer(s))
+    if not matches:
+        return None
+    shared_u = ""
+    for m in reversed(matches):
+        u_cand = nfkc_clean(m.group(2)).casefold()
+        if u_cand and u_cand in conv_map:
+            shared_u = u_cand
+            break
+    if not shared_u and default_unit:
+        du = nfkc_clean(default_unit).casefold()
+        if du in conv_map:
+            shared_u = du
+    vals: list[float] = []
+    for m in matches:
+        num_s = m.group(1).replace(",", "")
+        try:
+            num = float(num_s)
+        except ValueError:
+            continue
+        u_raw = nfkc_clean(m.group(2)).casefold()
+        eff_u = u_raw if (u_raw and u_raw in conv_map) else shared_u
+        if not eff_u or eff_u not in conv_map:
+            continue
+        vals.append(num * conv_map[eff_u])
+    return max(vals) if vals else None
 
 
 def extract_record_fields(
@@ -462,6 +512,85 @@ def route_cpu(
     terminal_hit_terms = list(primary_hits.get(terminal_cat) or [])
     has_terminal_hit = bool(terminal_hit_terms)
 
+    # 0a. Declarative field-pattern terminal overrides (e.g. non-target series/title cues under a target source category)
+    ds_default_hint = str(contracts.get("datasetDefaultCategoryHint") or "").strip() or None
+    context_cats = {c for c in [source_clue, ds_default_hint, *struct_matched_cats, *primary_target_cats] if c}
+    for rule in route_cfg.get("terminalFieldPatternOverrides") or []:
+        if not isinstance(rule, dict):
+            continue
+        req_cats = {str(c).strip() for c in (rule.get("whenSourceOrSignatureCategories") or []) if str(c).strip()}
+        if req_cats and not (context_cats & req_cats):
+            continue
+        r_fields = [str(f).strip() for f in (rule.get("fields") or []) if str(f).strip()]
+        pats = [str(p) for p in (rule.get("patterns") or []) if str(p).strip()]
+        excl_pats = [str(p) for p in (rule.get("excludePatterns") or []) if str(p).strip()]
+        if not r_fields or not pats:
+            continue
+        matched_pat_info: tuple[str, str] | None = None
+        for rf in r_fields:
+            fval = field_texts.get(rf)
+            if not fval and isinstance(raw_item, dict):
+                fval = nfkc_clean(raw_item.get(rf))
+            if not fval:
+                continue
+            folded_fv = _fold_text(fval, compiled)
+            if excl_pats and any(re.search(ep, folded_fv, flags=re.IGNORECASE) for ep in excl_pats):
+                continue
+            for pat in pats:
+                m_ov = re.search(pat, folded_fv, flags=re.IGNORECASE)
+                if m_ov:
+                    matched_pat_info = (rf, m_ov.group(0))
+                    break
+            if matched_pat_info:
+                break
+        if matched_pat_info:
+            target_ov = str(rule.get("targetCategory") or terminal_cat).strip() or terminal_cat
+            trace["terminalPatternOverride"] = {"field": matched_pat_info[0], "match": matched_pat_info[1]}
+            return {
+                "resolved": True,
+                "category": target_ov,
+                "reason": str(rule.get("reason") or "cpu_terminal_field_pattern"),
+                "needImage": False,
+                "trace": trace,
+            }
+
+    # 0b. Declarative structured numeric threshold overrides (e.g. out-of-range physical dimensions -> terminal category)
+    norm_nested_kv = {normalize_alias_key(k): v for k, v in nested_kv.items()}
+    for rule in route_cfg.get("terminalFieldThresholds") or []:
+        if not isinstance(rule, dict):
+            continue
+        req_cats = {str(c).strip() for c in (rule.get("whenSourceOrSignatureCategories") or []) if str(c).strip()}
+        if req_cats and not (context_cats & req_cats):
+            continue
+        gt_val = rule.get("gt")
+        if gt_val is None:
+            continue
+        gt_num = float(gt_val)
+        u_conv = rule.get("unitConversions") or {}
+        def_u = str(rule.get("defaultUnit") or "").strip()
+        cand_vals: list[tuple[str, Any]] = []
+        if isinstance(raw_item, dict):
+            for fk in rule.get("fields") or []:
+                fks = str(fk).strip()
+                if fks and raw_item.get(fks) not in (None, ""):
+                    cand_vals.append((fks, raw_item.get(fks)))
+        for nk in rule.get("nestedKeys") or []:
+            nv = norm_nested_kv.get(normalize_alias_key(str(nk)))
+            if nv:
+                cand_vals.append((str(nk), nv))
+        for src_k, raw_v in cand_vals:
+            max_v = _extract_max_converted_measure(raw_v, u_conv, default_unit=def_u)
+            if max_v is not None and max_v > gt_num:
+                target_ov = str(rule.get("targetCategory") or terminal_cat).strip() or terminal_cat
+                trace["terminalThresholdOverride"] = {"field": src_k, "value": max_v, "gt": gt_num}
+                return {
+                    "resolved": True,
+                    "category": target_ov,
+                    "reason": str(rule.get("reason") or "cpu_terminal_field_threshold"),
+                    "needImage": False,
+                    "trace": trace,
+                }
+
     # 1. Always-escalate boundary substrings (containers/boxes/compatibility parts) -> 4B
     if always_escalate:
         return {
@@ -710,6 +839,7 @@ async def route_record_v4(
     http_client: httpx.AsyncClient | None = None,
     sem_secondary: asyncio.Semaphore | None = None,
     allow_visual_routing: bool = True,
+    strict_image_faults: bool = False,
 ) -> dict[str, Any]:
     """Execute V4 primary sale-object routing: CPU first, at most ONE 4B call on ambiguity."""
     cpu_res = route_cpu(compiled, record, field_texts, nested_kv, binding)
@@ -751,6 +881,27 @@ async def route_record_v4(
 
     with logical_call_scope("v4.route"):
         if use_image:
+            from product_intel.v4_fault_injection import (
+                get_active_fault_controller,
+                get_active_fault_record_id,
+            )
+
+            fault_ctrl = get_active_fault_controller()
+            fault_rid = get_active_fault_record_id()
+            record_has_image_fault = bool(
+                fault_ctrl is not None and fault_ctrl.peek_image_fault(fault_rid) is not None
+            )
+            eff_strict_image_faults = bool(strict_image_faults or record_has_image_fault)
+            if record_has_image_fault and (
+                http_client is None or not str(images[0]).startswith(("http://", "https://"))
+            ):
+                assert fault_ctrl is not None
+                fault_ctrl.consume_image_fault(fault_rid, via="router_image_gate")
+                raise ModelClientError(
+                    f"Injected A11 image_fetch_failed fault for record '{fault_rid}'",
+                    error_type="image_fetch_failed",
+                )
+
             max_px = int(compiled.pixel_params.get("maxModelPixels") or (256 * 28 * 28))
             min_short = int(compiled.pixel_params.get("minOriginalShortEdgePx") or 100)
             try:
@@ -765,7 +916,7 @@ async def route_record_v4(
                     min_short_edge_px=min_short,
                     output_format="JPEG",
                     jpeg_quality=88,
-                    failure_branch="fallback_text_only",
+                    failure_branch="failed" if eff_strict_image_faults else "fallback_text_only",
                     logical_call="v4.route",
                 )
                 image_raw_sha256 = acq.rawSha256
@@ -789,11 +940,22 @@ async def route_record_v4(
                 elif acq.status == "size_gate_skipped" and acq.originalSize is not None:
                     image_note = f"skipped_small_image({acq.originalSize[0]}x{acq.originalSize[1]})"
                 else:
+                    if eff_strict_image_faults and acq.status in _IMAGE_FETCH_FAULT_STATUSES:
+                        raise ModelClientError(
+                            f"Image fetch failed ({acq.status}): {acq.errorMessage or acq.status}",
+                            error_type="image_fetch_failed",
+                            http_status=acq.httpStatus,
+                        )
                     image_note = f"image_load_error({acq.errorMessage or acq.status})"
                     user_content = f"Product listing:\n{_build_listing(base_hide_source_cat)}"
-            except (ReplayError, ModelReplayMissError):
+            except (ReplayError, ModelReplayMissError, ModelClientError):
                 raise
             except Exception as exc:
+                if eff_strict_image_faults:
+                    raise ModelClientError(
+                        f"Image fetch exception: {exc}",
+                        error_type="image_fetch_failed",
+                    ) from exc
                 # Image unavailable or corrupted: fall back to text-only routing.
                 image_note = f"image_load_error({exc})"
                 user_content = f"Product listing:\n{_build_listing(base_hide_source_cat)}"
