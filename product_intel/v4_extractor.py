@@ -289,11 +289,355 @@ def _check_part_and_local_context(
 
                     if all(_occ_excluded(st_i, en_i) for st_i, en_i in occ_spans):
                         return False, "excluded_local_context"
+                    # If span strictly wraps value (e.g. model cited a broader phrase containing an appearance suffix),
+                    # also verify value occurrences inside the cited span against local prefix/suffix exclusions.
+                    val_raw = slot.get("value")
+                    if (pre_res or suf_res) and isinstance(val_raw, str) and val_raw.strip():
+                        folded_val = fold_fn(nfkc_clean(val_raw)) if fold_fn is not None else nfkc_clean(val_raw)
+                        v_low = folded_val.casefold()
+                        if len(v_low) >= 2 and v_low != s_low and v_low in s_low:
+                            inner_occs: list[tuple[int, int]] = []
+                            for st_i, en_i in occ_spans:
+                                v_pos = st_i
+                                while v_pos < en_i:
+                                    v_idx = f_low.find(v_low, v_pos, en_i)
+                                    if v_idx < 0:
+                                        break
+                                    inner_occs.append((v_idx, v_idx + len(v_low)))
+                                    v_pos = v_idx + 1
+                            if inner_occs and all(
+                                (pre_res and any(rx.search(ftxt[max(0, is_i - pre_win) : is_i]) for rx in pre_res))
+                                or (suf_res and any(rx.search(ftxt[ie_i : min(len(ftxt), ie_i + suf_win)]) for rx in suf_res))
+                                for is_i, ie_i in inner_occs
+                            ):
+                                return False, "excluded_local_context"
                 elif span_self_excluded:
                     return False, "excluded_local_context"
             elif span_self_excluded:
                 return False, "excluded_local_context"
 
+    return True, None
+
+
+def _collect_scope_attr_surfaces(
+    compiled: CompiledV4Profile,
+    branch: CompiledBranch,
+    field_texts: dict[str, str],
+    final_attrs: dict[str, dict[str, Any]],
+    binding: dict[str, Any] | None,
+    scope_codes: list[str],
+    brand_cid: str | None,
+    fold_fn: Any = None,
+) -> tuple[str, ...]:
+    """Collect normalized surfaces of an attribute's scope attributes (e.g. own brand name & aliases)."""
+    lex = compiled.lexicon
+    contracts = (binding or {}).get("fieldContracts") or {}
+    raw_items: list[str] = []
+
+    def _add_with_parts(s: Any) -> None:
+        if not isinstance(s, str):
+            return
+        clean = fold_fn(nfkc_clean(s)) if fold_fn is not None else nfkc_clean(s)
+        if not clean:
+            return
+        raw_items.append(clean)
+        for part in re.split(r"[/／|｜()（）【】\[\]]+", clean):
+            p = part.strip(" -_·")
+            if p and p != clean:
+                raw_items.append(p)
+
+    for sc in scope_codes:
+        sc_code = str(sc).strip()
+        if not sc_code:
+            continue
+        # 1. Raw binding/hint fields for this scope attribute
+        scope_attr = branch.effective_attrs_by_code.get(sc_code)
+        hint_fks: list[str] = []
+        if scope_attr:
+            hint_fks.extend(str(h).strip() for h in (scope_attr.get("sourceFieldHints") or []) if str(h).strip())
+        contract_fks = contracts.get(f"{sc_code}Fields")
+        if isinstance(contract_fks, list):
+            hint_fks.extend(str(h).strip() for h in contract_fks if str(h).strip())
+        for fk in dict.fromkeys(hint_fks):
+            if fk in field_texts:
+                _add_with_parts(field_texts[fk])
+        # 2. Extracted slot values for this scope attribute
+        sc_slot = final_attrs.get(sc_code)
+        if sc_slot and sc_slot.get("status") == "ok":
+            for v in (sc_slot.get("value"), sc_slot.get("span"), sc_slot.get("rawValue")):
+                _add_with_parts(v)
+        # 3. Lexicon surfaces for resolved brand concept
+        if sc_code == "brand" and brand_cid and lex is not None:
+            for bs in lex.brand_surfaces_for(brand_cid):
+                _add_with_parts(bs)
+
+    normed: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        nk = lex.normalize(item) if lex is not None else nfkc_clean(item).casefold()
+        if len(nk) < 2:
+            continue
+        if nk not in seen:
+            seen.add(nk)
+            normed.append(nk)
+        # Also include hyphen/middle-dot variants for multi-word surfaces
+        if " " in nk:
+            for sep in ("-", "·"):
+                alt = nk.replace(" ", sep)
+                if alt not in seen:
+                    seen.add(alt)
+                    normed.append(alt)
+    normed.sort(key=lambda s: (-len(s), s))
+    return tuple(normed)
+
+
+def _surface_script_bucket(norm_s: str) -> str:
+    has_zh = has_cjk(norm_s)
+    has_lat = any(ch.isascii() and ch.isalpha() for ch in norm_s)
+    if has_zh and has_lat:
+        return "both"
+    if has_zh:
+        return "cjk"
+    return "latin"
+
+
+def _find_scope_attr_spans_in_norm_text(
+    norm_text: str,
+    scope_surfaces_norm: tuple[str, ...],
+    *,
+    target_surfaces_norm: frozenset[str] = frozenset(),
+) -> list[tuple[int, int]]:
+    """Locate own scope-attribute (brand) character intervals in R9.1-normalized text.
+
+    Consumes at most one Latin and one CJK brand surface in the leading brand prefix block so
+    bilingual prefixes are covered without swallowing a repeated series token immediately after.
+    """
+    if not norm_text or not scope_surfaces_norm:
+        return []
+    spans: list[tuple[int, int]] = []
+    n_len = len(norm_text)
+
+    # 1. Leading brand prefix block (optionally after a leading non-brand bracket tag like [新品])
+    pos = 0
+    while pos < n_len and norm_text[pos] in " \t/|·-:,":
+        pos += 1
+    m_lead_tag = re.match(r"^[\[\(][^\]\)]{1,16}[\]\)]\s*", norm_text[pos:])
+    if m_lead_tag:
+        inner_tag = norm_text[pos + 1 : pos + m_lead_tag.end()].strip("[]() ")
+        if inner_tag not in scope_surfaces_norm:
+            pos += m_lead_tag.end()
+
+    lead_start: int | None = None
+    lead_end: int | None = None
+    consumed_buckets: set[str] = set()
+    while pos < n_len:
+        matched_bs: str | None = None
+        for bs in scope_surfaces_norm:
+            end_p = pos + len(bs)
+            if end_p <= n_len and norm_text.startswith(bs, pos) and _ascii_boundary_ok(norm_text, pos, end_p):
+                bucket = _surface_script_bucket(bs)
+                if bucket == "both":
+                    if "latin" in consumed_buckets and "cjk" in consumed_buckets:
+                        continue
+                elif bucket in consumed_buckets:
+                    continue
+                matched_bs = bs
+                break
+        if matched_bs is None:
+            break
+        bucket = _surface_script_bucket(matched_bs)
+        if bucket == "both":
+            consumed_buckets.update(("latin", "cjk"))
+        else:
+            consumed_buckets.add(bucket)
+        if lead_start is None:
+            lead_start = pos
+        pos += len(matched_bs)
+        lead_end = pos
+        # Advance across bilingual separator/parens only if another unconsumed brand surface follows
+        sep_pos = pos
+        while sep_pos < n_len and norm_text[sep_pos] in " \t/|·-()":
+            sep_pos += 1
+        if sep_pos > pos:
+            has_more = False
+            for bs in scope_surfaces_norm:
+                ep2 = sep_pos + len(bs)
+                if ep2 <= n_len and norm_text.startswith(bs, sep_pos) and _ascii_boundary_ok(norm_text, sep_pos, ep2):
+                    b2 = _surface_script_bucket(bs)
+                    if b2 == "both":
+                        if not ("latin" in consumed_buckets and "cjk" in consumed_buckets):
+                            has_more = True
+                            break
+                    elif b2 not in consumed_buckets:
+                        has_more = True
+                        break
+            if has_more:
+                pos = sep_pos
+            else:
+                # Include closing bracket if we opened one inside the leading block
+                if pos < n_len and norm_text[pos] == ")" and lead_start is not None and "(" in norm_text[lead_start:pos]:
+                    lead_end = pos + 1
+                break
+    if lead_start is not None and lead_end is not None:
+        spans.append((lead_start, lead_end))
+
+    # 2. Non-leading full brand spans (multi-word brand surfaces anywhere, or first single-word when no leading span)
+    has_lead = bool(spans)
+    for bs in scope_surfaces_norm:
+        is_multi_part = any(ch in bs for ch in (" ", "/", "-", "·"))
+        if not is_multi_part and (has_lead or bs in target_surfaces_norm):
+            continue
+        search_from = 0
+        while search_from < n_len:
+            idx = norm_text.find(bs, search_from)
+            if idx < 0:
+                break
+            end_p = idx + len(bs)
+            search_from = idx + 1
+            if not _ascii_boundary_ok(norm_text, idx, end_p):
+                continue
+            if any(b_s <= idx and end_p <= b_e for b_s, b_e in spans):
+                continue
+            spans.append((idx, end_p))
+            if not is_multi_part:
+                break
+
+    spans.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+    return spans
+
+
+def _span_invalidly_overlaps_scope(span: tuple[int, int], scope_spans: list[tuple[int, int]]) -> bool:
+    """Return True if `span` is contained in or partially splits a scope-attribute (brand) span.
+
+    A valid R6.3 brand-containing entity strictly encloses the entire brand span (e.g. `Brand T`,
+    `Lady Brand`, `Brand Brand`), whereas a token inside a brand name is contained in or splits it.
+    """
+    s, e = span
+    for b_s, b_e in scope_spans:
+        if max(s, b_s) < min(e, b_e):
+            strictly_encloses = s <= b_s and b_e <= e and (e - s) > (b_e - b_s)
+            if not strictly_encloses:
+                return True
+    return False
+
+
+def _has_occurrence_outside_spans(
+    norm_text: str,
+    needle: str,
+    scope_spans: list[tuple[int, int]],
+) -> bool:
+    """Return True iff `needle` occurs at an ASCII word boundary in `norm_text` without invalidly overlapping `scope_spans`."""
+    if not norm_text or not needle:
+        return False
+    search_from = 0
+    n_len = len(norm_text)
+    while search_from < n_len:
+        idx = norm_text.find(needle, search_from)
+        if idx < 0:
+            break
+        end = idx + len(needle)
+        search_from = idx + 1
+        if not _ascii_boundary_ok(norm_text, idx, end):
+            continue
+        if _span_invalidly_overlaps_scope((idx, end), scope_spans):
+            continue
+        return True
+    return False
+
+
+def _check_scope_attr_span_guard(
+    code: str,
+    slot: dict[str, Any],
+    attr: dict[str, Any],
+    compiled: CompiledV4Profile,
+    branch: CompiledBranch,
+    field_texts: dict[str, str],
+    final_attrs: dict[str, dict[str, Any]],
+    binding: dict[str, Any] | None,
+    brand_cid: str | None,
+    fold_fn: Any = None,
+) -> tuple[bool, str | None]:
+    """Reject text-extracted scoped entity slots whose only match lies inside the product's own brand span."""
+    if slot.get("status") != "ok" or slot.get("source") != "text":
+        return True, None
+    pcfg = attr.get("parseConfig") or {}
+    if not pcfg.get("rejectTextOnlyInScopeAttrSpan"):
+        return True, None
+    scope_codes = [str(sc) for sc in (attr.get("scopeAttrCodes") or []) if str(sc).strip()]
+    if not scope_codes:
+        return True, None
+
+    scope_surfaces = _collect_scope_attr_surfaces(
+        compiled, branch, field_texts, final_attrs, binding, scope_codes, brand_cid, fold_fn=fold_fn
+    )
+    if not scope_surfaces:
+        return True, None
+
+    src_field = str(slot.get("sourceField") or "")
+    ftxt = field_texts.get(src_field, "") if src_field else ""
+    if not ftxt:
+        return True, None
+
+    lex = compiled.lexicon
+    norm_fn = (lambda s: lex.normalize(s, attr_code=code)) if lex is not None else (lambda s: nfkc_clean(s).casefold())
+    folded_ft = fold_fn(nfkc_clean(ftxt)) if fold_fn is not None else nfkc_clean(ftxt)
+    norm_ft = norm_fn(folded_ft)
+    if not norm_ft:
+        return True, None
+
+    target_surfaces_norm: set[str] = set()
+    if lex is not None and brand_cid:
+        for tnk, _tsurf, _tcid in lex.brand_scoped_series_surfaces(brand_cid, category=branch.route_canonical_name):
+            target_surfaces_norm.add(tnk)
+
+    scope_spans = _find_scope_attr_spans_in_norm_text(
+        norm_ft, scope_surfaces, target_surfaces_norm=frozenset(target_surfaces_norm)
+    )
+    if not scope_spans:
+        return True, None
+
+    # Gather candidate needles representing this slot (value, non-brand span, and resolved concept surfaces)
+    val_str = str(slot.get("value") or "").strip()
+    span_str = str(slot.get("span") or "").strip()
+    needles: list[str] = []
+    seen_n: set[str] = set()
+
+    def _add_needle(raw_s: str) -> None:
+        nk = norm_fn(fold_fn(raw_s) if fold_fn is not None else raw_s)
+        if nk and nk not in seen_n:
+            seen_n.add(nk)
+            needles.append(nk)
+
+    if val_str:
+        _add_needle(val_str)
+    if span_str:
+        sp_nk = norm_fn(fold_fn(span_str) if fold_fn is not None else span_str)
+        if sp_nk and sp_nk not in scope_surfaces:
+            _add_needle(span_str)
+    if lex is not None and val_str:
+        cid = slot.get("conceptId")
+        if not cid:
+            h_probe = lex.lookup(code, val_str, category=branch.route_canonical_name, brand_concept_id=brand_cid)
+            if h_probe.matched:
+                cid = h_probe.concept_id
+        if cid and cid in lex.concepts:
+            for sf in lex.concepts[cid].surfaces:
+                _add_needle(sf)
+
+    if not needles:
+        return True, None
+    # Check if ANY needle occurs in `norm_ft` outside the own-brand spans
+    if any(_has_occurrence_outside_spans(norm_ft, nd, scope_spans) for nd in needles):
+        return True, None
+    # Only reject when the slot actually touches/lives inside a scope-attr span (avoid rejecting valid synonyms not literally in field)
+    scope_tokens: set[str] = set(scope_surfaces)
+    for bs in scope_surfaces:
+        for tok in re.split(r"[\s/\-·&|]+", bs):
+            if len(tok) >= 2:
+                scope_tokens.add(tok)
+    touches_scope = any(nd in scope_tokens or any(nd in bs for bs in scope_surfaces) for nd in needles)
+    if touches_scope or (span_str and norm_fn(fold_fn(span_str) if fold_fn is not None else span_str) in scope_tokens):
+        return False, "within_scope_attr_span"
     return True, None
 
 
@@ -527,12 +871,28 @@ def _normalize_slot_with_lexicon(
         ):
             sp_folded = fold_fn(sp_v) if fold_fn is not None else sp_v
             sp_hit = lex.resolve_phrase(code, sp_folded, category=branch_cat, brand_concept_id=brand_cid, policy=lex_pol)
+            if (
+                not sp_hit.matched
+                and lex_pol.get("strictFirstItemOnComposite")
+                and sp_hit.reason == "composite_first_item_oov"
+            ):
+                return _make_missing_slot(code, reason="lexicon_composite_first_item_oov")
             if sp_hit.matched and sp_hit.concept_id and sp_hit.canonical_label:
                 if lex.is_descendant(sp_hit.concept_id, hit.concept_id):
                     hit = sp_hit
                     hit_overridden_from_span = True
                 elif (
-                    lex_pol.get("preferSpanFirstListedOnComposite")
+                    lex_pol.get("preferLongerEnclosingSurface")
+                    and sp_hit.concept_id != hit.concept_id
+                ):
+                    val_nk = lex.normalize(hit.matched_surface or val_str, attr_code=code)
+                    sp_nk = lex.normalize(sp_hit.matched_surface or sp_folded, attr_code=code)
+                    if val_nk and sp_nk and len(sp_nk) > len(val_nk) and val_nk in sp_nk:
+                        hit = sp_hit
+                        hit_overridden_from_span = True
+                if (
+                    not hit_overridden_from_span
+                    and lex_pol.get("preferSpanFirstListedOnComposite")
                     and sp_hit.concept_id != hit.concept_id
                     and not lex.are_hierarchically_related(sp_hit.concept_id, hit.concept_id)
                 ):
@@ -2196,6 +2556,13 @@ async def extract_branch_attributes_v4(
         if not ok_xspan:
             audit_warnings.append({"attr": code, "reason": xspan_reason, "value": slot.get("value"), "span": slot.get("span")})
             final_attrs[code] = _make_missing_slot(code, reason=xspan_reason)
+            continue
+        ok_scope, scope_reason = _check_scope_attr_span_guard(
+            code, slot, attr, compiled, branch, field_texts, final_attrs, binding, brand_cid, fold_fn=fold_fn
+        )
+        if not ok_scope:
+            audit_warnings.append({"attr": code, "reason": scope_reason, "value": slot.get("value"), "span": slot.get("span")})
+            final_attrs[code] = _make_missing_slot(code, reason=scope_reason)
 
     def _run_derivations_and_coarse_canon() -> None:
         folded_all_txt = fold_fn(all_listing_text) if fold_fn is not None else all_listing_text
@@ -2563,40 +2930,64 @@ async def extract_branch_attributes_v4(
                             code, probe, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
                         )
                         if ok_ctx:
+                            lex_pol_t = dict(pcfg.get("lexiconResolvePolicy") or {})
+                            if compiled.lexicon is not None and lex_pol_t.get("preferLongerEnclosingSurface"):
+                                enc_t = compiled.lexicon.find_longer_enclosing_surface(
+                                    code, masked, sp, category=branch_cat, policy=lex_pol_t
+                                )
+                                if enc_t is not None:
+                                    _ecid, elabel, everb, _esurf = enc_t
+                                    probe_et = {"status": "ok", "source": "text", "sourceField": fk, "span": everb, "value": elabel}
+                                    ok_et, _ = _check_part_and_local_context(
+                                        code, probe_et, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
+                                    )
+                                    if ok_et:
+                                        final_v, sp = elabel, everb
                             found_fb = (final_v, sp, fk)
                             break
             elif fb_mode == "lexicon_scan" and compiled.lexicon is not None:
                 lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
                 lex_pol.setdefault("minScanSurfaceLen", int(fb_cfg.get("minScanSurfaceLen") or 2))
                 if fb_cfg.get("negativePrefixPatterns"):
-                    lex_pol["negativePrefixPatterns"] = list(fb_cfg["negativePrefixPatterns"])
+                    lex_pol["negativePrefixPatterns"] = list(
+                        dict.fromkeys([*(lex_pol.get("negativePrefixPatterns") or ()), *fb_cfg["negativePrefixPatterns"]])
+                    )
                 if fb_cfg.get("negativeSuffixPatterns"):
-                    lex_pol["negativeSuffixPatterns"] = list(fb_cfg["negativeSuffixPatterns"])
+                    lex_pol["negativeSuffixPatterns"] = list(
+                        dict.fromkeys([*(lex_pol.get("negativeSuffixPatterns") or ()), *fb_cfg["negativeSuffixPatterns"]])
+                    )
                 if fb_cfg.get("rejectConceptIds"):
                     lex_pol["rejectConceptIds"] = sorted(set(lex_pol.get("rejectConceptIds") or ()) | set(fb_cfg["rejectConceptIds"]))
                 if fb_cfg.get("rejectAncestorConceptIds"):
                     lex_pol["rejectAncestorConceptIds"] = sorted(set(lex_pol.get("rejectAncestorConceptIds") or ()) | set(fb_cfg["rejectAncestorConceptIds"]))
                 priority_cids = [str(x) for x in (fb_cfg.get("priorityConceptIds") or []) if str(x)]
                 pre_masked = apply_pre_normalize_patterns(masked, lex_pol.get("preNormalizePatterns"))
-                norm_masked_for_gap = compiled.lexicon.normalize(pre_masked, attr_code=code)
+                norm_masked_for_gap, norm_masked_spans = compiled.lexicon.normalize_with_spans(pre_masked, attr_code=code)
                 scanned_hits = compiled.lexicon._scan_clause_concepts(
                     code, pre_masked, category=branch_cat, policy=lex_pol, max_hits=12
                 )
                 valid_hits: list[tuple[int, int, str, str]] = []
                 for pos_s, pos_e, scid, ssurf in scanned_hits:
-                    if fb_excludes and any(re.search(ep, ssurf, flags=re.IGNORECASE) for ep in fb_excludes):
+                    verbatim_sp = ssurf
+                    if 0 <= pos_s < pos_e <= len(norm_masked_spans):
+                        o_s = norm_masked_spans[pos_s][0]
+                        o_e = norm_masked_spans[pos_e - 1][1]
+                        cand_sp = pre_masked[o_s:o_e].strip()
+                        if cand_sp and cand_sp in ftxt:
+                            verbatim_sp = cand_sp
+                    if fb_excludes and any(re.search(ep, ssurf, flags=re.IGNORECASE) or re.search(ep, verbatim_sp, flags=re.IGNORECASE) for ep in fb_excludes):
                         continue
-                    if fb_req_match and not any(re.search(rp, ssurf, flags=re.IGNORECASE) for rp in fb_req_match):
+                    if fb_req_match and not any(re.search(rp, ssurf, flags=re.IGNORECASE) or re.search(rp, verbatim_sp, flags=re.IGNORECASE) for rp in fb_req_match):
                         continue
                     clabel = compiled.lexicon.concepts[scid].canonical_label
                     if exclude_secondary_set and normalize_alias_key(clabel) in exclude_secondary_set:
                         continue
-                    probe = {"status": "ok", "source": "text", "sourceField": fk, "span": ssurf, "value": clabel}
+                    probe = {"status": "ok", "source": "text", "sourceField": fk, "span": verbatim_sp, "value": clabel}
                     ok_ctx, _ = _check_part_and_local_context(
                         code, probe, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn
                     )
                     if ok_ctx:
-                        valid_hits.append((pos_s, pos_e, scid, ssurf))
+                        valid_hits.append((pos_s, pos_e, scid, verbatim_sp))
                 if valid_hits:
                     multi_target = str(lex_pol.get("multiDistinctTargetConceptId") or "").strip()
                     if multi_target and multi_target in compiled.lexicon.concepts and len(valid_hits) >= 2:
@@ -2668,20 +3059,37 @@ async def extract_branch_attributes_v4(
                     if str(x).strip()
                 }
                 norm_masked = compiled.lexicon.normalize(masked, attr_code=code)
+                norm_raw_fb = compiled.lexicon.normalize(fold_fn(nfkc_clean(ftxt)) if fold_fn is not None else nfkc_clean(ftxt), attr_code=code)
                 rej_keys = compiled.lexicon.attr_norm_keys(pcfg.get("rejectLexiconAttrs") or [])
                 lex_pol_s = dict(pcfg.get("lexiconResolvePolicy") or {})
-                for nk, surf, scid in compiled.lexicon.brand_scoped_series_surfaces(brand_cid, category=branch_cat):
+                scope_codes_fb = [str(sc) for sc in (attr.get("scopeAttrCodes") or []) if str(sc).strip()]
+                scope_surfs_fb = (
+                    _collect_scope_attr_surfaces(
+                        compiled, branch, field_texts, final_attrs, binding, scope_codes_fb, brand_cid, fold_fn=fold_fn
+                    )
+                    if scope_codes_fb and pcfg.get("rejectTextOnlyInScopeAttrSpan")
+                    else ()
+                )
+                brand_series_rows = compiled.lexicon.brand_scoped_series_surfaces(brand_cid, category=branch_cat)
+                target_nks_fb = frozenset(r[0] for r in brand_series_rows)
+                scope_spans_fb = (
+                    _find_scope_attr_spans_in_norm_text(norm_masked, scope_surfs_fb, target_surfaces_norm=target_nks_fb)
+                    if scope_surfs_fb
+                    else []
+                )
+                raw_scope_spans_fb = (
+                    _find_scope_attr_spans_in_norm_text(norm_raw_fb, scope_surfs_fb, target_surfaces_norm=target_nks_fb)
+                    if (scope_surfs_fb and norm_raw_fb)
+                    else []
+                )
+                for nk, surf, scid in brand_series_rows:
                     if len(nk) < min_slen or nk in rej_keys or nk in excl_surfs:
                         continue
                     if nk.isascii() and len(nk) < min_ascii_slen:
                         continue
-                    idx = norm_masked.find(nk)
-                    if idx < 0:
+                    if not _has_occurrence_outside_spans(norm_masked, nk, scope_spans_fb):
                         continue
-                    end = idx + len(nk)
-                    if idx > 0 and norm_masked[idx].isascii() and norm_masked[idx].isalnum() and norm_masked[idx - 1].isascii() and norm_masked[idx - 1].isalnum():
-                        continue
-                    if end < len(norm_masked) and norm_masked[end - 1].isascii() and norm_masked[end - 1].isalnum() and norm_masked[end].isascii() and norm_masked[end].isalnum():
+                    if raw_scope_spans_fb and not _has_occurrence_outside_spans(norm_raw_fb, nk, raw_scope_spans_fb):
                         continue
                     ent = compiled.lexicon.concepts.get(scid)
                     if ent is None:
@@ -2877,9 +3285,12 @@ async def extract_branch_attributes_v4(
             s_norm = normalize_loose(cur_slot["value"])
             s_norms_for_fam = {s_norm}
             lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
+            cur_hit_cid: str | None = None
+            desc_set: set[str] = set()
             if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code) and pcfg.get("refineViaLexiconHierarchy", True):
                 cur_hit = compiled.lexicon.resolve_phrase(code, cur_slot["value"], category=branch_cat, policy=lex_pol)
                 if cur_hit.matched and cur_hit.concept_id:
+                    cur_hit_cid = cur_hit.concept_id
                     if cur_hit.canonical_label:
                         s_norms_for_fam.add(normalize_loose(cur_hit.canonical_label))
                         if is_coarse_value(cur_hit.canonical_label, pcfg):
@@ -2887,6 +3298,7 @@ async def extract_branch_attributes_v4(
                     descs = compiled.lexicon.descendants_of(cur_hit.concept_id)
                     if descs:
                         is_coarse_now = True
+                        desc_set = set(descs)
                         for dcid in descs:
                             dent = compiled.lexicon.concepts.get(dcid)
                             if dent is not None and code in dent.attributes:
@@ -2894,6 +3306,10 @@ async def extract_branch_attributes_v4(
                                     cs = nfkc_clean(surf)
                                     if len(cs) >= 2 and normalize_loose(cs) not in s_norms_for_fam:
                                         cand_children.append(cs)
+                        if lex_pol.get("enableUniqueChildTailMatch"):
+                            for tnk, tsurf, tcid in compiled.lexicon.derived_unique_child_tails_for(code, category=branch_cat):
+                                if tcid in desc_set and normalize_loose(tsurf) not in s_norms_for_fam:
+                                    cand_children.append(tsurf)
             families = pcfg.get("refinementFamilies") or {}
             for fh, chs in families.items():
                 if normalize_loose(str(fh)) in s_norms_for_fam:
@@ -2911,6 +3327,9 @@ async def extract_branch_attributes_v4(
                 matched_ref: tuple[str, str, str] | None = None
                 refine_mask_cfg = fb_cfg if isinstance(fb_cfg, dict) else {}
                 prefer_desc_ref = bool(lex_pol.get("preferMostSpecificAmongRelated", True))
+                use_tail_ref = bool(lex_pol.get("enableUniqueChildTailMatch", False))
+                neg_suf_ref = [re.compile(str(p), re.IGNORECASE) for p in (lex_pol.get("negativeSuffixPatterns") or ()) if str(p).strip()]
+                neg_pre_ref = [re.compile(str(p), re.IGNORECASE) for p in (lex_pol.get("negativePrefixPatterns") or ()) if str(p).strip()]
                 for rf in refine_fields:
                     ftxt = field_texts.get(rf, "")
                     if not ftxt:
@@ -2918,58 +3337,121 @@ async def extract_branch_attributes_v4(
                     clean_ft = _mask_text_for_scan(ftxt, refine_mask_cfg) if refine_mask_cfg else (fold_fn(nfkc_clean(ftxt)) if fold_fn is not None else nfkc_clean(ftxt))
                     if lex_pol.get("preNormalizePatterns"):
                         clean_ft = apply_pre_normalize_patterns(clean_ft, lex_pol.get("preNormalizePatterns"))
-                    field_matches: list[tuple[tuple[int, int, int], str, str, str | None]] = []
-                    for vocab_rank, ch in enumerate(ordered_children):
-                        ch_f = fold_fn(ch) if fold_fn is not None else ch
-                        is_ascii_word = bool(ch_f.isascii() and ch_f.replace(" ", "").isalnum())
-                        for m in re.finditer(re.escape(ch_f), clean_ft, flags=re.IGNORECASE):
-                            if is_ascii_word:
-                                if m.start() > 0 and clean_ft[m.start() - 1].isascii() and clean_ft[m.start() - 1].isalnum():
+                    # Use R9.1 whitespace-normalized matching with verbatim span provenance when lexicon is active
+                    field_matches: list[tuple[int, int, int, str, str, str | None]] = []
+                    if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code):
+                        norm_ft, orig_spans = compiled.lexicon.normalize_with_spans(clean_ft, attr_code=code)
+                        if not norm_ft:
+                            continue
+                        eff_children = list(ordered_children)
+                        if use_tail_ref and cur_hit_cid:
+                            seen_ec = set(eff_children)
+                            for tok in re.split(r"[\s,，;；/／、()（）\[\]【】+＋:：]+", clean_ft):
+                                tok_c = tok.strip()
+                                if len(tok_c) < 3 or tok_c in seen_ec:
                                     continue
-                                if m.end() < len(clean_ft) and clean_ft[m.end()].isascii() and clean_ft[m.end()].isalnum():
+                                thit = compiled.lexicon._lookup_unique_child_tail(code, tok_c, category=branch_cat, policy=lex_pol)
+                                if thit is not None and thit.matched and thit.concept_id and compiled.lexicon.is_descendant(thit.concept_id, cur_hit_cid):
+                                    seen_ec.add(tok_c)
+                                    eff_children.append(tok_c)
+                        seen_norm_ch: set[str] = set()
+                        for vocab_rank, ch in enumerate(eff_children):
+                            ch_f = fold_fn(ch) if fold_fn is not None else ch
+                            norm_ch = compiled.lexicon.normalize(ch_f, attr_code=code)
+                            if not norm_ch or norm_ch in seen_norm_ch:
+                                continue
+                            seen_norm_ch.add(norm_ch)
+                            search_from = 0
+                            while search_from < len(norm_ft):
+                                m_st = norm_ft.find(norm_ch, search_from)
+                                if m_st < 0:
+                                    break
+                                m_en = m_st + len(norm_ch)
+                                search_from = m_st + 1
+                                if not _ascii_boundary_ok(norm_ft, m_st, m_en):
                                     continue
-                            matched_text = m.group(0)
-                            chk = _parse_slot_value(
-                                attr, matched_text, compiled, branch_cat=branch_cat, span=matched_text, source_field=rf
-                            )
-                            if chk["status"] != "ok" or not chk.get("value"):
-                                continue
-                            parsed_v = str(chk["value"])
-                            probe_slot = {
-                                "status": "ok",
-                                "source": "text",
-                                "sourceField": rf,
-                                "span": matched_text,
-                                "value": parsed_v,
-                            }
-                            ok_ctx, _ = _check_part_and_local_context(
-                                code, probe_slot, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
-                            )
-                            if not ok_ctx:
-                                continue
-                            cand_cid: str | None = None
-                            if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code):
+                                if neg_pre_ref and any(rx.search(norm_ft[max(0, m_st - 8) : m_st]) for rx in neg_pre_ref):
+                                    continue
+                                if neg_suf_ref and any(rx.search(norm_ft[m_en : min(len(norm_ft), m_en + 8)]) for rx in neg_suf_ref):
+                                    continue
+                                o_st = orig_spans[m_st][0]
+                                o_en = orig_spans[m_en - 1][1]
+                                matched_text = clean_ft[o_st:o_en]
+                                chk = _parse_slot_value(
+                                    attr, matched_text, compiled, branch_cat=branch_cat, span=matched_text, source_field=rf
+                                )
+                                if chk["status"] != "ok" or not chk.get("value"):
+                                    continue
+                                parsed_v = str(chk["value"])
+                                probe_slot = {
+                                    "status": "ok",
+                                    "source": "text",
+                                    "sourceField": rf,
+                                    "span": matched_text,
+                                    "value": parsed_v,
+                                }
+                                ok_ctx, _ = _check_part_and_local_context(
+                                    code, probe_slot, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
+                                )
+                                if not ok_ctx:
+                                    continue
                                 c_hit = compiled.lexicon.resolve_phrase(
                                     code, parsed_v, category=branch_cat, policy=lex_pol
                                 )
                                 if not (c_hit.matched and c_hit.concept_id):
                                     continue
-                                cand_cid = c_hit.concept_id
-                            field_matches.append(
-                                ((m.start(), -(m.end() - m.start()), vocab_rank), parsed_v, matched_text, cand_cid)
-                            )
+                                field_matches.append((m_st, m_en, vocab_rank, parsed_v, matched_text, c_hit.concept_id))
+                    else:
+                        for vocab_rank, ch in enumerate(ordered_children):
+                            ch_f = fold_fn(ch) if fold_fn is not None else ch
+                            is_ascii_word = bool(ch_f.isascii() and ch_f.replace(" ", "").isalnum())
+                            for m in re.finditer(re.escape(ch_f), clean_ft, flags=re.IGNORECASE):
+                                if is_ascii_word:
+                                    if m.start() > 0 and clean_ft[m.start() - 1].isascii() and clean_ft[m.start() - 1].isalnum():
+                                        continue
+                                    if m.end() < len(clean_ft) and clean_ft[m.end()].isascii() and clean_ft[m.end()].isalnum():
+                                        continue
+                                matched_text = m.group(0)
+                                chk = _parse_slot_value(
+                                    attr, matched_text, compiled, branch_cat=branch_cat, span=matched_text, source_field=rf
+                                )
+                                if chk["status"] != "ok" or not chk.get("value"):
+                                    continue
+                                parsed_v = str(chk["value"])
+                                probe_slot = {
+                                    "status": "ok",
+                                    "source": "text",
+                                    "sourceField": rf,
+                                    "span": matched_text,
+                                    "value": parsed_v,
+                                }
+                                ok_ctx, _ = _check_part_and_local_context(
+                                    code, probe_slot, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
+                                )
+                                if not ok_ctx:
+                                    continue
+                                field_matches.append((m.start(), m.end(), vocab_rank, parsed_v, matched_text, None))
                     if field_matches:
-                        field_matches.sort(key=lambda item: item[0])
-                        chosen = field_matches[0]
-                        if compiled.lexicon is not None and prefer_desc_ref and chosen[3]:
-                            for cand_item in field_matches[1:]:
+                        # Drop matches strictly contained inside a longer match at the same span (longer enclosing surface wins!)
+                        non_dominated = [
+                            item
+                            for item in field_matches
+                            if not any(
+                                other[0] <= item[0] and item[1] <= other[1] and (other[1] - other[0]) > (item[1] - item[0])
+                                for other in field_matches
+                            )
+                        ]
+                        non_dominated.sort(key=lambda item: (item[0], -(item[1] - item[0]), item[2]))
+                        chosen = non_dominated[0]
+                        if compiled.lexicon is not None and prefer_desc_ref and chosen[5]:
+                            for cand_item in non_dominated[1:]:
                                 if (
-                                    cand_item[3]
-                                    and cand_item[3] != chosen[3]
-                                    and compiled.lexicon.is_descendant(cand_item[3], chosen[3])
+                                    cand_item[5]
+                                    and cand_item[5] != chosen[5]
+                                    and compiled.lexicon.is_descendant(cand_item[5], chosen[5])
                                 ):
                                     chosen = cand_item
-                        matched_ref = (chosen[1], chosen[2], rf)
+                        matched_ref = (chosen[3], chosen[4], rf)
                         break
                 if matched_ref:
                     ref_val, ref_span, ref_fk = matched_ref
@@ -2982,6 +3464,78 @@ async def extract_branch_attributes_v4(
                     cur_slot["sourceField"] = ref_fk
                     cur_slot["span"] = ref_span
                     cur_slot.pop("conceptId", None)
+
+        # (a2) Longer enclosing concept surface upgrade (R9.1 whitespace-normalized)
+        lex_pol_a2 = dict(pcfg.get("lexiconResolvePolicy") or {})
+        if (
+            compiled.lexicon is not None
+            and not compiled.lexicon.is_open_value_attr(code)
+            and lex_pol_a2.get("preferLongerEnclosingSurface")
+            and cur_slot
+            and cur_slot.get("status") == "ok"
+            and isinstance(cur_slot.get("value"), str)
+            and cur_slot.get("source") in ("text", "structured")
+        ):
+            src_kind = str(cur_slot.get("source") or "")
+            src_fk_cur = str(cur_slot.get("sourceField") or "")
+            # For text slots check the citing field; for single-item refinable structured slots also check refine_fields
+            check_fks_a2: list[str] = []
+            if src_kind == "text" and src_fk_cur and src_fk_cur in field_texts:
+                check_fks_a2.append(src_fk_cur)
+            elif src_kind == "structured" and str(pcfg.get("structuredMode") or "").strip().lower() == "refinable":
+                clause_split_a2 = str(lex_pol_a2.get("clauseSplitRegex") or r"[,，;；。\n]+")
+                sub_split_a2 = str(lex_pol_a2.get("subSplitRegex") or r"[/／、+＋及与和配-]+")
+                cur_val_str = str(cur_slot["value"])
+                is_single_item = (
+                    len([c for c in re.split(clause_split_a2, cur_val_str) if c.strip()]) <= 1
+                    and len([s for s in re.split(sub_split_a2, cur_val_str) if s.strip()]) <= 1
+                )
+                if is_single_item:
+                    for rf in refine_fields:
+                        if rf in field_texts and rf not in check_fks_a2:
+                            check_fks_a2.append(rf)
+            if check_fks_a2:
+                encl_mask_cfg = fb_cfg if isinstance(fb_cfg, dict) else {}
+                target_surf_a2 = str(cur_slot.get("span") or cur_slot["value"]) if src_kind == "text" else str(cur_slot["value"])
+                cur_hit_a2 = compiled.lexicon.resolve_phrase(code, cur_slot["value"], category=branch_cat, policy=lex_pol_a2)
+                for fk_a2 in check_fks_a2:
+                    ftxt_a2 = field_texts.get(fk_a2, "")
+                    if not ftxt_a2:
+                        continue
+                    masked_a2 = _mask_text_for_scan(ftxt_a2, encl_mask_cfg) if encl_mask_cfg else (fold_fn(nfkc_clean(ftxt_a2)) if fold_fn is not None else nfkc_clean(ftxt_a2))
+                    enc = compiled.lexicon.find_longer_enclosing_surface(
+                        code, masked_a2, target_surf_a2, category=branch_cat, policy=lex_pol_a2
+                    )
+                    if enc is None and src_kind == "text" and target_surf_a2 != cur_slot["value"]:
+                        enc = compiled.lexicon.find_longer_enclosing_surface(
+                            code, masked_a2, str(cur_slot["value"]), category=branch_cat, policy=lex_pol_a2
+                        )
+                    if enc is not None:
+                        enc_cid, enc_label, enc_verbatim, _enc_surf = enc
+                        if cur_hit_a2.matched and cur_hit_a2.concept_id == enc_cid:
+                            continue
+                        probe_enc = {
+                            "status": "ok",
+                            "source": "text",
+                            "sourceField": fk_a2,
+                            "span": enc_verbatim,
+                            "value": enc_label,
+                        }
+                        ok_enc_ctx, _ = _check_part_and_local_context(
+                            code, probe_enc, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn
+                        )
+                        if ok_enc_ctx:
+                            if src_kind == "structured":
+                                cur_slot["refinedFromStructured"] = cur_slot["value"]
+                            cur_slot["rawValue"] = enc_verbatim
+                            cur_slot["value"] = enc_label
+                            cur_slot["values"] = [enc_label]
+                            cur_slot["parsedValue"] = enc_label
+                            cur_slot["source"] = "text"
+                            cur_slot["sourceField"] = fk_a2
+                            cur_slot["span"] = enc_verbatim
+                            cur_slot["conceptId"] = enc_cid
+                            break
 
         # (b) Unverifiable slash-range / dual-value detection on descriptive text (R3.1)
         if pcfg.get("unverifiableDetectPatterns") and (not cur_slot or cur_slot.get("status") == "missing"):
@@ -3161,10 +3715,30 @@ async def extract_branch_attributes_v4(
                     rej_keys = compiled.lexicon.attr_norm_keys(pcfg.get("rejectLexiconAttrs") or [])
                     cur_has_cjk = bool(cur_ent is not None and has_cjk(cur_ent.canonical_label))
                     refined_sub = False
+                    scope_codes_b = [str(sc) for sc in (attr.get("scopeAttrCodes") or []) if str(sc).strip()]
+                    scope_surfs_b = (
+                        _collect_scope_attr_surfaces(
+                            compiled, branch, field_texts, final_attrs, binding, scope_codes_b, brand_cid, fold_fn=fold_fn
+                        )
+                        if scope_codes_b and pcfg.get("rejectTextOnlyInScopeAttrSpan")
+                        else ()
+                    )
+                    brand_series_rows_b = compiled.lexicon.brand_scoped_series_surfaces(brand_cid, category=branch_cat)
+                    target_nks_b = frozenset(r[0] for r in brand_series_rows_b)
+                    desc_scope_spans = (
+                        _find_scope_attr_spans_in_norm_text(norm_desc, scope_surfs_b, target_surfaces_norm=target_nks_b)
+                        if scope_surfs_b
+                        else []
+                    )
+                    masked_desc_scope_spans = (
+                        _find_scope_attr_spans_in_norm_text(norm_masked_desc, scope_surfs_b, target_surfaces_norm=target_nks_b)
+                        if (scope_surfs_b and norm_masked_desc)
+                        else []
+                    )
 
                     # B2a: Contiguous longer sub-entity match in descriptive text (skipping `<Latin><CJK>` glosses)
                     if cur_in_desc and pcfg.get("preferLongerTextSeriesMatch") and cur_matched_nk:
-                        for nk, surf, other_cid in compiled.lexicon.brand_scoped_series_surfaces(brand_cid, category=branch_cat):
+                        for nk, surf, other_cid in brand_series_rows_b:
                             if other_cid == cur_cid or len(nk) <= len(cur_matched_nk) or nk in rej_keys or nk in excl_surfs:
                                 continue
                             other_ent = compiled.lexicon.concepts.get(other_cid)
@@ -3177,8 +3751,7 @@ async def extract_branch_attributes_v4(
                             c_end = c_pos + len(cur_matched_nk)
                             if not _ascii_boundary_ok(nk, c_pos, c_end):
                                 continue
-                            idx = norm_desc.find(nk)
-                            if idx < 0 or not _ascii_boundary_ok(norm_desc, idx, idx + len(nk)):
+                            if not _has_occurrence_outside_spans(norm_desc, nk, desc_scope_spans):
                                 continue
                             chk_sub = _parse_slot_value(
                                 attr, other_lbl, compiled, branch_cat=branch_cat, brand_cid=brand_cid, span=surf, source_field=check_fields[0] if check_fields else ""
@@ -3230,7 +3803,7 @@ async def extract_branch_attributes_v4(
                             re.IGNORECASE,
                         )
                         sorted_parent_nks = sorted(cur_parent_nks, key=lambda s: (-len(s), s))
-                        for nk, surf, other_cid in compiled.lexicon.brand_scoped_series_surfaces(brand_cid, category=branch_cat):
+                        for nk, surf, other_cid in brand_series_rows_b:
                             if other_cid == cur_cid:
                                 continue
                             other_ent = compiled.lexicon.concepts.get(other_cid)
@@ -3263,7 +3836,7 @@ async def extract_branch_attributes_v4(
                             if any(bs in rem for bs in brand_surfs_norm):
                                 continue
 
-                            # Verify `rem` appears at strict word boundary in masked description
+                            # Verify `rem` appears at strict word boundary in masked description outside own-brand spans
                             rem_hit = False
                             is_generic_rem = rem in sub_generic_excl
                             search_pos = 0
@@ -3275,6 +3848,8 @@ async def extract_branch_attributes_v4(
                                 r_end = r_idx + len(rem)
                                 if not _ascii_boundary_ok(norm_masked_desc, r_idx, r_end):
                                     continue
+                                if _span_invalidly_overlaps_scope((r_idx, r_end), masked_desc_scope_spans):
+                                    continue
                                 if is_generic_rem:
                                     tail_after = norm_masked_desc[r_end : r_end + 12].lstrip()
                                     if not any(tail_after.startswith(csfx) for csfx in sub_cue_sfxs if csfx):
@@ -3282,6 +3857,8 @@ async def extract_branch_attributes_v4(
                                 rem_hit = True
                                 break
                             if not rem_hit:
+                                continue
+                            if desc_scope_spans and not _has_occurrence_outside_spans(norm_desc, rem, desc_scope_spans):
                                 continue
                             chk_sub = _parse_slot_value(
                                 attr, other_lbl, compiled, branch_cat=branch_cat, brand_cid=brand_cid, span=surf, source_field=check_fields[0] if check_fields else ""
@@ -3305,18 +3882,16 @@ async def extract_branch_attributes_v4(
                         and not cur_in_desc
                         and norm_masked_desc
                     ):
-                        for nk, surf, other_cid in compiled.lexicon.brand_scoped_series_surfaces(brand_cid, category=branch_cat):
+                        for nk, surf, other_cid in brand_series_rows_b:
                             if other_cid == cur_cid or compiled.lexicon.are_hierarchically_related(cur_cid, other_cid):
                                 continue
                             if len(nk) < 2 or nk in rej_keys or nk in excl_surfs:
                                 continue
                             if nk.isascii() and len(nk) < min_ascii_slen:
                                 continue
-                            idx = norm_masked_desc.find(nk)
-                            if idx < 0:
+                            if not _has_occurrence_outside_spans(norm_masked_desc, nk, masked_desc_scope_spans):
                                 continue
-                            end = idx + len(nk)
-                            if not _ascii_boundary_ok(norm_masked_desc, idx, end):
+                            if desc_scope_spans and not _has_occurrence_outside_spans(norm_desc, nk, desc_scope_spans):
                                 continue
                             other_ent = compiled.lexicon.concepts.get(other_cid)
                             other_lbl = other_ent.canonical_label if other_ent else surf
@@ -3427,6 +4002,13 @@ async def extract_branch_attributes_v4(
         if not ok_xspan:
             audit_warnings.append({"attr": code, "reason": xspan_reason, "value": slot.get("value"), "span": slot.get("span")})
             final_attrs[code] = _make_missing_slot(code, reason=xspan_reason)
+            continue
+        ok_scope, scope_reason = _check_scope_attr_span_guard(
+            code, slot, attr, compiled, branch, field_texts, final_attrs, binding, brand_cid, fold_fn=fold_fn
+        )
+        if not ok_scope:
+            audit_warnings.append({"attr": code, "reason": scope_reason, "value": slot.get("value"), "span": slot.get("span")})
+            final_attrs[code] = _make_missing_slot(code, reason=scope_reason)
             continue
         norm_slot = _normalize_slot_with_lexicon(compiled, branch_cat, attr, slot, brand_cid=brand_cid)
         if norm_slot.get("status") != "ok":

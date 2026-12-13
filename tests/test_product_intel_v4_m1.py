@@ -3743,3 +3743,790 @@ def test_v4_cpu_candidate_consistency_and_same_position_tiebreak() -> None:
     raw_surfs_b = lex.attr_raw_surfaces(["metal", "gemstone"])
     assert raw_surfs_a == raw_surfs_b
     assert list(raw_surfs_a) == sorted(raw_surfs_a, key=lambda s: (-len(s), s))
+
+
+def _make_override_9b_transport(
+    slot_overrides: dict[str, dict[str, Any]],
+    *,
+    route_category: str = "箱包",
+) -> MockModelTransport:
+    """Return a mock transport where 9B returns empty slots except explicit per-slot overrides."""
+
+    def _handler(body: dict[str, Any], _n: int) -> httpx.Response:
+        rf = body.get("response_format") or {}
+        schema_name = str((rf.get("json_schema") or {}).get("name") or "")
+        if schema_name == "v4_route_classification":
+            payload: dict[str, Any] = {
+                "saleObject": route_category,
+                "evidence": route_category,
+                "relation": "whole_product",
+                "category": route_category,
+                "textImageConflict": False,
+                "confidence": "high",
+            }
+        else:
+            props = ((rf.get("json_schema") or {}).get("schema") or {}).get("properties") or {}
+            payload = {}
+            for k, v in props.items():
+                if k in slot_overrides:
+                    payload[k] = slot_overrides[k]
+                elif "values" in (v.get("properties") or {}):
+                    payload[k] = {"source_field": "", "span": "", "values": []}
+                else:
+                    payload[k] = {"source_field": "", "span": "", "value": None}
+        return httpx.Response(
+            200,
+            json={
+                "model": "mock-9b",
+                "choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+            },
+        )
+
+    return MockModelTransport(fault_injector=_handler)
+
+
+def _build_general_rules_fixture_lexicon(tmp_path: Path) -> Path:
+    """Build a valid v3 lexicon fixture extended strictly with fictional brands, series, and materials."""
+    import hashlib
+    import shutil
+
+    src_dir = Path(__file__).resolve().parents[1] / "docs" / "attr-vocab" / "v3"
+    dst_dir = tmp_path / "general_rules_fixture_v3"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("open_value_rules.json", "normalization_and_rules.json", "conventions_v3.md", "truth_schema_v3.json"):
+        shutil.copy2(src_dir / fname, dst_dir / fname)
+
+    concepts_doc = json.loads((src_dir / "concepts.json").read_text(encoding="utf-8"))
+    manifest_doc = json.loads((src_dir / "manifest.json").read_text(encoding="utf-8"))
+    all_cats = ["腕表", "箱包", "首饰/饰品", "服装", "鞋靴", "配饰"]
+    mat_cats = ["箱包", "服装", "鞋靴", "配饰", "首饰/饰品"]
+
+    def _nk(s: str) -> str:
+        t = s.replace("®", "").strip().casefold()
+        t = re.sub(r"\s+", " ", t)
+        t = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[a-z0-9])|(?<=[a-z0-9])\s+(?=[\u4e00-\u9fff])", "", t)
+        t = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", t)
+        return t
+
+    def _make_brand(cid: str, canonical: str, syns: list[str]) -> dict[str, Any]:
+        entries = [{"surface": canonical, "normalized_key": _nk(canonical), "is_canonical": True}]
+        for s in syns:
+            entries.append({"surface": s, "normalized_key": _nk(s), "is_canonical": False})
+        return {
+            "concept_id": cid,
+            "canonical_name": canonical,
+            "synonyms": list(syns),
+            "synonym_entries": entries,
+            "coarse_category": canonical,
+            "applicable_attrs": ["brand"],
+            "applicable_categories": all_cats,
+            "attr_category_scope": {"brand": all_cats},
+            "parent_concept_id": None,
+            "brand_scope": None,
+            "requires_brand_scope": False,
+            "export_global_key": True,
+            "rule_refs": ["R9.4"],
+        }
+
+    def _make_series(
+        cid: str,
+        canonical: str,
+        brand_cid: str,
+        syns: list[str] | None = None,
+        cats: list[str] | None = None,
+    ) -> dict[str, Any]:
+        eff_cats = list(cats or all_cats)
+        eff_syns = list(syns or [])
+        entries = [{"surface": canonical, "normalized_key": _nk(canonical), "is_canonical": True}]
+        for s in eff_syns:
+            entries.append({"surface": s, "normalized_key": _nk(s), "is_canonical": False})
+        return {
+            "concept_id": cid,
+            "canonical_name": canonical,
+            "synonyms": eff_syns,
+            "synonym_entries": entries,
+            "coarse_category": canonical,
+            "applicable_attrs": ["series"],
+            "applicable_categories": eff_cats,
+            "attr_category_scope": {"series": eff_cats},
+            "parent_concept_id": None,
+            "brand_scope": [brand_cid],
+            "requires_brand_scope": False,
+            "export_global_key": True,
+            "rule_refs": ["R6.1", "R6.2", "R6.3", "R6.4", "R9.2"],
+        }
+
+    def _make_material(
+        cid: str,
+        canonical: str,
+        parent_cid: str | None,
+        syns: list[str] | None = None,
+    ) -> dict[str, Any]:
+        eff_syns = list(syns or [])
+        entries = [{"surface": canonical, "normalized_key": _nk(canonical), "is_canonical": True}]
+        for s in eff_syns:
+            entries.append({"surface": s, "normalized_key": _nk(s), "is_canonical": False})
+        return {
+            "concept_id": cid,
+            "canonical_name": canonical,
+            "synonyms": eff_syns,
+            "synonym_entries": entries,
+            "coarse_category": canonical,
+            "applicable_attrs": ["material"],
+            "applicable_categories": mat_cats,
+            "attr_category_scope": {"material": mat_cats},
+            "parent_concept_id": parent_cid,
+            "brand_scope": None,
+            "requires_brand_scope": False,
+            "export_global_key": True,
+            "rule_refs": ["R4.2"],
+        }
+
+    extra_brands = [
+        _make_brand("brand_fx_solenne_varis", "SOLENNE VARIS/索伦", ["SOLENNE VARIS", "索伦"]),
+        _make_brand("brand_fx_orion", "ORION/星穹", ["ORION", "星穹"]),
+        _make_brand("brand_fx_orelia", "ORELIA/奥瑞拉", ["ORELIA", "奥瑞拉"]),
+    ]
+    extra_series = [
+        _make_series("series_fx_sv_varis", "Varis", "brand_fx_solenne_varis", ["VARIS", "瓦里斯"], ["箱包"]),
+        _make_series("series_fx_sv_solenne", "Solenne", "brand_fx_solenne_varis", ["SOLENNE"], ["箱包"]),
+        _make_series("series_fx_sv_velora", "Velora", "brand_fx_solenne_varis", [], ["箱包"]),
+        _make_series("series_fx_sv_velora_varis", "Velora Varis", "brand_fx_solenne_varis", [], ["箱包"]),
+        _make_series("series_fx_orion_t", "ORION T", "brand_fx_orion", [], ["首饰/饰品", "箱包"]),
+        _make_series("series_fx_lady_orion", "Lady ORION", "brand_fx_orion", [], ["箱包"]),
+        _make_series("series_fx_orion_orion", "ORION ORION", "brand_fx_orion", [], ["首饰/饰品", "箱包"]),
+    ]
+    extra_materials = [
+        # Defect 3 fixture: sibling grained leather vs ABC-prefixed child leather (100% fictional terms)
+        _make_material("mat_fx_grained_leather", "星纹柔革", "mat_leather", []),
+        _make_material("mat_fx_abc_leather", "ABC皮革", "mat_cowhide", ["ABC星纹柔革"]),
+        # Defect 4 fixture: parent woven cloth vs unique brand/pattern-prefixed children & ambiguous pair
+        _make_material("mat_fx_woven_cloth", "织布", None, []),
+        _make_material("mat_fx_orelia_cloth", "奥瑞拉珠光涂层织布", "mat_fx_woven_cloth", []),
+        _make_material("mat_fx_nebula_cloth", "星云微光织布", "mat_fx_woven_cloth", []),
+        _make_material("mat_fx_ambig_cloth_a", "甲纹斜纹涂层织布", "mat_fx_woven_cloth", []),
+        _make_material("mat_fx_ambig_cloth_b", "乙纹斜纹涂层织布", "mat_fx_woven_cloth", []),
+    ]
+
+    concepts_doc["concepts"].extend(extra_brands)
+    concepts_doc["concepts"].extend(extra_series)
+    concepts_doc["concepts"].extend(extra_materials)
+    concepts_doc["counts_by_attr"]["brand"] += len(extra_brands)
+    concepts_doc["counts_by_attr"]["series"] += len(extra_series)
+    concepts_doc["counts_by_attr"]["material"] += len(extra_materials)
+    concepts_doc["total_concepts"] = len(concepts_doc["concepts"])
+    for m in extra_materials:
+        if m["parent_concept_id"]:
+            concepts_doc["hierarchy_edges"].append({"parent": m["parent_concept_id"], "child": m["concept_id"]})
+
+    (dst_dir / "concepts.json").write_text(json.dumps(concepts_doc, ensure_ascii=False), encoding="utf-8")
+    manifest_doc["counts_by_attr"]["brand"] = concepts_doc["counts_by_attr"]["brand"]
+    manifest_doc["counts_by_attr"]["series"] = concepts_doc["counts_by_attr"]["series"]
+    manifest_doc["counts_by_attr"]["material"] = concepts_doc["counts_by_attr"]["material"]
+    manifest_doc["total_concepts"] = concepts_doc["total_concepts"]
+    for fname, meta in manifest_doc["files"].items():
+        meta["sha256"] = hashlib.sha256((dst_dir / fname).read_bytes()).hexdigest()
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    return dst_dir
+
+
+def test_v4_defect1_brand_words_excluded_from_series(tmp_path: Path) -> None:
+    """Defect 1: Words inside the product's own brand name must never be extracted as series unless repeated outside."""
+    fx_lex_dir = _build_general_rules_fixture_lexicon(tmp_path)
+    bundle = load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR)
+    bundle["globalConfig"]["publicLexiconPath"] = str(fx_lex_dir)
+    compiled = compile_v4_bundle(bundle)
+    empty_client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
+
+    # Positive cases (brand words must NOT be extracted as series -> MISSING)
+    pos_cases = [
+        # 1. Two-word brand prefix in title, empty 9B (brand_series_scan must skip both word 1 & word 2)
+        ("d1_scan_two_word", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 单肩包 XS0012"}, empty_client),
+        # 2. 9B cites 2nd word "VARIS" inside title brand prefix
+        (
+            "d1_9b_word2_title",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 单肩包 XS0012"},
+            ModelClient(
+                settings=_make_v4_settings(),
+                transport=_make_override_9b_transport({"series": {"source_field": "title", "span": "VARIS", "value": "Varis"}}),
+            ),
+        ),
+        # 3. 9B cites full brand prefix as span while outputting 2nd word "Varis"
+        (
+            "d1_9b_full_brand_span",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 单肩包 XS0012"},
+            ModelClient(
+                settings=_make_v4_settings(),
+                transport=_make_override_9b_transport({"series": {"source_field": "title", "span": "SOLENNE VARIS", "value": "Varis"}}),
+            ),
+        ),
+        # 4. 9B cites 1st word "SOLENNE" inside title brand prefix
+        (
+            "d1_9b_word1_title",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 单肩包 XS0012"},
+            ModelClient(
+                settings=_make_v4_settings(),
+                transport=_make_override_9b_transport({"series": {"source_field": "title", "span": "SOLENNE", "value": "Solenne"}}),
+            ),
+        ),
+        # 5. 9B cites brand_name field directly
+        (
+            "d1_9b_brand_field",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "单肩包 XS0012"},
+            ModelClient(
+                settings=_make_v4_settings(),
+                transport=_make_override_9b_transport({"series": {"source_field": "brand_name", "span": "VARIS", "value": "Varis"}}),
+            ),
+        ),
+        # 6. Bilingual CJK+Latin brand prefix & non-leading brand occurrence in title
+        ("d1_bilingual_prefix", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "索伦 SOLENNE VARIS 单肩包 XS0012"}, empty_client),
+        ("d1_mid_title_brand", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "女士 SOLENNE VARIS 单肩包 XS0012"}, empty_client),
+    ]
+    for rid, item, client in pos_cases:
+        res = asyncio.run(
+            run_single_v4(
+                compiled=compiled,
+                record={"recordId": rid, "sourceDataset": "lxa_market_products", "item": item, "images": []},
+                model_client=client,
+                allow_visual_routing=False,
+            )
+        )
+        assert res["category"] == "箱包", f"{rid}: wrong category {res['category']}"
+        assert res["attributes"]["series"]["status"] == "missing", f"{rid}: expected MISSING, got {res['attributes']['series']}"
+
+    # Positive guard: brand word in title prefix must NOT cause false B3 series conflict or B2b sub-series corruption
+    res_no_conflict = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d1_no_false_conflict",
+                "sourceDataset": "lxa_market_products",
+                "item": {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "series_name": "Velora", "title": "SOLENNE VARIS 单肩包 XS0012"},
+                "images": [],
+            },
+            model_client=empty_client,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_no_conflict["attributes"]["series"]["status"] == "ok"
+    assert res_no_conflict["attributes"]["series"]["value"] == "Velora"
+
+    # Negative cases (word repeated OUTSIDE brand name range or R6.3 brand-containing official series -> extracted)
+    neg_cases = [
+        # 2nd word repeated immediately after brand prefix
+        ("d1_repeat_word2", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS Varis 单肩包 XS0012"}, empty_client, "Varis"),
+        # 2nd word repeated later with 系列
+        ("d1_repeat_word2_later", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 单肩包 Varis系列 XS0012"}, empty_client, "Varis"),
+        # 1st word repeated outside brand prefix
+        ("d1_repeat_word1", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS Solenne 单肩包 XS0012"}, empty_client, "Solenne"),
+        # Chinese brand prefix + 2nd word outside brand prefix
+        ("d1_cjk_brand_plus_word2", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "索伦 Varis 单肩包 XS0012"}, empty_client, "Varis"),
+        # 9B extracts 2nd word when it genuinely repeats outside brand prefix
+        (
+            "d1_9b_repeat_word2",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS Varis 单肩包 XS0012"},
+            ModelClient(
+                settings=_make_v4_settings(),
+                transport=_make_override_9b_transport({"series": {"source_field": "title", "span": "Varis", "value": "Varis"}}),
+            ),
+            "Varis",
+        ),
+        # R6.3 protected brand-containing official series (strictly encloses single-word brand span)
+        ("d1_r63_brand_t", {"category_name": "箱包", "brand_name": "ORION/星穹", "title": "ORION T 单肩包 XS0012"}, empty_client, "ORION T"),
+        ("d1_r63_lady_brand", {"category_name": "箱包", "brand_name": "ORION/星穹", "title": "Lady ORION 单肩包 XS0012"}, empty_client, "Lady ORION"),
+        ("d1_r63_double_brand", {"category_name": "箱包", "brand_name": "ORION/星穹", "title": "ORION ORION 单肩包 XS0012"}, empty_client, "ORION ORION"),
+        # Explicit structured series_name outside brand_name field
+        ("d1_structured_series", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "series_name": "Varis", "title": "SOLENNE VARIS 单肩包 XS0012"}, empty_client, "Varis"),
+    ]
+    for rid, item, client, exp_series in neg_cases:
+        res = asyncio.run(
+            run_single_v4(
+                compiled=compiled,
+                record={"recordId": rid, "sourceDataset": "lxa_market_products", "item": item, "images": []},
+                model_client=client,
+                allow_visual_routing=False,
+            )
+        )
+        assert res["attributes"]["series"]["status"] == "ok", f"{rid}: expected ok ({exp_series}), got {res['attributes']['series']}"
+        assert res["attributes"]["series"]["value"] == exp_series, f"{rid}: expected {exp_series}, got {res['attributes']['series']}"
+
+
+def test_v4_defect2_composite_material_first_item_oov_missing() -> None:
+    """Defect 2: R4.2 #2 unlabeled composite material whose first item is OOV must return MISSING, not fall through."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    lex = compiled.lexicon
+    assert lex is not None
+    bag_mat_pol = compiled.branches_by_category["箱包"].effective_attrs_by_code["material"]["parseConfig"]["lexiconResolvePolicy"]
+    shoe_mat_pol = compiled.branches_by_category["鞋靴"].effective_attrs_by_code["material"]["parseConfig"]["lexiconResolvePolicy"]
+    empty_client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
+
+    # 1. Lexicon phrase resolution: first item OOV must NEVER fall through to 2nd/3rd item
+    for raw_comp in (
+        "奥瑞拉星纹织锦, 小牛皮",
+        "奥瑞拉星纹织锦, 小牛皮, 织物",
+        "奥瑞拉星纹织锦/小牛皮",
+        "奥瑞拉星纹织锦、小牛皮",
+        "奥瑞拉星纹织锦拼小牛皮",
+        "奥瑞拉星纹织锦拼接小牛皮",
+        "60%奥瑞拉星纹织锦, 40%小牛皮",
+        "外层：奥瑞拉星纹织锦；内衬：小牛皮",
+    ):
+        hit = lex.resolve_phrase("material", raw_comp, category="箱包", policy=bag_mat_pol)
+        assert not hit.matched, f"Expected OOV/MISSING for {raw_comp!r}, got {hit}"
+
+    # 2. Negative cases: first item valid, non-composite modifiers, OR explicit primary/outer part label still resolves cleanly
+    assert lex.resolve_phrase("material", "涂层帆布, 小牛皮", category="箱包", policy=bag_mat_pol).canonical_label == "涂层帆布"
+    assert lex.resolve_phrase("material", "小牛皮拼山羊皮", category="箱包", policy=bag_mat_pol).canonical_label == "小牛皮"
+    assert lex.resolve_phrase("material", "拼色小牛皮", category="箱包", policy=bag_mat_pol).canonical_label == "小牛皮"
+    assert lex.resolve_phrase("material", "搭配小牛皮", category="箱包", policy=bag_mat_pol).canonical_label == "小牛皮"
+    assert lex.resolve_phrase("material", "外层：小牛皮；内衬：织物", category="箱包", policy=bag_mat_pol).canonical_label == "小牛皮"
+    assert lex.resolve_phrase("material", "内衬：织物；外层：小牛皮", category="箱包", policy=bag_mat_pol).canonical_label == "小牛皮"
+    assert lex.resolve_phrase("material", "内衬：织物，小牛皮", category="箱包", policy=bag_mat_pol).canonical_label == "小牛皮"
+    assert lex.resolve_phrase("material", "橡胶鞋底 / 小羊皮鞋面", category="鞋靴", policy=shoe_mat_pol).canonical_label == "小羊皮"
+
+    # 3. End-to-end extraction: structured composite with OOV first item -> MISSING (even when title has trim/lining)
+    res_struct = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d2_struct_oov_first",
+                "sourceDataset": "lxa_market_products",
+                "item": {
+                    "category_name": "箱包",
+                    "brand_name": "SOLENNE VARIS/索伦",
+                    "material_name": "奥瑞拉星纹织锦, 小牛皮",
+                    "title": "SOLENNE VARIS 单肩包 小牛皮饰边 XS0012",
+                },
+                "images": [],
+            },
+            model_client=empty_client,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_struct["attributes"]["material"]["status"] == "missing", f"Expected MISSING, got {res_struct['attributes']['material']}"
+
+    # 4. End-to-end extraction: 9B cites composite span with OOV first item while outputting 2nd item -> MISSING
+    client_9b_second = ModelClient(
+        settings=_make_v4_settings(),
+        transport=_make_override_9b_transport(
+            {"material": {"source_field": "title", "span": "奥瑞拉星纹织锦, 小牛皮", "value": "小牛皮"}}
+        ),
+    )
+    res_9b = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d2_9b_second_item",
+                "sourceDataset": "std_sku_products",
+                "item": {
+                    "category_name": "箱包",
+                    "brand_name": "SOLENNE VARIS/索伦",
+                    "title": "SOLENNE VARIS 奥瑞拉星纹织锦, 小牛皮 单肩包 XS0012",
+                },
+                "images": [],
+            },
+            model_client=client_9b_second,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_9b["attributes"]["material"]["status"] == "missing", f"Expected MISSING, got {res_9b['attributes']['material']}"
+
+    # 5. End-to-end negative: primary/outer layer still wins when lining is listed first
+    res_outer = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d2_outer_wins",
+                "sourceDataset": "std_sku_products",
+                "item": {
+                    "category_name": "箱包",
+                    "brand_name": "SOLENNE VARIS/索伦",
+                    "properties_map": {"材质": "内衬：织物；外层：小牛皮"},
+                    "title": "SOLENNE VARIS 单肩包 XS0012",
+                },
+                "images": [],
+            },
+            model_client=empty_client,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_outer["attributes"]["material"]["status"] == "ok"
+    assert res_outer["attributes"]["material"]["value"] == "小牛皮"
+
+
+def test_v4_defect3_longer_specific_synonym_across_spaces(tmp_path: Path) -> None:
+    """Defect 3: Longer specific synonym matched across R9.1-normalized whitespace wins over inner sibling/parent."""
+    fx_lex_dir = _build_general_rules_fixture_lexicon(tmp_path)
+    bundle = load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR)
+    bundle["globalConfig"]["publicLexiconPath"] = str(fx_lex_dir)
+    compiled = compile_v4_bundle(bundle)
+    lex = compiled.lexicon
+    assert lex is not None
+    bag_mat_pol = compiled.branches_by_category["箱包"].effective_attrs_by_code["material"]["parseConfig"]["lexiconResolvePolicy"]
+    empty_client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
+
+    # 1. Direct lookup & phrase resolution with R9.1 whitespace normalization
+    h_direct = lex.lookup("material", "ABC 星纹柔革", category="箱包")
+    assert h_direct.matched and h_direct.concept_id == "mat_fx_abc_leather"
+    h_phrase = lex.resolve_phrase("material", "索伦 ABC 星纹柔革 单肩包", category="箱包", policy=bag_mat_pol)
+    assert h_phrase.matched and h_phrase.concept_id == "mat_fx_abc_leather"
+
+    # 2. Coarse structured material ("皮革") + spaced child synonym in title (Post-pass 2.5(a) R9.1 refinement)
+    res_refine = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d3_coarse_refine_spaced",
+                "sourceDataset": "lxa_market_products",
+                "item": {
+                    "category_name": "箱包",
+                    "brand_name": "SOLENNE VARIS/索伦",
+                    "material_name": "皮革",
+                    "title": "SOLENNE VARIS ABC 星纹柔革 单肩包 XS0012",
+                },
+                "images": [],
+            },
+            model_client=empty_client,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_refine["attributes"]["material"]["status"] == "ok"
+    assert res_refine["attributes"]["material"]["conceptId"] == "mat_fx_abc_leather"
+    assert res_refine["attributes"]["material"]["value"] == "ABC皮革"
+    assert res_refine["attributes"]["material"]["span"] == "ABC 星纹柔革"
+
+    # 3. Multiple spaces & CJK-internal space ("ABC  星纹 柔革")
+    res_multi_sp = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d3_multi_space",
+                "sourceDataset": "lxa_market_products",
+                "item": {
+                    "category_name": "箱包",
+                    "brand_name": "SOLENNE VARIS/索伦",
+                    "material_name": "皮革",
+                    "title": "SOLENNE VARIS ABC  星纹 柔革 单肩包 XS0012",
+                },
+                "images": [],
+            },
+            model_client=empty_client,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_multi_sp["attributes"]["material"]["conceptId"] == "mat_fx_abc_leather"
+
+    # 4. 9B extracts shorter inner sibling ("星纹柔革") -> upgraded to enclosing longer synonym ("ABC皮革")
+    client_9b_short = ModelClient(
+        settings=_make_v4_settings(),
+        transport=_make_override_9b_transport(
+            {"material": {"source_field": "title", "span": "星纹柔革", "value": "星纹柔革"}}
+        ),
+    )
+    res_9b_short = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d3_9b_inner_sibling",
+                "sourceDataset": "std_sku_products",
+                "item": {
+                    "category_name": "箱包",
+                    "brand_name": "SOLENNE VARIS/索伦",
+                    "title": "SOLENNE VARIS ABC 星纹柔革 单肩包 XS0012",
+                },
+                "images": [],
+            },
+            model_client=client_9b_short,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_9b_short["attributes"]["material"]["conceptId"] == "mat_fx_abc_leather"
+    assert res_9b_short["attributes"]["material"]["value"] == "ABC皮革"
+
+    # 5. Structured shorter sibling ("星纹柔革") + enclosing longer synonym in title -> upgraded to "ABC皮革"
+    res_struct_sib = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d3_struct_sibling",
+                "sourceDataset": "lxa_market_products",
+                "item": {
+                    "category_name": "箱包",
+                    "brand_name": "SOLENNE VARIS/索伦",
+                    "material_name": "星纹柔革",
+                    "title": "SOLENNE VARIS ABC 星纹柔革 单肩包 XS0012",
+                },
+                "images": [],
+            },
+            model_client=empty_client,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_struct_sib["attributes"]["material"]["conceptId"] == "mat_fx_abc_leather"
+
+    # 5b. Empty structured material -> fallback lexicon_scan picks longer spaced child synonym with verbatim span
+    res_fb_spaced = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d3_fallback_scan_spaced",
+                "sourceDataset": "std_sku_products",
+                "item": {
+                    "category_name": "箱包",
+                    "brand_name": "SOLENNE VARIS/索伦",
+                    "title": "SOLENNE VARIS ABC 星纹柔革 单肩包 XS0012",
+                },
+                "images": [],
+            },
+            model_client=empty_client,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_fb_spaced["attributes"]["material"]["conceptId"] == "mat_fx_abc_leather"
+    assert res_fb_spaced["attributes"]["material"]["value"] == "ABC皮革"
+    assert res_fb_spaced["attributes"]["material"]["span"] == "ABC 星纹柔革"
+
+    # 6. Negative cases: without enclosing "ABC" prefix, shorter concept ("星纹柔革") still wins
+    for rid, title in (
+        ("d3_neg_plain", "SOLENNE VARIS 星纹柔革 单肩包 XS0012"),
+        ("d3_neg_after", "SOLENNE VARIS 星纹柔革 ABC 单肩包 XS0012"),
+        ("d3_neg_other_prefix", "SOLENNE VARIS XYZ 星纹柔革 单肩包 XS0012"),
+    ):
+        res_neg = asyncio.run(
+            run_single_v4(
+                compiled=compiled,
+                record={
+                    "recordId": rid,
+                    "sourceDataset": "lxa_market_products",
+                    "item": {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "皮革", "title": title},
+                    "images": [],
+                },
+                model_client=empty_client,
+                allow_visual_routing=False,
+            )
+        )
+        assert res_neg["attributes"]["material"]["conceptId"] == "mat_fx_grained_leather", f"{rid}: got {res_neg['attributes']['material']}"
+
+
+def test_v4_defect4_unique_child_tail_prevents_hypernym_collapse(tmp_path: Path) -> None:
+    """Defect 4: Unique prefix-stripped child tail resolves to child; exact parent surface stays parent."""
+    fx_lex_dir = _build_general_rules_fixture_lexicon(tmp_path)
+    bundle = load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR)
+    bundle["globalConfig"]["publicLexiconPath"] = str(fx_lex_dir)
+    compiled = compile_v4_bundle(bundle)
+    lex = compiled.lexicon
+    assert lex is not None
+    bag_mat_pol = compiled.branches_by_category["箱包"].effective_attrs_by_code["material"]["parseConfig"]["lexiconResolvePolicy"]
+    empty_client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
+
+    # 1. Positive: unique tail after brand prefix -> child concept ("奥瑞拉珠光涂层织布")
+    h_tail = lex.resolve_phrase("material", "珠光涂层织布", category="箱包", policy=bag_mat_pol)
+    assert h_tail.matched and h_tail.concept_id == "mat_fx_orelia_cloth"
+
+    # 2. Positive: unique tail after non-brand pattern prefix ("星云微光织布" -> "微光织布")
+    h_pat_tail = lex.resolve_phrase("material", "微光织布", category="箱包", policy=bag_mat_pol)
+    assert h_pat_tail.matched and h_pat_tail.concept_id == "mat_fx_nebula_cloth"
+
+    # 3. Positive end-to-end: structured tail, composite first-item tail, glued title tail, parent->tail refinement, and 9B hypernym collapse rescue
+    for rid, item, client, exp_cid in (
+        (
+            "d4_struct_tail",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "珠光涂层织布", "title": "SOLENNE VARIS 单肩包 XS0012"},
+            empty_client,
+            "mat_fx_orelia_cloth",
+        ),
+        (
+            "d4_comp_first_tail",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "珠光涂层织布, 小牛皮", "title": "SOLENNE VARIS 单肩包 XS0012"},
+            empty_client,
+            "mat_fx_orelia_cloth",
+        ),
+        (
+            "d4_title_brand_tail_glued",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 黑色珠光涂层织布单肩包 XS0012"},
+            empty_client,
+            "mat_fx_orelia_cloth",
+        ),
+        (
+            "d4_title_pattern_tail",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 黑色 微光织布 单肩包 XS0012"},
+            empty_client,
+            "mat_fx_nebula_cloth",
+        ),
+        (
+            "d4_struct_parent_refined_by_tail",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "织布", "title": "SOLENNE VARIS 黑色 珠光涂层织布 单肩包 XS0012"},
+            empty_client,
+            "mat_fx_orelia_cloth",
+        ),
+        (
+            "d4_9b_hypernym_rescued",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 黑色 珠光涂层织布 单肩包 XS0012"},
+            ModelClient(
+                settings=_make_v4_settings(),
+                transport=_make_override_9b_transport({"material": {"source_field": "title", "span": "珠光涂层织布", "value": "织布"}}),
+            ),
+            "mat_fx_orelia_cloth",
+        ),
+    ):
+        res = asyncio.run(
+            run_single_v4(
+                compiled=compiled,
+                record={"recordId": rid, "sourceDataset": "lxa_market_products", "item": item, "images": []},
+                model_client=client,
+                allow_visual_routing=False,
+            )
+        )
+        assert res["attributes"]["material"]["status"] == "ok", f"{rid}: got {res['attributes']['material']}"
+        assert res["attributes"]["material"]["conceptId"] == exp_cid, f"{rid}: expected {exp_cid}, got {res['attributes']['material']}"
+
+    # 4. REQUIRED NEGATIVE: exact parent surface ("织布") MUST still resolve to parent ("mat_fx_woven_cloth")!
+    h_parent = lex.resolve_phrase("material", "织布", category="箱包", policy=bag_mat_pol)
+    assert h_parent.matched and h_parent.concept_id == "mat_fx_woven_cloth"
+    res_exact_parent_struct = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d4_neg_exact_parent_struct",
+                "sourceDataset": "lxa_market_products",
+                "item": {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "织布", "title": "SOLENNE VARIS 黑色 织布 单肩包 XS0012"},
+                "images": [],
+            },
+            model_client=empty_client,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_exact_parent_struct["attributes"]["material"]["conceptId"] == "mat_fx_woven_cloth"
+    assert res_exact_parent_struct["attributes"]["material"]["value"] == "织布"
+
+    res_exact_parent_title = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d4_neg_exact_parent_title",
+                "sourceDataset": "std_sku_products",
+                "item": {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 黑色 织布 单肩包 XS0012"},
+                "images": [],
+            },
+            model_client=empty_client,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_exact_parent_title["attributes"]["material"]["conceptId"] == "mat_fx_woven_cloth"
+    assert res_exact_parent_title["attributes"]["material"]["value"] == "织布"
+
+    # 5. Negative: ambiguous tail shared by 2 distinct children must NOT pick either child
+    h_ambig = lex.resolve_phrase("material", "斜纹涂层织布", category="箱包", policy=bag_mat_pol)
+    assert h_ambig.concept_id == "mat_fx_woven_cloth"
+
+    # 6. Negative: unrelated modifier + parent falls back to parent
+    h_unrel = lex.resolve_phrase("material", "重磅加厚织布", category="箱包", policy=bag_mat_pol)
+    assert h_unrel.concept_id == "mat_fx_woven_cloth"
+
+
+def test_v4_defect5_appearance_descriptions_excluded_from_material() -> None:
+    """Defect 5: Appearance descriptions (……效果/……感/……质感) must not extract material; faux-X lexicon terms stay intact."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    empty_client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
+
+    # Positive cases: appearance phrases must produce MISSING across categories & both CPU/9B paths
+    apparel_empty_client = ModelClient(
+        settings=_make_v4_settings(),
+        transport=_make_override_9b_transport({}, route_category="服装"),
+    )
+    pos_cases = [
+        # Apparel title with 仿麂皮效果连帽衫 (empty 9B)
+        ("d5_apparel_effect_cpu", {"category_name": "服装", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿麂皮效果连帽衫 XS0012"}, apparel_empty_client),
+        # Apparel title with 9B outputting span="仿麂皮效果", value="麂皮"
+        (
+            "d5_apparel_effect_9b_span",
+            {"category_name": "服装", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿麂皮效果连帽衫 XS0012"},
+            ModelClient(
+                settings=_make_v4_settings(),
+                transport=_make_override_9b_transport({"material": {"source_field": "title", "span": "仿麂皮效果", "value": "麂皮"}}, route_category="服装"),
+            ),
+        ),
+        # Apparel title with 9B outputting only inner span="麂皮", value="麂皮"
+        (
+            "d5_apparel_effect_9b_inner",
+            {"category_name": "服装", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿麂皮效果连帽衫 XS0012"},
+            ModelClient(
+                settings=_make_v4_settings(),
+                transport=_make_override_9b_transport({"material": {"source_field": "title", "span": "麂皮", "value": "麂皮"}}, route_category="服装"),
+            ),
+        ),
+        # Apparel title with 9B outputting broader span="仿麂皮效果连帽衫", value="麂皮"
+        (
+            "d5_apparel_effect_9b_broad",
+            {"category_name": "服装", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿麂皮效果连帽衫 XS0012"},
+            ModelClient(
+                settings=_make_v4_settings(),
+                transport=_make_override_9b_transport({"material": {"source_field": "title", "span": "仿麂皮效果连帽衫", "value": "麂皮"}}, route_category="服装"),
+            ),
+        ),
+        # Bag titles with ……感 / ……质感 / 仿皮效果
+        ("d5_bag_feel", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 皮革感 单肩包 XS0012"}, empty_client),
+        ("d5_bag_texture", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿鳄鱼皮质感 托特包 XS0012"}, empty_client),
+        ("d5_bag_faux_effect", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿皮效果 单肩包 XS0012"}, empty_client),
+        # Structured appearance description & composite with appearance first
+        ("d5_struct_effect", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "仿麂皮效果", "title": "SOLENNE VARIS 单肩包 XS0012"}, empty_client),
+        ("d5_comp_effect_first", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "仿麂皮效果, 小牛皮", "title": "SOLENNE VARIS 单肩包 XS0012"}, empty_client),
+    ]
+    for rid, item, client in pos_cases:
+        res = asyncio.run(
+            run_single_v4(
+                compiled=compiled,
+                record={"recordId": rid, "sourceDataset": "lxa_market_products", "item": item, "images": []},
+                model_client=client,
+                allow_visual_routing=False,
+            )
+        )
+        assert res["attributes"]["material"]["status"] == "missing", f"{rid}: expected MISSING, got {res['attributes']['material']}"
+
+    # Coarse structured material ("皮革") must NOT be refined by an appearance description ("仿鳄鱼皮效果") in title
+    res_no_refine = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "d5_no_refine_from_effect",
+                "sourceDataset": "lxa_market_products",
+                "item": {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "皮革", "title": "SOLENNE VARIS 仿鳄鱼皮效果 单肩包 XS0012"},
+                "images": [],
+            },
+            model_client=empty_client,
+            allow_visual_routing=False,
+        )
+    )
+    assert res_no_refine["attributes"]["material"]["status"] == "ok"
+    assert res_no_refine["attributes"]["material"]["value"] == "皮革"
+
+    # Negative cases: ordinary lexicon faux-X synthetic materials & real materials remain unaffected
+    neg_cases = [
+        ("d5_neg_faux_leather", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿皮 单肩包 XS0012"}, empty_client, "人造革"),
+        (
+            "d5_neg_faux_leather_9b",
+            {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿皮 单肩包 XS0012"},
+            ModelClient(
+                settings=_make_v4_settings(),
+                transport=_make_override_9b_transport({"material": {"source_field": "title", "span": "仿皮", "value": "仿皮"}}),
+            ),
+            "人造革",
+        ),
+        ("d5_neg_faux_shearling", {"category_name": "服装", "brand_name": "SOLENNE VARIS/索伦", "material_name": "仿羊毛革", "title": "SOLENNE VARIS 仿羊毛革 外套 XS0012"}, empty_client, "人造羊毛革"),
+        ("d5_neg_faux_crystal", {"category_name": "首饰", "brand_name": "SOLENNE VARIS/索伦", "material_name": "仿水晶", "title": "SOLENNE VARIS 仿水晶 耳环 XS0012"}, empty_client, "水钻"),
+        ("d5_neg_prefix_texture", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 质感小牛皮 单肩包 XS0012"}, empty_client, "小牛皮"),
+        ("d5_neg_real_plus_effect", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 小牛皮 鳄鱼皮效果 单肩包 XS0012"}, empty_client, "小牛皮"),
+        ("d5_neg_comp_real_first", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "小牛皮, 仿麂皮效果", "title": "SOLENNE VARIS 单肩包 XS0012"}, empty_client, "小牛皮"),
+    ]
+    for rid, item, client, exp_mat in neg_cases:
+        res = asyncio.run(
+            run_single_v4(
+                compiled=compiled,
+                record={"recordId": rid, "sourceDataset": "lxa_market_products", "item": item, "images": []},
+                model_client=client,
+                allow_visual_routing=False,
+            )
+        )
+        assert res["attributes"]["material"]["status"] == "ok", f"{rid}: expected {exp_mat}, got {res['attributes']['material']}"
+        assert res["attributes"]["material"]["value"] == exp_mat, f"{rid}: expected {exp_mat}, got {res['attributes']['material']}"

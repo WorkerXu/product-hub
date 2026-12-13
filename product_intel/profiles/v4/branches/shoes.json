@@ -127,15 +127,32 @@
         "cpuRefineFromFields": ["title", "sku_name"],
         "cpuRefineTextToo": true,
         "refineViaLexiconHierarchy": true,
+        "excludePatterns": [
+          "^[^,，;；/／、+＋]+(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))$"
+        ],
+        "excludeSpanPatterns": [
+          "^[^,，;；/／、+＋]+(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))$"
+        ],
+        "excludeLocalSuffixPatterns": [
+          "^\\s*(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))"
+        ],
+        "localSuffixWindowChars": 8,
         "lexiconResolvePolicy": {
           "enablePhraseResolution": true,
           "percentBlendRule": true,
+          "strictFirstItemOnComposite": true,
+          "subSplitRegex": "(?:拼接|[/／、+＋及与]|(?<![温柔])和(?!田)|(?<!^)拼(?!色)|(?<!^)(?<!搭)配(?!皮|饰|件)|\\s+-\\s+|(?<=[\\u4e00-\\u9fff])-(?=[\\u4e00-\\u9fff]))+",
+          "enableUniqueChildTailMatch": true,
+          "preferLongerEnclosingSurface": true,
           "stripParentheticals": true,
           "preNormalizePatterns": [
             {"pattern": "(?<!路易斯安那)绒面(?!(?:鳄鱼|革|皮))", "replacement": "麂皮"}
           ],
           "primaryPartPatterns": ["鞋面", "帮面", "主体", "外层"],
           "secondaryPartPatterns": ["鞋底", "外底", "大底", "内底", "内衬", "里料", "鞋垫", "鞋带", "饰边", "鞋跟"],
+          "negativeSuffixPatterns": [
+            "^(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))"
+          ],
           "allowSubstringScan": true,
           "minScanSurfaceLen": 2,
           "preferMostSpecificAmongRelated": true
