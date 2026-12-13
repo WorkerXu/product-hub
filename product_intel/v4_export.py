@@ -16,6 +16,7 @@ from typing import Any
 _EXPLICIT_FAILED_STATUSES = frozenset({"failed"})
 _OK_STATUSES = frozenset({"ok", "completed"})
 _MISSING_STATUSES = frozenset({"missing", ""})
+_UNVERIFIABLE_STATUSES = frozenset({"unverifiable"})
 
 
 def _project_groups_entry(
@@ -83,6 +84,7 @@ def result_to_prediction_record(
     *,
     multi_group_format: str = "list",
     placeholder_groups: bool = False,
+    export_unverifiable_as: str = "MISSING",
 ) -> dict[str, Any]:
     """Convert one V4 run item result into an attr-eval v3 prediction record.
 
@@ -133,6 +135,10 @@ def result_to_prediction_record(
                 continue
             if st in _MISSING_STATUSES:
                 attrs_out[acode] = "MISSING"
+                groups_out[acode] = None
+                continue
+            if st in _UNVERIFIABLE_STATUSES:
+                attrs_out[acode] = str(export_unverifiable_as or "MISSING")
                 groups_out[acode] = None
                 continue
             if st not in _OK_STATUSES:
@@ -224,6 +230,7 @@ def export_v4_predictions_jsonl(
     expected_record_ids: list[str] | None = None,
     multi_group_format: str = "list",
     placeholder_groups: bool = False,
+    export_unverifiable_as: str = "MISSING",
 ) -> list[dict[str, Any]]:
     """Project, validate, verify 1-to-1 ID set equality, and write predictions JSONL."""
     exported: list[dict[str, Any]] = []
@@ -233,6 +240,7 @@ def export_v4_predictions_jsonl(
             res,
             multi_group_format=multi_group_format,
             placeholder_groups=placeholder_groups,
+            export_unverifiable_as=export_unverifiable_as,
         )
         errs = validate_v4_prediction_record(pred)
         if errs:

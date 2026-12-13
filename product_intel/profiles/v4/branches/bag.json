@@ -21,11 +21,18 @@
         "targetRegion": "whole_bag",
         "regionDescription": "entire bag silhouette including handles, straps, or suitcase wheels",
         "valueField": "bagStyle",
+        "abstainToken": "不确定",
         "visualSchema": {
-          "bagStyle": [
-            "单肩包", "斜挎包", "手提包", "托特包", "双肩包", "手拿包",
-            "钱包", "卡包", "公文包", "拉杆箱", "收纳箱", "不确定"
-          ]
+          "type": "object",
+          "properties": {
+            "bagStyle": {
+              "type": "string",
+              "enum": [
+                "单肩包", "斜挎包", "手提包", "托特包", "双肩包", "手拿包",
+                "钱包", "卡包", "公文包", "拉杆箱", "收纳箱", "不确定"
+              ]
+            }
+          }
         },
         "observationValueRules": [
           {"when": {"bagStyle": "不确定"}, "abstain": true}
@@ -36,23 +43,32 @@
       "sourceFieldHints": [],
       "groupingConfig": {
         "archetype": "taxonomic",
-        "granularity": "coarse",
-        "vocabFile": "styles.json"
+        "granularity": "coarse"
       },
       "parseConfig": {
         "structuredMode": "refinable",
         "canonicalizeToCoarse": true,
         "nestedKeyAliases": ["款式", "包型", "包袋款式", "箱包款式", "类别"],
         "rejectDigits": true,
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "priorityConceptIds": [
+            "bag_style_luggage", "bag_style_storage_box", "bag_style_briefcase", "bag_style_backpack",
+            "bag_style_card_holder", "bag_style_wallet", "bag_style_clutch", "bag_style_tote_bag",
+            "bag_style_crossbody_bag", "bag_style_shoulder_bag", "bag_style_handbag"
+          ]
+        },
         "coarseCategoryRules": [
           {"category": "拉杆箱", "patterns": ["拉杆箱", "旅行箱", "行李箱", "登机箱", "托运箱"]},
-          {"category": "收纳箱", "patterns": ["收纳箱", "硬箱", "化妆箱", "收纳盒", "箱式包"]},
+          {"category": "收纳箱", "patterns": ["收纳箱", "硬箱", "化妆箱", "收纳盒", "箱式包", "帽箱"]},
           {"category": "公文包", "patterns": ["公文包", "电脑包", "商务包", "文件包"]},
           {"category": "双肩包", "patterns": ["双肩包", "双肩背包", "背包", "书包"]},
-          {"category": "卡包", "patterns": ["卡包", "卡夹", "名片夹", "证件夹", "护照夹", "钥匙包"]},
-          {"category": "钱包", "patterns": ["钱包", "钱夹", "零钱包", "\\bWOC\\b"]},
+          {"category": "卡包", "patterns": ["卡包", "卡夹", "名片夹", "证件夹", "护照夹", "钥匙包", "卡套"]},
+          {"category": "钱包", "patterns": ["钱包", "钱夹", "零钱包"]},
           {"category": "托特包", "patterns": ["托特", "\\btote\\b", "tote包", "购物袋", "妈咪包"]},
-          {"category": "手拿包", "patterns": ["手拿包", "手拿", "手包", "手腕包", "晚宴包", "信封包", "化妆包", "洗漱包", "收纳包"]},
+          {"category": "手拿包", "patterns": ["手拿包", "手拿", "手包", "手腕包", "晚宴包", "信封包", "化妆包", "洗漱包", "收纳包", "\\bWOC\\b"]},
           {"category": "斜挎包", "patterns": ["斜挎", "斜跨", "\\bcrossbody\\b", "\\bmessenger\\b", "邮差包", "马鞍包", "相机包", "盒子包", "箱子包", "手机包", "腰包", "胸包"]},
           {"category": "手提包", "patterns": ["手提", "手拎", "波士顿包", "保龄球包", "枕头包", "贝壳包", "菜篮子", "铂金包", "凯莉包", "旅行包", "笔筒包", "手袋", "提包"]},
           {"category": "单肩包", "patterns": ["单肩", "腋下包", "流浪包", "嬉皮包", "酒神包", "链条包", "口盖包", "翻盖包", "水桶包", "抽绳包", "法棍包", "麻将包"]}
@@ -67,8 +83,8 @@
     {
       "code": "size_class",
       "label": "尺寸档",
-      "description": "箱包尺寸档位（迷你/小号/中号/大号）",
-      "extractionHint": "仅在原文明确写出尺寸档位（迷你/超迷你/Mini/Nano、小号/小码/PM/BB/S、中号/中码/MM/M、大号/大码/超大号/GM/L/XL）时提取；严禁把没写单位的裸数字（如 12、18、20、24、25、26、30、底长20、30*23）或「常规/默认尺寸」填进尺寸档，也不得由裸数字反推迷你/小号/中号/大号！",
+      "description": "箱包尺寸档位（超小号/迷你/小号/中号/大号/超大号）",
+      "extractionHint": "仅在原文明确写出尺寸档位（超小号/超迷你/Micro/XXS、迷你/Mini/Nano/BB/XS、小号/PM/S、中号/MM/M、大号/GM/L、超大号/XL/XXL/Max）时提取；严禁把没写单位的裸数字（如 12、18、19、20、24、25、26、30、底长20、30*23）或「常规/默认尺寸」填进尺寸档，也不得由裸数字反推尺寸档！",
       "required": false,
       "multiValue": false,
       "enabled": true,
@@ -81,47 +97,70 @@
       "sourceFieldHints": ["size_class_name", "size_name"],
       "groupingConfig": {
         "archetype": "taxonomic",
-        "granularity": "coarse",
-        "vocabFile": "styles.json"
+        "granularity": "coarse"
       },
       "parseConfig": {
-        "structuredMode": "lock",
+        "structuredMode": "refinable",
+        "checkTextConflict": true,
+        "conflictMarksUnverifiable": true,
         "nestedKeyAliases": ["尺寸档", "规格档", "大小", "尺码"],
         "rejectDigits": true,
         "rejectExactValues": ["默认尺寸", "常规", "均码", "default", "F", "其他"],
         "rejectPatterns": ["\\d"],
-        "includePatterns": ["^(?:迷你|小号|中号|大号)$"],
+        "includePatterns": ["^(?:超小号|迷你|小号|中号|大号|超大号)$"],
         "valueMap": {
-          "超迷你": "迷你",
+          "超小号": "超小号",
+          "超迷你": "超小号",
+          "超mini": "超小号",
+          "micro": "超小号",
+          "xxs": "超小号",
+          "xxs超小号": "超小号",
           "迷你": "迷你",
           "迷你号": "迷你",
           "迷你款": "迷你",
           "mini": "迷你",
           "nano": "迷你",
-          "micro": "迷你",
+          "bb": "迷你",
           "xs": "迷你",
+          "xs加小号": "迷你",
           "小": "小号",
           "小号": "小号",
           "小码": "小号",
           "small": "小号",
           "pm": "小号",
-          "bb": "小号",
           "s": "小号",
+          "s小号": "小号",
           "中": "中号",
           "中号": "中号",
           "中码": "中号",
           "medium": "中号",
           "mm": "中号",
           "m": "中号",
+          "m中号": "中号",
           "大": "大号",
           "大号": "大号",
           "大码": "大号",
-          "超大": "大号",
-          "超大号": "大号",
           "large": "大号",
           "gm": "大号",
           "l": "大号",
-          "xl": "大号"
+          "超大": "超大号",
+          "超大号": "超大号",
+          "xl": "超大号",
+          "xxl": "超大号",
+          "max": "超大号"
+        },
+        "coarseCategoryRules": [
+          {"category": "超小号", "patterns": ["超小号", "超迷你", "超mini", "(?<![0-9A-Za-z])(?:Micro|XXS)(?![0-9A-Za-z])"]},
+          {"category": "超大号", "patterns": ["超大号", "超大(?!容量)", "(?<![0-9A-Za-z])(?:XXL|XL|MAX)(?![0-9A-Za-z])"]},
+          {"category": "迷你", "patterns": ["迷你号", "迷你款", "迷你", "(?<![0-9A-Za-z])(?:Mini|Nano|BB|XS)(?![0-9A-Za-z])"]},
+          {"category": "小号", "patterns": ["小号", "(?<![0-9A-Za-z])PM(?![0-9A-Za-z])"]},
+          {"category": "中号", "patterns": ["中号", "(?<![0-9A-Za-z])MM(?![0-9A-Za-z])"]},
+          {"category": "大号", "patterns": ["大号", "(?<![0-9A-Za-z])GM(?![0-9A-Za-z])"]}
+        ],
+        "fallbackScan": {
+          "fields": ["title", "sku_name"],
+          "mode": "coarse_rules",
+          "maskRegexes": ["\\d+(?:\\.\\d+)?\\s*(?:mm|cm|m|MM|CM)"]
         }
       }
     },
@@ -170,6 +209,10 @@
           "毫米": "0.1"
         },
         "preserveUnits": ["寸", "英寸"],
+        "rejectSlashRangeAsUnverifiable": true,
+        "unverifiableDetectPatterns": [
+          "\\d+(?:\\.\\d+)?\\s*[/／]\\s*\\d+(?:\\.\\d+)?\\s*(?:[×xX*＊]\\s*\\d+(?:\\.\\d+)?\\s*){0,2}(?:cm|厘米|mm|毫米|寸|英寸)"
+        ],
         "minValue": 1,
         "maxValue": 250,
         "maxDecimals": 2
@@ -190,8 +233,15 @@
         "targetRegion": "hardware",
         "regionDescription": "bag metal clasps, buckles, zipper pulls, or chain hardware connectors",
         "valueField": "hardwareColor",
+        "abstainToken": "不确定",
         "visualSchema": {
-          "hardwareColor": ["金色", "银色", "玫瑰金色", "黑色", "枪灰色", "不确定"]
+          "type": "object",
+          "properties": {
+            "hardwareColor": {
+              "type": "string",
+              "enum": ["金色", "银色", "玫瑰金色", "黑色", "灰色", "拼色", "无金属", "不确定"]
+            }
+          }
         },
         "observationValueRules": [
           {"when": {"hardwareColor": "不确定"}, "abstain": true}
@@ -202,15 +252,28 @@
       "sourceFieldHints": [],
       "groupingConfig": {
         "archetype": "taxonomic",
-        "granularity": "coarse",
-        "vocabFile": "colors.json"
+        "granularity": "coarse"
       },
       "parseConfig": {
-        "structuredMode": "none",
+        "structuredMode": "lock",
         "nestedKeyAliases": ["五金颜色", "五金", "金属件颜色"],
         "rejectDigits": true,
-        "requireSpanPatterns": ["扣", "五金", "金属", "链", "拉链", "锁", "扣件", "hardware"],
+        "requirePartContextPatterns": ["五金", "金扣", "银扣", "黑扣", "枪灰扣", "玫瑰金扣", "浅金扣", "淡金扣", "香槟金扣", "做旧金扣", "复古金扣", "金属件", "金属配件", "锁扣", "扣件", "无金属", "无五金", "hardware"],
+        "requirePartFieldPatterns": ["五金", "hardware", "金属件"],
+        "partContextWindowChars": 12,
+        "requireSpanPatterns": ["扣", "五金", "金属", "链", "拉链", "锁", "扣件", "hardware", "淡金", "浅金", "香槟金", "钯金", "枪灰", "无金属"],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2
+        },
         "valueMap": {
+          "淡金": "金色",
+          "淡金色": "金色",
+          "浅金": "金色",
+          "浅金色": "金色",
+          "香槟金": "金色",
+          "做旧金": "金色",
           "金扣": "金色",
           "金色扣": "金色",
           "金色五金": "金色",
@@ -225,6 +288,7 @@
           "银色扣": "银色",
           "银色五金": "银色",
           "银五金": "银色",
+          "钯金": "银色",
           "钯金扣": "银色",
           "银色金属": "银色",
           "玫瑰金扣": "玫瑰金色",
@@ -233,10 +297,16 @@
           "黑五金": "黑色",
           "黑色五金": "黑色",
           "哑光黑扣": "黑色",
-          "枪灰扣": "枪灰色",
-          "枪灰五金": "枪灰色",
-          "枪灰色五金": "枪灰色",
-          "黑银扣": "枪灰色"
+          "枪灰": "灰色",
+          "枪灰色": "灰色",
+          "枪灰扣": "灰色",
+          "枪灰五金": "灰色",
+          "枪灰色五金": "灰色",
+          "黑银扣": "灰色",
+          "无金属": "无金属",
+          "无五金": "无金属",
+          "无金属件": "无金属",
+          "无金属配件": "无金属"
         }
       }
     },
@@ -265,9 +335,17 @@
         "nestedKeyAliases": ["年份", "上市年份", "年份/季", "季节", "发售年份"],
         "measureKind": "pattern",
         "uppercase": true,
+        "unverifiablePatterns": [
+          "(?:19|20)\\d{2}\\s*[/／]\\s*(?:19|20)\\d{2}",
+          "(?:SS|FW|PF|AW)\\d{2}\\s*[/／]\\s*(?:SS|FW|PF|AW)\\d{2}"
+        ],
+        "unverifiableDetectPatterns": [
+          "(?<!\\d)(?:19|20)\\d{2}\\s*[/／]\\s*(?:19|20)\\d{2}(?!\\d)",
+          "(?<![A-Za-z])(?:SS|FW|PF|AW)\\d{2}\\s*[/／]\\s*(?:SS|FW|PF|AW)\\d{2}(?![A-Za-z])"
+        ],
         "validPatterns": [
           "^(?:19|20)\\d{2}年?$",
-          "^(?:SS|FW)\\d{2}$"
+          "^(?:SS|FW|PF|AW)\\d{2}$"
         ]
       }
     }

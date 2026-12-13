@@ -19,6 +19,7 @@ import uuid
 from geefox_actuator.models.events import utc_now_iso
 from product_intel.parsers import normalize_alias_key
 from product_intel.store import ProductIntelStore
+from product_intel.v4_lexicon import V4PublicLexicon, load_v4_public_lexicon
 
 
 DEFAULT_V4_PROFILE_DIR = Path(__file__).resolve().parent / "profiles" / "v4"
@@ -74,6 +75,7 @@ class CompiledV4Profile:
     bindings_by_dataset: dict[str, dict[str, Any]]
     vocab_by_attr_scope: dict[tuple[str, str], dict[str, VocabEntry]]
     approved_groups: list[dict[str, Any]]
+    lexicon: V4PublicLexicon | None = None
 
 
 def _canonical_digest(obj: Any) -> str:
@@ -183,22 +185,41 @@ def compute_bundle_digests(bundle: dict[str, Any]) -> dict[str, str]:
     logic_d = _canonical_digest(logic_payload)
     ext_d = _canonical_digest(extraction_payload)
     vocab_d = _canonical_digest(vocab_payload)
-    bundle_d = _canonical_digest({"logic": logic_d, "extraction": ext_d, "vocab": vocab_d})
-    return {
+    lex_path = (bundle.get("globalConfig") or {}).get("publicLexiconPath")
+    lex_meta: dict[str, str] = {}
+    if lex_path:
+        lex_obj = load_v4_public_lexicon(lex_path)
+        if lex_obj is not None:
+            lex_meta = {
+                "lexiconVersion": lex_obj.version,
+                "lexiconManifestSha256": lex_obj.manifest_sha256,
+            }
+    bundle_d = _canonical_digest({"logic": logic_d, "extraction": ext_d, "vocab": vocab_d, **lex_meta})
+    out = {
         "logicConfigDigest": logic_d,
         "extractionPolicyDigest": ext_d,
         "vocabDigest": vocab_d,
         "bundleDigest": bundle_d,
     }
+    out.update(lex_meta)
+    return out
 
 
-def load_v4_bundle_from_dir(profile_dir: str | Path = DEFAULT_V4_PROFILE_DIR) -> dict[str, Any]:
-    """Load a modular V4 profile directory (profile.json + branches/* + vocab/*) into one bundle dict."""
+def load_v4_bundle_from_dir(
+    profile_dir: str | Path = DEFAULT_V4_PROFILE_DIR,
+    *,
+    lexicon_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Load a modular V4 profile directory (profile.json + branches/* + public lexicon or vocab/*)."""
     base = Path(profile_dir).expanduser().resolve()
     root_file = base / "profile.json"
     if not root_file.is_file():
         raise FileNotFoundError(f"V4 profile manifest not found: {root_file}")
     manifest = json.loads(root_file.read_text(encoding="utf-8"))
+
+    global_cfg = deepcopy(manifest.get("globalConfig") or {})
+    if lexicon_dir is not None:
+        global_cfg["publicLexiconPath"] = str(Path(lexicon_dir).expanduser().resolve())
 
     branches: list[dict[str, Any]] = []
     if isinstance(manifest.get("branches"), list):
@@ -233,10 +254,15 @@ def load_v4_bundle_from_dir(profile_dir: str | Path = DEFAULT_V4_PROFILE_DIR) ->
                         }
                     )
 
+    if not vocab_groups and global_cfg.get("publicLexiconPath"):
+        lex = load_v4_public_lexicon(global_cfg["publicLexiconPath"], base_dir=base)
+        if lex is not None:
+            vocab_groups = lex.export_vocab_groups()
+
     bundle: dict[str, Any] = {
         "schemaVersion": str(manifest.get("schemaVersion") or "v4.1"),
         "profile": deepcopy(manifest.get("profile") or {}),
-        "globalConfig": deepcopy(manifest.get("globalConfig") or {}),
+        "globalConfig": global_cfg,
         "bindings": deepcopy(manifest.get("bindings") or []),
         "rootAttributes": deepcopy(manifest.get("rootAttributes") or []),
         "branches": branches,
@@ -293,12 +319,20 @@ def _expand_branch_effective_attrs(
     return sorted(merged.values(), key=lambda a: (int(a.get("sortOrder", 0)), str(a.get("code", ""))))
 
 
-def validate_v4_bundle(bundle: dict[str, Any]) -> None:
-    """Validate structural integrity, visual permissions, scope cycles, pixel bounds, and alias uniqueness."""
+def validate_v4_bundle(
+    bundle: dict[str, Any],
+    *,
+    lexicon: V4PublicLexicon | None = None,
+) -> None:
+    """Validate structural integrity, visual permissions, public-lexicon alignment, scope cycles, and alias uniqueness."""
     if not isinstance(bundle, dict):
         raise V4ProfileValidationError("Profile bundle must be a dict.")
 
     global_cfg = bundle.get("globalConfig") or {}
+    lex = lexicon
+    if lex is None and global_cfg.get("publicLexiconPath"):
+        lex = load_v4_public_lexicon(global_cfg["publicLexiconPath"])
+
     pixel_params = global_cfg.get("pixelParams") or {}
     if isinstance(pixel_params, dict) and len(pixel_params) > MAX_PIXEL_PARAMS:
         raise V4ProfileValidationError(
@@ -378,6 +412,40 @@ def validate_v4_bundle(bundle: dict[str, Any]) -> None:
                 raise V4ProfileValidationError(
                     f"Visual permission violation on '{cname}.{acode}': textOnly=true cannot have imagePolicy='{img_policy}'."
                 )
+            if lex is not None and img_policy != "never":
+                if cname in lex.vision_allowed_attributes and acode not in lex.vision_allowed_for(cname):
+                    raise V4ProfileValidationError(
+                        f"Visual permission violation on '{cname}.{acode}': not in public lexicon R2.2 image_allowed."
+                    )
+                icfg = attr.get("imageConfig") or {}
+                vschema = icfg.get("visualSchema") if isinstance(icfg, dict) else None
+                if isinstance(vschema, dict):
+                    vfield = str(icfg.get("valueField") or "value")
+                    vprops = vschema.get("properties") if isinstance(vschema.get("properties"), dict) else {}
+                    fspec = vprops.get(vfield) if isinstance(vprops.get(vfield), dict) else {}
+                    raw_enum = fspec.get("enum")
+                    if isinstance(raw_enum, list):
+                        abstain_tokens = {
+                            str(t).strip()
+                            for t in (
+                                "MISSING",
+                                icfg.get("abstainToken"),
+                                *(icfg.get("abstainTokens") or ()),
+                            )
+                            if t is not None and str(t).strip()
+                        }
+                        for ev in raw_enum:
+                            if ev is None:
+                                continue
+                            s_ev = str(ev).strip()
+                            if not s_ev or s_ev in abstain_tokens:
+                                continue
+                            lhit = lex.lookup(acode, s_ev, category=cname)
+                            if not lhit.matched:
+                                raise V4ProfileValidationError(
+                                    f"Visual schema enum violation on '{cname}.{acode}': value {s_ev!r} "
+                                    f"not in public lexicon ({lhit.reason})."
+                                )
             scopes = [str(s).strip() for s in (attr.get("scopeAttrCodes") or []) if str(s).strip()]
             for sc in scopes:
                 if sc not in eff_codes and sc != route_attr_code:
@@ -440,16 +508,22 @@ def compile_v4_bundle(
     profile_version: int = 1,
     root_node_id: str = "",
     branch_node_ids: dict[str, str] | None = None,
+    lexicon_dir: str | Path | None = None,
 ) -> CompiledV4Profile:
     """Validate and compile a V4 bundle into fast immutable/in-memory lookup structures."""
-    validate_v4_bundle(bundle)
+    global_cfg_in = bundle.get("globalConfig") or {}
+    lex = load_v4_public_lexicon(lexicon_dir or global_cfg_in.get("publicLexiconPath"))
+    validate_v4_bundle(bundle, lexicon=lex)
     digests = compute_bundle_digests(bundle)
 
-    global_cfg = deepcopy(bundle.get("globalConfig") or {})
-    unknown_sentinels = frozenset(
+    global_cfg = deepcopy(global_cfg_in)
+    unknown_set = {
         normalize_alias_key(str(x))
         for x in (global_cfg.get("unknownSentinels") or [])
-    ) | {""}
+    } | {""}
+    if lex is not None:
+        unknown_set |= {normalize_alias_key(p) for p in lex.placeholders} | set(lex.placeholders)
+    unknown_sentinels = frozenset(unknown_set)
     default_neg = frozenset(
         normalize_alias_key(str(x))
         for x in (global_cfg.get("defaultNegativeSentinels") or [])
@@ -540,6 +614,7 @@ def compile_v4_bundle(
         bindings_by_dataset=bindings_by_ds,
         vocab_by_attr_scope=vocab_by_attr_scope,
         approved_groups=approved_groups,
+        lexicon=lex,
     )
 
 
@@ -884,6 +959,7 @@ def load_v4_profile_from_store(
     profile_id: str,
     *,
     verify_digest: bool = False,
+    lexicon_dir: str | Path | None = None,
 ) -> CompiledV4Profile:
     """Load and compile a V4 profile back from SQLite, optionally verifying its published digest."""
     snapshot = export_v4_snapshot_from_store(store, profile_id)
@@ -907,4 +983,5 @@ def load_v4_profile_from_store(
         profile_version=int(prof_meta.get("version") or 1),
         root_node_id=root_nid,
         branch_node_ids=branch_ids,
+        lexicon_dir=lexicon_dir,
     )
