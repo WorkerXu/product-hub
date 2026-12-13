@@ -286,19 +286,21 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
 
     # 1. Official v3 bundle loading, manifest SHA-256 verification, and tamper rejection
     def test_official_v3_bundle_manifest_and_tamper_rejection(self) -> None:
+        manifest = json.loads((OFFICIAL_VOCAB_DIR / "manifest.json").read_text(encoding="utf-8"))
         lex_from_file = load_lexicon(OFFICIAL_CONCEPTS_PATH, verify_sha256=True)
         lex_from_dir = load_lexicon(OFFICIAL_VOCAB_DIR, verify_sha256=True)
         self.assertEqual(lex_from_file.lexicon_format, "official-v3-bundle")
         self.assertEqual(lex_from_dir.lexicon_format, "official-v3-bundle")
         self.assertTrue(lex_from_file.manifest_verified)
-        self.assertEqual(lex_from_file.lexicon_version, "3.0.0")
+        self.assertEqual(lex_from_file.lexicon_version, manifest["version"])
+        self.assertTrue(lex_from_file.lexicon_version.startswith("3."))
         self.assertEqual(lex_from_file.normalization_version, "R9.1")
-        self.assertEqual(len(lex_from_file.concepts), 10003)
-        self.assertEqual(len(lex_from_file.hierarchy_edges), 176)
-        self.assertEqual(len(lex_from_file.open_value_rules), 10)
-        self.assertEqual(len(lex_from_file.rule_registry), 33)
+        self.assertEqual(len(lex_from_file.concepts), manifest["total_concepts"])
+        self.assertEqual(len(lex_from_file.hierarchy_edges), manifest["total_hierarchy_edges"])
+        self.assertEqual(len(lex_from_file.open_value_rules), manifest["total_open_attributes"])
+        self.assertEqual(len(lex_from_file.rule_registry), manifest["total_rules"])
         self.assertEqual(len(lex_from_file.hard_param_attrs), 8)
-        self.assertEqual(len(lex_from_file.file_sha256s), 4)
+        self.assertEqual(len(lex_from_file.file_sha256s), len(manifest["files"]))
 
         # Verify tampering with concepts.json or test_vectors or removing manifest fails validation
         with tempfile.TemporaryDirectory() as td:

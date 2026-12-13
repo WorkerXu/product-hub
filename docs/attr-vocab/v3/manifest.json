@@ -1,6 +1,6 @@
 {
-  "version": "3.0.2",
-  "generated_at": "2026-12-13T01:26:20.331701+00:00",
+  "version": "3.0.3",
+  "generated_at": "2026-12-13T01:46:34.595375+00:00",
   "source_provenance": [
     "product-hub/docs/attr-spec.md",
     "product-hub/docs/attr-spec-conventions.md",
@@ -31,28 +31,28 @@
     "material": 134,
     "metal": 20,
     "movement_type": 9,
-    "series": 8867,
+    "series": 8596,
     "sex": 4,
     "shoe_style": 7,
     "size_class": 6,
     "strap_material": 130
   },
-  "total_concepts": 9497,
+  "total_concepts": 9226,
   "total_hierarchy_edges": 232,
   "total_open_attributes": 10,
   "total_rules": 33,
   "files": {
     "concepts.json": {
-      "sha256": "4828085ffd0b6be45e9f4159c2b9bac141391fdee4aa6e71b685342842d276ff"
+      "sha256": "6299048a53fd2c7c1010ddcd14c44390b00fef2355c4c8cee349a735db59443e"
     },
     "open_value_rules.json": {
-      "sha256": "43e2f933f9d48eb86a6085ef61292e1c9c4221fde1bdc46efe2f8ecf9df4a173"
+      "sha256": "fc02637d613c64c1ae9ea4e9f4f206649e523ce6b3801f5413c8ed46e137acc3"
     },
     "normalization_and_rules.json": {
-      "sha256": "f3e6a999af04be0d8ee614d640b7a11fbd6ae6816316231bfb21c8f7647e044c"
+      "sha256": "1ca73edc8c5e118d9b12d9341deb04cbbe523c27415f7039210f420a767d4458"
     },
     "conventions_v3.md": {
-      "sha256": "1b33fb7ef2dfbc36effad8d43c9f51c05a6e04def7176cbcebdcc7e4ed08ca74"
+      "sha256": "b9b556937fcce729f558850087bf965cae3f22095439860e26b2d7d76d44e68d"
     },
     "truth_schema_v3.json": {
       "sha256": "55a7e4523f02f2a588c48cc10e4be913db8f455f208712913fe117672d2821b3"
