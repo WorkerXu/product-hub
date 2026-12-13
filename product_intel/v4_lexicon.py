@@ -30,6 +30,11 @@ _BETWEEN_ZH_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 _ZERO_ONLY_RE = re.compile(r"^[0]+(?:[.\-_/][0]+)*$")
 _PERCENT_PREFIX_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*([^,，;；/、\n\d%]+)")
 _PERCENT_SUFFIX_RE = re.compile(r"([^,，;；/、\n\d%]+?)\s*(\d+(?:\.\d+)?)\s*%")
+_LATIN_THEN_CJK_RE = re.compile(
+    r"^([A-Za-z0-9\s\-\.'&®™\u00c0-\u024f]+?)\s*([\u4e00-\u9fff][\u4e00-\u9fff\s]*)$"
+)
+_HAS_LATIN_LETTER_RE = re.compile(r"[A-Za-z\u00c0-\u024f]")
+_HAS_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 ENV_LEXICON_DIR = "PRODUCT_INTEL_V4_LEXICON_DIR"
 
@@ -1151,6 +1156,122 @@ class V4PublicLexicon:
                 return final_hit
 
         return V4LexiconHit(False, None, None, norm, direct.reason or "oov")
+
+    def resolve_latin_cjk_gloss(
+        self,
+        attr_code: str,
+        raw_text: Any,
+        *,
+        category: str | None = None,
+        brand_concept_id: str | None = None,
+        policy: Mapping[str, Any] | None = None,
+    ) -> V4LexiconHit | None:
+        """Resolve `<LatinOfficial><TrailingCjkGloss>` strings via declarative policy without hardcoded terms."""
+        pol = dict(policy or {})
+        mode = str(pol.get("preferLatinOverCjkGlossMode") or "").strip().lower()
+        always_cats = {str(c).strip() for c in (pol.get("preferLatinOverCjkGlossAlwaysCategories") or ()) if str(c).strip()}
+        strip_on_oov = bool(pol.get("stripTrailingCjkGlossOnOov", False))
+        if not mode and not always_cats and not strip_on_oov:
+            return None
+
+        text = str(raw_text or "").strip()
+        if not text:
+            return None
+
+        # Strip declared trailing generic suffixes (e.g. collection/series markers) before script split
+        strip_sfxs = sorted(
+            {str(x).strip() for x in (pol.get("glossStripSuffixes") or ()) if str(x).strip()},
+            key=len,
+            reverse=True,
+        )
+        cleaned = text
+        if strip_sfxs:
+            changed = True
+            while changed:
+                changed = False
+                for sfx in strip_sfxs:
+                    if len(cleaned) > len(sfx) and cleaned.casefold().endswith(sfx.casefold()):
+                        rem = cleaned[: -len(sfx)].strip(" -_·/()（）")
+                        if rem:
+                            cleaned = rem
+                            changed = True
+                            break
+
+        m = _LATIN_THEN_CJK_RE.fullmatch(cleaned)
+        if not m:
+            return None
+        lat_part = m.group(1).strip(" -_·/()（）")
+        cjk_part = m.group(2).strip(" -_·/()（）")
+        has_latin_or_year = bool(_HAS_LATIN_LETTER_RE.search(lat_part)) or (lat_part.isdigit() and len(lat_part) == 4)
+        if len(lat_part) < 2 or not has_latin_or_year or not cjk_part:
+            return None
+
+        hit_full = self.lookup(attr_code, cleaned, category=category, brand_concept_id=brand_concept_id)
+        hit_lat = self.lookup(attr_code, lat_part, category=category, brand_concept_id=brand_concept_id)
+        hit_cjk = self.lookup(attr_code, cjk_part, category=category, brand_concept_id=brand_concept_id)
+
+        def _cjk_is_sub_of_lat(h_lat: V4LexiconHit, h_cjk: V4LexiconHit) -> bool:
+            if not (h_lat.matched and h_cjk.matched and h_lat.concept_id and h_cjk.concept_id):
+                return False
+            if h_lat.concept_id == h_cjk.concept_id:
+                return False
+            if not (h_lat.canonical_label and h_cjk.canonical_label):
+                return False
+            n_lat = self.normalize(h_lat.canonical_label, attr_code=attr_code)
+            n_cjk = self.normalize(h_cjk.canonical_label, attr_code=attr_code)
+            return bool(n_lat and n_cjk.startswith(n_lat + " "))
+
+        if hit_full.matched and hit_full.concept_id:
+            if hit_lat.matched and hit_lat.concept_id and hit_lat.concept_id != hit_full.concept_id:
+                is_same_syn = bool(hit_cjk.matched and hit_cjk.concept_id == hit_lat.concept_id)
+                if is_same_syn and mode in ("synonym_only", "always"):
+                    return hit_lat
+                if mode == "always" or (category and category in always_cats):
+                    if _cjk_is_sub_of_lat(hit_lat, hit_cjk):
+                        return hit_cjk
+                    return hit_lat
+            return None
+
+        if not strip_on_oov:
+            return None
+
+        if hit_lat.matched and hit_lat.concept_id:
+            if _cjk_is_sub_of_lat(hit_lat, hit_cjk):
+                return hit_cjk
+            return hit_lat
+
+        # When the stripped Latin phrase itself is OOV (e.g. a modifier + official name), find longest scoped Latin concept
+        if brand_concept_id:
+            norm_lat = self.normalize(lat_part, attr_code=attr_code)
+            min_ascii = int(pol.get("glossSubMatchMinAsciiLen") or 3)
+            excl_keys = {
+                self.normalize(str(x), attr_code=attr_code)
+                for x in (pol.get("glossSubMatchExclude") or ())
+                if str(x).strip()
+            }
+            if norm_lat:
+                suffix_cand: V4LexiconHit | None = None
+                sub_cand: V4LexiconHit | None = None
+                for nk, surf, scid in self.brand_scoped_series_surfaces(brand_concept_id, category=category):
+                    if not nk or _HAS_CJK_CHAR_RE.search(nk) or len(nk) < min_ascii or nk in excl_keys:
+                        continue
+                    if norm_lat == nk or norm_lat.endswith(" " + nk):
+                        res_cid, label = self._canonical_output_for(attr_code, scid)
+                        suffix_cand = V4LexiconHit(True, res_cid, label, nk, "latin_gloss_suffix", raw_concept_id=scid, matched_surface=surf)
+                        break
+                    if sub_cand is None:
+                        idx = norm_lat.find(nk)
+                        if idx >= 0 and _ascii_boundary_ok(norm_lat, idx, idx + len(nk)):
+                            res_cid, label = self._canonical_output_for(attr_code, scid)
+                            sub_cand = V4LexiconHit(True, res_cid, label, nk, "latin_gloss_submatch", raw_concept_id=scid, matched_surface=surf)
+                if suffix_cand is not None:
+                    return suffix_cand
+                if sub_cand is not None:
+                    return sub_cand
+
+        if hit_cjk.matched and hit_cjk.concept_id:
+            return hit_cjk
+        return None
 
     def scan_multi_concepts(
         self,
