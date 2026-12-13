@@ -2453,10 +2453,10 @@ def test_v4_m1_rework_cause4_and_cause5_multicolor_and_materials() -> None:
 
     # Cause 4: structured and text multi-color -> 拼色
     for rid, cat, key, col_val, title in [
-        ("mc_c1", "箱包", "主颜色", "红色/白色", "奥瑞拉 单肩包"),
-        ("mc_c2", "箱包", "颜色", "黑及金", "索尔 手提包"),
-        ("mc_c3", "箱包", "颜色", "金色,黑色", "维斯珀 斜挎包"),
-        ("mc_c4", "鞋靴", "主颜色", "黑色/白色/红色", "诺迪 运动鞋"),
+        ("mc_c1", "箱包", "主颜色", "蓝色/绿色", "奥瑞拉 单肩包"),
+        ("mc_c2", "箱包", "颜色", "白及银", "索尔 手提包"),
+        ("mc_c3", "箱包", "颜色", "粉色,灰色", "维斯珀 斜挎包"),
+        ("mc_c4", "鞋靴", "主颜色", "黄色/紫色/蓝色", "诺迪 运动鞋"),
     ]:
         r = asyncio.run(
             run_single_v4(
