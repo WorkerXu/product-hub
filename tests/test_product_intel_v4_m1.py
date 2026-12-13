@@ -1253,16 +1253,17 @@ def test_v4_cause1_public_lexicon_v304_normalization_r4_r64_open_values(monkeypa
 
     lex_dir = Path(__file__).resolve().parents[1] / "docs" / "attr-vocab" / "v3"
     bundle = load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR, lexicon_dir=lex_dir)
-    assert bundle["digests"].get("lexiconVersion") == "3.0.4"
+    expected_version = json.loads((lex_dir / "manifest.json").read_text(encoding="utf-8")).get("version")
+    assert bundle["digests"].get("lexiconVersion") == expected_version
     assert bundle["digests"].get("lexiconManifestSha256")
     compiled = compile_v4_bundle(bundle)
     assert compiled.lexicon is not None
-    assert compiled.lexicon.version == "3.0.4"
+    assert compiled.lexicon.version == expected_version
 
     # Configurable via env var PRODUCT_INTEL_V4_LEXICON_DIR
     monkeypatch.setenv("PRODUCT_INTEL_V4_LEXICON_DIR", str(lex_dir))
     env_lex = load_v4_public_lexicon()
-    assert env_lex is not None and env_lex.version == "3.0.4"
+    assert env_lex is not None and env_lex.version == expected_version
 
     # R9.1 normalization + trad->simp + TM sentinel + placeholders
     assert compiled.lexicon.normalize("１８Ｋ　白金，鑲鑽！") == compiled.lexicon.normalize("18K白金,镶钻!")
