@@ -328,7 +328,78 @@ def main() -> int:
         serrs = list(val.iter_errors(probe_doc))
         if serrs:
             errors.append(f"truth_schema_v3.json probe validation failed: {serrs[0].message}")
-        checks.append("truth_schema_draft202012_oneOf")
+
+        # Probe attribute->part constraints and is_disputed_visual->bbox_norm requirement
+        dummy_sha = "0" * 64
+        valid_bag = {
+            "schema_version": "3.0.0",
+            "record_id": "rec_00000001",
+            "dataset_name": "lxa_market_products",
+            "is_hard_negative": False,
+            "category": {
+                "status": "ok",
+                "concept_id": "cat_bag",
+                "text_evidences": [],
+                "image_evidences": [{"image_index": 0, "image_sha256": dummy_sha, "part": "overall"}],
+            },
+            "attributes": {
+                "color": {
+                    "status": "ok",
+                    "concept_id": "color_black",
+                    "text_evidences": [],
+                    "image_evidences": [{"image_index": 0, "image_sha256": dummy_sha, "part": "bag_body"}],
+                },
+                "hardware_color": {
+                    "status": "ok",
+                    "concept_id": "hw_gold",
+                    "text_evidences": [],
+                    "image_evidences": [
+                        {
+                            "image_index": 0,
+                            "image_sha256": dummy_sha,
+                            "part": "hardware",
+                            "is_disputed_visual": True,
+                            "bbox_norm": [0.2, 0.3, 0.5, 0.6],
+                        }
+                    ],
+                },
+            },
+        }
+        bag_errs = list(val.iter_errors(valid_bag))
+        if bag_errs:
+            errors.append(f"truth_schema_v3.json valid bag probe failed: {bag_errs[0].message}")
+
+        # Negative probes that schema MUST reject
+        neg_probes = []
+        # Swapped parts: hardware_color with bag_body, color with hardware
+        bad_hw = json.loads(json.dumps(valid_bag))
+        bad_hw["attributes"]["hardware_color"]["image_evidences"][0]["part"] = "bag_body"
+        neg_probes.append(("hw_wrong_part", bad_hw))
+
+        bad_col = json.loads(json.dumps(valid_bag))
+        bad_col["attributes"]["color"]["image_evidences"][0]["part"] = "hardware"
+        neg_probes.append(("color_wrong_part", bad_col))
+
+        bad_cross_body = json.loads(json.dumps(valid_bag))
+        bad_cross_body["attributes"]["color"]["image_evidences"][0]["part"] = "shoe"
+        neg_probes.append(("color_wrong_category_body", bad_cross_body))
+
+        bad_cat_part = json.loads(json.dumps(valid_bag))
+        bad_cat_part["category"]["image_evidences"][0]["part"] = "bag_body"
+        neg_probes.append(("category_wrong_part", bad_cat_part))
+
+        bad_disputed_no_bbox = json.loads(json.dumps(valid_bag))
+        del bad_disputed_no_bbox["attributes"]["hardware_color"]["image_evidences"][0]["bbox_norm"]
+        neg_probes.append(("disputed_missing_bbox", bad_disputed_no_bbox))
+
+        bad_slot_shape_on_known_attr = json.loads(json.dumps(valid_bag))
+        del bad_slot_shape_on_known_attr["attributes"]["hardware_color"]["status"]
+        neg_probes.append(("known_attr_missing_status", bad_slot_shape_on_known_attr))
+
+        for label, probe in neg_probes:
+            if not list(val.iter_errors(probe)):
+                errors.append(f"truth_schema_v3.json failed to reject invalid probe: {label}")
+        checks.append("truth_schema_draft202012_oneOf_parts_bbox")
 
     # 11. R9.1 synthetic test vectors
     for tv in rules_doc["normalization_algorithm"]["test_vectors"]:

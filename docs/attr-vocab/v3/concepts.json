@@ -1,6 +1,6 @@
 {
-  "version": "3.0.4",
-  "generated_at": "2026-12-13T01:57:32.422644+00:00",
+  "version": "3.0.5",
+  "generated_at": "2026-12-13T03:21:43.095569+00:00",
   "normalization_rule": "R9.1",
   "id_mappings": {
     "series_qeelin_bobo": "series_qeelin_bo_bo"
@@ -25,18 +25,18 @@
     "material": 134,
     "metal": 20,
     "movement_type": 9,
-    "series": 8605,
+    "series": 8606,
     "sex": 4,
     "shoe_style": 7,
     "size_class": 6,
     "strap_material": 130
   },
-  "total_concepts": 9235,
+  "total_concepts": 9236,
   "total_hierarchy_edges": 232,
   "series_scope_summary": {
-    "total_series_concepts": 8605,
+    "total_series_concepts": 8606,
     "requires_brand_scope": 1468,
-    "export_global_key": 7137
+    "export_global_key": 7138
   },
   "concepts": [
     {
@@ -110170,6 +110170,54 @@
         }
       ],
       "coarse_category": "Block",
+      "applicable_attrs": [
+        "series"
+      ],
+      "applicable_categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "attr_category_scope": {
+        "series": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ]
+      },
+      "parent_concept_id": null,
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "requires_brand_scope": false,
+      "export_global_key": true,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "notes": "隶属品牌 Celine/思琳；全局唯一，导出全局查找键"
+    },
+    {
+      "concept_id": "series_celine_block_triomphe",
+      "canonical_name": "BLOCK TRIOMPHE",
+      "synonyms": [],
+      "synonym_entries": [
+        {
+          "surface": "BLOCK TRIOMPHE",
+          "normalized_key": "block triomphe",
+          "is_canonical": true
+        }
+      ],
+      "coarse_category": "BLOCK TRIOMPHE",
       "applicable_attrs": [
         "series"
       ],
