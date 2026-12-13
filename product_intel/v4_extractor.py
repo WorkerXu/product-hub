@@ -1872,6 +1872,29 @@ def _has_unconsumed_text(
     return False
 
 
+_SCHEMA_SLOT_MULTI: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "source_field": {"type": "string"},
+        "span": {"type": "string"},
+        "values": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["source_field", "span", "values"],
+    "additionalProperties": False,
+}
+
+_SCHEMA_SLOT_SINGLE: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "source_field": {"type": "string"},
+        "span": {"type": "string"},
+        "value": {"type": ["string", "null"]},
+    },
+    "required": ["source_field", "span", "value"],
+    "additionalProperties": False,
+}
+
+
 def build_v4_text_extract_prompt_and_schema(
     branch: CompiledBranch,
     requested_attrs: list[dict[str, Any]],
@@ -1904,28 +1927,7 @@ def build_v4_text_extract_prompt_and_schema(
         slot_lines.append(f"- `{code}` ({label}): " + " | ".join(meta_bits))
 
         req_codes.append(code)
-        if multi:
-            props[code] = {
-                "type": "object",
-                "properties": {
-                    "source_field": {"type": "string"},
-                    "span": {"type": "string"},
-                    "values": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["source_field", "span", "values"],
-                "additionalProperties": False,
-            }
-        else:
-            props[code] = {
-                "type": "object",
-                "properties": {
-                    "source_field": {"type": "string"},
-                    "span": {"type": "string"},
-                    "value": {"type": ["string", "null"]},
-                },
-                "required": ["source_field", "span", "value"],
-                "additionalProperties": False,
-            }
+        props[code] = _SCHEMA_SLOT_MULTI if multi else _SCHEMA_SLOT_SINGLE
 
     sys_prompt = (
         "You are a precision e-commerce structured text attribute extraction engine.\n"
@@ -1959,7 +1961,8 @@ def build_v4_text_extract_prompt_and_schema(
             },
         },
     }
-    branch.prompt_cache[cache_key] = (sys_prompt, schema)
+    if len(branch.prompt_cache) < 256:
+        branch.prompt_cache[cache_key] = (sys_prompt, schema)
     return sys_prompt, schema
 
 
@@ -4058,7 +4061,7 @@ async def extract_branch_attributes_v4(
                     by_fc_ref = {c: tuple(v) for c, v in fc_tmp.items()}
                     seen_norm_base = frozenset(seen_nb)
                 cached_ref = (is_coarse_now, cur_hit_cid, ordered_children_t, ordered_children_set, by_fc_ref, seen_norm_base)
-                if len(branch.refine_cache) < 2048:
+                if len(branch.refine_cache) < 512:
                     branch.refine_cache[ref_ck] = cached_ref
 
             is_coarse_now, cur_hit_cid, ordered_children, ordered_children_set, by_fc_ref, seen_norm_base = cached_ref

@@ -219,7 +219,14 @@ def _extract_raw_equivalence_pairs(raw_obj: Any) -> list[tuple[str, str]]:
         if "groups" in raw_obj and isinstance(raw_obj["groups"], list):
             for grp in raw_obj["groups"]:
                 if isinstance(grp, Mapping):
-                    rep = str(grp.get("representative_id") or grp.get("rep_id") or grp.get("canonical_id") or "").strip()
+                    rep = str(
+                        grp.get("primary_id")
+                        or grp.get("primaryId")
+                        or grp.get("representative_id")
+                        or grp.get("rep_id")
+                        or grp.get("canonical_id")
+                        or ""
+                    ).strip()
                     members = grp.get("member_ids") or grp.get("members") or grp.get("aliases") or []
                     for m in members:
                         ms = str(m or "").strip()
@@ -261,6 +268,7 @@ def compile_and_validate_equivalence_table(
     raw_pairs: list[tuple[str, str]],
     *,
     lexicon: V4PublicLexicon,
+    allowed_hierarchy_exceptions: frozenset[frozenset[str]] = frozenset(),
 ) -> dict[str, str]:
     """Compile and strictly validate concept equivalence pairs against `lexicon`.
 
@@ -312,7 +320,10 @@ def compile_and_validate_equivalence_table(
         old_ent = lexicon.concepts.get(old_id)
         if old_ent is not None:
             # 1. Hierarchy collapse check first (ancestor <-> descendant)
-            if lexicon.are_hierarchically_related(old_id, rep_id):
+            if (
+                frozenset((old_id, rep_id)) not in allowed_hierarchy_exceptions
+                and lexicon.are_hierarchically_related(old_id, rep_id)
+            ):
                 raise V4M2ReleaseError(
                     f"Equivalence hierarchy collapse rejected: '{old_id}' and '{rep_id}' are ancestor/descendant."
                 )
@@ -492,7 +503,24 @@ def compile_m2_release(
             )
         raw_eq_pairs.extend(_extract_raw_equivalence_pairs(eq_inline))
 
-    equivalence_map = compile_and_validate_equivalence_table(raw_eq_pairs, lexicon=lex)
+    raw_hier_exc = (
+        release_doc.get("allowedEquivalenceExceptions")
+        or release_doc.get("allowed_equivalence_exceptions")
+        or []
+    )
+    allowed_hier_exc: set[frozenset[str]] = set()
+    if isinstance(raw_hier_exc, list):
+        for pair in raw_hier_exc:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                a_s, b_s = str(pair[0] or "").strip(), str(pair[1] or "").strip()
+                if a_s and b_s and a_s != b_s:
+                    allowed_hier_exc.add(frozenset((a_s, b_s)))
+
+    equivalence_map = compile_and_validate_equivalence_table(
+        raw_eq_pairs,
+        lexicon=lex,
+        allowed_hierarchy_exceptions=frozenset(allowed_hier_exc),
+    )
     equivalence_table_sha256 = eq_file_sha or _sha256_json(equivalence_map)
 
     # 3. Validate parent dependency DAG if profile is supplied

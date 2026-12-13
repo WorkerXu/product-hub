@@ -297,37 +297,44 @@ def _commit_single_chunk(
     obs_added_count = 0
     obs_removed_count = 0
 
-    with store._lock, closing(_open_txn_conn(store)) as conn:
+    wal_checkpoint_info: dict[str, Any] | None = None
+    with store._lock:
+        conn = store.get_v4_writer_conn()
         conn.execute("BEGIN IMMEDIATE")
         try:
             group_total_deltas: dict[tuple[str, str], int] = defaultdict(int)
 
-            # Seed pi_v4_group_totals once from any pre-existing groups (e.g. route anchors / imported vocab)
-            has_totals = conn.execute(
-                "SELECT 1 FROM pi_v4_group_totals WHERE profile_id = ? LIMIT 1",
-                (profile_id,),
-            ).fetchone()
-            if has_totals is None:
-                conn.execute(
-                    """
-                    INSERT INTO pi_v4_group_totals (profile_id, attr_code, status, group_count, updated_at)
-                    SELECT profile_id, attr_code, status, COUNT(*), ?
-                    FROM pi_attr_groups
-                    WHERE profile_id = ?
-                    GROUP BY profile_id, attr_code, status
-                    """,
-                    (now, profile_id),
-                )
+            # Seed pi_v4_group_totals once per profile from any pre-existing groups (e.g. route anchors / imported vocab)
+            if profile_id not in store._v4_ensured_totals_profiles:
+                has_totals = conn.execute(
+                    "SELECT 1 FROM pi_v4_group_totals WHERE profile_id = ? LIMIT 1",
+                    (profile_id,),
+                ).fetchone()
+                if has_totals is None:
+                    conn.execute(
+                        """
+                        INSERT INTO pi_v4_group_totals (profile_id, attr_code, status, group_count, updated_at)
+                        SELECT profile_id, attr_code, status, COUNT(*), ?
+                        FROM pi_attr_groups
+                        WHERE profile_id = ?
+                        GROUP BY profile_id, attr_code, status
+                        """,
+                        (now, profile_id),
+                    )
+                store._v4_ensured_totals_profiles.add(profile_id)
 
             if m2_release is not None:
-                _ensure_release_and_declared_groups_conn(
-                    conn,
-                    profile_id=profile_id,
-                    m2_release=m2_release,
-                    now=now,
-                    group_total_deltas=group_total_deltas,
-                    seed_declared_groups=seed_declared_groups,
-                )
+                rel_cache_key = (profile_id, m2_release.release_id)
+                if seed_declared_groups or rel_cache_key not in store._v4_ensured_releases:
+                    _ensure_release_and_declared_groups_conn(
+                        conn,
+                        profile_id=profile_id,
+                        m2_release=m2_release,
+                        now=now,
+                        group_total_deltas=group_total_deltas,
+                        seed_declared_groups=seed_declared_groups,
+                    )
+                    store._v4_ensured_releases.add(rel_cache_key)
 
             # --------------------------------------------------------------
             # Step 1a: Batch-read existing pi_items and pi_item_observations
@@ -431,20 +438,14 @@ def _commit_single_chunk(
                                     "declared_in_release_id": grow["declared_in_release_id"],
                                 }
 
+                new_group_rows: list[tuple[Any, ...]] = []
                 for gk, gd in needed_groups.items():
                     if gk in group_id_by_key:
                         continue
                     gid = f"grp_{uuid.uuid4().hex[:12]}"
                     g_status = str(gd.get("status") or "active")
                     decl_rel = gd.get("declaredInReleaseId")
-                    conn.execute(
-                        """
-                        INSERT INTO pi_attr_groups (
-                            id, profile_id, attr_code, scope_key, group_code, canonical_name,
-                            status, hit_count, natural_key_json, value_type, target_concept_id,
-                            declared_in_release_id, version, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, ?, ?)
-                        """,
+                    new_group_rows.append(
                         (
                             gid,
                             profile_id,
@@ -459,7 +460,7 @@ def _commit_single_chunk(
                             decl_rel,
                             now,
                             now,
-                        ),
+                        )
                     )
                     group_id_by_key[gk] = gid
                     group_meta_by_id[gid] = {
@@ -470,6 +471,18 @@ def _commit_single_chunk(
                     }
                     group_total_deltas[(gk[0], g_status)] += 1
                     new_groups_created += 1
+
+                if new_group_rows:
+                    conn.executemany(
+                        """
+                        INSERT INTO pi_attr_groups (
+                            id, profile_id, attr_code, scope_key, group_code, canonical_name,
+                            status, hit_count, natural_key_json, value_type, target_concept_id,
+                            declared_in_release_id, version, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, ?, ?)
+                        """,
+                        new_group_rows,
+                    )
 
             # Resolve aliases and enforce cross-scope invariant (Reviewer #2!)
             # Key: (attr_code, alias_scope_key, normalized_alias) -> (target_gid, gd)
@@ -509,6 +522,7 @@ def _commit_single_chunk(
                 aliases_by_attr_scope: dict[tuple[str, str], list[str]] = defaultdict(list)
                 for ac_a, sk_a, na_a in needed_aliases:
                     aliases_by_attr_scope[(ac_a, sk_a)].append(na_a)
+                repoint_alias_rows: list[tuple[Any, ...]] = []
                 for (ac_a, sk_a), na_list in aliases_by_attr_scope.items():
                     for a_off in range(0, len(na_list), 400):
                         a_slice = na_list[a_off : a_off + 400]
@@ -528,12 +542,7 @@ def _commit_single_chunk(
                             aid = str(arow["id"])
                             if str(arow["group_id"]) != want_gid:
                                 # Repoint existing alias to new target group (e.g. approved rule promotion / redirect)
-                                conn.execute(
-                                    """
-                                    UPDATE pi_attr_aliases
-                                    SET group_id = ?, rule_id = ?, rule_kind = ?, declared_in_release_id = ?, last_hit_at = ?
-                                    WHERE id = ?
-                                    """,
+                                repoint_alias_rows.append(
                                     (
                                         want_gid,
                                         gd.get("ruleId"),
@@ -541,22 +550,26 @@ def _commit_single_chunk(
                                         gd.get("declaredInReleaseId"),
                                         now,
                                         aid,
-                                    ),
+                                    )
                                 )
                             alias_id_by_key[ak] = aid
 
+                if repoint_alias_rows:
+                    conn.executemany(
+                        """
+                        UPDATE pi_attr_aliases
+                        SET group_id = ?, rule_id = ?, rule_kind = ?, declared_in_release_id = ?, last_hit_at = ?
+                        WHERE id = ?
+                        """,
+                        repoint_alias_rows,
+                    )
+
+                new_alias_rows: list[tuple[Any, ...]] = []
                 for ak, (target_gid, gd) in needed_aliases.items():
                     if ak in alias_id_by_key:
                         continue
                     aid = f"als_{uuid.uuid4().hex[:12]}"
-                    conn.execute(
-                        """
-                        INSERT INTO pi_attr_aliases (
-                            id, profile_id, attr_code, scope_key, group_id,
-                            raw_alias, normalized_alias, source, hit_count, last_hit_at,
-                            rule_id, rule_kind, declared_in_release_id, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
-                        """,
+                    new_alias_rows.append(
                         (
                             aid,
                             profile_id,
@@ -571,10 +584,22 @@ def _commit_single_chunk(
                             gd.get("ruleKind"),
                             gd.get("declaredInReleaseId"),
                             now,
-                        ),
+                        )
                     )
                     alias_id_by_key[ak] = aid
                     new_aliases_created += 1
+
+                if new_alias_rows:
+                    conn.executemany(
+                        """
+                        INSERT INTO pi_attr_aliases (
+                            id, profile_id, attr_code, scope_key, group_id,
+                            raw_alias, normalized_alias, source, hit_count, last_hit_at,
+                            rule_id, rule_kind, declared_in_release_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                        """,
+                        new_alias_rows,
+                    )
 
             # --------------------------------------------------------------
             # Step 2: Per-item set diff for aliases AND deduplicated groups
@@ -716,22 +741,29 @@ def _commit_single_chunk(
                 )
                 obs_added_count = len(obs_to_insert)
 
-            # Apply alias hit_count deltas and verify non-negative
+            # Apply alias hit_count deltas (batched executemany) and verify non-negative
+            pos_alias_updates: list[tuple[int, str, str]] = []
+            neg_alias_updates: list[tuple[int, str]] = []
             touched_neg_aliases: list[str] = []
             for aid, delta in alias_deltas.items():
                 if delta == 0:
                     continue
                 if delta > 0:
-                    conn.execute(
-                        "UPDATE pi_attr_aliases SET hit_count = hit_count + ?, last_hit_at = ? WHERE id = ?",
-                        (delta, now, aid),
-                    )
+                    pos_alias_updates.append((delta, now, aid))
                 else:
-                    conn.execute(
-                        "UPDATE pi_attr_aliases SET hit_count = hit_count + ? WHERE id = ?",
-                        (delta, aid),
-                    )
+                    neg_alias_updates.append((delta, aid))
                     touched_neg_aliases.append(aid)
+
+            if pos_alias_updates:
+                conn.executemany(
+                    "UPDATE pi_attr_aliases SET hit_count = hit_count + ?, last_hit_at = ? WHERE id = ?",
+                    pos_alias_updates,
+                )
+            if neg_alias_updates:
+                conn.executemany(
+                    "UPDATE pi_attr_aliases SET hit_count = hit_count + ? WHERE id = ?",
+                    neg_alias_updates,
+                )
 
             if touched_neg_aliases:
                 ph_na = ",".join("?" for _ in touched_neg_aliases)
@@ -744,17 +776,21 @@ def _commit_single_chunk(
                         f"Negative alias hit_count detected: {[(r['id'], r['hit_count']) for r in bad_a]}"
                     )
 
-            # Apply group hit_count deltas and verify non-negative
+            # Apply group hit_count deltas (batched executemany) and verify non-negative
+            group_updates: list[tuple[int, str, str]] = []
             touched_dec_groups: list[str] = []
             for gid, delta in group_deltas.items():
                 if delta == 0:
                     continue
-                conn.execute(
-                    "UPDATE pi_attr_groups SET hit_count = hit_count + ?, updated_at = ? WHERE id = ?",
-                    (delta, now, gid),
-                )
+                group_updates.append((delta, now, gid))
                 if delta < 0:
                     touched_dec_groups.append(gid)
+
+            if group_updates:
+                conn.executemany(
+                    "UPDATE pi_attr_groups SET hit_count = hit_count + ?, updated_at = ? WHERE id = ?",
+                    group_updates,
+                )
 
             if touched_dec_groups:
                 ph_ng = ",".join("?" for _ in touched_dec_groups)
@@ -794,20 +830,22 @@ def _commit_single_chunk(
                         group_total_deltas[(str(r["attr_code"]), str(r["status"]))] -= 1
                     cleaned_dynamic_groups = len(del_gids)
 
-            # Update materialized pi_v4_group_totals
-            for (acode, st), delta in group_total_deltas.items():
-                if delta == 0:
-                    continue
-                conn.execute(
+            # Update materialized pi_v4_group_totals (batched)
+            total_rows = [
+                (profile_id, acode, st, delta, now)
+                for (acode, st), delta in group_total_deltas.items()
+                if delta != 0
+            ]
+            if total_rows:
+                conn.executemany(
                     """
                     INSERT INTO pi_v4_group_totals (profile_id, attr_code, status, group_count, updated_at)
                     VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(profile_id, attr_code, status)
                     DO UPDATE SET group_count = group_count + excluded.group_count, updated_at = excluded.updated_at
                     """,
-                    (profile_id, acode, st, delta, now),
+                    total_rows,
                 )
-            if group_total_deltas:
                 bad_tot = conn.execute(
                     "SELECT attr_code, status, group_count FROM pi_v4_group_totals WHERE profile_id = ? AND group_count < 0",
                     (profile_id,),
@@ -817,25 +855,19 @@ def _commit_single_chunk(
                         f"Negative pi_v4_group_totals detected: {[dict(r) for r in bad_tot]}"
                     )
 
-            # Upsert pi_items rows (deduplicated by last op per item_key within chunk)
+            # Upsert pi_items rows (deduplicated by last op per item_key within chunk, batched via executemany)
             final_op_by_key: dict[str, dict[str, Any]] = {}
             for op in item_write_ops:
                 final_op_by_key[op["itemKey"]] = op
 
+            failed_attempt_rows: list[tuple[Any, ...]] = []
+            first_failed_rows: list[tuple[Any, ...]] = []
+            upsert_ok_rows: list[tuple[Any, ...]] = []
+
             for op in final_op_by_key.values():
                 mode = op["mode"]
                 if mode == "update_failed_attempt_only":
-                    conn.execute(
-                        """
-                        UPDATE pi_items
-                        SET last_attempt_status = 'failed',
-                            last_attempt_error = ?,
-                            last_attempt_at = ?,
-                            updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (op["error"], now, now, op["id"]),
-                    )
+                    failed_attempt_rows.append((op["error"], now, now, op["id"]))
                     continue
 
                 entry = op["entry"]
@@ -851,33 +883,7 @@ def _commit_single_chunk(
                 rel_id = m2_release.release_id if m2_release is not None else res.get("m2ReleaseId")
 
                 if mode == "upsert_first_failed":
-                    conn.execute(
-                        """
-                        INSERT INTO pi_items (
-                            id, profile_id, profile_version, item_key, source_dataset, source_record_id,
-                            source_revision, input_text, input_images_json, bound_fields_json,
-                            oov_evidences_json, routed_category, canonical_brand,
-                            attributes_json, groups_json, discovered_attributes_json,
-                            matched_node_path_json, trace_json, content_hash, image_triggered,
-                            status, error_message, last_success_release_id,
-                            last_attempt_status, last_attempt_error, last_attempt_at,
-                            created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'FAILED', NULL, '{}', '{}', '[]', '[]', ?, ?, 0, 'failed', ?, NULL, 'failed', ?, ?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET
-                            profile_version = excluded.profile_version,
-                            source_revision = excluded.source_revision,
-                            input_text = excluded.input_text,
-                            input_images_json = excluded.input_images_json,
-                            bound_fields_json = excluded.bound_fields_json,
-                            trace_json = excluded.trace_json,
-                            content_hash = excluded.content_hash,
-                            status = 'failed',
-                            error_message = excluded.error_message,
-                            last_attempt_status = 'failed',
-                            last_attempt_error = excluded.last_attempt_error,
-                            last_attempt_at = excluded.last_attempt_at,
-                            updated_at = excluded.updated_at
-                        """,
+                    first_failed_rows.append(
                         (
                             op["id"],
                             profile_id,
@@ -896,52 +902,15 @@ def _commit_single_chunk(
                             now,
                             now,
                             now,
-                        ),
+                        )
                     )
                 else:
-                    # upsert_ok
                     calls = res.get("calls") or {}
                     img_trig = int(int(calls.get("calls4bImage") or 0) > 0)
                     routed_cat = str(res.get("category") or "").strip() or None
                     canon_brand = res.get("canonicalBrand") or None
                     oov_evs = res.get("oovEvidences") or []
-                    conn.execute(
-                        """
-                        INSERT INTO pi_items (
-                            id, profile_id, profile_version, item_key, source_dataset, source_record_id,
-                            source_revision, input_text, input_images_json, bound_fields_json,
-                            oov_evidences_json, routed_category, canonical_brand,
-                            attributes_json, groups_json, discovered_attributes_json,
-                            matched_node_path_json, trace_json, content_hash, image_triggered,
-                            status, error_message, last_success_release_id,
-                            last_attempt_status, last_attempt_error, last_attempt_at,
-                            created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, 'completed', NULL, ?, 'completed', NULL, ?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET
-                            profile_version = excluded.profile_version,
-                            source_dataset = excluded.source_dataset,
-                            source_record_id = excluded.source_record_id,
-                            source_revision = excluded.source_revision,
-                            input_text = excluded.input_text,
-                            input_images_json = excluded.input_images_json,
-                            bound_fields_json = excluded.bound_fields_json,
-                            oov_evidences_json = excluded.oov_evidences_json,
-                            routed_category = excluded.routed_category,
-                            canonical_brand = excluded.canonical_brand,
-                            attributes_json = excluded.attributes_json,
-                            groups_json = excluded.groups_json,
-                            matched_node_path_json = excluded.matched_node_path_json,
-                            trace_json = excluded.trace_json,
-                            content_hash = excluded.content_hash,
-                            image_triggered = excluded.image_triggered,
-                            status = 'completed',
-                            error_message = NULL,
-                            last_success_release_id = excluded.last_success_release_id,
-                            last_attempt_status = 'completed',
-                            last_attempt_error = NULL,
-                            last_attempt_at = excluded.last_attempt_at,
-                            updated_at = excluded.updated_at
-                        """,
+                    upsert_ok_rows.append(
                         (
                             op["id"],
                             profile_id,
@@ -966,22 +935,111 @@ def _commit_single_chunk(
                             now,
                             now,
                             now,
-                        ),
+                        )
                     )
+
+            if failed_attempt_rows:
+                conn.executemany(
+                    """
+                    UPDATE pi_items
+                    SET last_attempt_status = 'failed',
+                        last_attempt_error = ?,
+                        last_attempt_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    failed_attempt_rows,
+                )
+
+            if first_failed_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO pi_items (
+                        id, profile_id, profile_version, item_key, source_dataset, source_record_id,
+                        source_revision, input_text, input_images_json, bound_fields_json,
+                        oov_evidences_json, routed_category, canonical_brand,
+                        attributes_json, groups_json, discovered_attributes_json,
+                        matched_node_path_json, trace_json, content_hash, image_triggered,
+                        status, error_message, last_success_release_id,
+                        last_attempt_status, last_attempt_error, last_attempt_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'FAILED', NULL, '{}', '{}', '[]', '[]', ?, ?, 0, 'failed', ?, NULL, 'failed', ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        profile_version = excluded.profile_version,
+                        source_revision = excluded.source_revision,
+                        input_text = excluded.input_text,
+                        input_images_json = excluded.input_images_json,
+                        bound_fields_json = excluded.bound_fields_json,
+                        trace_json = excluded.trace_json,
+                        content_hash = excluded.content_hash,
+                        status = 'failed',
+                        error_message = excluded.error_message,
+                        last_attempt_status = 'failed',
+                        last_attempt_error = excluded.last_attempt_error,
+                        last_attempt_at = excluded.last_attempt_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    first_failed_rows,
+                )
+
+            if upsert_ok_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO pi_items (
+                        id, profile_id, profile_version, item_key, source_dataset, source_record_id,
+                        source_revision, input_text, input_images_json, bound_fields_json,
+                        oov_evidences_json, routed_category, canonical_brand,
+                        attributes_json, groups_json, discovered_attributes_json,
+                        matched_node_path_json, trace_json, content_hash, image_triggered,
+                        status, error_message, last_success_release_id,
+                        last_attempt_status, last_attempt_error, last_attempt_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, 'completed', NULL, ?, 'completed', NULL, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        profile_version = excluded.profile_version,
+                        source_dataset = excluded.source_dataset,
+                        source_record_id = excluded.source_record_id,
+                        source_revision = excluded.source_revision,
+                        input_text = excluded.input_text,
+                        input_images_json = excluded.input_images_json,
+                        bound_fields_json = excluded.bound_fields_json,
+                        oov_evidences_json = excluded.oov_evidences_json,
+                        routed_category = excluded.routed_category,
+                        canonical_brand = excluded.canonical_brand,
+                        attributes_json = excluded.attributes_json,
+                        groups_json = excluded.groups_json,
+                        matched_node_path_json = excluded.matched_node_path_json,
+                        trace_json = excluded.trace_json,
+                        content_hash = excluded.content_hash,
+                        image_triggered = excluded.image_triggered,
+                        status = 'completed',
+                        error_message = NULL,
+                        last_success_release_id = excluded.last_success_release_id,
+                        last_attempt_status = 'completed',
+                        last_attempt_error = NULL,
+                        last_attempt_at = excluded.last_attempt_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    upsert_ok_rows,
+                )
 
             # Optional test hook for deterministic in-chunk rollback verification
             if inject_error_hook is not None:
                 inject_error_hook(conn)
 
             conn.execute("COMMIT")
+            wal_checkpoint_info = store.maybe_checkpoint_wal(mode="PASSIVE")
         except Exception:
             try:
                 conn.execute("ROLLBACK")
             except Exception:
                 pass
+            store._v4_ensured_totals_profiles.discard(profile_id)
+            if m2_release is not None:
+                store._v4_ensured_releases.discard((profile_id, m2_release.release_id))
             raise
 
-    return {
+    out_stats: dict[str, Any] = {
         "committedItems": len(chunk_items),
         "newGroupsCreated": new_groups_created,
         "newAliasesCreated": new_aliases_created,
@@ -991,6 +1049,9 @@ def _commit_single_chunk(
         "ledgerCommitWallMs": round((time.perf_counter() - t_wall0) * 1000.0, 3),
         "ledgerCommitCpuMs": round((time.process_time() - t_cpu0) * 1000.0, 3),
     }
+    if wal_checkpoint_info is not None:
+        out_stats["walCheckpoint"] = wal_checkpoint_info
+    return out_stats
 
 
 def commit_v4_chunk(
@@ -1052,6 +1113,7 @@ def commit_v4_chunk(
         "ledgerCommitWallMs": 0.0,
         "ledgerCommitCpuMs": 0.0,
     }
+    checkpoints: list[dict[str, Any]] = []
     first = True
     for offset in range(0, len(items), cap):
         sub = items[offset : offset + cap]
@@ -1077,4 +1139,8 @@ def commit_v4_chunk(
             agg[k] += int(res[k])
         agg["ledgerCommitWallMs"] = round(agg["ledgerCommitWallMs"] + float(res["ledgerCommitWallMs"]), 3)
         agg["ledgerCommitCpuMs"] = round(agg["ledgerCommitCpuMs"] + float(res["ledgerCommitCpuMs"]), 3)
+        if "walCheckpoint" in res:
+            checkpoints.append(res["walCheckpoint"])
+    if checkpoints:
+        agg["walCheckpoints"] = checkpoints
     return agg

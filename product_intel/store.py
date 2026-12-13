@@ -23,6 +23,7 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from typing import Any, Callable
 import uuid
 
@@ -99,7 +100,205 @@ class ProductIntelStore:
         self.db_path = self.data_dir / "product_intel.db"
         self._lock = threading.RLock()
         self._change_cb: ChangeCallback | None = None
+        self._v4_writer_conn: sqlite3.Connection | None = None
+        self._v4_ensured_totals_profiles: set[str] = set()
+        self._v4_ensured_releases: set[tuple[str, str]] = set()
+        self._v4_chunks_since_checkpoint: int = 0
+        self._v4_wal_checkpoint_interval_chunks: int = 6
+        self._v4_wal_checkpoint_bytes: int = 256 * 1024 * 1024
+        self._v4_synchronous: str = "FULL"
         self._init_schema()
+
+    def __del__(self) -> None:
+        try:
+            conn = getattr(self, "_v4_writer_conn", None)
+            if conn is not None:
+                self._v4_writer_conn = None
+                conn.close()
+        except Exception:
+            pass
+
+    def configure_v4_writer(
+        self,
+        *,
+        synchronous: str | None = None,
+        checkpoint_interval_chunks: int | None = None,
+        wal_checkpoint_bytes: int | None = None,
+    ) -> None:
+        """Configure persistent V4 writer durability and explicit WAL checkpoint cadence."""
+        with self._lock:
+            if synchronous is not None:
+                mode = str(synchronous).strip().upper()
+                if mode not in ("NORMAL", "FULL", "EXTRA"):
+                    raise ValueError(f"Unsupported WAL synchronous mode: {synchronous!r}")
+                self._v4_synchronous = mode
+                if self._v4_writer_conn is not None:
+                    self._v4_writer_conn.execute(f"PRAGMA synchronous={mode}")
+            if checkpoint_interval_chunks is not None:
+                self._v4_wal_checkpoint_interval_chunks = max(0, int(checkpoint_interval_chunks))
+            if wal_checkpoint_bytes is not None:
+                self._v4_wal_checkpoint_bytes = max(0, int(wal_checkpoint_bytes))
+
+    def get_v4_writer_conn(self) -> sqlite3.Connection:
+        """Return (lazily opening) the reusable WAL write connection for V4 chunk commits.
+
+        Caller MUST hold `self._lock`.
+        """
+        conn = self._v4_writer_conn
+        if conn is not None:
+            try:
+                # Verify connection is still open without extra round-trips on normal path
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                return conn
+            except sqlite3.ProgrammingError:
+                self._v4_writer_conn = None
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA synchronous={self._v4_synchronous}")
+        conn.execute("PRAGMA cache_size=-65536")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        self._v4_writer_conn = conn
+        return conn
+
+    def get_wal_size_bytes(self) -> int:
+        wal_path = Path(f"{self.db_path}-wal")
+        try:
+            return int(wal_path.stat().st_size) if wal_path.is_file() else 0
+        except OSError:
+            return 0
+
+    def get_sqlite_wal_config(self) -> dict[str, Any]:
+        """Inspect active SQLite WAL, durability, and cache PRAGMAs on the V4 writer connection."""
+        with self._lock:
+            conn = self.get_v4_writer_conn()
+            jm = str(conn.execute("PRAGMA journal_mode").fetchone()[0])
+            sync_val = int(conn.execute("PRAGMA synchronous").fetchone()[0])
+            sync_names = {0: "OFF", 1: "NORMAL", 2: "FULL", 3: "EXTRA"}
+            auto_cp = int(conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0])
+            cache_sz = int(conn.execute("PRAGMA cache_size").fetchone()[0])
+            page_sz = int(conn.execute("PRAGMA page_size").fetchone()[0])
+            temp_st = int(conn.execute("PRAGMA temp_store").fetchone()[0])
+        return {
+            "sqliteVersion": sqlite3.sqlite_version,
+            "journalMode": jm,
+            "synchronous": sync_names.get(sync_val, str(sync_val)),
+            "synchronousLevel": sync_val,
+            "walAutocheckpoint": auto_cp,
+            "cacheSize": cache_sz,
+            "pageSize": page_sz,
+            "tempStore": temp_st,
+            "checkpointIntervalChunks": self._v4_wal_checkpoint_interval_chunks,
+            "walCheckpointBytes": self._v4_wal_checkpoint_bytes,
+            "walSizeBytes": self.get_wal_size_bytes(),
+        }
+
+    def checkpoint_wal(self, mode: str = "PASSIVE") -> dict[str, Any]:
+        """Execute an explicit SQLite WAL checkpoint and report exact CPU/wall/WAL-size deltas."""
+        clean_mode = str(mode or "PASSIVE").strip().upper()
+        if clean_mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
+        with self._lock:
+            wal_before = self.get_wal_size_bytes()
+            t_wall0 = time.perf_counter()
+            t_cpu0 = time.process_time()
+            conn = self._v4_writer_conn
+            opened_temp = False
+            if conn is None:
+                conn = sqlite3.connect(
+                    str(self.db_path),
+                    timeout=30.0,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                conn.execute("PRAGMA busy_timeout=15000")
+                opened_temp = True
+            try:
+                row = conn.execute(f"PRAGMA wal_checkpoint({clean_mode})").fetchone()
+            finally:
+                if opened_temp:
+                    conn.close()
+            wall_ms = round((time.perf_counter() - t_wall0) * 1000.0, 3)
+            cpu_ms = round((time.process_time() - t_cpu0) * 1000.0, 3)
+            wal_after = self.get_wal_size_bytes()
+            self._v4_chunks_since_checkpoint = 0
+            return {
+                "mode": clean_mode,
+                "busy": int(row[0]) if row is not None else 0,
+                "logFrames": int(row[1]) if row is not None else 0,
+                "checkpointedFrames": int(row[2]) if row is not None else 0,
+                "walBytesBefore": wal_before,
+                "walBytesAfter": wal_after,
+                "cpuMs": cpu_ms,
+                "wallMs": wall_ms,
+            }
+
+    def maybe_checkpoint_wal(self, *, force: bool = False, mode: str = "PASSIVE") -> dict[str, Any] | None:
+        """Advance chunk counter and trigger an explicit bounded WAL checkpoint when cadence/size hits."""
+        with self._lock:
+            self._v4_chunks_since_checkpoint += 1
+            hit_interval = (
+                self._v4_wal_checkpoint_interval_chunks > 0
+                and self._v4_chunks_since_checkpoint >= self._v4_wal_checkpoint_interval_chunks
+            )
+            wal_bytes = self.get_wal_size_bytes() if self._v4_wal_checkpoint_bytes > 0 else 0
+            hit_bytes = (
+                self._v4_wal_checkpoint_bytes > 0
+                and wal_bytes >= self._v4_wal_checkpoint_bytes
+                and self._v4_chunks_since_checkpoint >= 6
+            )
+            if force:
+                return self.checkpoint_wal(mode=mode)
+            if hit_bytes:
+                return self.checkpoint_wal(mode="TRUNCATE")
+            if hit_interval:
+                return self.checkpoint_wal(mode=mode)
+            return None
+
+    def close_v4_writer(self, *, checkpoint_truncate: bool = False) -> dict[str, Any] | None:
+        """Close the cached V4 write connection, optionally running a final TRUNCATE checkpoint."""
+        with self._lock:
+            cp_stats: dict[str, Any] | None = None
+            if checkpoint_truncate:
+                cp_stats = self.checkpoint_wal(mode="TRUNCATE")
+            if self._v4_writer_conn is not None:
+                try:
+                    self._v4_writer_conn.close()
+                finally:
+                    self._v4_writer_conn = None
+            self._v4_ensured_totals_profiles.clear()
+            self._v4_ensured_releases.clear()
+            self._v4_chunks_since_checkpoint = 0
+            return cp_stats
+
+    def close(self) -> None:
+        self.close_v4_writer(checkpoint_truncate=False)
+
+    def _open_readonly_conn(self) -> sqlite3.Connection:
+        uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(
+            uri,
+            uri=True,
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA cache_size=-65536")
+        conn.execute("PRAGMA mmap_size=4294967296")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
 
     def set_change_callback(self, cb: ChangeCallback | None) -> None:
         self._change_cb = cb
@@ -763,8 +962,67 @@ class ProductIntelStore:
         )
         conn.execute(
             """
+            CREATE INDEX IF NOT EXISTS idx_pi_groups_page_not_merged
+                ON pi_attr_groups (profile_id, attr_code, scope_key, group_code, id, status)
+                WHERE status != 'merged'
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_groups_page_pending
+                ON pi_attr_groups (profile_id, attr_code, scope_key, group_code, id)
+                WHERE status = 'pending'
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_groups_page_merged
+                ON pi_attr_groups (profile_id, attr_code, scope_key, group_code, id)
+                WHERE status = 'merged'
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_groups_scope_page_not_merged
+                ON pi_attr_groups (profile_id, scope_key, attr_code, group_code, id, status)
+                WHERE status != 'merged'
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_groups_merged_into
+                ON pi_attr_groups (merged_into_group_id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_tree_nodes_route_group
+                ON pi_tree_nodes (route_group_id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_value_cache_group
+                ON pi_value_cache (group_id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_groups_search_text
+                ON pi_attr_groups (profile_id, canonical_name, group_code, id, status)
+                WHERE status != 'merged'
+            """
+        )
+        conn.execute(
+            """
             CREATE INDEX IF NOT EXISTS idx_pi_aliases_group_order
                 ON pi_attr_aliases (group_id, hit_count DESC, created_at ASC, id ASC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_aliases_search_text
+                ON pi_attr_aliases (profile_id, raw_alias, normalized_alias, group_id)
             """
         )
 
@@ -1078,6 +1336,9 @@ class ProductIntelStore:
         with self._lock, closing(self._connect()) as conn, conn:
             cur = conn.execute("DELETE FROM pi_profiles WHERE id = ?", (profile_id,))
             deleted = cur.rowcount > 0
+            if deleted:
+                self._v4_ensured_totals_profiles.discard(profile_id)
+                self._v4_ensured_releases = {k for k in self._v4_ensured_releases if k[0] != profile_id}
         if deleted:
             self._notify("profile_deleted", profile_id)
         return deleted
@@ -1600,6 +1861,14 @@ class ProductIntelStore:
                         """,
                         (gid, profile_id, clean_route_attr, scope, gcode, canon, now, now),
                     )
+                    self._adjust_v4_group_total_if_seeded_conn(
+                        conn,
+                        profile_id=profile_id,
+                        attr_code=clean_route_attr,
+                        status="active",
+                        delta=1,
+                        now=now,
+                    )
                     if norm:
                         conn.execute(
                             """
@@ -1944,6 +2213,35 @@ class ProductIntelStore:
                 return cand
             idx += 1
 
+    def _adjust_v4_group_total_if_seeded_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        attr_code: str,
+        status: str,
+        delta: int,
+        now: str,
+    ) -> None:
+        """Keep `pi_v4_group_totals` synchronized on legacy/API group mutations when already seeded."""
+        if delta == 0 or not profile_id or not attr_code or not status:
+            return
+        seeded = conn.execute(
+            "SELECT 1 FROM pi_v4_group_totals WHERE profile_id = ? LIMIT 1",
+            (profile_id,),
+        ).fetchone()
+        if seeded is None:
+            return
+        conn.execute(
+            """
+            INSERT INTO pi_v4_group_totals (profile_id, attr_code, status, group_count, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(profile_id, attr_code, status)
+            DO UPDATE SET group_count = MAX(0, group_count + excluded.group_count), updated_at = excluded.updated_at
+            """,
+            (profile_id, attr_code, status, int(delta), now),
+        )
+
     def _build_group_list_where(
         self,
         *,
@@ -1968,19 +2266,458 @@ class ProductIntelStore:
         if status and status != "all":
             clauses.append("g.status = ?")
             params.append(status)
+            if scope_key is not None and status != "merged":
+                # Hint SQLite to match the partial covering index idx_pi_groups_scope_page_not_merged
+                clauses.append("g.status != 'merged'")
         elif exclude_merged:
             clauses.append("g.status != 'merged'")
         q = query.strip()
         if q:
             like = f"%{q}%"
             clauses.append(
-                "(g.group_code LIKE ? OR g.canonical_name LIKE ? OR EXISTS ("
+                "(g.canonical_name LIKE ? OR g.group_code LIKE ? OR EXISTS ("
                 "SELECT 1 FROM pi_attr_aliases a WHERE a.group_id = g.id AND (a.raw_alias LIKE ? OR a.normalized_alias LIKE ?)"
                 "))"
             )
             params.extend((like, like, like, like))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return where, params
+
+    def _count_groups_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str | None = None,
+        attr_code: str | None = None,
+        scope_key: str | None = None,
+        status: str | None = None,
+        exclude_merged: bool = False,
+        query: str = "",
+    ) -> int:
+        q = query.strip()
+        # Fast O(1) materialized total for single-profile queries without scopeKey or q
+        if profile_id and scope_key is None and not q:
+            has_totals = conn.execute(
+                "SELECT 1 FROM pi_v4_group_totals WHERE profile_id = ? LIMIT 1",
+                (profile_id,),
+            ).fetchone()
+            if has_totals is not None:
+                t_clauses = ["profile_id = ?"]
+                t_params: list[Any] = [profile_id]
+                if attr_code:
+                    t_clauses.append("attr_code = ?")
+                    t_params.append(attr_code)
+                if status and status != "all":
+                    t_clauses.append("status = ?")
+                    t_params.append(status)
+                elif exclude_merged:
+                    t_clauses.append("status != 'merged'")
+                row = conn.execute(
+                    f"SELECT COALESCE(SUM(group_count), 0) AS cnt FROM pi_v4_group_totals WHERE {' AND '.join(t_clauses)}",
+                    t_params,
+                ).fetchone()
+                return int(row["cnt"]) if row is not None else 0
+
+        if q:
+            matched_ids = self._find_query_matched_group_ids_conn(
+                conn,
+                profile_id=profile_id,
+                attr_code=attr_code,
+                scope_key=scope_key,
+                status=status,
+                exclude_merged=exclude_merged,
+                q=q,
+            )
+            return len(matched_ids)
+
+        where, params = self._build_group_list_where(
+            profile_id=profile_id,
+            attr_code=attr_code,
+            scope_key=scope_key,
+            status=status,
+            exclude_merged=exclude_merged,
+            query="",
+        )
+        row = conn.execute(f"SELECT COUNT(*) AS cnt FROM pi_attr_groups g {where}", params).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def _find_query_matched_group_ids_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str | None,
+        attr_code: str | None,
+        scope_key: str | None,
+        status: str | None,
+        exclude_merged: bool,
+        q: str,
+    ) -> set[str]:
+        """Find exact set of group IDs matching substring `q` using covering scans (no correlated EXISTS)."""
+        like = f"%{q}%"
+        base_where, base_params = self._build_group_list_where(
+            profile_id=profile_id,
+            attr_code=attr_code,
+            scope_key=scope_key,
+            status=status,
+            exclude_merged=exclude_merged,
+            query="",
+        )
+        and_or_where = f"{base_where} AND " if base_where else "WHERE "
+        direct_and_or_where = and_or_where
+        if status and status not in ("all", "merged") and scope_key is None:
+            # Hint SQLite to use idx_pi_groups_search_text (WHERE status != 'merged')
+            direct_and_or_where = f"{and_or_where}g.status != 'merged' AND "
+
+        # 1. Direct match on pi_attr_groups (canonical_name or group_code) via covering index
+        direct_ids: set[str] = {
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT g.id FROM pi_attr_groups g {direct_and_or_where}(g.canonical_name LIKE ? OR g.group_code LIKE ?)",
+                [*base_params, like, like],
+            ).fetchall()
+        }
+
+        # 2. Alias match on pi_attr_aliases (raw_alias or normalized_alias) via covering index.
+        #    Note: NEVER filter aliases by scope_key, because brand-scoped aliases may target
+        #    parentless shared style groups (group.scope_key == ""). Filter scope_key on pi_attr_groups below!
+        a_clauses: list[str] = []
+        a_params: list[Any] = []
+        if profile_id:
+            a_clauses.append("profile_id = ?")
+            a_params.append(profile_id)
+        if attr_code:
+            a_clauses.append("attr_code = ?")
+            a_params.append(attr_code)
+        a_clauses.append("(raw_alias LIKE ? OR normalized_alias LIKE ?)")
+        a_params.extend((like, like))
+        alias_gids: set[str] = {
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT DISTINCT group_id FROM pi_attr_aliases WHERE {' AND '.join(a_clauses)}",
+                a_params,
+            ).fetchall()
+        }
+
+        extra_alias_ids = alias_gids - direct_ids
+        if not extra_alias_ids:
+            return direct_ids
+
+        # Validate that alias-matched groups also satisfy profile/attr/scope/status filters on pi_attr_groups
+        valid_extra: set[str] = set()
+        extra_list = list(extra_alias_ids)
+        for off in range(0, len(extra_list), 900):
+            sl = extra_list[off : off + 900]
+            ph = ",".join("?" for _ in sl)
+            for r in conn.execute(
+                f"SELECT g.id FROM pi_attr_groups g {and_or_where}g.id IN ({ph})",
+                [*base_params, *sl],
+            ).fetchall():
+                valid_extra.add(str(r[0]))
+        return direct_ids | valid_extra
+
+    def _hydrate_group_page_conn(
+        self,
+        conn: sqlite3.Connection,
+        page_ids: list[str],
+        *,
+        profile_id: str | None,
+        include_aliases: bool,
+        include_embeddings: bool,
+    ) -> list[dict[str, Any]]:
+        """Hydrate full group objects + ordered aliases for the exact page IDs in one read snapshot."""
+        if not page_ids:
+            return []
+
+        # Determine which profiles are V4 (read materialized hit_count directly, zero COUNT(DISTINCT)!)
+        v4_profile_ids: set[str] = set()
+        if profile_id:
+            prow = conn.execute(
+                "SELECT active_release_id FROM pi_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+            if prow is not None and prow["active_release_id"]:
+                v4_profile_ids.add(profile_id)
+        else:
+            for prow in conn.execute(
+                "SELECT id FROM pi_profiles WHERE active_release_id IS NOT NULL AND active_release_id != ''"
+            ).fetchall():
+                v4_profile_ids.add(str(prow["id"]))
+
+        emb_col = "embedding_json" if include_embeddings else "(embedding_json IS NOT NULL AND embedding_json != '') AS has_embedding"
+        row_by_id: dict[str, sqlite3.Row] = {}
+        for idx in range(0, len(page_ids), 400):
+            chunk = page_ids[idx : idx + 400]
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"""
+                SELECT id, profile_id, attr_code, scope_key, group_code, canonical_name,
+                       status, merged_into_group_id, {emb_col},
+                       hit_count, (natural_key_json IS NOT NULL) AS has_natural_key,
+                       version, created_at, updated_at
+                FROM pi_attr_groups
+                WHERE id IN ({ph})
+                """,
+                chunk,
+            ).fetchall():
+                row_by_id[str(r["id"])] = r
+
+        ordered_rows = [row_by_id[gid] for gid in page_ids if gid in row_by_id]
+        if not ordered_rows:
+            return []
+
+        gids = [str(r["id"]) for r in ordered_rows]
+
+        # Bulk-resolve merged target group codes (only if any row on page is merged)
+        merged_target_ids = sorted({str(r["merged_into_group_id"]) for r in ordered_rows if r["merged_into_group_id"]})
+        merged_code_map: dict[str, str | None] = {}
+        if merged_target_ids:
+            for mid in merged_target_ids:
+                t_row = self._resolve_group_row_conn(conn, mid)
+                merged_code_map[mid] = str(t_row["group_code"]) if t_row is not None else None
+
+        aliases_by_gid: dict[str, list[dict[str, Any]]] = {gid: [] for gid in gids}
+        obs_counts_by_gid: dict[str, int] = {}
+        if include_aliases:
+            legacy_gids = [
+                str(r["id"])
+                for r in ordered_rows
+                if not r["has_natural_key"] and str(r["profile_id"]) not in v4_profile_ids
+            ]
+            for idx in range(0, len(gids), 400):
+                chunk = gids[idx : idx + 400]
+                ph = ",".join("?" for _ in chunk)
+                # Uses idx_pi_aliases_group_order (group_id, hit_count DESC, created_at ASC, id ASC) with ZERO temp sort!
+                a_rows = conn.execute(
+                    f"""
+                    SELECT id, group_id, raw_alias, normalized_alias, source, hit_count, last_hit_at, created_at
+                    FROM pi_attr_aliases
+                    WHERE group_id IN ({ph})
+                    ORDER BY group_id ASC, hit_count DESC, created_at ASC, id ASC
+                    """,
+                    chunk,
+                ).fetchall()
+                for ar in a_rows:
+                    hc = ar[5]
+                    aliases_by_gid[str(ar[1])].append(
+                        {
+                            "id": ar[0],
+                            "groupId": ar[1],
+                            "rawAlias": ar[2],
+                            "normalizedAlias": ar[3],
+                            "source": ar[4],
+                            "hitCount": int(hc if hc is not None else 1),
+                            "lastHitAt": ar[6],
+                            "createdAt": ar[7],
+                        }
+                    )
+
+            # Legacy V3 fallback ONLY for non-V4 rows — V4 rows NEVER run COUNT(DISTINCT)!
+            if legacy_gids:
+                for idx in range(0, len(legacy_gids), 400):
+                    lchunk = legacy_gids[idx : idx + 400]
+                    ph_l = ",".join("?" for _ in lchunk)
+                    o_rows = conn.execute(
+                        f"""
+                        SELECT a.group_id, COUNT(DISTINCT o.item_key) AS cnt
+                        FROM pi_item_observations o
+                        JOIN pi_attr_aliases a ON a.id = o.alias_id
+                        WHERE a.group_id IN ({ph_l})
+                        GROUP BY a.group_id
+                        """,
+                        lchunk,
+                    ).fetchall()
+                    for orow in o_rows:
+                        obs_counts_by_gid[str(orow[0])] = int(orow[1] or 0)
+
+        out: list[dict[str, Any]] = []
+        for row in ordered_rows:
+            gid = str(row["id"])
+            merged_id = row["merged_into_group_id"]
+            has_emb = bool(row["embedding_json"]) if include_embeddings else bool(row["has_embedding"])
+            item: dict[str, Any] = {
+                "id": gid,
+                "profileId": row["profile_id"],
+                "attrCode": row["attr_code"],
+                "scopeKey": row["scope_key"],
+                "groupCode": row["group_code"],
+                "canonicalName": row["canonical_name"],
+                "status": row["status"],
+                "mergedIntoGroupId": merged_id,
+                "mergedIntoGroupCode": merged_code_map.get(str(merged_id)) if merged_id else None,
+                "version": int(row["version"]),
+                "hasEmbedding": has_emb,
+                "createdAt": row["created_at"],
+                "updatedAt": row["updated_at"],
+            }
+            if include_aliases:
+                aliases = aliases_by_gid.get(gid) or []
+                item["aliases"] = aliases
+                if row["has_natural_key"] or str(row["profile_id"]) in v4_profile_ids:
+                    item["hitCount"] = int(row["hit_count"] or 0)
+                else:
+                    obs_cnt = obs_counts_by_gid.get(gid, 0)
+                    item["hitCount"] = obs_cnt if obs_cnt > 0 else sum(int(a.get("hitCount") or 0) for a in aliases)
+            if include_embeddings:
+                item["embedding"] = _json_loads(row["embedding_json"], None)
+            out.append(item)
+        return out
+
+    def list_groups_page(
+        self,
+        *,
+        profile_id: str | None = None,
+        attr_code: str | None = None,
+        scope_key: str | None = None,
+        status: str | None = None,
+        exclude_merged: bool = False,
+        query: str = "",
+        include_aliases: bool = True,
+        include_embeddings: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Single-connection, single read-only transaction pagination returning `{groups, total, limit, offset}`."""
+        eff_limit = int(limit) if (limit is not None and int(limit) > 0) else None
+        eff_offset = max(0, int(offset))
+        q = query.strip()
+
+        with closing(self._open_readonly_conn()) as conn:
+            conn.execute("BEGIN")
+            try:
+                if q:
+                    matched_ids = self._find_query_matched_group_ids_conn(
+                        conn,
+                        profile_id=profile_id,
+                        attr_code=attr_code,
+                        scope_key=scope_key,
+                        status=status,
+                        exclude_merged=exclude_merged,
+                        q=q,
+                    )
+                    total = len(matched_ids)
+                    if total == 0 or eff_offset >= total:
+                        page_ids: list[str] = []
+                    elif eff_limit is None or total <= 25000:
+                        sort_rows: list[tuple[str, str, str, str]] = []
+                        m_list = list(matched_ids)
+                        for off in range(0, len(m_list), 900):
+                            sl = m_list[off : off + 900]
+                            ph = ",".join("?" for _ in sl)
+                            for r in conn.execute(
+                                f"SELECT attr_code, scope_key, group_code, id FROM pi_attr_groups WHERE id IN ({ph})",
+                                sl,
+                            ).fetchall():
+                                sort_rows.append((str(r[0]), str(r[1]), str(r[2]), str(r[3])))
+                        sort_rows.sort()
+                        sliced = (
+                            sort_rows[eff_offset : eff_offset + eff_limit]
+                            if eff_limit is not None
+                            else sort_rows[eff_offset:]
+                        )
+                        page_ids = [t[3] for t in sliced]
+                    else:
+                        # High-frequency q (>25k hits): stream covering index in exact sort order and stop at offset+limit!
+                        base_where, base_params = self._build_group_list_where(
+                            profile_id=profile_id,
+                            attr_code=attr_code,
+                            scope_key=scope_key,
+                            status=status,
+                            exclude_merged=exclude_merged,
+                            query="",
+                        )
+                        page_ids = []
+                        seen_matches = 0
+                        target_end = eff_offset + eff_limit
+                        cur = conn.execute(
+                            f"SELECT g.id FROM pi_attr_groups g {base_where} "
+                            "ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC, g.id ASC",
+                            base_params,
+                        )
+                        for row in cur:
+                            gid = str(row[0])
+                            if gid in matched_ids:
+                                if seen_matches >= eff_offset:
+                                    page_ids.append(gid)
+                                seen_matches += 1
+                                if seen_matches >= target_end:
+                                    break
+                else:
+                    where, params = self._build_group_list_where(
+                        profile_id=profile_id,
+                        attr_code=attr_code,
+                        scope_key=scope_key,
+                        status=status,
+                        exclude_merged=exclude_merged,
+                        query="",
+                    )
+                    limit_sql = ""
+                    exec_params = list(params)
+                    if eff_limit is not None:
+                        limit_sql = " LIMIT ? OFFSET ?"
+                        exec_params.extend([eff_limit, eff_offset])
+                    # Two-step deferred join: pure covering index scan fetches ONLY page IDs (zero wide table lookups during OFFSET!)
+                    id_rows = conn.execute(
+                        f"SELECT g.id FROM pi_attr_groups g {where} "
+                        f"ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC, g.id ASC{limit_sql}",
+                        exec_params,
+                    ).fetchall()
+                    page_ids = [str(r[0]) for r in id_rows]
+                    if eff_limit is not None:
+                        total = self._count_groups_conn(
+                            conn,
+                            profile_id=profile_id,
+                            attr_code=attr_code,
+                            scope_key=scope_key,
+                            status=status,
+                            exclude_merged=exclude_merged,
+                            query="",
+                        )
+                    else:
+                        total = len(page_ids)
+
+                groups = self._hydrate_group_page_conn(
+                    conn,
+                    page_ids,
+                    profile_id=profile_id,
+                    include_aliases=include_aliases,
+                    include_embeddings=include_embeddings,
+                )
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+
+        return {"groups": groups, "total": total, "limit": limit, "offset": offset}
+
+    def list_groups_page_json(
+        self,
+        *,
+        profile_id: str | None = None,
+        attr_code: str | None = None,
+        scope_key: str | None = None,
+        status: str | None = None,
+        exclude_merged: bool = False,
+        query: str = "",
+        include_aliases: bool = True,
+        include_embeddings: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> bytes:
+        """Single-connection, single-transaction pagination serialized ONCE directly to UTF-8 JSON bytes."""
+        payload = self.list_groups_page(
+            profile_id=profile_id,
+            attr_code=attr_code,
+            scope_key=scope_key,
+            status=status,
+            exclude_merged=exclude_merged,
+            query=query,
+            include_aliases=include_aliases,
+            include_embeddings=include_embeddings,
+            limit=limit,
+            offset=offset,
+        )
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     def count_groups(
         self,
@@ -1992,17 +2729,23 @@ class ProductIntelStore:
         exclude_merged: bool = False,
         query: str = "",
     ) -> int:
-        where, params = self._build_group_list_where(
-            profile_id=profile_id,
-            attr_code=attr_code,
-            scope_key=scope_key,
-            status=status,
-            exclude_merged=exclude_merged,
-            query=query,
-        )
-        with self._lock, closing(self._connect()) as conn:
-            row = conn.execute(f"SELECT COUNT(*) AS cnt FROM pi_attr_groups g {where}", params).fetchone()
-            return int(row["cnt"]) if row is not None else 0
+        with closing(self._open_readonly_conn()) as conn:
+            conn.execute("BEGIN")
+            try:
+                return self._count_groups_conn(
+                    conn,
+                    profile_id=profile_id,
+                    attr_code=attr_code,
+                    scope_key=scope_key,
+                    status=status,
+                    exclude_merged=exclude_merged,
+                    query=query,
+                )
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
 
     def list_groups(
         self,
@@ -2018,90 +2761,19 @@ class ProductIntelStore:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        where, params = self._build_group_list_where(
+        page = self.list_groups_page(
             profile_id=profile_id,
             attr_code=attr_code,
             scope_key=scope_key,
             status=status,
             exclude_merged=exclude_merged,
             query=query,
+            include_aliases=include_aliases,
+            include_embeddings=include_embeddings,
+            limit=limit,
+            offset=offset,
         )
-        limit_sql = ""
-        exec_params = list(params)
-        if limit is not None and int(limit) > 0:
-            limit_sql = " LIMIT ? OFFSET ?"
-            exec_params.extend([int(limit), max(0, int(offset))])
-        with self._lock, closing(self._connect()) as conn:
-            rows = conn.execute(
-                f"SELECT g.* FROM pi_attr_groups g {where} ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC{limit_sql}",
-                exec_params,
-            ).fetchall()
-            if not rows:
-                return []
-
-            gids = [str(r["id"]) for r in rows]
-            # Bulk-resolve merged target group codes (zero N+1!)
-            merged_target_ids = sorted({str(r["merged_into_group_id"]) for r in rows if r["merged_into_group_id"]})
-            merged_code_map: dict[str, str | None] = {}
-            for mid in merged_target_ids:
-                t_row = self._resolve_group_row_conn(conn, mid)
-                merged_code_map[mid] = str(t_row["group_code"]) if t_row is not None else None
-
-            aliases_by_gid: dict[str, list[dict[str, Any]]] = {gid: [] for gid in gids}
-            obs_counts_by_gid: dict[str, int] = {}
-            if include_aliases:
-                for idx in range(0, len(gids), 400):
-                    chunk = gids[idx : idx + 400]
-                    ph = ",".join("?" for _ in chunk)
-                    a_rows = conn.execute(
-                        f"SELECT * FROM pi_attr_aliases WHERE group_id IN ({ph}) ORDER BY hit_count DESC, created_at ASC",
-                        chunk,
-                    ).fetchall()
-                    for ar in a_rows:
-                        aliases_by_gid[str(ar["group_id"])].append(self._row_to_alias(ar))
-                    o_rows = conn.execute(
-                        f"""
-                        SELECT a.group_id, COUNT(DISTINCT o.item_key) AS cnt
-                        FROM pi_item_observations o
-                        JOIN pi_attr_aliases a ON a.id = o.alias_id
-                        WHERE a.group_id IN ({ph})
-                        GROUP BY a.group_id
-                        """,
-                        chunk,
-                    ).fetchall()
-                    for orow in o_rows:
-                        obs_counts_by_gid[str(orow["group_id"])] = int(orow["cnt"] or 0)
-
-            out: list[dict[str, Any]] = []
-            for row in rows:
-                gid = str(row["id"])
-                item: dict[str, Any] = {
-                    "id": gid,
-                    "profileId": row["profile_id"],
-                    "attrCode": row["attr_code"],
-                    "scopeKey": row["scope_key"],
-                    "groupCode": row["group_code"],
-                    "canonicalName": row["canonical_name"],
-                    "status": row["status"],
-                    "mergedIntoGroupId": row["merged_into_group_id"],
-                    "mergedIntoGroupCode": merged_code_map.get(str(row["merged_into_group_id"])) if row["merged_into_group_id"] else None,
-                    "version": int(row["version"]),
-                    "hasEmbedding": bool(row["embedding_json"]),
-                    "createdAt": row["created_at"],
-                    "updatedAt": row["updated_at"],
-                }
-                if include_aliases:
-                    aliases = aliases_by_gid.get(gid) or []
-                    item["aliases"] = aliases
-                    if "natural_key_json" in row.keys() and row["natural_key_json"] is not None:
-                        item["hitCount"] = int(row["hit_count"] or 0)
-                    else:
-                        obs_cnt = obs_counts_by_gid.get(gid, 0)
-                        item["hitCount"] = obs_cnt if obs_cnt > 0 else sum(int(a.get("hitCount") or 0) for a in aliases)
-                if include_embeddings:
-                    item["embedding"] = _json_loads(row["embedding_json"], None)
-                out.append(item)
-            return out
+        return page["groups"]
 
     def create_group(
         self,
@@ -2130,6 +2802,14 @@ class ProductIntelStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)
                 """,
                 (gid, profile_id, attr_code, scope_key, code, clean_name, status, now, now),
+            )
+            self._adjust_v4_group_total_if_seeded_conn(
+                conn,
+                profile_id=profile_id,
+                attr_code=attr_code,
+                status=status,
+                delta=1,
+                now=now,
             )
             all_aliases = [clean_name, *(aliases or [])]
             for raw_alias in all_aliases:
@@ -2573,6 +3253,23 @@ class ProductIntelStore:
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"组编码 '{next_code}' 在当前属性作用域下已存在。") from exc
+            if next_status != row["status"]:
+                self._adjust_v4_group_total_if_seeded_conn(
+                    conn,
+                    profile_id=str(row["profile_id"]),
+                    attr_code=str(row["attr_code"]),
+                    status=str(row["status"]),
+                    delta=-1,
+                    now=now,
+                )
+                self._adjust_v4_group_total_if_seeded_conn(
+                    conn,
+                    profile_id=str(row["profile_id"]),
+                    attr_code=str(row["attr_code"]),
+                    status=str(next_status),
+                    delta=1,
+                    now=now,
+                )
             if canonical_name is not None:
                 norm = normalize_alias_key(next_name)
                 if norm:
@@ -2620,6 +3317,22 @@ class ProductIntelStore:
             final_target_id = target["id"]
             if target["status"] == "pending":
                 conn.execute("UPDATE pi_attr_groups SET status = 'active' WHERE id = ?", (final_target_id,))
+                self._adjust_v4_group_total_if_seeded_conn(
+                    conn,
+                    profile_id=str(target["profile_id"]),
+                    attr_code=str(target["attr_code"]),
+                    status="pending",
+                    delta=-1,
+                    now=now,
+                )
+                self._adjust_v4_group_total_if_seeded_conn(
+                    conn,
+                    profile_id=str(target["profile_id"]),
+                    attr_code=str(target["attr_code"]),
+                    status="active",
+                    delta=1,
+                    now=now,
+                )
 
             merged_ids: list[str] = []
             for src_id in sources:
@@ -2646,6 +3359,23 @@ class ProductIntelStore:
                     """,
                     (final_target_id, now, src_id),
                 )
+                if str(src["status"]) != "merged":
+                    self._adjust_v4_group_total_if_seeded_conn(
+                        conn,
+                        profile_id=str(src["profile_id"]),
+                        attr_code=str(src["attr_code"]),
+                        status=str(src["status"]),
+                        delta=-1,
+                        now=now,
+                    )
+                    self._adjust_v4_group_total_if_seeded_conn(
+                        conn,
+                        profile_id=str(src["profile_id"]),
+                        attr_code=str(src["attr_code"]),
+                        status="merged",
+                        delta=1,
+                        now=now,
+                    )
                 # Path-compress any previously merged groups pointing to src_id
                 conn.execute(
                     """
@@ -2708,9 +3438,23 @@ class ProductIntelStore:
         return {"targetGroup": target_out, "mergedGroupIds": merged_ids}
 
     def delete_group(self, group_id: str) -> bool:
+        now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT profile_id, attr_code, status FROM pi_attr_groups WHERE id = ?",
+                (group_id,),
+            ).fetchone()
             cur = conn.execute("DELETE FROM pi_attr_groups WHERE id = ?", (group_id,))
             deleted = cur.rowcount > 0
+            if deleted and row is not None:
+                self._adjust_v4_group_total_if_seeded_conn(
+                    conn,
+                    profile_id=str(row["profile_id"]),
+                    attr_code=str(row["attr_code"]),
+                    status=str(row["status"]),
+                    delta=-1,
+                    now=now,
+                )
         if deleted:
             self._notify("group_deleted", group_id)
         return deleted
@@ -2719,19 +3463,29 @@ class ProductIntelStore:
         unique_ids = list(dict.fromkeys(str(gid).strip() for gid in group_ids if str(gid).strip()))
         if not unique_ids:
             return []
+        now = utc_now_iso()
         deleted_ids: list[str] = []
         with self._lock, closing(self._connect()) as conn, conn:
             for idx in range(0, len(unique_ids), 400):
                 chunk = unique_ids[idx : idx + 400]
                 placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
-                    f"SELECT id FROM pi_attr_groups WHERE id IN ({placeholders})",
+                    f"SELECT id, profile_id, attr_code, status FROM pi_attr_groups WHERE id IN ({placeholders})",
                     chunk,
                 ).fetchall()
                 found = [str(r["id"]) for r in rows]
                 if found:
                     del_ph = ",".join("?" for _ in found)
                     conn.execute(f"DELETE FROM pi_attr_groups WHERE id IN ({del_ph})", found)
+                    for r in rows:
+                        self._adjust_v4_group_total_if_seeded_conn(
+                            conn,
+                            profile_id=str(r["profile_id"]),
+                            attr_code=str(r["attr_code"]),
+                            status=str(r["status"]),
+                            delta=-1,
+                            now=now,
+                        )
                     deleted_ids.extend(found)
         if deleted_ids:
             self._notify("groups_deleted", None, {"deletedIds": deleted_ids, "count": len(deleted_ids)})

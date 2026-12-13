@@ -6,7 +6,7 @@ import asyncio
 import re
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 
 from product_intel.schemas import (
     AliasCreateRequest,
@@ -241,9 +241,9 @@ def create_product_intel_router(
         q: str = "",
         limit: int | None = Query(default=None, ge=1, le=5000),
         offset: int = Query(default=0, ge=0),
-    ) -> dict[str, Any]:
-        groups = await asyncio.to_thread(
-            store.list_groups,
+    ) -> Response:
+        payload_bytes = await asyncio.to_thread(
+            store.list_groups_page_json,
             profile_id=profileId,
             attr_code=attrCode,
             scope_key=scopeKey,
@@ -254,19 +254,7 @@ def create_product_intel_router(
             limit=limit,
             offset=offset,
         )
-        if limit is not None:
-            total = await asyncio.to_thread(
-                store.count_groups,
-                profile_id=profileId,
-                attr_code=attrCode,
-                scope_key=scopeKey,
-                status=status,
-                exclude_merged=excludeMerged,
-                query=q,
-            )
-        else:
-            total = len(groups)
-        return {"groups": groups, "total": total, "limit": limit, "offset": offset}
+        return Response(content=payload_bytes, media_type="application/json")
 
     @router.post("/groups", status_code=201)
     async def create_group(req: GroupCreateRequest) -> dict[str, Any]:

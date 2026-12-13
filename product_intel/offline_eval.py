@@ -79,6 +79,13 @@ from product_intel.v4_profile import (
     import_v4_bundle_to_store,
     load_v4_bundle_from_dir,
 )
+from product_intel.v4_scale_bench import (
+    collect_runtime_environment,
+    measure_s5_pagination_fastapi,
+    run_s3_tier_benchmark_v4,
+    seed_v4_scale_groups_db,
+    v4_gc_frozen_scope,
+)
 
 EvalMode = Literal["replay", "mock", "record"]
 
@@ -1174,17 +1181,32 @@ def _build_s3_summary(
 
     cpu_stats = _summarize_ms(cpu_vals)
     wall_stats = _summarize_ms(wall_vals)
+    over_budget_chunks = [c for c in target if float(c["groupingAndLedgerCpuMs"]) > 200.0]
+    slowest_chunk = max(target, key=lambda c: float(c["groupingAndLedgerCpuMs"])) if target else None
 
     return {
         "chunkSize": configured_chunk_size,
         "allChunksCount": len(chunk_records),
         "measuredFullChunksCount": len(target),
         "budgetMs": 200.0,
+        "overBudgetChunksCount": len(over_budget_chunks),
         "groupingAndLedgerCpuMs": cpu_stats,
         "groupingAndLedgerWallMs": wall_stats,
         "canonicalizeCpuMs": _summarize_ms(canon_cpu_vals),
         "phase4CpuMs": _summarize_ms(phase4_cpu_vals),
         "ledgerCommitWallMs": _summarize_ms(ledger_wall_vals),
+        "slowestChunk": (
+            {
+                "chunkIndex": int(slowest_chunk["chunkIndex"]),
+                "chunkSize": int(slowest_chunk["chunkSize"]),
+                "totalGroupsAfterChunk": int(slowest_chunk["totalGroupsAfterChunk"]),
+                "groupingAndLedgerCpuMs": float(slowest_chunk["groupingAndLedgerCpuMs"]),
+                "groupingAndLedgerWallMs": float(slowest_chunk["groupingAndLedgerWallMs"]),
+                "hadWalCheckpoint": bool(slowest_chunk.get("hadWalCheckpoint", False)),
+            }
+            if slowest_chunk is not None
+            else None
+        ),
         "trendByGroupCount": trend_buckets,
         "growthSummary": {
             "firstBucketMedianCpuMs": first_b["medianCpuMs"] if first_b else 0.0,
@@ -1196,6 +1218,7 @@ def _build_s3_summary(
             "linearSlopeCpuMsPer10kGroups": slope_cpu_per_10k,
             "linearSlopeWallMsPer10kGroups": slope_wall_per_10k,
         },
+        "withinBudgetMaxCpu": cpu_stats["max"] <= 200.0,
         "withinBudgetP95Cpu": cpu_stats["p95"] <= 200.0,
         "withinBudgetP95Wall": wall_stats["p95"] <= 200.0,
     }
@@ -1278,6 +1301,13 @@ async def run_offline_eval_v4(
     strict_image_faults: bool = False,
     include_chunk_series: bool = False,
     progress_interval_chunks: int = 0,
+    preseeded_work_dir: str | Path | None = None,
+    preseed_target_groups: int = 0,
+    preseed_seed: int = 20261213,
+    s5_page_size: int = 50,
+    s5_trials: int = 0,
+    wal_synchronous: str = "FULL",
+    wal_checkpoint_interval: int = 6,
 ) -> dict[str, Any]:
     """Run V4 offline evaluation (mock, record, or strict replay) streaming in 32-record chunks."""
     if mode not in ("replay", "mock", "record"):
@@ -1385,14 +1415,34 @@ async def run_offline_eval_v4(
         else Path(work_dir).expanduser().resolve()
     )
     if not auto_temp:
-        _guard_temp_work_dir(target_dir, allow_existing=allow_existing_work_dir)
+        _guard_temp_work_dir(target_dir, allow_existing=(allow_existing_work_dir or preseeded_work_dir is not None))
         target_dir.mkdir(parents=True, exist_ok=True)
+
+    # Optional pre-seeded scale DB preparation (excluded from cold S4 run clock per M2 design §7.2)
+    if preseeded_work_dir is not None:
+        src_pre = Path(preseeded_work_dir).expanduser().resolve()
+        if not (src_pre / "product_intel.db").is_file():
+            raise FileNotFoundError(f"Pre-seeded product_intel.db not found in: {src_pre}")
+        if src_pre != target_dir:
+            for suffix in ("", "-wal", "-shm"):
+                src_f = src_pre / f"product_intel.db{suffix}"
+                if src_f.is_file():
+                    shutil.copy2(src_f, target_dir / f"product_intel.db{suffix}")
 
     use_images = (mode != "mock" or needs_image_fault) if include_images is None else bool(include_images)
     chunk_sz = max(1, int(chunk_size))
 
+    store: ProductIntelStore | None = None
     try:
+        # Cold S4 clock starts BEFORE store init, profile/lexicon compile, and M2 release compile (per §7.2)
+        t_s4_wall0 = time.perf_counter()
+        t_s4_cpu0 = time.process_time()
+
         store = ProductIntelStore(target_dir)
+        store.configure_v4_writer(
+            synchronous=wal_synchronous,
+            checkpoint_interval_chunks=wal_checkpoint_interval,
+        )
         settings = {
             **DEFAULT_MODEL_SETTINGS,
             "engineMode": "v4",
@@ -1412,17 +1462,48 @@ async def run_offline_eval_v4(
         store.update_settings(settings)
 
         bundle = profile_bundle if profile_bundle is not None else load_v4_bundle_from_dir(v4_profile_dir or DEFAULT_V4_PROFILE_DIR)
-        profile, compiled = import_v4_bundle_to_store(
-            store,
-            bundle,
-            import_vocab=(m2_release_path is None),
-        )
+        existing_profs = store.list_profiles(include_attributes=False) if preseeded_work_dir is not None else []
+        if preseeded_work_dir is not None and existing_profs:
+            from product_intel.v4_profile import compile_v4_bundle
+            profile = existing_profs[0]
+            compiled = compile_v4_bundle(
+                bundle,
+                profile_id=profile["id"],
+                profile_version=int(profile.get("version") or 1),
+                root_node_id=str(profile.get("rootNodeId") or "root"),
+            )
+        else:
+            profile, compiled = import_v4_bundle_to_store(
+                store,
+                bundle,
+                import_vocab=(m2_release_path is None),
+            )
 
         compiled_m2: CompiledM2Release | None = None
         if isinstance(m2_release_path, CompiledM2Release):
             compiled_m2 = m2_release_path
         elif m2_release_path is not None:
             compiled_m2 = load_m2_release(m2_release_path, profile=compiled)
+
+        setup_compile_wall_sec = time.perf_counter() - t_s4_wall0
+        setup_compile_cpu_sec = time.process_time() - t_s4_cpu0
+
+        # Optional synthetic top-up to target group count (separate from cold S4 clock!)
+        preseed_info: dict[str, Any] | None = None
+        preseed_wall_offset = 0.0
+        preseed_cpu_offset = 0.0
+        if preseed_target_groups and int(preseed_target_groups) > 0:
+            t_ps_w0 = time.perf_counter()
+            t_ps_c0 = time.process_time()
+            preseed_info = seed_v4_scale_groups_db(
+                store,
+                profile_id=profile["id"],
+                target_groups=int(preseed_target_groups),
+                seed=int(preseed_seed),
+                release_id=compiled_m2.release_id if compiled_m2 is not None else None,
+            )
+            preseed_wall_offset = time.perf_counter() - t_ps_w0
+            preseed_cpu_offset = time.process_time() - t_ps_c0
 
         def _norm_to_v4_input(norm: dict[str, Any]) -> dict[str, Any]:
             ds = norm["datasetName"]
@@ -1601,127 +1682,162 @@ async def run_offline_eval_v4(
         span_fallback = 0
         span_rejected = 0
         chunk_records: list[dict[str, Any]] = []
-        running_groups_approx = 0
+        running_groups_approx = int(preseed_info["groupsAfter"]) if preseed_info is not None else 0
+        if preseeded_work_dir is not None and preseed_info is None:
+            running_groups_approx = store.count_groups(profile_id=profile["id"], exclude_merged=True)
+
+        input_prep_wall_sec = 0.0
+        input_prep_cpu_sec = 0.0
+        export_stream_wall_sec = 0.0
+        export_stream_cpu_sec = 0.0
+        periodic_checkpoints: list[dict[str, Any]] = []
 
         t_wall0 = time.perf_counter()
         t_cpu0 = time.process_time()
 
         try:
-            chunk_source: Iterator[list[dict[str, Any]]] = (
-                iter(buffered_chunks_for_a11)
-                if buffered_chunks_for_a11 is not None
-                else ([_norm_to_v4_input(n) for n in nc] for nc in _make_chunk_iterator())
-            )
-            for chunk_idx, v4_inputs in enumerate(chunk_source):
-                if not v4_inputs:
-                    continue
-                for vin in v4_inputs:
-                    expected_ids.append(str(vin["recordId"]))
-
-                batch_out = await run_batch_v4(
-                    compiled=compiled,
-                    records=v4_inputs,
-                    model_client=model_client,
-                    concurrency=concurrency,
-                    allow_visual_routing=use_images,
-                    store=store if persist_result else None,
-                    persist_result=persist_result,
-                    image_transport=effective_image_transport,
-                    fault_controller=fault_controller,
-                    strict_image_faults=strict_image_faults,
-                    m2_release=compiled_m2,
-                    compact_trace=True,
-                    seed_declared_groups=(chunk_idx == 0 and compiled_m2 is not None),
-                    max_chunk_size=chunk_sz,
-                    capture_m1_semantic_digest=check_replay_parity,
+            with v4_gc_frozen_scope():
+                raw_chunk_iter = (
+                    iter(buffered_chunks_for_a11)
+                    if buffered_chunks_for_a11 is not None
+                    else _make_chunk_iterator()
                 )
-
-                items_chunk = batch_out["items"]
-                c_tot = len(items_chunk)
-                c_ok = int(batch_out["succeededItems"])
-                c_fail = int(batch_out["failedItems"])
-                total += c_tot
-                succeeded += c_ok
-                failed += c_fail
-
-                cs = batch_out["callStats"]
-                calls_9b_text += int(cs["calls9bText"])
-                calls_9b_visual += int(cs["calls9bVisual"])
-                calls_4b += int(cs["calls4bTotal"])
-                calls_4b_text += int(cs["calls4bText"])
-                calls_4b_image += int(cs["calls4bImage"])
-                cpu_routed += int(cs["cpuRoutedCount"])
-
-                ss = batch_out["spanStats"]
-                span_checked += int(ss["checked"])
-                span_direct += int(ss["directHit"])
-                span_fallback += int(ss["fallbackHit"])
-                span_rejected += int(ss["rejected"])
-
-                # Streaming prediction export & validation
-                if pred_fh is not None:
-                    for res in items_chunk:
-                        pred = result_to_prediction_record(res, multi_group_format=multi_group_format)
-                        errs = validate_v4_prediction_record(pred)
-                        if errs:
-                            raise ValueError(
-                                f"Invalid exported prediction ({pred.get('record_id')}): {'; '.join(errs)}"
-                            )
-                        rid = pred["record_id"]
-                        if rid in pred_seen_ids:
-                            raise ValueError(f"Duplicate record_id in V4 prediction export: {rid}")
-                        pred_seen_ids.add(rid)
-                        pred_fh.write(json.dumps(pred, ensure_ascii=False, separators=(",", ":")) + "\n")
-
-                # Streaming replay parity verification (strictly pre-M2 M1 semantic digest!)
-                if ro_parity_check is not None:
-                    for res in items_chunk:
-                        rid = str(res.get("recordId") or "")
-                        if rid in injected_ids:
-                            parity_skipped_injected += 1
-                            continue
-                        parity_checked += 1
-                        rec_sem = ro_parity_check.get_recorded_semantic_result(rid)
-                        cur_digest = res.get("_m1SemanticDigest") or sha256_json(_compact_v4_semantic_result(res))
-                        if rec_sem is not None and rec_sem["result_digest"] == cur_digest:
-                            parity_matched += 1
-                        else:
-                            parity_mismatched_ids.append(rid)
-
-                # Track per-chunk S3 metrics
-                lstats = batch_out.get("ledgerStats") or {}
-                t_ms = batch_out.get("timingMs") or {}
-                running_groups_approx += int(lstats.get("newGroupsCreated") or 0) - int(lstats.get("cleanedDynamicGroups") or 0)
-                chunk_entry = {
-                    "chunkIndex": chunk_idx,
-                    "chunkSize": c_tot,
-                    "processedSoFar": total,
-                    "succeededInChunk": c_ok,
-                    "failedInChunk": c_fail,
-                    "totalGroupsAfterChunk": max(0, running_groups_approx),
-                    "extractWallMs": float(t_ms.get("extractWallMs") or 0.0),
-                    "extractCpuMs": float(t_ms.get("extractCpuMs") or 0.0),
-                    "canonicalizeCpuMs": float(t_ms.get("groupingCpuMs") or 0.0),
-                    "phase4CpuMs": float(t_ms.get("ledgerCommitCpuMs") or 0.0),
-                    "ledgerCommitWallMs": float(t_ms.get("ledgerCommitWallMs") or 0.0),
-                    "groupingAndLedgerWallMs": float(t_ms.get("groupingAndLedgerWallMs") or 0.0),
-                    "groupingAndLedgerCpuMs": float(t_ms.get("groupingAndLedgerCpuMs") or 0.0),
-                    "totalChunkWallMs": float(t_ms.get("wallMs") or 0.0),
-                    "totalChunkCpuMs": float(t_ms.get("cpuMs") or 0.0),
-                    "newGroupsCreated": int(lstats.get("newGroupsCreated") or 0),
-                }
-                chunk_records.append(chunk_entry)
-
-                if progress_interval_chunks > 0 and (chunk_idx + 1) % progress_interval_chunks == 0:
-                    elapsed_w = time.perf_counter() - t_wall0
-                    elapsed_c = time.process_time() - t_cpu0
-                    print(
-                        f"[offline_eval_v4] chunks={chunk_idx + 1} processed={total} "
-                        f"groups~={running_groups_approx} wall={elapsed_w:.1f}s cpu={elapsed_c:.1f}s "
-                        f"chunk_gl_cpu={chunk_entry['groupingAndLedgerCpuMs']:.2f}ms",
-                        file=sys.stderr,
-                        flush=True,
+                chunk_idx = 0
+                while True:
+                    t_in_w0 = time.perf_counter()
+                    t_in_c0 = time.process_time()
+                    try:
+                        raw_nc = next(raw_chunk_iter)
+                    except StopIteration:
+                        input_prep_wall_sec += time.perf_counter() - t_in_w0
+                        input_prep_cpu_sec += time.process_time() - t_in_c0
+                        break
+                    v4_inputs = (
+                        raw_nc
+                        if buffered_chunks_for_a11 is not None
+                        else [_norm_to_v4_input(n) for n in raw_nc]
                     )
+                    input_prep_wall_sec += time.perf_counter() - t_in_w0
+                    input_prep_cpu_sec += time.process_time() - t_in_c0
+
+                    if not v4_inputs:
+                        continue
+                    for vin in v4_inputs:
+                        expected_ids.append(str(vin["recordId"]))
+
+                    batch_out = await run_batch_v4(
+                        compiled=compiled,
+                        records=v4_inputs,
+                        model_client=model_client,
+                        concurrency=concurrency,
+                        allow_visual_routing=use_images,
+                        store=store if persist_result else None,
+                        persist_result=persist_result,
+                        image_transport=effective_image_transport,
+                        fault_controller=fault_controller,
+                        strict_image_faults=strict_image_faults,
+                        m2_release=compiled_m2,
+                        compact_trace=True,
+                        seed_declared_groups=(chunk_idx == 0 and compiled_m2 is not None and preseeded_work_dir is None),
+                        max_chunk_size=chunk_sz,
+                        capture_m1_semantic_digest=check_replay_parity,
+                    )
+
+                    items_chunk = batch_out["items"]
+                    c_tot = len(items_chunk)
+                    c_ok = int(batch_out["succeededItems"])
+                    c_fail = int(batch_out["failedItems"])
+                    total += c_tot
+                    succeeded += c_ok
+                    failed += c_fail
+
+                    cs = batch_out["callStats"]
+                    calls_9b_text += int(cs["calls9bText"])
+                    calls_9b_visual += int(cs["calls9bVisual"])
+                    calls_4b += int(cs["calls4bTotal"])
+                    calls_4b_text += int(cs["calls4bText"])
+                    calls_4b_image += int(cs["calls4bImage"])
+                    cpu_routed += int(cs["cpuRoutedCount"])
+
+                    ss = batch_out["spanStats"]
+                    span_checked += int(ss["checked"])
+                    span_direct += int(ss["directHit"])
+                    span_fallback += int(ss["fallbackHit"])
+                    span_rejected += int(ss["rejected"])
+
+                    # Streaming prediction export & validation
+                    t_exp_w0 = time.perf_counter()
+                    t_exp_c0 = time.process_time()
+                    if pred_fh is not None:
+                        for res in items_chunk:
+                            pred = result_to_prediction_record(res, multi_group_format=multi_group_format)
+                            errs = validate_v4_prediction_record(pred)
+                            if errs:
+                                raise ValueError(
+                                    f"Invalid exported prediction ({pred.get('record_id')}): {'; '.join(errs)}"
+                                )
+                            rid = pred["record_id"]
+                            if rid in pred_seen_ids:
+                                raise ValueError(f"Duplicate record_id in V4 prediction export: {rid}")
+                            pred_seen_ids.add(rid)
+                            pred_fh.write(json.dumps(pred, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+                    # Streaming replay parity verification (strictly pre-M2 M1 semantic digest!)
+                    if ro_parity_check is not None:
+                        for res in items_chunk:
+                            rid = str(res.get("recordId") or "")
+                            if rid in injected_ids:
+                                parity_skipped_injected += 1
+                                continue
+                            parity_checked += 1
+                            rec_sem = ro_parity_check.get_recorded_semantic_result(rid)
+                            cur_digest = res.get("_m1SemanticDigest") or sha256_json(_compact_v4_semantic_result(res))
+                            if rec_sem is not None and rec_sem["result_digest"] == cur_digest:
+                                parity_matched += 1
+                            else:
+                                parity_mismatched_ids.append(rid)
+
+                    # Track per-chunk S3 metrics
+                    lstats = batch_out.get("ledgerStats") or {}
+                    t_ms = batch_out.get("timingMs") or {}
+                    cp_list = lstats.get("walCheckpoints") or []
+                    if cp_list:
+                        periodic_checkpoints.extend(cp_list)
+                    running_groups_approx += int(lstats.get("newGroupsCreated") or 0) - int(lstats.get("cleanedDynamicGroups") or 0)
+                    chunk_entry = {
+                        "chunkIndex": chunk_idx,
+                        "chunkSize": c_tot,
+                        "processedSoFar": total,
+                        "succeededInChunk": c_ok,
+                        "failedInChunk": c_fail,
+                        "totalGroupsAfterChunk": max(0, running_groups_approx),
+                        "extractWallMs": float(t_ms.get("extractWallMs") or 0.0),
+                        "extractCpuMs": float(t_ms.get("extractCpuMs") or 0.0),
+                        "canonicalizeCpuMs": float(t_ms.get("groupingCpuMs") or 0.0),
+                        "phase4CpuMs": float(t_ms.get("ledgerCommitCpuMs") or 0.0),
+                        "ledgerCommitWallMs": float(t_ms.get("ledgerCommitWallMs") or 0.0),
+                        "groupingAndLedgerWallMs": float(t_ms.get("groupingAndLedgerWallMs") or 0.0),
+                        "groupingAndLedgerCpuMs": float(t_ms.get("groupingAndLedgerCpuMs") or 0.0),
+                        "totalChunkWallMs": float(t_ms.get("wallMs") or 0.0),
+                        "totalChunkCpuMs": float(t_ms.get("cpuMs") or 0.0),
+                        "newGroupsCreated": int(lstats.get("newGroupsCreated") or 0),
+                        "hadWalCheckpoint": bool(cp_list),
+                    }
+                    chunk_records.append(chunk_entry)
+                    export_stream_wall_sec += time.perf_counter() - t_exp_w0
+                    export_stream_cpu_sec += time.process_time() - t_exp_c0
+
+                    if progress_interval_chunks > 0 and (chunk_idx + 1) % progress_interval_chunks == 0:
+                        elapsed_w = time.perf_counter() - t_wall0
+                        elapsed_c = time.process_time() - t_cpu0
+                        print(
+                            f"[offline_eval_v4] chunks={chunk_idx + 1} processed={total} "
+                            f"groups~={running_groups_approx} wall={elapsed_w:.1f}s cpu={elapsed_c:.1f}s "
+                            f"chunk_gl_cpu={chunk_entry['groupingAndLedgerCpuMs']:.2f}ms",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    chunk_idx += 1
 
             if active_bundle is not None and active_bundle.mode == "record":
                 bundle_seal = active_bundle.seal_manifest(
@@ -1791,6 +1907,8 @@ async def run_offline_eval_v4(
             }
 
         group_index_meta: dict[str, Any] | None = None
+        t_gi_w0 = time.perf_counter()
+        t_gi_c0 = time.process_time()
         if export_group_index_path is not None:
             if not persist_result:
                 raise ValueError("--export-group-index requires persist_result=True.")
@@ -1805,13 +1923,107 @@ async def run_offline_eval_v4(
                 "itemCount": gi_obj["item_count"],
                 "releaseDigest": (gi_obj.get("release") or {}).get("release_digest"),
             }
+        gi_export_wall_sec = time.perf_counter() - t_gi_w0
+        gi_export_cpu_sec = time.process_time() - t_gi_c0
 
+        # Collect WAL config before closing writer, then run final TRUNCATE checkpoint INSIDE S4 timer (per §7.2)!
+        wal_config_snap = store.get_sqlite_wal_config()
+        final_wal_cp: dict[str, Any] | None = None
+        if persist_result:
+            final_wal_cp = store.close_v4_writer(checkpoint_truncate=True)
+        else:
+            store.close_v4_writer(checkpoint_truncate=False)
+
+        # S4 total CPU & wall from cold start through final commit, export, and final WAL checkpoint (excluding synthetic pre-seed)
+        s4_total_wall_sec = round((time.perf_counter() - t_s4_wall0) - preseed_wall_offset, 3)
+        s4_total_cpu_sec = round((time.process_time() - t_s4_cpu0) - preseed_cpu_offset, 3)
         wall_sec = round(time.perf_counter() - t_wall0, 3)
         cpu_sec = round(time.process_time() - t_cpu0, 3)
+
+        m1_extract_cpu_sec = round(sum(float(c["extractCpuMs"]) for c in chunk_records) / 1000.0, 3)
+        m1_extract_wall_sec = round(sum(float(c["extractWallMs"]) for c in chunk_records) / 1000.0, 3)
+        m2_group_cpu_sec = round(sum(float(c["canonicalizeCpuMs"]) for c in chunk_records) / 1000.0, 3)
+        m2_ledger_cpu_sec = round(sum(float(c["phase4CpuMs"]) for c in chunk_records) / 1000.0, 3)
+        m2_ledger_wall_sec = round(sum(float(c["ledgerCommitWallMs"]) for c in chunk_records) / 1000.0, 3)
+        final_cp_cpu_sec = round(float((final_wal_cp or {}).get("cpuMs") or 0.0) / 1000.0, 3)
+        final_cp_wall_sec = round(float((final_wal_cp or {}).get("wallMs") or 0.0) / 1000.0, 3)
+        periodic_cp_cpu_sec = round(sum(float(cp.get("cpuMs") or 0.0) for cp in periodic_checkpoints) / 1000.0, 3)
+        periodic_cp_wall_sec = round(sum(float(cp.get("wallMs") or 0.0) for cp in periodic_checkpoints) / 1000.0, 3)
+        setup_cpu_r = round(setup_compile_cpu_sec, 3)
+        input_prep_cpu_r = round(input_prep_cpu_sec, 3)
+        accounted_cpu = (
+            setup_cpu_r
+            + input_prep_cpu_r
+            + m1_extract_cpu_sec
+            + m2_group_cpu_sec
+            + m2_ledger_cpu_sec
+            + final_cp_cpu_sec
+        )
+        driver_export_cpu_sec = round(max(0.0, s4_total_cpu_sec - accounted_cpu), 3)
 
         denom = max(1, total)
         s3_summary = _build_s3_summary(chunk_records, configured_chunk_size=chunk_sz) if chunk_records else None
         store_totals = _collect_store_totals(store, profile["id"]) if persist_result else None
+
+        # Optional S5 real FastAPI serialized pagination benchmark AFTER S4 timer ends (per §7.3 & §8.3)
+        s5_report: dict[str, Any] | None = None
+        if persist_result and int(s5_trials) > 0 and store_totals and int(store_totals["finalGroupCount"]) > 0:
+            s5_report = await measure_s5_pagination_fastapi(
+                store,
+                profile["id"],
+                page_size=int(s5_page_size),
+                trials=int(s5_trials),
+            )
+
+        env_info = collect_runtime_environment(store=None, path_hint=target_dir)
+        env_info["sqliteWal"] = wal_config_snap
+
+        s4_report: dict[str, Any] = {
+            "processedRecords": total,
+            "succeededRecords": succeeded,
+            "failedRecords": failed,
+            "totalCpuSec": s4_total_cpu_sec,
+            "totalWallSec": s4_total_wall_sec,
+            "loopOnlyCpuSec": cpu_sec,
+            "loopOnlyWallSec": wall_sec,
+            "avgCpuMsPerRecord": round((s4_total_cpu_sec * 1000.0) / denom, 3),
+            "avgM1CpuMsPerRecord": round((m1_extract_cpu_sec * 1000.0) / denom, 3),
+            "throughputRecordsPerSecCpu": round(total / max(0.001, s4_total_cpu_sec), 2),
+            "throughputRecordsPerSecWall": round(total / max(0.001, s4_total_wall_sec), 2),
+            "budget100kCpuSec": 900.0,
+            "withinBudget900CpuSec": s4_total_cpu_sec <= 900.0,
+            "overBudgetDeltaCpuSec": round(max(0.0, s4_total_cpu_sec - 900.0), 3),
+            "stageBreakdownCpuSec": {
+                "setupAndCompile": setup_cpu_r,
+                "inputReadAndPrep": input_prep_cpu_r,
+                "m1Extract": m1_extract_cpu_sec,
+                "m2Grouping": m2_group_cpu_sec,
+                "m2LedgerCommit": m2_ledger_cpu_sec,
+                "m2LedgerPeriodicCheckpointsIncluded": periodic_cp_cpu_sec,
+                "driverAndExport": driver_export_cpu_sec,
+                "exportStreamExplicit": round(export_stream_cpu_sec + gi_export_cpu_sec, 3),
+                "finalWalCheckpoint": final_cp_cpu_sec,
+            },
+            "stageBreakdownWallSec": {
+                "setupAndCompile": round(setup_compile_wall_sec, 3),
+                "inputReadAndPrep": round(input_prep_wall_sec, 3),
+                "m1Extract": m1_extract_wall_sec,
+                "m2LedgerCommit": m2_ledger_wall_sec,
+                "m2LedgerPeriodicCheckpointsIncluded": periodic_cp_wall_sec,
+                "exportStreamExplicit": round(export_stream_wall_sec + gi_export_wall_sec, 3),
+                "finalWalCheckpoint": final_cp_wall_sec,
+            },
+            "walCheckpoints": {
+                "periodicCount": len(periodic_checkpoints),
+                "periodicCpuSec": periodic_cp_cpu_sec,
+                "periodicWallSec": periodic_cp_wall_sec,
+                "maxPeriodicCpuMs": round(
+                    max((float(cp.get("cpuMs") or 0.0) for cp in periodic_checkpoints), default=0.0),
+                    3,
+                ),
+                "finalCheckpoint": final_wal_cp,
+            },
+        }
 
         report: dict[str, Any] = {
             "meta": {
@@ -1837,17 +2049,20 @@ async def run_offline_eval_v4(
                 "exportPredictionsPath": str(pred_out_path) if pred_out_path else None,
                 "exportGroupIndex": group_index_meta,
                 "exportFaultManifestPath": str(written_fault_manifest) if written_fault_manifest else None,
+                "preseededWorkDir": str(Path(preseeded_work_dir).expanduser().resolve()) if preseeded_work_dir else None,
+                "preseedInfo": preseed_info,
                 "workDir": str(target_dir),
                 "workDirRetained": bool(keep_work_dir or not auto_temp),
             },
+            "environment": env_info,
             "replayParity": replay_parity,
             **({"faultInjection": fault_injection_report} if fault_injection_report is not None else {}),
             "summary": {
                 "totalRecords": total,
                 "succeededRecords": succeeded,
                 "failedRecords": failed,
-                "wallSec": wall_sec,
-                "cpuSec": cpu_sec,
+                "wallSec": s4_total_wall_sec,
+                "cpuSec": s4_total_cpu_sec,
             },
             "callStats": {
                 "calls9bText": calls_9b_text,
@@ -1869,12 +2084,16 @@ async def run_offline_eval_v4(
                 "rejectedRate": round(span_rejected / max(1, span_checked), 4) if span_checked else 0.0,
             },
             **({"s3": s3_summary} if s3_summary is not None else {}),
+            "s4": s4_report,
+            **({"s5": s5_report} if s5_report is not None else {}),
             **({"storeTotals": store_totals} if store_totals is not None else {}),
         }
         if include_chunk_series:
             report["chunks"] = chunk_records
         return report
     finally:
+        if store is not None:
+            store.close()
         if auto_temp and not keep_work_dir:
             shutil.rmtree(target_dir, ignore_errors=True)
 
@@ -2273,6 +2492,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--work-dir", help="Isolated temporary SQLite output directory (auto-created if omitted).")
     p.add_argument("--keep-work-dir", action="store_true", help="Keep auto-created temporary directory after run.")
     p.add_argument("--allow-existing-work-dir", action="store_true", help="Allow reusing an existing work-dir.")
+    p.add_argument("--preseeded-work-dir", help="Existing pre-seeded scale SQLite work-dir to benchmark/extend (v4).")
+    p.add_argument("--preseed-target-groups", type=int, default=0, help="Top up independent benchmark DB to N actual groups before S3/S5 (v4).")
+    p.add_argument("--preseed-seed", type=int, default=20261213, help="Fixed deterministic RNG seed for pre-seeded scale DB top-up (default: 20261213).")
+    p.add_argument("--s3-tier-benchmark", action="store_true", help="Run §7.3 S3 4-tier (10k/50k/100k/200k) x 4-workload benchmark (+ 200k S5) and exit (v4).")
+    p.add_argument("--s3-tiers", default="10000,50000,100000,200000", help="Comma-separated target group tiers for --s3-tier-benchmark.")
+    p.add_argument("--s3-chunks-per-workload", type=int, default=20, help="Full 32-item chunks per workload per tier in --s3-tier-benchmark (default: 20).")
+    p.add_argument("--s5-benchmark-only", action="store_true", help="Run S5 real FastAPI serialized pagination benchmark against --preseeded-work-dir / --work-dir (optionally topping up with --preseed-target-groups) and exit (v4).")
+    p.add_argument("--wal-synchronous", choices=["NORMAL", "FULL", "EXTRA"], default="FULL", help="SQLite WAL synchronous mode for V4 writer (default: FULL).")
+    p.add_argument("--wal-checkpoint-interval", type=int, default=6, help="Controlled PASSIVE WAL checkpoint interval in chunks for V4 writer (default: 6).")
     p.add_argument("--s5-page-size", type=int, default=50, help="Page size for S5 pagination benchmark (default: 50).")
     p.add_argument("--s5-trials", type=int, default=10, help="Trials per S5 pagination scenario (default: 10).")
     p.add_argument("--progress-interval", type=int, default=25, help="Log progress to stderr every N chunks (0 disables).")
@@ -2283,7 +2511,98 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
     args = parser.parse_args(argv)
+
+    # Dedicated V4 S3 4-tier × 4-workload benchmark mode (plus optional 200k S5)
+    if args.s3_tier_benchmark:
+        tier_vals = [int(x.strip()) for x in str(args.s3_tiers).split(",") if x.strip()]
+        prof_snap = json.loads(Path(args.profile_json).expanduser().resolve().read_text(encoding="utf-8")) if args.profile_json else None
+        report = asyncio.run(
+            run_s3_tier_benchmark_v4(
+                work_dir=args.work_dir,
+                keep_work_dir=args.keep_work_dir,
+                v4_profile_dir=args.v4_profile_dir,
+                profile_bundle=prof_snap,
+                m2_release_path=args.m2_release,
+                tiers=tier_vals,
+                chunks_per_workload=args.s3_chunks_per_workload,
+                chunk_size=args.chunk_size,
+                seed=args.preseed_seed,
+                wal_synchronous=args.wal_synchronous,
+                checkpoint_interval_chunks=args.wal_checkpoint_interval,
+                run_s5_at_final_tier=(int(args.s5_trials) > 0),
+                s5_page_size=args.s5_page_size,
+                s5_trials=args.s5_trials,
+                include_chunks=args.include_chunks,
+            )
+        )
+        rendered = json.dumps(report, ensure_ascii=False, indent=2)
+        if args.output:
+            out_file = Path(args.output).expanduser().resolve()
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(rendered + "\n", encoding="utf-8")
+        print(rendered)
+        return 0
+
+    # Dedicated V4 S5 real FastAPI pagination benchmark mode (against preseeded or topped-up DB)
+    if args.s5_benchmark_only:
+        src_dir = args.preseeded_work_dir or args.work_dir
+        auto_tmp = src_dir is None
+        target_d = Path(tempfile.mkdtemp(prefix="pi_v4_s5_bench_")) if auto_tmp else Path(src_dir).expanduser().resolve()
+        if not auto_tmp:
+            _guard_temp_work_dir(target_d, allow_existing=True)
+            target_d.mkdir(parents=True, exist_ok=True)
+        store_s5 = ProductIntelStore(target_d)
+        try:
+            profs = store_s5.list_profiles(include_attributes=False)
+            if profs:
+                pid_s5 = profs[0]["id"]
+            else:
+                prof_snap = json.loads(Path(args.profile_json).expanduser().resolve().read_text(encoding="utf-8")) if args.profile_json else None
+                b_s5 = prof_snap if prof_snap is not None else load_v4_bundle_from_dir(args.v4_profile_dir or DEFAULT_V4_PROFILE_DIR)
+                p_obj, _ = import_v4_bundle_to_store(store_s5, b_s5, import_vocab=False)
+                pid_s5 = p_obj["id"]
+            seed_meta = None
+            if args.preseed_target_groups and int(args.preseed_target_groups) > 0:
+                seed_meta = seed_v4_scale_groups_db(
+                    store_s5,
+                    profile_id=pid_s5,
+                    target_groups=int(args.preseed_target_groups),
+                    seed=int(args.preseed_seed),
+                )
+            store_s5.close_v4_writer(checkpoint_truncate=True)
+            s5_rep = asyncio.run(
+                measure_s5_pagination_fastapi(
+                    store_s5,
+                    pid_s5,
+                    page_size=args.s5_page_size,
+                    trials=max(1, int(args.s5_trials)),
+                )
+            )
+            env_s5 = collect_runtime_environment(store_s5)
+            report = {
+                "meta": {
+                    "timestampUtc": _utc_now_iso(),
+                    "benchmark": "v4_m2_s5_fastapi_pagination",
+                    "profileId": pid_s5,
+                    "workDir": str(target_d),
+                    "preseedInfo": seed_meta,
+                },
+                "environment": env_s5,
+                "s5": s5_rep,
+            }
+        finally:
+            store_s5.close()
+            if auto_tmp and not args.keep_work_dir:
+                shutil.rmtree(target_d, ignore_errors=True)
+        rendered = json.dumps(report, ensure_ascii=False, indent=2)
+        if args.output:
+            out_file = Path(args.output).expanduser().resolve()
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(rendered + "\n", encoding="utf-8")
+        print(rendered)
+        return 0
 
     record_ids = load_record_ids_json(args.record_ids) if args.record_ids else None
     dataset_specs = parse_dataset_specs(
@@ -2419,6 +2738,8 @@ def main(argv: list[str] | None = None) -> int:
         ep.write_text(json.dumps(profile_snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if args.engine == "v4":
+        explicit_s5 = any(tok == "--s5-trials" or tok.startswith("--s5-trials=") for tok in raw_argv)
+        eff_s5_trials = int(args.s5_trials) if (args.mode == "mock" or explicit_s5) else 0
         report = asyncio.run(
             run_offline_eval_v4(
                 records=records,
@@ -2461,6 +2782,13 @@ def main(argv: list[str] | None = None) -> int:
                 strict_image_faults=args.strict_image_faults,
                 include_chunk_series=args.include_chunks,
                 progress_interval_chunks=args.progress_interval,
+                preseeded_work_dir=args.preseeded_work_dir,
+                preseed_target_groups=args.preseed_target_groups,
+                preseed_seed=args.preseed_seed,
+                s5_page_size=args.s5_page_size,
+                s5_trials=eff_s5_trials,
+                wal_synchronous=args.wal_synchronous,
+                wal_checkpoint_interval=args.wal_checkpoint_interval,
             )
         )
     else:
