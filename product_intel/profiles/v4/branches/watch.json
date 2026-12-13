@@ -449,7 +449,7 @@
       "code": "dial_color",
       "label": "表盘颜色",
       "description": "表盘底色颜色（16 个颜色大类 + 镂空/图案）",
-      "extractionHint": "提取表盘底色并归入 16 个颜色大类（黑色、白色、灰色、蓝色、红色、粉色、紫色、绿色、黄色、橙色、棕色、米色、金色、玫瑰金色、银色、拼色）或盘面工艺（镂空、图案）；不设独立贝母或镶钻大类，黑贝母->黑色、白贝母->白色、粉贝母->粉色、熊猫盘->拼色；若原文仅写「珍珠母贝/贝母/镶钻/满钻/密镶钻」而未说明底色则必须输出 null！严禁把表壳/表带颜色当成表盘颜色。",
+      "extractionHint": "提取表盘底色并归入 16 个颜色大类（黑色、白色、灰色、蓝色、红色、粉色、紫色、绿色、黄色、橙色、棕色、米色、金色、玫瑰金色、银色、拼色）或盘面工艺（镂空、图案）。腕表不单独标共用颜色，由 dial_color 承担：除明确写「X盘/X表盘/盘面」外，标题或属性中不带部件限定的单独颜色词（如「品牌 系列 瑞表 蓝色 型号 蓝色」「颜色/主颜色: 黑色」等颜色位）均应当作 dial_color 的文本依据并引用该颜色词为 span；标题同时有明确「X盘/X表盘」和其他颜色词时优先取盘面颜色。不设独立贝母或镶钻大类，黑贝母->黑色、白贝母->白色、粉贝母->粉色、熊猫盘->拼色；仅排除明确修饰表壳/表圈/外圈/表带/表链/表扣/指针/时标的颜色、纯金属材质词（如 18K玫瑰金/18K白金/精钢/镀金/间金）以及未说明底色的「珍珠母贝/贝母/镶钻/满钻/密镶钻」。",
       "required": false,
       "multiValue": false,
       "enabled": true,
@@ -489,18 +489,37 @@
       "parseConfig": {
         "structuredMode": "lock",
         "canonicalizeToCoarse": true,
-        "nestedKeyAliases": ["表盘颜色", "盘面颜色", "表盘"],
+        "nestedKeyAliases": ["表盘颜色", "盘面颜色", "表盘", "表盘色"],
         "stripSuffixes": ["表盘", "盘面", "盘"],
         "rejectExactValues": ["镶钻", "满钻", "密镶钻", "钻盘", "带钻", "钻石", "珍珠母贝", "贝母", "天然珍珠母贝", "珍珠贝母"],
         "bypassLocalExcludeIfSpanPatterns": ["盘", "表盘", "盘面", "镂空"],
-        "excludeLocalPrefixPatterns": ["(?:表壳|表圈|外圈|字圈|表带|表链|表扣|指针|时标|刻度)[:：\\s]*$"],
-        "excludeLocalSuffixPatterns": ["^(?:色)?(?:表壳|表圈|外圈|字圈|表带|表链|皮带|胶带|钢带|表扣|指针|时标|刻度)"],
-        "localPrefixWindowChars": 6,
-        "localSuffixWindowChars": 6,
+        "excludeSpanPatterns": [
+          "(?:(?:24|22|18|14|10|9)\\s*[kK]|(?:Au|AU|G)?750|Pt\\s*950|950铂|镀|包|间)(?!.*(?:盘|面))",
+          "^(?:白金|玫瑰金|粉红金|红金|黄金|铂金|镀银|间金|蓝宝石|红宝石|祖母绿)$"
+        ],
+        "excludeLocalPrefixPatterns": [
+          "(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|表扣|表冠|表底|表镜|机芯|指针|时标|刻度)(?:颜色|材质|色彩)?[:：\\s]*$",
+          "(?:(?:24|22|18|14|10|9)\\s*[kK]|(?:Au|AU|G)?750|镀|包|间)$"
+        ],
+        "excludeLocalSuffixPatterns": [
+          "^(?:\\s)?(?:色)?(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|橡胶带|钢带|表扣|表冠|指针|时标|刻度)",
+          "^(?:色)?[^\\s,，;；/、盘]{1,6}(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|橡胶带|钢带|表扣|表冠|指针|时标|刻度)",
+          "^(?:色)?圈(?![子])"
+        ],
+        "localPrefixWindowChars": 12,
+        "localSuffixWindowChars": 10,
         "lexiconResolvePolicy": {
           "enablePhraseResolution": true,
           "multiDistinctTargetConceptId": "color_multicolor",
           "multiSplitRegex": "[/／、,，;；+＋&＆与和及配拼撞]+",
+          "compactTwoTokenMap": {
+            "黑": "color_black", "白": "color_white", "红": "color_red", "蓝": "color_blue",
+            "绿": "color_green", "黄": "color_yellow", "棕": "color_brown", "咖": "color_brown",
+            "灰": "color_gray", "粉": "color_pink", "紫": "color_purple", "橙": "color_orange",
+            "橘": "color_orange", "米": "color_beige", "金": "color_gold", "银": "color_silver"
+          },
+          "compactTwoTokenExclude": ["蓝绿", "绿蓝", "黄绿", "绿黄", "灰蓝", "灰绿", "红棕", "灰棕", "米灰", "紫蓝", "青蓝", "红金", "黄金", "白金", "灰金"],
+          "compactTwoTokenStripSuffixes": ["色", "系"],
           "preNormalizePatterns": [
             {"pattern": "(黑|白|蓝|绿|灰|银|金|红|棕|粉|紫|米|黄|橙)面(?![料质])", "replacement": "\\1盘"}
           ],
@@ -509,14 +528,53 @@
           "minScanSurfaceLen": 2
         },
         "fallbackScan": {
-          "fields": ["title", "sku_name", "properties_text", "arguments_text"],
+          "deferAfterPrimary": true,
           "mode": "lexicon_scan",
           "minScanSurfaceLen": 2,
-          "requireMatchPatterns": ["(?:表?盘|盘面|镂空|熊猫)"],
-          "maskRegexes": [
-            "(?<![黑白粉蓝绿黄红紫灰银金])(?:天然)?(?:珍珠)?母贝(?:表?盘)?",
-            "(?:密?镶|满|带)钻(?:表?盘)?",
-            "[^,，;；\\s]{0,6}(?:表壳|表圈|外圈|字圈|表带|表链|表扣|指针|时标|刻度)"
+          "passes": [
+            {
+              "fields": ["title", "sku_name", "sub_name", "alias_name", "properties_text", "arguments_text"],
+              "requireMatchPatterns": ["(?:表?盘|盘面|镂空|熊猫)"],
+              "maskRegexes": [
+                "(?<![黑白粉蓝绿黄红紫灰银金])(?:天然)?(?:珍珠)?母贝(?:表?盘)?",
+                "(?:密?镶|满|带)钻(?:表?盘)?",
+                "(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|表扣|表冠|表底|表镜|机芯|指针|时标|刻度)[^;；,，\\n:：]{0,6}\\s*[:：][^;；,，\\n]*",
+                "[^,，;；\\s盘]{0,8}(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|橡胶带|钢带|表扣|表冠|指针|时标|刻度)"
+              ]
+            },
+            {
+              "fields": [
+                "title", "sku_name", "sub_name", "alias_name",
+                "properties_map.主颜色", "properties_map.颜色", "properties_map.色系", "properties_map.色彩",
+                "arguments_map.主颜色", "arguments_map.颜色",
+                "properties_text", "arguments_text"
+              ],
+              "allowAdjacentConcatMulti": false,
+              "allowStandaloneTokenScan": true,
+              "excludeStandaloneTokens": ["米"],
+              "maskExtractedAttrs": [
+                "brand", "series", "case_material", "bezel_material",
+                "crystal_material", "strap_material", "buckle_type",
+                "model_code", "movement_model"
+              ],
+              "maskRegexes": [
+                "(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|表扣|表冠|表底|表镜|机芯|指针|时标|刻度)[^;；,，\\n:：]{0,6}\\s*[:：][^;；,，\\n]*",
+                "[^,，;；\\s盘]{0,8}(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|橡胶带|钢带|表扣|表冠|指针|时标|刻度)",
+                "(?:黑|白|红|蓝|绿|黄|粉|紫|橙|棕|咖|灰|米|金|银|玫瑰金|间金)色?\\s+(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|橡胶带|钢带|表扣|表冠|指针|时标|刻度)",
+                "(?:红蓝|黑蓝|黑绿|绿黑|黑灰|棕黑|黑|绿|蓝|红|白|金|灰)圈(?![子])",
+                "(?:24|22|18|14|10|9)\\s*[kK]\\s*(?:玫瑰金|红金|粉红金|黄金|白金|三色金|间金|金)?",
+                "(?:Au|AU|G)\\s*(?:750|585|999|990)\\s*(?:玫瑰金|红金|黄金|白金|金)?",
+                "(?:Pt|PT)\\s*(?:950|900)\\s*(?:铂金)?",
+                "镀(?:18[kK])?(?:玫瑰金|黄金|白金|铂金|钯金|铑|金|银|黑)",
+                "(?:精钢|不锈钢|316L|904L|黄金|玫瑰金|白金)?间金",
+                "(?:蓝|红)宝石(?:水晶|玻璃|表镜)?",
+                "(?<![黑白粉蓝绿黄红紫灰银金])(?:天然)?(?:珍珠)?母贝(?:表?盘)?",
+                "(?:密?镶|满|带)钻(?:表?盘)?"
+              ],
+              "excludePatterns": [
+                "^(?:白金|玫瑰金|粉红金|红金|黄金|铂金|镀银|祖母绿|格纹|老花|双色|三色|渐变)$"
+              ]
+            }
           ]
         },
         "coarseCategoryRules": [
