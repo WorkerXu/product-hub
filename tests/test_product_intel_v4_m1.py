@@ -195,6 +195,7 @@ def test_v4_engine_modules_zero_hardcoded_domain_terms() -> None:
         "v4_extractor.py",
         "v4_export.py",
         "v4_engine.py",
+        "v4_fault_injection.py",
     ]
     forbidden_terms = [
         "腕表", "箱包", "首饰", "服装", "鞋靴", "配饰", "非主品类",
@@ -2044,3 +2045,685 @@ def test_v4_end_to_end_attr_eval_scorer_a1_a5_zero_oov() -> None:
     assert report["metrics"]["A4"]["status"] == "pass"
     assert len(report.get("pending_review") or []) == 0
     assert sum(c["answered"] for c in report["metrics"]["A5"]["cells"].values()) == 0
+
+
+def _make_empty_9b_transport() -> MockModelTransport:
+    """Return a mock transport where 9B returns empty/null slots so CPU rules & fallbacks are tested strictly."""
+
+    def _handler(body: dict[str, Any], _n: int) -> httpx.Response:
+        rf = body.get("response_format") or {}
+        schema_name = str((rf.get("json_schema") or {}).get("name") or "")
+        if schema_name == "v4_route_classification":
+            payload = {
+                "saleObject": "手提包",
+                "evidence": "手提包",
+                "relation": "whole_product",
+                "category": "箱包",
+                "textImageConflict": False,
+                "confidence": "medium",
+            }
+        else:
+            props = ((rf.get("json_schema") or {}).get("schema") or {}).get("properties") or {}
+            payload = {
+                k: (
+                    {"source_field": "", "span": "", "values": []}
+                    if "values" in (v.get("properties") or {})
+                    else {"source_field": "", "span": "", "value": None}
+                )
+                for k, v in props.items()
+            }
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl_empty_9b",
+                "object": "chat.completion",
+                "model": "mock-9b",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+            },
+        )
+
+    return MockModelTransport(fault_injector=_handler)
+
+
+def test_v4_m1_rework_cause1_model_code_variants() -> None:
+    """Cause 1: model_code glued after color/CJK, end-of-title, space-segmented, trailing isolated F, rejections."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
+
+    # 1. Glued after color word in title (9B misses -> fallbackScan recovers)
+    r1 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mc_glued_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "LOUIS VUITTON/路易威登", "title": "路易威登 老花 棕色M45678 单肩包"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r1["attributes"]["model_code"]["value"] == "M45678"
+
+    # 2. Space-segmented model code at end of title
+    r2 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mc_space_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "GUCCI/古驰", "title": "古驰 黑色 小牛皮 手提包 505342 CWGEX"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r2["attributes"]["model_code"]["value"] == "505342 CWGEX"
+
+    # 3. Glued after color word + trailing isolated ' F' stripped (only isolated F!)
+    r3 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mc_shoe_f", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "NIKE/耐克", "title": "耐克 运动鞋 白色DZ5485-612 F"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r3["attributes"]["model_code"]["value"] == "DZ5485-612"
+
+    # 4. Attached 'F' without space is preserved (not stripped)
+    r4 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mc_shoe_attached_f", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "NIKE/耐克", "title": "耐克 运动鞋 白色DZ5485-612F"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r4["attributes"]["model_code"]["value"] == "DZ5485-612F"
+
+    # 5. Two-segment code at end of shoe title (left+right extension)
+    r5 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mc_shoe_2seg", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "GUCCI/古驰", "title": "古驰 小牛皮 板鞋 654321 AAA01"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r5["attributes"]["model_code"]["value"] == "654321 AAA01"
+
+    # 6. Rejections: dimensions, all-zero, shoe size EU42, pure CJK
+    r6 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mc_rej_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "CELINE/赛琳", "title": "赛琳 黑色 小牛皮 单肩包 25x14x9cm 00000"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r6["attributes"]["model_code"]["status"] == "missing"
+
+    r7 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mc_rej_size", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "NIKE/耐克", "title": "耐克 黑色 运动鞋 EU42"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r7["attributes"]["model_code"]["status"] == "missing"
+
+
+def test_v4_m1_rework_cause2_hard_negative_routing() -> None:
+    """Cause 2 (R1.2): watch-source oversized/clock -> 非主品类; hooked small leather goods -> 箱包; real charm -> 配饰."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
+
+    # 1. Watch source with oversized structured diameter (135mm) and no "座钟" text -> 非主品类
+    r_diam = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "hn_diam", "sourceDataset": "xbiao_watch_products", "item": {"brand_name": "百达翡丽", "series_name": "圆顶系列", "case_diameter_raw": "135mm", "movement_type": "机械", "title": "百达翡丽 圆顶系列 机械 135mm"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_diam["category"] == "非主品类"
+    assert r_diam["trace"]["route"]["method"] == "cpu"
+
+    # 2. Watch source with clock / Atmos series name -> 非主品类
+    for rid, sname in [("hn_clock", "Table Clock"), ("hn_atmos", "Atmos Classique")]:
+        rc = asyncio.run(
+            run_single_v4(
+                compiled=compiled,
+                record={"recordId": rid, "sourceDataset": "xbiao_watch_products", "item": {"brand_name": "积家", "series_name": sname, "movement_type": "机械", "title": f"积家 {sname} 经典"}, "images": []},
+                model_client=client,
+                allow_visual_routing=False,
+            )
+        )
+        assert rc["category"] == "非主品类"
+        assert rc["trace"]["route"]["method"] == "cpu"
+
+    # 3. Small leather goods with hooks + bag dimensions -> 箱包 (not 配饰)
+    r_phone = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "hn_phone", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "PRADA", "title": "普拉达 黑色 尼龙 带挂钩 手机袋", "size_length": "11", "size_width": "2.5", "size_height": "18"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_phone["category"] == "箱包"
+
+    r_card = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "hn_card", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "CELINE", "title": "赛琳 棕色 涂层帆布 配挂钩 卡片小袋", "size_length": "13", "size_width": "1", "size_height": "9"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_card["category"] == "箱包"
+
+    # 4. Actual bag charm -> 配饰
+    r_charm = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "hn_charm", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "HERMES", "title": "爱马仕 小羊皮 Rodeo 包挂件 棕色"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_charm["category"] == "配饰"
+
+
+def test_v4_m1_rework_cause3_jewelry_metal_material_and_series() -> None:
+    """Cause 3 + 首饰.series: purity word orders, R4.2 first-listed composite, color-concat isolation, series FP guard."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
+
+    # 1. 黄金750 -> 18K黄金 + 贵金属 (even with coarse structured 材质=750)
+    r_750y = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "j_750y", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "CARTIER", "series_name": "LOVE", "title": "卡地亚 LOVE 黄金750 手镯", "properties_map": {"材质": "750"}}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_750y["attributes"]["metal"]["value"] == "18K黄金"
+    assert r_750y["attributes"]["material"]["value"] == "贵金属"
+
+    # 2. 白18K金 / 750玫瑰金 preserve exact purity + tint (never collapse to hypernym)
+    r_w18 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "j_w18", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "CARTIER", "title": "卡地亚 白18K金 钻石 戒指"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_w18["attributes"]["metal"]["value"] == "18K白金"
+    assert r_w18["attributes"]["material"]["value"] == "贵金属"
+
+    # 3. Non-precious composite R4.2 first-listed: 珐琅 镀钯金 -> 珐琅; 合金/镀银/镀金,皮 -> 合金
+    r_enamel = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "j_enamel", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 珐琅 镀钯金 手镯"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_enamel["attributes"]["material"]["value"] == "珐琅"
+    assert r_enamel["attributes"]["metal"]["status"] == "missing"
+
+    r_alloy = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "j_alloy", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 合金/镀银/镀金,皮 项链"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_alloy["attributes"]["material"]["value"] == "合金"
+    assert r_alloy["attributes"]["metal"]["status"] == "missing"
+
+    # 4. Color concatenation 玫瑰金绿色 -> color=拼色, NO metal, NO material
+    r_cc = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "j_cc", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 玫瑰金绿色 耳环", "properties_map": {"主颜色": "玫瑰金绿色"}, "properties_text": "主颜色: 玫瑰金绿色"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_cc["attributes"]["color"]["value"] == "拼色"
+    assert r_cc["attributes"]["metal"]["status"] == "missing"
+    assert r_cc["attributes"]["material"]["status"] == "missing"
+
+    # 5. 首饰.series false positive guard (no spurious series from 玫瑰金 / 19号)
+    r_sfp1 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "j_sfp1", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "PIAGET/伯爵", "title": "伯爵 18K玫瑰金 钻石 项链"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_sfp1["attributes"]["series"]["status"] == "missing"
+
+    r_sfp2 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "j_sfp2", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "CHANEL/香奈儿", "title": "香奈儿 金属 19号 戒指"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_sfp2["attributes"]["series"]["status"] == "missing"
+
+
+def test_v4_m1_rework_cause4_and_cause5_multicolor_and_materials() -> None:
+    """Cause 4 (R5.1 multicolor + apparel ruling) & Cause 5 (EVA sole override, finer calfskin, 绒面->麂皮)."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
+
+    # Cause 4: structured and text multi-color -> 拼色
+    for rid, cat, key, col_val, title in [
+        ("mc_c1", "箱包", "主颜色", "红色/白色", "古驰 单肩包"),
+        ("mc_c2", "箱包", "颜色", "黑及金", "香奈儿 手提包"),
+        ("mc_c3", "箱包", "颜色", "金色,黑色", "迪奥 斜挎包"),
+        ("mc_c4", "鞋靴", "主颜色", "黑色/白色/红色", "耐克 运动鞋"),
+    ]:
+        r = asyncio.run(
+            run_single_v4(
+                compiled=compiled,
+                record={"recordId": rid, "sourceDataset": "std_sku_products", "item": {"category_name": cat, "brand_name": "GUCCI", "title": title, "properties_map": {key: col_val}}, "images": []},
+                model_client=client,
+                allow_visual_routing=False,
+            )
+        )
+        assert r["attributes"]["color"]["value"] == "拼色", f"{rid} expected 拼色, got {r['attributes']['color']}"
+
+    # Apparel ruling preserved: description mentions 拼色, trailing color slot says 蓝色 -> 蓝色
+    r_app = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mc_apparel", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "服装", "brand_name": "PRADA", "title": "普拉达 条纹拼色针织开衫 女 蓝色"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_app["attributes"]["color"]["value"] == "蓝色"
+
+    # Cause 5a: EVA sole in structured field overridden by title upper material 小牛皮
+    r_eva = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mat_eva", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "GUCCI", "material_name": "EVA", "title": "古驰 白色 小牛皮 运动鞋"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_eva["attributes"]["material"]["value"] == "小牛皮"
+
+    # Cause 5b: Same-entity finer subtype refinement (小牛皮 -> 粒面小牛皮 / 光滑小牛皮 / 蜡质小牛皮)
+    r_fine_shoe = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mat_fine_shoe", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "HERMES", "material_name": "小牛皮", "title": "爱马仕 黑色 粒面小牛皮 乐福鞋"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_fine_shoe["attributes"]["material"]["value"] == "粒面小牛皮"
+
+    r_fine_bag = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mat_fine_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "CELINE", "material_name": "小牛皮", "title": "赛琳 黑色 光滑小牛皮 单肩包"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_fine_bag["attributes"]["material"]["value"] == "光滑小牛皮"
+
+    # Cause 5c: 绒面 -> 麂皮
+    r_suede = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "mat_suede", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "TOD'S", "material_name": "绒面", "title": "托德斯 棕色 绒面 豆豆鞋"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_suede["attributes"]["material"]["value"] == "麂皮"
+
+
+def test_v4_m1_rework_cause6_7_8_and_dial_color() -> None:
+    """Cause 6 (functions R8.3), Cause 7 (movement_model R4.5), Cause 8 (luggage dimensions_cm), watch dial_color."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+
+    def _hallucinating_datejust_9b(body: dict[str, Any], _n: int) -> httpx.Response:
+        rf = body.get("response_format") or {}
+        props = ((rf.get("json_schema") or {}).get("schema") or {}).get("properties") or {}
+        out: dict[str, Any] = {
+            k: ({"source_field": "", "span": "", "values": []} if "values" in (v.get("properties") or {}) else {"source_field": "", "span": "", "value": None})
+            for k, v in props.items()
+        }
+        user_msg = str((body.get("messages") or [{}])[-1].get("content") or "")
+        if "日志型" in user_msg and "functions" in out:
+            # Simulate 9B hallucinating 日期显示 from non-synonym series name 日志型
+            out["functions"] = {"source_field": "title", "span": "日志型", "values": ["日期显示"]}
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl_c678",
+                "object": "chat.completion",
+                "model": "mock-9b",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(out, ensure_ascii=False)}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+            },
+        )
+
+    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport(fault_injector=_hallucinating_datejust_9b))
+
+    # Cause 6 + dial_color fallback: 日志型 + 上市年份/发售日期 -> functions MUST be missing; 蓝盘 -> dial_color=蓝色
+    r_dj = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "fn_dj",
+                "sourceDataset": "std_sku_products",
+                "item": {
+                    "category_name": "腕表",
+                    "brand_name": "ROLEX/劳力士",
+                    "series_name": "日志型",
+                    "title": "劳力士 日志型 精钢表壳 蓝盘 36mm 自动机械腕表",
+                    "properties_map": {"上市年份": "2022", "发售日期": "2022-05"},
+                    "properties_text": "上市年份: 2022; 发售日期: 2022-05",
+                },
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_dj["attributes"]["functions"]["status"] == "missing"
+    assert r_dj["attributes"]["dial_color"]["value"] == "蓝色"
+
+    # Cause 6 explicit lexicon synonyms ARE extracted
+    r_fn_ok = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "fn_ok",
+                "sourceDataset": "xbiao_watch_products",
+                "item": {
+                    "brand_name": "欧米茄",
+                    "series_name": "超霸",
+                    "title": "欧米茄 超霸 计时码表 月相 42mm 腕表",
+                    "functions": "日期显示",
+                    "raw_specs": {"表底": "背透"},
+                },
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert set(r_fn_ok["attributes"]["functions"]["value"]) == {"日期显示", "计时", "月相", "透底"}
+
+    # Cause 7: movement_model short 3-letter alpha code & ligne ''' notation
+    for rid, mm_raw, exp_mm in [
+        ("mm_eta", "ETA", "ETA"),
+        ("mm_l1", "13''' 200", "13 200"),
+        ("mm_l2", "11½'''", "11 1/2"),
+    ]:
+        rm = asyncio.run(
+            run_single_v4(
+                compiled=compiled,
+                record={
+                    "recordId": rid,
+                    "sourceDataset": "xbiao_watch_products",
+                    "item": {
+                        "brand_name": "浪琴",
+                        "movement_type": "自动机械",
+                        "movement_model": mm_raw,
+                        "case_diameter_raw": "40mm",
+                        "title": "浪琴 精钢表壳 银色表盘 40mm 腕表",
+                    },
+                    "images": [],
+                },
+                model_client=client,
+                allow_visual_routing=False,
+            )
+        )
+        assert rm["attributes"]["movement_model"]["value"] == exp_mm
+        assert rm["attributes"]["dial_color"]["value"] == "银色"
+
+    # Cause 8: luggage single-axis dimensions_cm (17寸 / 28英寸) from structured size_name & title
+    r_lug1 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "lug_17", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "RIMOWA", "size_name": "17寸", "title": "日默瓦 银色 铝镁合金 17寸 拉杆箱"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_lug1["attributes"]["dimensions_cm"]["value"] == "17寸"
+
+    r_lug2 = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "lug_28", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "箱包", "brand_name": "RIMOWA", "title": "日默瓦 黑色 聚碳酸酯 28英寸 旅行箱"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_lug2["attributes"]["dimensions_cm"]["value"] == "28英寸"
+
+
+def test_v4_m1_rework_cause9_a11_fault_injection_mock_replay_and_cli(tmp_path: Path) -> None:
+    """Cause 9 (A11): deterministic offline fault injection across all 6 fault types in mock, replay v2, and CLI."""
+    from io import BytesIO
+    from PIL import Image
+
+    from product_intel.offline_eval import main as offline_eval_main
+    from product_intel.offline_eval import run_offline_eval_v4
+    from product_intel.v4_fault_injection import A11_FAULT_TYPES
+    from tools.attr_eval.cli import main as attr_eval_main
+    from tools.attr_eval.lexicon import load_lexicon
+    from tools.attr_eval.schema import load_fault_manifest, load_predictions_jsonl
+    from tools.attr_eval.score import evaluate_suite
+
+    # Build a valid 128x128 synthetic PNG for recording a clean v2 replay bundle
+    png_buf = BytesIO()
+    Image.new("RGB", (128, 128), color=(90, 140, 210)).save(png_buf, format="PNG")
+    ok_png = png_buf.getvalue()
+
+    records: list[dict[str, Any]] = [
+        # 2 ambiguous records with images -> trigger visual 4B routing (eligible for image_fetch_failed + LLM route faults)
+        {
+            "id": "a11_vis_1",
+            "datasetName": "lxa_market_products",
+            "payload": {"category_name": "奢侈品", "brand_name": "GUCCI", "title": "GUCCI 2024新款 经典款"},
+            "images": ["http://img.offline.local/vis1.png"],
+        },
+        {
+            "id": "a11_vis_2",
+            "datasetName": "lxa_market_products",
+            "payload": {"category_name": "奢侈品", "brand_name": "PRADA", "title": "PRADA 经典黑色"},
+            "images": ["http://img.offline.local/vis2.png"],
+        },
+        # 6 CPU-routed records with unconsumed text -> trigger 9B extraction
+        {
+            "id": "a11_bag_1",
+            "datasetName": "lxa_market_products",
+            "payload": {"category_name": "箱包", "brand_name": "CHANEL", "title": "香奈儿 黑色 小羊皮 单肩包"},
+            "images": [],
+        },
+        {
+            "id": "a11_bag_2",
+            "datasetName": "lxa_market_products",
+            "payload": {"category_name": "箱包", "brand_name": "DIOR", "title": "迪奥 白色 小牛皮 手提包"},
+            "images": [],
+        },
+        {
+            "id": "a11_shoe_1",
+            "datasetName": "lxa_market_products",
+            "payload": {"category_name": "鞋靴", "brand_name": "NIKE", "title": "耐克 白色 运动鞋"},
+            "images": [],
+        },
+        {
+            "id": "a11_shoe_2",
+            "datasetName": "lxa_market_products",
+            "payload": {"category_name": "鞋靴", "brand_name": "GUCCI", "title": "古驰 黑色 小牛皮 乐福鞋"},
+            "images": [],
+        },
+        {
+            "id": "a11_jwl_1",
+            "datasetName": "std_sku_products",
+            "payload": {"category_name": "首饰", "brand_name": "CARTIER", "title": "卡地亚 18K玫瑰金 手镯"},
+            "images": [],
+        },
+        {
+            "id": "a11_watch_1",
+            "datasetName": "std_sku_products",
+            "payload": {"category_name": "腕表", "brand_name": "ROLEX", "title": "劳力士 精钢 蓝盘 40mm 腕表"},
+            "images": [],
+        },
+    ]
+
+    lex_dir = Path(__file__).resolve().parents[1] / "docs" / "attr-vocab" / "v3"
+    lex = load_lexicon(lex_dir)
+
+    # 1. Mock mode A11 fault injection (zero external network, all 6 fault types)
+    mock_manifest_path = tmp_path / "a11_mock_manifest.json"
+    mock_preds_path = tmp_path / "a11_mock_preds.jsonl"
+    mock_report = asyncio.run(
+        run_offline_eval_v4(
+            records=records,
+            mode="mock",
+            concurrency=2,
+            fault_inject_preset="a11",
+            fault_count_per_type=1,
+            fault_seed=42,
+            export_fault_manifest_path=mock_manifest_path,
+            export_predictions_path=mock_preds_path,
+        )
+    )
+    assert mock_report["faultInjection"]["allFired"] is True
+    assert mock_report["faultInjection"]["plannedCount"] == len(A11_FAULT_TYPES)
+    assert mock_report["faultInjection"]["firedCount"] == len(A11_FAULT_TYPES)
+    assert mock_report["summary"]["failedRecords"] == len(A11_FAULT_TYPES)
+    assert mock_report["summary"]["succeededRecords"] == len(records) - len(A11_FAULT_TYPES)
+
+    mock_faults = load_fault_manifest(mock_manifest_path)
+    mock_preds = load_predictions_jsonl(mock_preds_path, lexicon=lex)
+    assert {f.fault_type for f in mock_faults} == set(A11_FAULT_TYPES)
+    mock_eval = evaluate_suite(lexicon=lex, fault_injections=mock_faults, fault_predictions=mock_preds)
+    assert mock_eval["metrics"]["A11"]["status"] == "pass"
+    assert mock_eval["metrics"]["A11"]["rate"] == 1.0
+    assert mock_eval["metrics"]["A11"]["marked_failed"] == len(A11_FAULT_TYPES)
+
+    # 2. Record a clean v2 replay bundle (using offline mock transports), then inject all 6 faults in strict replay mode!
+    bundle_path = tmp_path / "clean_v2_bundle.db"
+    img_transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, content=ok_png, headers={"content-type": "image/png"}, request=req)
+    )
+    rec_report = asyncio.run(
+        run_offline_eval_v4(
+            records=records,
+            mode="record",
+            record_db_path=bundle_path,
+            replay_format="v2",
+            concurrency=2,
+            include_images=True,
+            transport=_make_empty_9b_transport(),
+            image_transport=img_transport,
+        )
+    )
+    assert rec_report["summary"]["succeededRecords"] == len(records)
+    assert rec_report["summary"]["failedRecords"] == 0
+
+    replay_manifest_path = tmp_path / "a11_replay_manifest.json"
+    replay_preds_path = tmp_path / "a11_replay_preds.jsonl"
+    replay_report = asyncio.run(
+        run_offline_eval_v4(
+            records=None,  # loaded from frozen v2 bundle snapshots!
+            mode="replay",
+            replay_db_path=bundle_path,
+            replay_format="v2",
+            concurrency=2,
+            include_images=True,
+            fault_inject_preset="a11",
+            fault_count_per_type=1,
+            fault_seed=7,
+            export_fault_manifest_path=replay_manifest_path,
+            export_predictions_path=replay_preds_path,
+        )
+    )
+    assert replay_report["faultInjection"]["allFired"] is True
+    assert replay_report["faultInjection"]["firedCount"] == len(A11_FAULT_TYPES)
+    assert replay_report["summary"]["failedRecords"] == len(A11_FAULT_TYPES)
+    assert replay_report["summary"]["succeededRecords"] == len(records) - len(A11_FAULT_TYPES)
+    # Non-injected records MUST keep 100% replay parity!
+    assert replay_report["replayParity"]["mismatchedRecords"] == 0
+    assert replay_report["replayParity"]["skippedInjectedRecords"] == len(A11_FAULT_TYPES)
+
+    # Verify end-to-end through official tools/attr_eval CLI `score --fault-manifest ... --fault-predictions ...`!
+    score_json_path = tmp_path / "a11_cli_score.json"
+    rc_score = attr_eval_main(
+        [
+            "score",
+            "--lexicon",
+            str(lex_dir),
+            "--fault-manifest",
+            str(replay_manifest_path),
+            "--fault-predictions",
+            str(replay_preds_path),
+            "--out-json",
+            str(score_json_path),
+        ]
+    )
+    assert rc_score == 0
+    score_data = json.loads(score_json_path.read_text(encoding="utf-8"))
+    assert score_data["metrics"]["A11"]["status"] == "pass"
+    assert score_data["metrics"]["A11"]["rate"] == 1.0
+    assert sorted(score_data["metrics"]["A11"]["by_fault_type"].keys()) == sorted(A11_FAULT_TYPES)
+
+    # 3. Verify CLI end-to-end (`offline_eval.main`) in replay mode with --fault-inject-preset a11
+    cli_manifest = tmp_path / "cli_a11_manifest.json"
+    cli_preds = tmp_path / "cli_a11_preds.jsonl"
+    cli_out = tmp_path / "cli_a11_report.json"
+    rc_cli = offline_eval_main(
+        [
+            "--engine",
+            "v4",
+            "--mode",
+            "replay",
+            "--replay-db",
+            str(bundle_path),
+            "--default-model",
+            "tencent/WeMM-Ecom-9B-FP8",
+            "--advanced-model",
+            "Qwen/Qwen3-VL-4B-Instruct-FP8",
+            "--fault-inject-preset",
+            "a11",
+            "--fault-seed",
+            "42",
+            "--export-fault-manifest",
+            str(cli_manifest),
+            "--export-predictions",
+            str(cli_preds),
+            "--output",
+            str(cli_out),
+        ]
+    )
+    assert rc_cli == 0
+    cli_rep = json.loads(cli_out.read_text(encoding="utf-8"))
+    assert cli_rep["faultInjection"]["allFired"] is True
+    assert cli_rep["summary"]["failedRecords"] == len(A11_FAULT_TYPES)
+    cli_eval = evaluate_suite(
+        lexicon=lex,
+        fault_injections=load_fault_manifest(cli_manifest),
+        fault_predictions=load_predictions_jsonl(cli_preds, lexicon=lex),
+    )
+    assert cli_eval["metrics"]["A11"]["status"] == "pass"
+    assert cli_eval["metrics"]["A11"]["rate"] == 1.0

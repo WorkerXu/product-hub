@@ -58,6 +58,16 @@ from product_intel.store import ProductIntelStore
 from product_intel.v3_engine import run_batch_v3
 from product_intel.v4_engine import _compact_v4_semantic_result, run_batch_v4
 from product_intel.v4_export import export_v4_predictions_jsonl
+from product_intel.v4_fault_injection import (
+    A11_FAULT_TYPES,
+    FaultInjectingImageTransport,
+    FaultInjectingModelClient,
+    FaultInjectingTransport,
+    V4FaultController,
+    V4FaultPlan,
+    build_a11_fault_plan,
+    load_v4_fault_plan,
+)
 from product_intel.v4_profile import (
     DEFAULT_V4_PROFILE_DIR,
     import_v4_bundle_to_store,
@@ -1123,10 +1133,36 @@ async def run_offline_eval_v4(
     multi_group_format: str = "list",
     transport: httpx.AsyncBaseTransport | None = None,
     image_transport: httpx.AsyncBaseTransport | None = None,
+    fault_inject_preset: str | None = None,
+    fault_manifest_in: str | Path | None = None,
+    export_fault_manifest_path: str | Path | None = None,
+    fault_types: list[str] | tuple[str, ...] | None = None,
+    fault_count_per_type: int = 1,
+    fault_seed: int = 42,
+    strict_image_faults: bool = False,
 ) -> dict[str, Any]:
     """Run V4 M1 offline evaluation (mock, record, or strict replay) into an isolated temp SQLite dir."""
     if mode not in ("replay", "mock", "record"):
         raise ValueError(f"Unsupported V4 eval mode: {mode!r}. Expected 'replay', 'mock', or 'record'.")
+    if fault_inject_preset and fault_manifest_in:
+        raise ValueError("Specify either fault_inject_preset or fault_manifest_in, not both.")
+    if fault_inject_preset and fault_inject_preset != "a11":
+        raise ValueError(f"Unsupported fault_inject_preset: {fault_inject_preset!r}. Expected 'a11'.")
+    if (fault_inject_preset or fault_manifest_in) and mode == "record":
+        raise ValueError("Offline fault injection is only supported in 'mock' or 'replay' mode, not 'record'.")
+
+    preloaded_fault_plan: V4FaultPlan | None = (
+        load_v4_fault_plan(fault_manifest_in) if fault_manifest_in is not None else None
+    )
+    requested_fault_types: list[str] = (
+        [str(t).strip() for t in fault_types if str(t).strip()]
+        if fault_types
+        else list(A11_FAULT_TYPES)
+    )
+    needs_image_fault = bool(
+        (preloaded_fault_plan is not None and any(e.fault_type == "image_fetch_failed" for e in preloaded_fault_plan.entries))
+        or (fault_inject_preset == "a11" and "image_fetch_failed" in requested_fault_types)
+    )
 
     resolved_replay_db: Path | None = None
     if mode == "replay":
@@ -1197,7 +1233,7 @@ async def run_offline_eval_v4(
         _guard_temp_work_dir(target_dir, allow_existing=allow_existing_work_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
 
-    use_images = (mode != "mock") if include_images is None else bool(include_images)
+    use_images = (mode != "mock" or needs_image_fault) if include_images is None else bool(include_images)
     chunk_sz = max(1, int(chunk_size))
 
     try:
@@ -1223,14 +1259,61 @@ async def run_offline_eval_v4(
         bundle = profile_bundle if profile_bundle is not None else load_v4_bundle_from_dir(v4_profile_dir or DEFAULT_V4_PROFILE_DIR)
         profile, compiled = import_v4_bundle_to_store(store, bundle)
 
+        all_v4_inputs: list[dict[str, Any]] = []
+        expected_ids: list[str] = []
+        for norm in normalized_records:
+            ds = norm["datasetName"]
+            payload = norm["payload"]
+            binding = compiled.bindings_by_dataset.get(ds) or {}
+            txt, imgs = extract_text_and_images_from_record(
+                payload,
+                text_fields=binding.get("textFields") or None,
+                image_fields=binding.get("imageFields") or None,
+            )
+            if not txt and norm.get("text"):
+                txt = str(norm["text"])
+            explicit_imgs = norm.get("images") or []
+            merged_imgs: list[str] = []
+            for im in [*explicit_imgs, *imgs]:
+                if im and im not in merged_imgs:
+                    merged_imgs.append(im)
+            expected_ids.append(norm["id"])
+            v4_rec_in: dict[str, Any] = {
+                "recordId": norm["id"],
+                "sourceDataset": ds or "offline",
+                "text": txt,
+                "item": payload if isinstance(payload, dict) else None,
+                "images": merged_imgs if use_images else [],
+            }
+            if "expectedImageSha256ByIndex" in norm:
+                v4_rec_in["expectedImageSha256ByIndex"] = norm["expectedImageSha256ByIndex"]
+            all_v4_inputs.append(v4_rec_in)
+
+        fault_plan: V4FaultPlan | None = preloaded_fault_plan
+        if fault_inject_preset == "a11":
+            fault_plan = build_a11_fault_plan(
+                compiled,
+                all_v4_inputs,
+                use_images=use_images,
+                fault_types=requested_fault_types,
+                count_per_type=fault_count_per_type,
+                seed=fault_seed,
+                preset="a11",
+            )
+        fault_controller: V4FaultController | None = V4FaultController(fault_plan) if fault_plan is not None else None
+        effective_image_transport = image_transport
+
         if mode == "mock":
-            mock_transport = transport if transport is not None else MockModelTransport()
+            mock_transport: httpx.AsyncBaseTransport = transport if transport is not None else MockModelTransport()
+            if fault_controller is not None:
+                mock_transport = FaultInjectingTransport(mock_transport, fault_controller)
+                effective_image_transport = FaultInjectingImageTransport(image_transport, fault_controller)
             if resolved_replay_db is not None and replay_format in ("v2", "auto"):
                 active_bundle = ReplayBundle.open_for_record(
                     resolved_replay_db, shared_blob_dirs=shared_blob_dirs
                 )
                 bundle_format_label = REPLAY_BUNDLE_FORMAT_VERSION
-                model_client = ModelClient(
+                model_client: Any = ModelClient(
                     settings=settings,
                     transport=mock_transport,
                     replay_bundle=active_bundle,
@@ -1282,44 +1365,16 @@ async def run_offline_eval_v4(
                     replay_db_path=resolved_replay_db,
                     replay_format="v1",
                 )
+            if fault_controller is not None:
+                model_client = FaultInjectingModelClient(model_client, fault_controller)
 
         all_results: list[dict[str, Any]] = []
-        expected_ids: list[str] = []
         t_wall0 = time.perf_counter()
         t_cpu0 = time.process_time()
 
         try:
-            for offset in range(0, len(normalized_records), chunk_sz):
-                norm_chunk = normalized_records[offset : offset + chunk_sz]
-                v4_inputs: list[dict[str, Any]] = []
-                for norm in norm_chunk:
-                    ds = norm["datasetName"]
-                    payload = norm["payload"]
-                    binding = compiled.bindings_by_dataset.get(ds) or {}
-                    txt, imgs = extract_text_and_images_from_record(
-                        payload,
-                        text_fields=binding.get("textFields") or None,
-                        image_fields=binding.get("imageFields") or None,
-                    )
-                    if not txt and norm.get("text"):
-                        txt = str(norm["text"])
-                    explicit_imgs = norm.get("images") or []
-                    merged_imgs: list[str] = []
-                    for im in [*explicit_imgs, *imgs]:
-                        if im and im not in merged_imgs:
-                            merged_imgs.append(im)
-                    expected_ids.append(norm["id"])
-                    v4_rec_in: dict[str, Any] = {
-                        "recordId": norm["id"],
-                        "sourceDataset": ds or "offline",
-                        "text": txt,
-                        "item": payload if isinstance(payload, dict) else None,
-                        "images": merged_imgs if use_images else [],
-                    }
-                    if "expectedImageSha256ByIndex" in norm:
-                        v4_rec_in["expectedImageSha256ByIndex"] = norm["expectedImageSha256ByIndex"]
-                    v4_inputs.append(v4_rec_in)
-
+            for offset in range(0, len(all_v4_inputs), chunk_sz):
+                v4_inputs = all_v4_inputs[offset : offset + chunk_sz]
                 batch_out = await run_batch_v4(
                     compiled=compiled,
                     records=v4_inputs,
@@ -1328,7 +1383,9 @@ async def run_offline_eval_v4(
                     allow_visual_routing=use_images,
                     store=store if persist_result else None,
                     persist_result=persist_result,
-                    image_transport=image_transport,
+                    image_transport=effective_image_transport,
+                    fault_controller=fault_controller,
+                    strict_image_faults=strict_image_faults,
                 )
                 all_results.extend(batch_out["items"])
 
@@ -1363,13 +1420,18 @@ async def run_offline_eval_v4(
                 active_bundle.close()
 
         replay_parity: dict[str, Any] | None = None
+        injected_ids = fault_controller.injected_record_ids if fault_controller is not None else set()
         if mode == "replay" and bundle_format_label == REPLAY_BUNDLE_FORMAT_VERSION and resolved_replay_db is not None:
             ro_check = ReplayBundle.open_readonly(resolved_replay_db, shared_blob_dirs=shared_blob_dirs, verify=False)
             try:
                 matched_n = 0
+                skipped_injected = 0
                 mismatched_ids: list[str] = []
                 for res in all_results:
                     rid = str(res.get("recordId") or "")
+                    if rid in injected_ids:
+                        skipped_injected += 1
+                        continue
                     rec_sem = ro_check.get_recorded_semantic_result(rid)
                     cur_digest = sha256_json(_compact_v4_semantic_result(res))
                     if rec_sem is not None and rec_sem["result_digest"] == cur_digest:
@@ -1377,13 +1439,30 @@ async def run_offline_eval_v4(
                     else:
                         mismatched_ids.append(rid)
                 replay_parity = {
-                    "checkedRecords": len(all_results),
+                    "checkedRecords": len(all_results) - skipped_injected,
                     "matchedRecords": matched_n,
                     "mismatchedRecords": len(mismatched_ids),
                     "mismatchedRecordIds": mismatched_ids,
+                    **({"skippedInjectedRecords": skipped_injected} if skipped_injected else {}),
                 }
             finally:
                 ro_check.close()
+
+        fault_injection_report: dict[str, Any] | None = None
+        written_fault_manifest: Path | None = None
+        if fault_controller is not None and fault_plan is not None:
+            fi_summary = fault_controller.summary()
+            if export_fault_manifest_path:
+                written_fault_manifest = fault_plan.write_manifest(export_fault_manifest_path)
+            if not fi_summary["allFired"]:
+                raise RuntimeError(
+                    "A11 fault injection did not fire on all planned record(s): "
+                    f"unfired={fi_summary['unfiredRecordIds']}. Ensure injected records reach an LLM or visual-routing call."
+                )
+            fault_injection_report = {
+                **fi_summary,
+                "manifestPath": str(written_fault_manifest) if written_fault_manifest else None,
+            }
 
         wall_sec = round(time.perf_counter() - t_wall0, 3)
         cpu_sec = round(time.process_time() - t_cpu0, 3)
@@ -1434,10 +1513,12 @@ async def run_offline_eval_v4(
                 "bundleIntegrity": bundle_integrity,
                 "bundleSeal": bundle_seal,
                 "exportPredictionsPath": str(Path(export_predictions_path).resolve()) if export_predictions_path else None,
+                "exportFaultManifestPath": str(written_fault_manifest) if written_fault_manifest else None,
                 "workDir": str(target_dir),
                 "workDirRetained": bool(keep_work_dir or not auto_temp),
             },
             "replayParity": replay_parity,
+            **({"faultInjection": fault_injection_report} if fault_injection_report is not None else {}),
             "summary": {
                 "totalRecords": total,
                 "succeededRecords": succeeded,
@@ -1818,6 +1899,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--images", dest="include_images", action="store_true", default=None, help="Include record images.")
     p.add_argument("--no-images", dest="include_images", action="store_false", help="Strip record images (default in mock mode).")
 
+    # A11 deterministic offline fault injection (v4 mock/replay)
+    p.add_argument(
+        "--fault-inject-preset",
+        choices=["a11"],
+        default=None,
+        help="Deterministic offline fault-injection preset for v4 (a11: timeout, http_5xx, empty_response, bad_json, schema_reject, image_fetch_failed).",
+    )
+    p.add_argument(
+        "--fault-manifest-in",
+        help="Optional existing attr-eval fault manifest JSON specifying record_id -> fault_type injections (v4).",
+    )
+    p.add_argument(
+        "--export-fault-manifest",
+        help="Output path to write the attr-eval --fault-manifest JSON for A11 scoring (v4).",
+    )
+    p.add_argument(
+        "--fault-types",
+        help="Optional comma-separated fault types for --fault-inject-preset a11 (default: all 6 A11 types).",
+    )
+    p.add_argument(
+        "--fault-count-per-type",
+        type=int,
+        default=1,
+        help="Number of records injected per fault type for --fault-inject-preset a11 (default: 1).",
+    )
+    p.add_argument(
+        "--fault-seed",
+        type=int,
+        default=42,
+        help="Deterministic RNG seed for selecting injected records under --fault-inject-preset a11 (default: 42).",
+    )
+    p.add_argument(
+        "--strict-image-faults",
+        action="store_true",
+        help="Treat any image fetch/decode error as explicit FAILED instead of text-only fallback (v4).",
+    )
+
     # Runtime & output
     p.add_argument("--chunk-size", type=int, default=32, help="Records per chunk (default: 32 for S3).")
     p.add_argument("--concurrency", type=int, default=16, help="Intra-chunk async concurrency (default: 16).")
@@ -1984,6 +2102,17 @@ def main(argv: list[str] | None = None) -> int:
                 primary_url=args.primary_url,
                 secondary_url=args.secondary_url,
                 export_predictions_path=args.export_predictions,
+                fault_inject_preset=args.fault_inject_preset,
+                fault_manifest_in=args.fault_manifest_in,
+                export_fault_manifest_path=args.export_fault_manifest,
+                fault_types=(
+                    [t.strip() for t in args.fault_types.split(",") if t.strip()]
+                    if args.fault_types
+                    else None
+                ),
+                fault_count_per_type=args.fault_count_per_type,
+                fault_seed=args.fault_seed,
+                strict_image_faults=args.strict_image_faults,
             )
         )
     else:

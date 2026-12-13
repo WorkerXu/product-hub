@@ -65,6 +65,15 @@
           "enablePhraseResolution": true,
           "multiDistinctTargetConceptId": "color_multicolor",
           "multiSplitRegex": "[/／、,，;；+＋&＆与和及配拼撞]+",
+          "compactTwoTokenMap": {
+            "黑": "color_black", "白": "color_white", "红": "color_red", "蓝": "color_blue",
+            "绿": "color_green", "黄": "color_yellow", "棕": "color_brown", "咖": "color_brown",
+            "灰": "color_gray", "粉": "color_pink", "紫": "color_purple", "橙": "color_orange",
+            "橘": "color_orange", "米": "color_beige", "金": "color_gold", "银": "color_silver"
+          },
+          "compactTwoTokenExclude": ["蓝绿", "绿蓝", "黄绿", "绿黄", "灰蓝", "灰绿", "红棕", "灰棕", "米灰", "紫蓝", "青蓝"],
+          "compactTwoTokenStripSuffixes": ["色", "系"],
+          "detectConcatenatedMultiDistinct": true,
           "stripParentheticals": true,
           "allowSubstringScan": true,
           "minScanSurfaceLen": 2
@@ -155,7 +164,7 @@
       "code": "metal",
       "label": "贵金属材质",
       "description": "首饰带成色的贵金属写法（仅文本/结构化抽取；电镀、颜色词与非贵金属必须留空）",
-      "extractionHint": "仅在原文明确写出真实贵金属（金/铂金/钯金/银及其成色，如 18K白金、18K玫瑰金、18K黄金、18K金、18K三色金、Au750、950铂金、Pt950、铂金、925银、纯银、银、足金、K金、玫瑰金、黄金、白金）时提取最具体的带成色写法！严格消歧：遇到电镀/包金/饰面/仿金（如镀玫瑰金、镀金、镀银、镀钯、镀金黄铜）、颜色描述（玫瑰金色、金色、银色）或非贵金属（合金、黄铜、钛金、钛钢、精钢、皮革、珐琅、树脂、水晶），metal 必须输出 null！",
+      "extractionHint": "仅在原文明确写出真实贵金属（金/铂金/钯金/银及其成色，如 18K白金、18K玫瑰金、18K黄金、18K金、18K三色金、750/Au750、950铂金、Pt950、铂金、925银、纯银、银、足金、K金、玫瑰金、黄金、白金）时提取最具体的带成色写法！「750」即 18K，「黄金750」->「18K黄金」，「白18K金」->「18K白金」，「玫瑰金750」->「18K玫瑰金」，不得丢成色也不得降成上位词。严格消歧：遇到电镀/包金/饰面/仿金（如镀玫瑰金、镀金、镀银、镀钯、镀金黄铜）、颜色描述或颜色连写（如玫瑰金色、金色、银色、玫瑰金绿色）或非贵金属（合金、黄铜、钛金、钛钢、精钢、皮革、珐琅、树脂、水晶），metal 必须输出 null！",
       "required": false,
       "multiValue": false,
       "enabled": true,
@@ -174,16 +183,50 @@
         "structuredMode": "refinable",
         "textOnly": true,
         "nestedKeyAliases": ["贵金属", "贵金属材质", "金属材质", "饰品材质", "材质"],
+        "excludeSourceFieldPatterns": ["(?:^|\\.)(?:color|main_color|主颜色|颜色|色系|色彩)$"],
+        "checkLocalExcludeAllSources": true,
         "cpuRefineFromFields": ["title", "sku_name", "properties_text", "arguments_text"],
+        "cpuRefineTextToo": true,
         "refineViaLexiconHierarchy": true,
+        "preNormalizePatterns": [
+          {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:黄金|黄K金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K黄金"},
+          {"pattern": "(?<!镀)(?<!包)(?<!仿)黄\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K黄金"},
+          {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:白金|白K金|K白金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K白金"},
+          {"pattern": "(?<!镀)(?<!包)(?<!仿)白\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K白金"},
+          {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:玫瑰金|玫瑰K金|粉红金|红金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K玫瑰金"},
+          {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:玫瑰|粉红|红)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K玫瑰金"},
+          {"pattern": "(?<!镀)(?<!包)(?<!仿)三色金\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K三色金"},
+          {"pattern": "(?<!镀)(?<!包)(?<!仿)黄金\\s*(?:14\\s*[kK]|(?:Au|AU|G)?585)", "replacement": "14K黄金"},
+          {"pattern": "(?<!镀)(?<!包)(?<!仿)铂金\\s*950", "replacement": "950铂金"},
+          {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:纯银|银)\\s*925", "replacement": "925银"}
+        ],
         "lexiconResolvePolicy": {
           "enablePhraseResolution": true,
           "stripParentheticals": true,
           "requireAncestorConceptIds": ["mat_precious_metal"],
+          "preNormalizePatterns": [
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:黄金|黄K金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K黄金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)黄\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K黄金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:白金|白K金|K白金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K白金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)白\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K白金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:玫瑰金|玫瑰K金|粉红金|红金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K玫瑰金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:玫瑰|粉红|红)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K玫瑰金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)三色金\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K三色金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)黄金\\s*(?:14\\s*[kK]|(?:Au|AU|G)?585)", "replacement": "14K黄金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)铂金\\s*950", "replacement": "950铂金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:纯银|银)\\s*925", "replacement": "925银"}
+          ],
+          "compositePairRules": [
+            {"groupAConceptIds": ["mat_18k_gold"], "groupBConceptIds": ["mat_yellow_gold_generic"], "targetConceptId": "mat_18k_yellow_gold"},
+            {"groupAConceptIds": ["mat_18k_gold"], "groupBConceptIds": ["mat_white_gold_generic"], "targetConceptId": "mat_18k_white_gold"},
+            {"groupAConceptIds": ["mat_18k_gold"], "groupBConceptIds": ["mat_rose_gold_generic"], "targetConceptId": "mat_18k_rose_gold"},
+            {"groupAConceptIds": ["mat_14k_gold"], "groupBConceptIds": ["mat_yellow_gold_generic"], "targetConceptId": "mat_14k_yellow_gold"}
+          ],
           "rejectPatterns": [
             "镀|包金|仿金|电镀|镀层|饰面|钛金|钛钢",
             "(?:玫瑰|红|白|黄|香槟|浅|淡)?金色$",
-            "银色$"
+            "银色$",
+            "^(?!.*(?:18[kK]|750|925|950|足金|Pt|Au)).*(?:玫瑰金|红金|白金|黄金|银)(?:黑|白|红|蓝|绿|黄|粉|紫|橙|橘|棕|咖|灰|米|金|银)色"
           ],
           "negativePrefixPatterns": ["(?:镀|包|仿|电镀)$"],
           "negativeSuffixPatterns": ["^色"],
@@ -196,17 +239,26 @@
           "mode": "lexicon_scan",
           "minScanSurfaceLen": 2,
           "maskRegexes": [
+            "(?:主颜色|颜色|色系|色彩)\\s*[:：][^;；,\\n]*",
             "镀(?:18[kK])?(?:玫瑰金|黄金|白金|铂金|钯金|金|银)",
+            "(?<!18[kK])(?<!750)(?:玫瑰金|红金|白金|黄金|银)(?:[/／、,，+＋&＆与和及])?(?:黑|白|红|蓝|绿|黄|粉|紫|橙|橘|棕|咖|灰|米|金|银)色",
+            "(?:黑|白|红|蓝|绿|黄|粉|紫|橙|橘|棕|咖|灰|米)色(?:[/／、,，+＋&＆与和及])?(?:玫瑰金|红金|白金|黄金|银)(?!\\s*(?:750|18[kK]|925|950))",
             "(?:玫瑰|红|白|黄|香槟|浅|淡)?金色",
             "银色", "钛金", "钛钢"
           ]
         },
-        "coarseValues": ["金", "K金", "18K", "18K金", "银", "铂金", "白金", "黄金", "玫瑰金"],
+        "coarseValues": ["金", "K金", "18K", "18K金", "750", "Au750", "AU750", "750金", "Au750金", "18Kt", "18ct", "银", "铂金", "白金", "黄金", "玫瑰金"],
         "refinementFamilies": {
           "金": ["18K金", "18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K三色金", "14K金", "24K金", "足金", "Au750", "黄金", "白金", "玫瑰金"],
           "K金": ["18K金", "18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K三色金", "14K金", "14K黄金", "14K白金", "14K玫瑰金", "10K金", "Au750"],
           "18K": ["18K金", "18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K三色金"],
           "18K金": ["18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K三色金"],
+          "750": ["18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K三色金"],
+          "Au750": ["18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K三色金"],
+          "750金": ["18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K三色金"],
+          "黄金": ["18K黄金", "14K黄金", "足金"],
+          "白金": ["18K白金"],
+          "玫瑰金": ["18K玫瑰金"],
           "铂金": ["950铂金", "Pt950", "Pt950铂金", "900铂金", "Pt900"],
           "银": ["925银", "925纯银", "S925", "S925银", "纯银", "足银", "999纯银"]
         },
@@ -214,7 +266,10 @@
           "(?:24|22|18|14|10|9)\\s*[kK]",
           "[kK]金",
           "(?:Au|AU|au|G)\\s*(?:750|585|999|990|916)",
+          "^750$",
           "750(?:金|白金|黄金|玫瑰金)",
+          "(?:黄金|白金|玫瑰金|红金)\\s*(?:750|18\\s*[kK])",
+          "(?:黄|白|玫瑰|红)\\s*(?:18\\s*[kK]|750)\\s*金?",
           "足金",
           "千足金",
           "黄金",
@@ -230,19 +285,21 @@
         "excludePatterns": [
           "镀", "包金", "仿金", "电镀", "镀层", "饰面", "钛金", "钛钢",
           "金色", "银色", "玫瑰金色", "红金色", "白金色", "香槟金", "香槟色",
+          "^(?!.*(?:18[kK]|750|925|950|足金|Pt|Au)).*(?:玫瑰金|红金|白金|黄金|银)(?:黑|白|红|蓝|绿|黄|粉|紫|橙|橘|棕|咖|灰|米|金|银)色",
           "人造", "合金", "黄铜", "铜", "精钢", "不锈钢", "皮革", "珐琅", "树脂", "织物", "塑料", "亚克力", "陶瓷", "水晶", "珍珠"
         ],
         "excludeSpanPatterns": [
           "镀", "包金", "仿金", "电镀", "镀层", "饰面", "钛金", "钛钢",
-          "金色", "银色", "玫瑰金色", "红金色", "白金色", "香槟金", "香槟色"
+          "金色", "银色", "玫瑰金色", "红金色", "白金色", "香槟金", "香槟色",
+          "^(?!.*(?:18[kK]|750|925|950|足金|Pt|Au)).*(?:玫瑰金|红金|白金|黄金|银)(?:黑|白|红|蓝|绿|黄|粉|紫|橙|橘|棕|咖|灰|米|金|银)色"
         ]
       }
     },
     {
       "code": "material",
       "label": "主材质",
-      "description": "首饰主材质（真实贵金属归「贵金属」，真实银饰归「银」，非贵金属与电镀材质保留原文真实材质）",
-      "extractionHint": "按首饰材质分工规则提取：1) 若为真实贵金属（18K白金/18K玫瑰金/18K黄金/18K金/950铂金/铂金/K金/玫瑰金等），material 填「贵金属」；2) 若为真实银饰（925银/纯银/银），material 填「银」；3) 若为非贵金属及电镀材质（如镀玫瑰金、镀金黄铜、镀钯、黄铜、合金、金属、钛金、精钢、小牛皮、皮革、珐琅、树脂、人造水晶、陶瓷、织物），必须保留原文真实材质（如「镀玫瑰金」「镀金黄铜」「镀钯」「黄铜」「合金」「金属」「珐琅」），严禁把电镀材质误判成「贵金属」，也严禁把「黄铜/镀钯/镀玫瑰金/精钢/小牛皮」泛化成「合金/皮革」！4) 「金色/银色/玫瑰金色」仅表示颜色而非材质，切勿当成材质。",
+      "description": "首饰主材质（真实贵金属归「贵金属」，真实银饰归「银」，非贵金属与电镀材质按 R4.2 无主次取首列）",
+      "extractionHint": "按首饰材质分工规则提取：1) 若为真实贵金属（18K白金/18K玫瑰金/18K黄金/黄金750/白18K金/18K金/950铂金/铂金/K金/玫瑰金等），material 填「贵金属」；2) 若为真实银饰（925银/纯银/银），material 填「银」；3) 若为非贵金属及电镀复合材质，严格按 R4.2 无主次并列取首列（例如「珐琅 镀钯金」取「珐琅」，「合金/镀银/镀金,皮」取「合金」），不要取后面的项，也不要把皮革辅件/底座当主材；4) 颜色词及颜色连写（如「金色」「银色」「玫瑰金色」「玫瑰金绿色」）仅表示颜色而非材质，绝不能推出 metal 或 material！",
       "required": false,
       "multiValue": false,
       "enabled": true,
@@ -260,17 +317,29 @@
       "parseConfig": {
         "structuredMode": "refinable",
         "nestedKeyAliases": ["饰品材质", "材质", "主材质"],
+        "excludeSourceFieldPatterns": ["(?:^|\\.)(?:color|main_color|主颜色|颜色|色系|色彩)$"],
+        "checkLocalExcludeAllSources": true,
         "deriveFromAttr": "metal",
         "stripSuffixes": ["材质"],
         "lexiconResolvePolicy": {
           "enablePhraseResolution": true,
+          "preferSpanFirstListedOnComposite": true,
           "stripParentheticals": true,
+          "secondaryPartPatterns": ["底座", "配皮", "皮绳", "饰边", "包边", "衬里", "内衬", "里料", "耳针", "扣件"],
           "allowSubstringScan": true,
           "minScanSurfaceLen": 2,
           "preferMostSpecificAmongRelated": true
         },
-        "excludePatterns": ["^(?:玫瑰|红|白|黄|香槟|浅|淡)?金色$", "^银色$"],
-        "excludeSpanPatterns": ["^(?:玫瑰|红|白|黄|香槟|浅|淡)?金色$", "^银色$"],
+        "excludePatterns": [
+          "^(?:玫瑰|红|白|黄|香槟|浅|淡)?金色$",
+          "^银色$",
+          "^(?!.*(?:18[kK]|750|925|950|足金|Pt|Au)).*(?:玫瑰金|红金|白金|黄金|银)(?:黑|白|红|蓝|绿|黄|粉|紫|橙|橘|棕|咖|灰|米|金|银)色"
+        ],
+        "excludeSpanPatterns": [
+          "^(?:玫瑰|红|白|黄|香槟|浅|淡)?金色$",
+          "^银色$",
+          "^(?!.*(?:18[kK]|750|925|950|足金|Pt|Au)).*(?:玫瑰金|红金|白金|黄金|银)(?:黑|白|红|蓝|绿|黄|粉|紫|橙|橘|棕|咖|灰|米|金|银)色"
+        ],
         "excludeFromCoarsePatterns": [
           "镀", "包金", "仿金", "电镀", "镀层", "饰面", "钛金", "钛钢",
           "金色", "银色", "玫瑰金色", "白金色", "红金色", "香槟色"
@@ -301,11 +370,17 @@
         ],
         "fallbackScan": {
           "fields": ["title", "sku_name", "arguments_text", "properties_text"],
-          "mode": "terms",
-          "terms": [
-            "镀玫瑰金", "镀黄金", "镀白金", "镀金黄铜", "镀铂金", "镀钯", "镀银", "镀金",
-            "黄铜", "精钢", "不锈钢", "钛金", "钛钢", "合金", "珐琅", "珍珠树脂", "树脂",
-            "亚克力", "陶瓷", "小牛皮", "牛皮", "小羊皮", "羊皮", "皮革", "金属", "织物"
+          "mode": "lexicon_scan",
+          "minScanSurfaceLen": 2,
+          "rejectAncestorConceptIds": ["mat_precious_metal"],
+          "rejectConceptIds": ["mat_gem_mat", "mat_rhinestone", "mat_mineral_other"],
+          "maskRegexes": [
+            "(?:主颜色|颜色|色系|色彩)\\s*[:：][^;；,\\n]*",
+            "(?<!18[kK])(?<!750)(?:玫瑰金|红金|白金|黄金|银)(?:[/／、,，+＋&＆与和及])?(?:黑|白|红|蓝|绿|黄|粉|紫|橙|橘|棕|咖|灰|米|金|银)色",
+            "(?:黑|白|红|蓝|绿|黄|粉|紫|橙|橘|棕|咖|灰|米)色(?:[/／、,，+＋&＆与和及])?(?:玫瑰金|红金|白金|黄金|银)(?!\\s*(?:750|18[kK]|925|950))",
+            "(?:玫瑰|红|白|黄|香槟|浅|淡)?金色",
+            "银色",
+            "[^,，;；\\s]{0,6}(?:底座|配皮|皮绳|衬里|内衬|耳针)"
           ],
           "excludePatterns": ["(?:玫瑰|红|白|黄|香槟|浅|淡)?金色", "银色"]
         }
