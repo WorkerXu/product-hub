@@ -18,6 +18,7 @@ Supports all OpenAI `/chat/completions` schemas emitted by `product_intel`:
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 import hashlib
 import json
 import re
@@ -40,6 +41,10 @@ _MEASURE_CAND_RE = re.compile(
 _COMP_SPLIT_RE = re.compile(r"\s*[/／、,，+＋与和及]\s*")
 _NESTED_SEG_SPLIT_RE = re.compile(r"[;；\n]+")
 _NESTED_KV_RE = re.compile(r"^([^:：]{1,24})\s*[:：]\s*(.+)$")
+_SPACE_RE = re.compile(r"\s+")
+_NORM_KEY_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
+_LIST_SPLIT_RE = re.compile(r"\s*[,，、;；/|｜·]\s*")
+_ANCHOR_SPLIT_RE = re.compile(r"[/|｜,，]")
 
 _UNKNOWN_SENTINELS = frozenset({
     "", "null", "none", "n/a", "na", "unknown", "uncertain", "occluded",
@@ -53,11 +58,19 @@ _EXPLICIT_OTHER = frozenset({
 def _clean(val: Any) -> str:
     if val is None:
         return ""
-    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(val))).strip()
+    s = str(val)
+    if not s:
+        return ""
+    if not s.isascii():
+        s = unicodedata.normalize("NFKC", s)
+    return " ".join(s.split())
 
 
 def _norm_key(val: str) -> str:
-    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", unicodedata.normalize("NFKC", val or "").casefold())
+    if not val:
+        return ""
+    s = val if val.isascii() else unicodedata.normalize("NFKC", val)
+    return _NORM_KEY_RE.sub("", s.casefold())
 
 
 def _stable_hash_int(seed: str) -> int:
@@ -153,6 +166,7 @@ def _parse_listing_fields(user_txt: str) -> tuple[dict[str, str], dict[str, str]
     return top_kv, nested_kv, "\n".join(raw_lines)
 
 
+@lru_cache(maxsize=64)
 def _parse_slot_specs(sys_txt: str) -> dict[str, dict[str, Any]]:
     specs: dict[str, dict[str, Any]] = {}
     for raw_line in (sys_txt or "").splitlines():
@@ -203,7 +217,7 @@ def _parse_list_like(val: str) -> list[str]:
         if isinstance(parsed, list):
             out = [_clean(x) for x in parsed if _clean(x) and _clean(x).casefold() not in _UNKNOWN_SENTINELS]
             return out
-    parts = re.split(r"\s*[,，、;；/|｜·]\s*", s)
+    parts = _LIST_SPLIT_RE.split(s)
     return [p.strip() for p in parts if p.strip() and p.strip().casefold() not in _UNKNOWN_SENTINELS]
 
 
@@ -229,7 +243,7 @@ def _mock_route_classification(schema: dict[str, Any], sys_txt: str, user_txt: s
         if not anchor or not haystack:
             return False
         nh = _norm_key(haystack)
-        for tok in [t.strip() for t in re.split(r"[/|｜,，]", anchor) if t.strip()]:
+        for tok in [t.strip() for t in _ANCHOR_SPLIT_RE.split(anchor) if t.strip()]:
             nt = _norm_key(tok)
             if nt and nt in nh:
                 return True
@@ -569,7 +583,7 @@ def _mock_v4_route_classification(schema: dict[str, Any], sys_txt: str, user_txt
         nh = _norm_key(hay)
         if not nh:
             return False
-        for part in [p.strip() for p in re.split(r"[/|｜,，]", cat) if p.strip()]:
+        for part in [p.strip() for p in _ANCHOR_SPLIT_RE.split(cat) if p.strip()]:
             np = _norm_key(part)
             if np and np in nh:
                 return True
@@ -812,10 +826,11 @@ def generate_mock_chat_response(payload: dict[str, Any]) -> dict[str, Any]:
 class MockModelTransport(httpx.AsyncBaseTransport):
     """In-process deterministic httpx AsyncBaseTransport backed by `generate_mock_chat_response`."""
 
-    def __init__(self, *, fault_injector: Any = None) -> None:
+    def __init__(self, *, fault_injector: Any = None, record_requests: bool = True) -> None:
         self.call_count: int = 0
         self.requests: list[dict[str, Any]] = []
         self._fault_injector = fault_injector
+        self._record_requests = bool(record_requests)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.rstrip("/")
@@ -827,7 +842,8 @@ class MockModelTransport(httpx.AsyncBaseTransport):
         if request.method.upper() == "POST" and path.endswith("/chat/completions"):
             self.call_count += 1
             body = json.loads(request.content.decode("utf-8"))
-            self.requests.append(body)
+            if self._record_requests:
+                self.requests.append(body)
             if self._fault_injector is not None:
                 injected = self._fault_injector(body, self.call_count)
                 if isinstance(injected, Exception):

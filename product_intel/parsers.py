@@ -32,13 +32,18 @@ def normalize_alias_key(text: str | None, *, strip_punctuation: bool = False) ->
     """Normalize a string for exact dictionary / alias lookup."""
     if text is None:
         return ""
-    s = unicodedata.normalize("NFKC", str(text)).strip()
+    s = str(text)
+    if not s:
+        return ""
+    if not s.isascii():
+        s = unicodedata.normalize("NFKC", s)
+    s = s.strip()
     if not s:
         return ""
     if strip_punctuation:
         s = _PUNCT_RE.sub("", s)
-    else:
-        s = _SPACE_RE.sub(" ", s)
+    elif "  " in s or "\t" in s or "\n" in s or "\r" in s or not s.isascii():
+        s = " ".join(s.split())
     return s.casefold()
 
 

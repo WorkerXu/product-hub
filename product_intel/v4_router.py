@@ -24,6 +24,11 @@ from product_intel.image_prep import (
 from product_intel.model_client import ModelClient, ModelClientError, ModelReplayMissError
 from product_intel.parsers import normalize_alias_key
 from product_intel.replay_bundle import ReplayError, get_active_replay_context, logical_call_scope
+from product_intel.v4_compiled_rules import (
+    CompiledBindingMeta,
+    CompiledRouteIndex,
+    CompiledTerminalThresholdRule,
+)
 from product_intel.v4_parsers import (
     is_explicit_other,
     is_unknown_value,
@@ -56,6 +61,7 @@ def _extract_max_converted_measure(
     default_unit: str = "",
     *,
     require_explicit_unit: bool = True,
+    compiled_rule: CompiledTerminalThresholdRule | None = None,
 ) -> float | None:
     """Parse one or more numeric axes from a structured field and return max converted scalar.
 
@@ -68,21 +74,27 @@ def _extract_max_converted_measure(
     s = nfkc_clean(raw_val)
     if not s:
         return None
-    conv_map = {nfkc_clean(k).casefold(): float(v) for k, v in (unit_conversions or {}).items() if nfkc_clean(k)}
-    if not conv_map:
-        return None
-    cjk_keys = sorted((k for k in conv_map if any("\u4e00" <= ch <= "\u9fff" for ch in k)), key=len, reverse=True)
-    ascii_keys = sorted((k for k in conv_map if k.isascii()), key=len, reverse=True)
-    unit_x_alt = "".join(rf"(?<={re.escape(k)})[xX](?=\s*\d)|" for k in ascii_keys)
-    axis_split_re = re.compile(
-        rf"\s*(?:[×*＊]|{unit_x_alt}(?<![A-Za-z])[xX](?=\s*(?:\d|[^\d\s,]{{1,4}}\s*[:：=]?\s*\d))|\bby\b)\s*",
-        flags=re.IGNORECASE,
-    )
-    fallback_unit = ""
-    if not require_explicit_unit and default_unit:
-        du = nfkc_clean(default_unit).casefold()
-        if du in conv_map:
-            fallback_unit = du
+    if compiled_rule is not None:
+        conv_map = compiled_rule.conv_map
+        cjk_keys = compiled_rule.cjk_keys
+        axis_split_re = compiled_rule.axis_split_re
+        fallback_unit = compiled_rule.fallback_unit
+    else:
+        conv_map = {nfkc_clean(k).casefold(): float(v) for k, v in (unit_conversions or {}).items() if nfkc_clean(k)}
+        if not conv_map:
+            return None
+        cjk_keys = tuple(sorted((k for k in conv_map if any("\u4e00" <= ch <= "\u9fff" for ch in k)), key=len, reverse=True))
+        ascii_keys = sorted((k for k in conv_map if k.isascii()), key=len, reverse=True)
+        unit_x_alt = "".join(rf"(?<={re.escape(k)})[xX](?=\s*\d)|" for k in ascii_keys)
+        axis_split_re = re.compile(
+            rf"\s*(?:[×*＊]|{unit_x_alt}(?<![A-Za-z])[xX](?=\s*(?:\d|[^\d\s,]{{1,4}}\s*[:：=]?\s*\d))|\bby\b)\s*",
+            flags=re.IGNORECASE,
+        )
+        fallback_unit = ""
+        if not require_explicit_unit and default_unit:
+            du = nfkc_clean(default_unit).casefold()
+            if du in conv_map:
+                fallback_unit = du
 
     def _match_declared_unit(tail: str) -> tuple[str | None, bool]:
         """Return (matched_unit_key, has_explicit_unit_token)."""
@@ -150,6 +162,8 @@ def _extract_max_converted_measure(
 def extract_record_fields(
     record: dict[str, Any],
     binding: dict[str, Any] | None,
+    *,
+    binding_meta: CompiledBindingMeta | None = None,
 ) -> tuple[dict[str, str], dict[str, str], list[str]]:
     """Extract whitelisted flattened text fields, nested KV pairs, and image refs from a record.
 
@@ -160,12 +174,21 @@ def extract_record_fields(
     raw_text = nfkc_clean(record.get("text") or "")
     raw_images = [str(r).strip() for r in (record.get("images") or []) if str(r or "").strip()]
 
-    contracts = (binding or {}).get("fieldContracts") or {}
-    text_fields = [str(f).strip() for f in ((binding or {}).get("textFields") or []) if str(f).strip()]
-    image_fields = [str(f).strip() for f in ((binding or {}).get("imageFields") or []) if str(f).strip()]
-    ignore_fields = {str(f).strip() for f in (contracts.get("ignoreFields") or []) if str(f).strip()}
-    nested_map_fields = set(contracts.get("nestedMapFields") or [])
-    labeled_text_fields = set(contracts.get("labeledTextFields") or [])
+    if binding_meta is not None:
+        text_fields: Any = binding_meta.text_fields
+        image_fields: Any = binding_meta.image_fields
+        image_fields_set: Any = binding_meta.image_fields_set
+        ignore_fields: Any = binding_meta.ignore_fields
+        nested_map_fields: Any = binding_meta.nested_map_fields
+        labeled_text_fields: Any = binding_meta.labeled_text_fields
+    else:
+        contracts = (binding or {}).get("fieldContracts") or {}
+        text_fields = [str(f).strip() for f in ((binding or {}).get("textFields") or []) if str(f).strip()]
+        image_fields = [str(f).strip() for f in ((binding or {}).get("imageFields") or []) if str(f).strip()]
+        image_fields_set = set(image_fields)
+        ignore_fields = {str(f).strip() for f in (contracts.get("ignoreFields") or []) if str(f).strip()}
+        nested_map_fields = set(contracts.get("nestedMapFields") or [])
+        labeled_text_fields = set(contracts.get("labeledTextFields") or [])
 
     field_texts: dict[str, str] = {}
     nested_kv: dict[str, str] = {}
@@ -194,7 +217,7 @@ def extract_record_fields(
 
         allowed_keys = text_fields if text_fields else [
             str(k) for k in raw_item.keys()
-            if str(k) not in ignore_fields and str(k) not in set(image_fields)
+            if str(k) not in ignore_fields and str(k) not in image_fields_set
         ]
 
         def _flatten_dict(prefix: str, obj: dict[str, Any]) -> None:
@@ -297,12 +320,132 @@ def _fold_text(text: str, compiled: CompiledV4Profile) -> str:
     s = nfkc_clean(text)
     if not s:
         return s
+    cr = compiled.compiled_route
+    if cr is not None:
+        return cr.fold_fn(s) if cr.fold_fn is not None else s
     if compiled.lexicon is not None:
         s = compiled.lexicon.fold_trad_to_simp(s)
     extra_map = (compiled.global_config or {}).get("extraTradToSimpMap")
     if isinstance(extra_map, dict) and extra_map:
         s = s.translate(str.maketrans({str(k): str(v) for k, v in extra_map.items() if len(str(k)) == 1}))
     return s
+
+
+def _mask_modifier_terms_compiled(clean: str, low: str, cr: CompiledRouteIndex) -> str:
+    """Fast first-char indexed modifier masking identical to `_mask_modifier_terms`."""
+    if not clean or not cr.modifier_by_first_char:
+        return clean
+    matched_mods: list[tuple[int, str, int]] = []
+    by_fc = cr.modifier_by_first_char
+    for ch in set(low):
+        bucket = by_fc.get(ch)
+        if not bucket:
+            continue
+        for item in bucket:
+            if item[1] in low:
+                matched_mods.append(item)
+    if not matched_mods:
+        return clean
+    matched_mods.sort(key=lambda x: x[0])
+    chars = list(clean)
+    used = [False] * len(low)
+    for _rank, m_low, mlen in matched_mods:
+        pos = 0
+        while True:
+            hit = low.find(m_low, pos)
+            if hit == -1:
+                break
+            end = hit + mlen
+            pos = hit + 1
+            if any(used[hit:end]):
+                continue
+            for i in range(hit, end):
+                used[i] = True
+                chars[i] = " "
+    return "".join(chars)
+
+
+def _find_non_overlapping_term_matches_compiled(
+    text: str,
+    cr: CompiledRouteIndex,
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Fast first-char indexed term scanner bit-for-bit identical to `_find_non_overlapping_term_matches`."""
+    clean = nfkc_clean(text)
+    if not clean:
+        return {}, {}
+    low = clean.casefold()
+    low_len = len(low)
+    low_chars = set(low)
+    used = [False] * low_len
+
+    # Mask compound modifier phrases longest-first
+    if cr.modifier_by_first_char:
+        matched_mods: list[tuple[int, str, int]] = []
+        mod_fc = cr.modifier_by_first_char
+        for ch in low_chars:
+            bucket = mod_fc.get(ch)
+            if bucket:
+                for item in bucket:
+                    if item[1] in low:
+                        matched_mods.append(item)
+        if matched_mods:
+            matched_mods.sort(key=lambda x: x[0])
+            for _rank, m_low, mlen in matched_mods:
+                pos = 0
+                while True:
+                    hit = low.find(m_low, pos)
+                    if hit == -1:
+                        break
+                    end = hit + mlen
+                    pos = hit + 1
+                    if any(used[hit:end]):
+                        continue
+                    for i in range(hit, end):
+                        used[i] = True
+
+    # Gather ONLY sale candidates whose text actually occurs in `low`, sorted by exact precomputed rank
+    matched_cands: list[tuple[int, int, str, str, str, bool]] = []
+    sale_fc = cr.sale_by_first_char
+    for ch in low_chars:
+        bucket = sale_fc.get(ch)
+        if bucket:
+            for item in bucket:
+                if item[2] in low:
+                    matched_cands.append(item)
+    if not matched_cands:
+        return {}, {}
+    matched_cands.sort(key=lambda x: x[0])
+
+    primary_hits: dict[str, list[str]] = {}
+    series_hits: dict[str, list[str]] = {}
+    suffix_lows = cr.series_suffixes_low
+    terminal_cat = cr.terminal_category
+
+    for _rank, length, t_low, t_orig, cat, is_ascii_word in matched_cands:
+        start = 0
+        while True:
+            pos = low.find(t_low, start)
+            if pos == -1:
+                break
+            end = pos + length
+            start = pos + 1
+            if any(used[pos:end]):
+                continue
+            if is_ascii_word:
+                if pos > 0 and low[pos - 1].isascii() and low[pos - 1].isalnum():
+                    continue
+                if end < low_len and low[end].isascii() and low[end].isalnum():
+                    continue
+            for i in range(pos, end):
+                used[i] = True
+            after = low[end:].lstrip(" ")
+            is_series_ctx = (cat != terminal_cat) and any(after.startswith(sfx) for sfx in suffix_lows)
+            bucket = series_hits if is_series_ctx else primary_hits
+            bucket.setdefault(cat, [])
+            if t_orig not in bucket[cat]:
+                bucket[cat].append(t_orig)
+
+    return primary_hits, series_hits
 
 
 def _find_non_overlapping_term_matches(
@@ -391,21 +534,31 @@ def _resolve_source_category_clue(
     compiled: CompiledV4Profile,
     raw_item: dict[str, Any] | None,
     binding: dict[str, Any] | None,
+    *,
+    binding_meta: CompiledBindingMeta | None = None,
 ) -> tuple[str | None, str, bool]:
     """Map raw source category field to canonical category clue and flag mixed/untrusted buckets."""
-    route_cfg = compiled.route_config
-    hints = [str(h) for h in (compiled.route_attr.get("sourceFieldHints") or []) if str(h)]
-    aliases_by_cat = route_cfg.get("sourceCategoryAliases") or {}
-    alias_to_cat: dict[str, str] = {}
-    for cat, vals in aliases_by_cat.items():
-        alias_to_cat[normalize_alias_key(str(cat))] = str(cat)
-        for v in vals or []:
-            nk = normalize_alias_key(str(v))
-            if nk:
-                alias_to_cat[nk] = str(cat)
+    cr = compiled.compiled_route
+    if cr is not None:
+        hints = cr.route_hints
+        alias_to_cat = cr.source_category_alias_to_cat
+    else:
+        route_cfg = compiled.route_config
+        hints = tuple(str(h) for h in (compiled.route_attr.get("sourceFieldHints") or []) if str(h))
+        aliases_by_cat = route_cfg.get("sourceCategoryAliases") or {}
+        alias_to_cat = {}
+        for cat, vals in aliases_by_cat.items():
+            alias_to_cat[normalize_alias_key(str(cat))] = str(cat)
+            for v in vals or []:
+                nk = normalize_alias_key(str(v))
+                if nk:
+                    alias_to_cat[nk] = str(cat)
 
-    contracts = (binding or {}).get("fieldContracts") or {}
-    mixed_set = {normalize_alias_key(str(x)) for x in (contracts.get("mixedSourceCategories") or []) if str(x).strip()}
+    if binding_meta is not None:
+        mixed_set: Any = binding_meta.mixed_source_categories
+    else:
+        contracts = (binding or {}).get("fieldContracts") or {}
+        mixed_set = {normalize_alias_key(str(x)) for x in (contracts.get("mixedSourceCategories") or []) if str(x).strip()}
 
     raw_vals: list[str] = []
     if isinstance(raw_item, dict):
@@ -427,14 +580,49 @@ def _evaluate_structural_signatures(
     raw_item: dict[str, Any] | None,
     nested_kv: dict[str, str],
     desc_text: str,
+    *,
+    norm_nested: dict[str, str] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Count populated exclusive structured fields and whole-product cues per branch."""
-    sigs = compiled.route_config.get("branchStructuralSignatures") or {}
+    cr = compiled.compiled_route
     field_hits_by_cat: dict[str, int] = {}
     cue_hits_by_cat: dict[str, int] = {}
     desc_low = nfkc_clean(desc_text).casefold()
 
-    norm_nested = {normalize_alias_key(k): v for k, v in nested_kv.items()}
+    if norm_nested is None:
+        norm_nested = {normalize_alias_key(k): v for k, v in nested_kv.items()}
+    if cr is not None:
+        for spec in cr.structural_signatures:
+            f_hits = 0
+            if isinstance(raw_item, dict):
+                for fk in spec.fields:
+                    val = raw_item.get(fk)
+                    if not is_unknown_value(
+                        val,
+                        unknown_sentinels=compiled.unknown_sentinels,
+                        default_negative_sentinels=compiled.default_negative_sentinels,
+                    ) and not is_explicit_other(val, compiled.explicit_other_tokens):
+                        f_hits += 1
+            for nk_norm in spec.nested_spec_keys_norm:
+                nv = norm_nested.get(nk_norm)
+                if nv and not is_unknown_value(
+                    nv,
+                    unknown_sentinels=compiled.unknown_sentinels,
+                    default_negative_sentinels=compiled.default_negative_sentinels,
+                ) and not is_explicit_other(nv, compiled.explicit_other_tokens):
+                    f_hits += 1
+            if f_hits > 0:
+                field_hits_by_cat[spec.category] = f_hits
+
+            c_hits = 0
+            for cc in spec.whole_product_cues_low:
+                if cc in desc_low:
+                    c_hits += 1
+            if c_hits > 0:
+                cue_hits_by_cat[spec.category] = c_hits
+        return field_hits_by_cat, cue_hits_by_cat
+
+    sigs = compiled.route_config.get("branchStructuralSignatures") or {}
     for cat, spec in sigs.items():
         if not isinstance(spec, dict):
             continue
@@ -478,81 +666,110 @@ def route_cpu(
     binding: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Deterministic CPU routing pass. Returns decision dict with `resolved: bool`."""
+    cr = compiled.compiled_route
     route_cfg = compiled.route_config
     terminal_cat = compiled.terminal_category
-    target_set = set(compiled.target_categories)
+    target_set = cr.target_set if cr is not None else set(compiled.target_categories)
     raw_item = record.get("item") if isinstance(record.get("item"), dict) else None
+    b_ds = str((binding or {}).get("datasetName") or "")
+    bmeta = cr.bindings_meta.get(b_ds) if (cr is not None and b_ds) else None
     contracts = (binding or {}).get("fieldContracts") or {}
 
-    desc_fields = [str(f) for f in (contracts.get("descriptiveTextFields") or []) if str(f)]
+    if bmeta is not None:
+        desc_fields = bmeta.desc_fields
+    else:
+        desc_fields = tuple(str(f) for f in (contracts.get("descriptiveTextFields") or []) if str(f))
     if desc_fields:
         desc_parts = [field_texts[f] for f in desc_fields if field_texts.get(f)]
     else:
-        desc_parts = [v for k, v in field_texts.items() if k not in set(compiled.route_attr.get("sourceFieldHints") or [])]
+        r_hints_set = cr.route_hints_set if cr is not None else set(compiled.route_attr.get("sourceFieldHints") or [])
+        desc_parts = [v for k, v in field_texts.items() if k not in r_hints_set]
     desc_text = _fold_text(" ".join(desc_parts), compiled)
-    modifier_ignores = [_fold_text(str(s), compiled) for s in (route_cfg.get("modifierIgnoreTerms") or [])]
-    desc_masked = _mask_modifier_terms(desc_text, modifier_ignores)
     desc_low = desc_text.casefold()
-    desc_masked_low = desc_masked.casefold()
 
-    source_clue, raw_source_cat, source_is_mixed = _resolve_source_category_clue(compiled, raw_item, binding)
-    field_hits_by_cat, cue_hits_by_cat = _evaluate_structural_signatures(compiled, raw_item, nested_kv, desc_text)
-
-    always_escalate = [
-        _fold_text(x, compiled)
-        for x in (route_cfg.get("alwaysEscalateSubstrings") or [])
-        if _fold_text(x, compiled) and _fold_text(x, compiled).casefold() in desc_masked_low
-    ]
-    part_cues = [
-        _fold_text(x, compiled)
-        for x in (route_cfg.get("standalonePartCues") or [])
-        if _fold_text(x, compiled) and _fold_text(x, compiled).casefold() in desc_masked_low
-    ]
-
-    sale_terms = route_cfg.get("saleObjectTerms") or {}
-    series_suffixes = [_fold_text(str(s), compiled) for s in (route_cfg.get("seriesContextSuffixes") or [])]
-    primary_hits, series_hits = _find_non_overlapping_term_matches(
-        desc_text,
-        sale_terms,
-        series_suffixes,
-        modifier_ignore_terms=modifier_ignores,
-        non_series_demotable_cats={terminal_cat},
+    norm_nested_kv = {normalize_alias_key(k): v for k, v in nested_kv.items()}
+    source_clue, raw_source_cat, source_is_mixed = _resolve_source_category_clue(
+        compiled, raw_item, binding, binding_meta=bmeta
+    )
+    field_hits_by_cat, cue_hits_by_cat = _evaluate_structural_signatures(
+        compiled, raw_item, nested_kv, desc_text, norm_nested=norm_nested_kv
     )
 
-    direct_terminal_set = {
-        normalize_alias_key(_fold_text(str(t), compiled))
-        for t in (route_cfg.get("directTerminalTerms") or [])
-        if str(t).strip()
-    }
-    gift_cues = [
-        _fold_text(x, compiled)
-        for x in (route_cfg.get("giftContextCues") or [])
-        if _fold_text(x, compiled) and _fold_text(x, compiled).casefold() in desc_low
-    ]
-    override_source_cats = {
-        str(c).strip()
-        for c in (route_cfg.get("overrideSourceCategories") or [])
-        if str(c).strip()
-    }
-    override_source_terms: dict[str, set[str]] = {
-        str(cat).strip(): {
+    if cr is not None:
+        desc_masked = _mask_modifier_terms_compiled(desc_text, desc_low, cr)
+        desc_masked_low = desc_masked.casefold()
+        always_escalate = [fx for fx, fx_low in cr.always_escalate if fx_low in desc_masked_low]
+        part_cues = [fx for fx, fx_low in cr.standalone_part_cues if fx_low in desc_masked_low]
+        primary_hits, series_hits = _find_non_overlapping_term_matches_compiled(desc_text, cr)
+        direct_terminal_set = cr.direct_terminal_set
+        gift_cues = [fx for fx, fx_low in cr.gift_context_cues if fx_low in desc_low]
+        override_source_cats = cr.override_source_cats
+        override_source_terms = cr.override_source_terms
+        sig_min_field = {s.category: s.min_field_hits for s in cr.structural_signatures}
+        sig_min_cue = {s.category: s.min_whole_cue_hits for s in cr.structural_signatures}
+        struct_matched_cats = [
+            cat for cat, hits in field_hits_by_cat.items()
+            if hits >= sig_min_field.get(cat, 2)
+        ]
+        whole_cue_matched_cats = [
+            cat for cat, hits in cue_hits_by_cat.items()
+            if hits >= sig_min_cue.get(cat, 2)
+        ]
+    else:
+        modifier_ignores = [_fold_text(str(s), compiled) for s in (route_cfg.get("modifierIgnoreTerms") or [])]
+        desc_masked = _mask_modifier_terms(desc_text, modifier_ignores)
+        desc_masked_low = desc_masked.casefold()
+        always_escalate = [
+            _fold_text(x, compiled)
+            for x in (route_cfg.get("alwaysEscalateSubstrings") or [])
+            if _fold_text(x, compiled) and _fold_text(x, compiled).casefold() in desc_masked_low
+        ]
+        part_cues = [
+            _fold_text(x, compiled)
+            for x in (route_cfg.get("standalonePartCues") or [])
+            if _fold_text(x, compiled) and _fold_text(x, compiled).casefold() in desc_masked_low
+        ]
+        sale_terms = route_cfg.get("saleObjectTerms") or {}
+        series_suffixes = [_fold_text(str(s), compiled) for s in (route_cfg.get("seriesContextSuffixes") or [])]
+        primary_hits, series_hits = _find_non_overlapping_term_matches(
+            desc_text,
+            sale_terms,
+            series_suffixes,
+            modifier_ignore_terms=modifier_ignores,
+            non_series_demotable_cats={terminal_cat},
+        )
+        direct_terminal_set = {
             normalize_alias_key(_fold_text(str(t), compiled))
-            for t in (terms or [])
+            for t in (route_cfg.get("directTerminalTerms") or [])
             if str(t).strip()
         }
-        for cat, terms in (route_cfg.get("overrideSourceTerms") or {}).items()
-    }
-
-    # Check which branches pass their structural signature threshold
-    sigs = route_cfg.get("branchStructuralSignatures") or {}
-    struct_matched_cats = [
-        cat for cat, hits in field_hits_by_cat.items()
-        if hits >= int((sigs.get(cat) or {}).get("minFieldHits", 2))
-    ]
-    whole_cue_matched_cats = [
-        cat for cat, hits in cue_hits_by_cat.items()
-        if hits >= int((sigs.get(cat) or {}).get("minWholeCueHits", 2))
-    ]
+        gift_cues = [
+            _fold_text(x, compiled)
+            for x in (route_cfg.get("giftContextCues") or [])
+            if _fold_text(x, compiled) and _fold_text(x, compiled).casefold() in desc_low
+        ]
+        override_source_cats = {
+            str(c).strip()
+            for c in (route_cfg.get("overrideSourceCategories") or [])
+            if str(c).strip()
+        }
+        override_source_terms = {
+            str(cat).strip(): {
+                normalize_alias_key(_fold_text(str(t), compiled))
+                for t in (terms or [])
+                if str(t).strip()
+            }
+            for cat, terms in (route_cfg.get("overrideSourceTerms") or {}).items()
+        }
+        sigs = route_cfg.get("branchStructuralSignatures") or {}
+        struct_matched_cats = [
+            cat for cat, hits in field_hits_by_cat.items()
+            if hits >= int((sigs.get(cat) or {}).get("minFieldHits", 2))
+        ]
+        whole_cue_matched_cats = [
+            cat for cat, hits in cue_hits_by_cat.items()
+            if hits >= int((sigs.get(cat) or {}).get("minWholeCueHits", 2))
+        ]
 
     trace: dict[str, Any] = {
         "sourceClue": source_clue,
@@ -573,89 +790,143 @@ def route_cpu(
     has_terminal_hit = bool(terminal_hit_terms)
 
     # 0a. Declarative field-pattern terminal overrides (e.g. non-target series/title cues under a target source category)
-    ds_default_hint = str(contracts.get("datasetDefaultCategoryHint") or "").strip() or None
+    ds_default_hint = bmeta.dataset_default_category_hint if bmeta is not None else (str(contracts.get("datasetDefaultCategoryHint") or "").strip() or None)
     context_cats = {c for c in [source_clue, ds_default_hint, *struct_matched_cats, *primary_target_cats] if c}
-    for rule in route_cfg.get("terminalFieldPatternOverrides") or []:
-        if not isinstance(rule, dict):
-            continue
-        req_cats = {str(c).strip() for c in (rule.get("whenSourceOrSignatureCategories") or []) if str(c).strip()}
-        if req_cats and not (context_cats & req_cats):
-            continue
-        r_fields = [str(f).strip() for f in (rule.get("fields") or []) if str(f).strip()]
-        pats = [str(p) for p in (rule.get("patterns") or []) if str(p).strip()]
-        excl_pats = [str(p) for p in (rule.get("excludePatterns") or []) if str(p).strip()]
-        if not r_fields or not pats:
-            continue
-        matched_pat_info: tuple[str, str] | None = None
-        for rf in r_fields:
-            fval = field_texts.get(rf)
-            if not fval and isinstance(raw_item, dict):
-                fval = nfkc_clean(raw_item.get(rf))
-            if not fval:
+    if cr is not None:
+        for prule in cr.terminal_pattern_overrides:
+            if prule.req_cats and not (context_cats & prule.req_cats):
                 continue
-            folded_fv = _fold_text(fval, compiled)
-            if excl_pats and any(re.search(ep, folded_fv, flags=re.IGNORECASE) for ep in excl_pats):
-                continue
-            for pat in pats:
-                m_ov = re.search(pat, folded_fv, flags=re.IGNORECASE)
-                if m_ov:
-                    matched_pat_info = (rf, m_ov.group(0))
+            matched_pat_info: tuple[str, str] | None = None
+            for rf in prule.fields:
+                fval = field_texts.get(rf)
+                if not fval and isinstance(raw_item, dict):
+                    fval = nfkc_clean(raw_item.get(rf))
+                if not fval:
+                    continue
+                folded_fv = _fold_text(fval, compiled)
+                if prule.exclude_patterns and any(ep.search(folded_fv) for ep in prule.exclude_patterns):
+                    continue
+                for pat_rx in prule.patterns:
+                    m_ov = pat_rx.search(folded_fv)
+                    if m_ov:
+                        matched_pat_info = (rf, m_ov.group(0))
+                        break
+                if matched_pat_info:
                     break
             if matched_pat_info:
-                break
-        if matched_pat_info:
-            target_ov = str(rule.get("targetCategory") or terminal_cat).strip() or terminal_cat
-            trace["terminalPatternOverride"] = {"field": matched_pat_info[0], "match": matched_pat_info[1]}
-            return {
-                "resolved": True,
-                "category": target_ov,
-                "reason": str(rule.get("reason") or "cpu_terminal_field_pattern"),
-                "needImage": False,
-                "trace": trace,
-            }
-
-    # 0b. Declarative structured numeric threshold overrides (e.g. out-of-range physical dimensions -> terminal category)
-    norm_nested_kv = {normalize_alias_key(k): v for k, v in nested_kv.items()}
-    for rule in route_cfg.get("terminalFieldThresholds") or []:
-        if not isinstance(rule, dict):
-            continue
-        req_cats = {str(c).strip() for c in (rule.get("whenSourceOrSignatureCategories") or []) if str(c).strip()}
-        if req_cats and not (context_cats & req_cats):
-            continue
-        gt_val = rule.get("gt")
-        if gt_val is None:
-            continue
-        gt_num = float(gt_val)
-        u_conv = rule.get("unitConversions") or {}
-        def_u = str(rule.get("defaultUnit") or "").strip()
-        req_explicit_u = bool(rule.get("requireExplicitUnit", not bool(def_u)))
-        cand_vals: list[tuple[str, Any]] = []
-        if isinstance(raw_item, dict):
-            for fk in rule.get("fields") or []:
-                fks = str(fk).strip()
-                if fks and raw_item.get(fks) not in (None, ""):
-                    cand_vals.append((fks, raw_item.get(fks)))
-        for nk in rule.get("nestedKeys") or []:
-            nv = norm_nested_kv.get(normalize_alias_key(str(nk)))
-            if nv:
-                cand_vals.append((str(nk), nv))
-        for src_k, raw_v in cand_vals:
-            max_v = _extract_max_converted_measure(
-                raw_v,
-                u_conv,
-                default_unit=def_u,
-                require_explicit_unit=req_explicit_u,
-            )
-            if max_v is not None and max_v > gt_num:
-                target_ov = str(rule.get("targetCategory") or terminal_cat).strip() or terminal_cat
-                trace["terminalThresholdOverride"] = {"field": src_k, "value": max_v, "gt": gt_num}
+                trace["terminalPatternOverride"] = {"field": matched_pat_info[0], "match": matched_pat_info[1]}
                 return {
                     "resolved": True,
-                    "category": target_ov,
-                    "reason": str(rule.get("reason") or "cpu_terminal_field_threshold"),
+                    "category": prule.target_category,
+                    "reason": prule.reason,
                     "needImage": False,
                     "trace": trace,
                 }
+        for trule in cr.terminal_thresholds:
+            if trule.req_cats and not (context_cats & trule.req_cats):
+                continue
+            cand_vals: list[tuple[str, Any]] = []
+            if isinstance(raw_item, dict):
+                for fk in trule.fields:
+                    v_raw = raw_item.get(fk)
+                    if v_raw not in (None, ""):
+                        cand_vals.append((fk, v_raw))
+            for nk_orig, nk_norm in trule.nested_keys:
+                nv = norm_nested_kv.get(nk_norm)
+                if nv:
+                    cand_vals.append((nk_orig, nv))
+            for src_k, raw_v in cand_vals:
+                max_v = _extract_max_converted_measure(raw_v, {}, compiled_rule=trule)
+                if max_v is not None and max_v > trule.gt_num:
+                    trace["terminalThresholdOverride"] = {"field": src_k, "value": max_v, "gt": trule.gt_num}
+                    return {
+                        "resolved": True,
+                        "category": trule.target_category,
+                        "reason": trule.reason,
+                        "needImage": False,
+                        "trace": trace,
+                    }
+    else:
+        for rule in route_cfg.get("terminalFieldPatternOverrides") or []:
+            if not isinstance(rule, dict):
+                continue
+            req_cats = {str(c).strip() for c in (rule.get("whenSourceOrSignatureCategories") or []) if str(c).strip()}
+            if req_cats and not (context_cats & req_cats):
+                continue
+            r_fields = [str(f).strip() for f in (rule.get("fields") or []) if str(f).strip()]
+            pats = [str(p) for p in (rule.get("patterns") or []) if str(p).strip()]
+            excl_pats = [str(p) for p in (rule.get("excludePatterns") or []) if str(p).strip()]
+            if not r_fields or not pats:
+                continue
+            matched_pat_info = None
+            for rf in r_fields:
+                fval = field_texts.get(rf)
+                if not fval and isinstance(raw_item, dict):
+                    fval = nfkc_clean(raw_item.get(rf))
+                if not fval:
+                    continue
+                folded_fv = _fold_text(fval, compiled)
+                if excl_pats and any(re.search(ep, folded_fv, flags=re.IGNORECASE) for ep in excl_pats):
+                    continue
+                for pat in pats:
+                    m_ov = re.search(pat, folded_fv, flags=re.IGNORECASE)
+                    if m_ov:
+                        matched_pat_info = (rf, m_ov.group(0))
+                        break
+                if matched_pat_info:
+                    break
+            if matched_pat_info:
+                target_ov = str(rule.get("targetCategory") or terminal_cat).strip() or terminal_cat
+                trace["terminalPatternOverride"] = {"field": matched_pat_info[0], "match": matched_pat_info[1]}
+                return {
+                    "resolved": True,
+                    "category": target_ov,
+                    "reason": str(rule.get("reason") or "cpu_terminal_field_pattern"),
+                    "needImage": False,
+                    "trace": trace,
+                }
+
+        # 0b. Declarative structured numeric threshold overrides (e.g. out-of-range physical dimensions -> terminal category)
+        for rule in route_cfg.get("terminalFieldThresholds") or []:
+            if not isinstance(rule, dict):
+                continue
+            req_cats = {str(c).strip() for c in (rule.get("whenSourceOrSignatureCategories") or []) if str(c).strip()}
+            if req_cats and not (context_cats & req_cats):
+                continue
+            gt_val = rule.get("gt")
+            if gt_val is None:
+                continue
+            gt_num = float(gt_val)
+            u_conv = rule.get("unitConversions") or {}
+            def_u = str(rule.get("defaultUnit") or "").strip()
+            req_explicit_u = bool(rule.get("requireExplicitUnit", not bool(def_u)))
+            cand_vals = []
+            if isinstance(raw_item, dict):
+                for fk in rule.get("fields") or []:
+                    fks = str(fk).strip()
+                    if fks and raw_item.get(fks) not in (None, ""):
+                        cand_vals.append((fks, raw_item.get(fks)))
+            for nk in rule.get("nestedKeys") or []:
+                nv = norm_nested_kv.get(normalize_alias_key(str(nk)))
+                if nv:
+                    cand_vals.append((str(nk), nv))
+            for src_k, raw_v in cand_vals:
+                max_v = _extract_max_converted_measure(
+                    raw_v,
+                    u_conv,
+                    default_unit=def_u,
+                    require_explicit_unit=req_explicit_u,
+                )
+                if max_v is not None and max_v > gt_num:
+                    target_ov = str(rule.get("targetCategory") or terminal_cat).strip() or terminal_cat
+                    trace["terminalThresholdOverride"] = {"field": src_k, "value": max_v, "gt": gt_num}
+                    return {
+                        "resolved": True,
+                        "category": target_ov,
+                        "reason": str(rule.get("reason") or "cpu_terminal_field_threshold"),
+                        "needImage": False,
+                        "trace": trace,
+                    }
 
     # 1. Always-escalate boundary substrings (containers/boxes/compatibility parts) -> 4B
     if always_escalate:
@@ -826,6 +1097,8 @@ def route_cpu(
 
 def build_v4_route_prompt_and_schema(compiled: CompiledV4Profile) -> tuple[str, dict[str, Any]]:
     """Build deterministic, domain-agnostic 4B routing prompt and strict JSON schema from profile config."""
+    if compiled.route_prompt_schema is not None:
+        return compiled.route_prompt_schema
     route_cfg = compiled.route_config
     target_cats = list(compiled.target_categories)
     terminal_cat = compiled.terminal_category
@@ -890,6 +1163,7 @@ def build_v4_route_prompt_and_schema(compiled: CompiledV4Profile) -> tuple[str, 
             },
         },
     }
+    compiled.route_prompt_schema = (sys_prompt, schema)
     return sys_prompt, schema
 
 
@@ -938,7 +1212,12 @@ async def route_record_v4(
     # Omit noisy raw source category fields whenever routing escalated on a boundary/conflict,
     # or when an image is actually attached for a mixed no-sale-object bucket.
     source_is_mixed = bool((cpu_res.get("trace") or {}).get("sourceIsMixed"))
-    route_hints_set = {str(h) for h in (compiled.route_attr.get("sourceFieldHints") or []) if str(h)}
+    cr = compiled.compiled_route
+    route_hints_set = (
+        cr.route_hints_set
+        if cr is not None
+        else {str(h) for h in (compiled.route_attr.get("sourceFieldHints") or []) if str(h)}
+    )
 
     def _build_listing(hide_src: bool) -> str:
         if hide_src:
@@ -1103,37 +1382,44 @@ async def route_record_v4(
     # Deterministic CPU verification of 4B's saleObject against profile saleObjectTerms / directTerminalTerms
     reconciled_from: str | None = None
     if not conflict and sale_object:
-        route_cfg = compiled.route_config
         terminal_cat = compiled.terminal_category
-        target_set = set(compiled.target_categories)
-        sale_terms = route_cfg.get("saleObjectTerms") or {}
-        series_suffixes = [_fold_text(str(s), compiled) for s in (route_cfg.get("seriesContextSuffixes") or [])]
-        modifier_ignores = [_fold_text(str(s), compiled) for s in (route_cfg.get("modifierIgnoreTerms") or [])]
-        direct_terminal_set = {
-            normalize_alias_key(_fold_text(str(t), compiled))
-            for t in (route_cfg.get("directTerminalTerms") or [])
-            if str(t).strip()
-        }
-        override_source_cats = {
-            str(c).strip()
-            for c in (route_cfg.get("overrideSourceCategories") or [])
-            if str(c).strip()
-        }
-        override_source_terms: dict[str, set[str]] = {
-            str(cat).strip(): {
+        if cr is not None:
+            target_set = cr.target_set
+            direct_terminal_set = cr.direct_terminal_set
+            override_source_cats = cr.override_source_cats
+            override_source_terms = cr.override_source_terms
+            so_primary, _ = _find_non_overlapping_term_matches_compiled(sale_object, cr)
+        else:
+            route_cfg = compiled.route_config
+            target_set = set(compiled.target_categories)
+            sale_terms = route_cfg.get("saleObjectTerms") or {}
+            series_suffixes = [_fold_text(str(s), compiled) for s in (route_cfg.get("seriesContextSuffixes") or [])]
+            modifier_ignores = [_fold_text(str(s), compiled) for s in (route_cfg.get("modifierIgnoreTerms") or [])]
+            direct_terminal_set = {
                 normalize_alias_key(_fold_text(str(t), compiled))
-                for t in (terms or [])
+                for t in (route_cfg.get("directTerminalTerms") or [])
                 if str(t).strip()
             }
-            for cat, terms in (route_cfg.get("overrideSourceTerms") or {}).items()
-        }
-        so_primary, _ = _find_non_overlapping_term_matches(
-            sale_object,
-            sale_terms,
-            series_suffixes,
-            modifier_ignore_terms=modifier_ignores,
-            non_series_demotable_cats={terminal_cat},
-        )
+            override_source_cats = {
+                str(c).strip()
+                for c in (route_cfg.get("overrideSourceCategories") or [])
+                if str(c).strip()
+            }
+            override_source_terms = {
+                str(cat).strip(): {
+                    normalize_alias_key(_fold_text(str(t), compiled))
+                    for t in (terms or [])
+                    if str(t).strip()
+                }
+                for cat, terms in (route_cfg.get("overrideSourceTerms") or {}).items()
+            }
+            so_primary, _ = _find_non_overlapping_term_matches(
+                sale_object,
+                sale_terms,
+                series_suffixes,
+                modifier_ignore_terms=modifier_ignores,
+                non_series_demotable_cats={terminal_cat},
+            )
         so_targets = [c for c in so_primary.keys() if c in target_set]
         so_term_hits = list(so_primary.get(terminal_cat) or [])
         if (
