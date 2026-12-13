@@ -523,7 +523,7 @@ class V4PublicLexicon:
         entry = self.concepts.get(brand_concept_id)
         if entry is None:
             return ()
-        return tuple(sorted(set(entry.surfaces), key=len, reverse=True))
+        return tuple(sorted(dict.fromkeys(entry.surfaces), key=len, reverse=True))
 
     def attr_norm_keys(self, attr_codes: Iterable[str]) -> frozenset[str]:
         out: set[str] = set()
@@ -535,7 +535,7 @@ class V4PublicLexicon:
         out: set[str] = set()
         for ac in attr_codes:
             out.update(self._attr_raw_surfaces.get(str(ac), ()))
-        return tuple(sorted(out, key=len, reverse=True))
+        return tuple(sorted(out, key=lambda s: (-len(s), s)))
 
     def brand_scoped_series_surfaces(
         self,
@@ -630,20 +630,26 @@ class V4PublicLexicon:
                 cat_candidates.append(c_ent.canonical_label)
         cat_candidates.append("*")
 
+        raw_surf = str(raw_value).strip() or None
+
         # 1. Brand-scoped exact
         if brand_concept_id is not None:
             for cscope in cat_candidates:
                 raw_cid = self._exact_index.get((attr_code, cscope, brand_concept_id, norm))
                 if raw_cid is not None:
                     res_cid, label = self._canonical_output_for(attr_code, raw_cid)
-                    return V4LexiconHit(True, res_cid, label, norm, "hit_concept", raw_concept_id=raw_cid)
+                    return V4LexiconHit(
+                        True, res_cid, label, norm, "hit_concept", raw_concept_id=raw_cid, matched_surface=raw_surf
+                    )
 
         # 2. Global unscoped exact
         for cscope in cat_candidates:
             raw_cid = self._exact_index.get((attr_code, cscope, None, norm))
             if raw_cid is not None:
                 res_cid, label = self._canonical_output_for(attr_code, raw_cid)
-                return V4LexiconHit(True, res_cid, label, norm, "hit_concept", raw_concept_id=raw_cid)
+                return V4LexiconHit(
+                    True, res_cid, label, norm, "hit_concept", raw_concept_id=raw_cid, matched_surface=raw_surf
+                )
 
         # 3. Unique-series global export
         for cscope in cat_candidates:
@@ -652,7 +658,9 @@ class V4PublicLexicon:
                 raw_cid, owner_brands = uhit
                 if brand_concept_id is None or brand_concept_id in owner_brands:
                     res_cid, label = self._canonical_output_for(attr_code, raw_cid)
-                    return V4LexiconHit(True, res_cid, label, norm, "hit_concept", raw_concept_id=raw_cid)
+                    return V4LexiconHit(
+                        True, res_cid, label, norm, "hit_concept", raw_concept_id=raw_cid, matched_surface=raw_surf
+                    )
                 return V4LexiconHit(False, None, None, norm, "scope_mismatch")
 
         # 4. Colliding/brand-required series without brand
@@ -1075,7 +1083,7 @@ class V4PublicLexicon:
         prefer_desc = bool(pol.get("preferMostSpecificAmongRelated", True))
         allow_scan = bool(pol.get("allowSubstringScan", True))
 
-        clause_hits: list[str] = []
+        clause_hits: list[tuple[str, str | None]] = []
         for cl in ordered_clauses:
             cl_clean = cl
             if pol.get("stripParentheticals"):
@@ -1087,55 +1095,58 @@ class V4PublicLexicon:
             # Try exact match on clause
             h_cl = self.lookup(attr_code, cl_clean or cl, category=category, brand_concept_id=brand_concept_id)
             if h_cl.matched and h_cl.concept_id and self._hit_allowed_by_policy(h_cl, pol):
-                clause_hits.append(h_cl.concept_id)
+                clause_hits.append((h_cl.concept_id, h_cl.matched_surface or (cl_clean or cl)))
                 continue
 
             # Try sub-segments split by secondary delimiters
             segs = [s.strip() for s in re.split(sub_split_pat, cl_clean or cl) if s.strip()]
-            seg_hits: list[str] = []
+            seg_hits: list[tuple[str, str | None]] = []
             if len(segs) >= 2:
                 for seg in segs:
                     hs = self.lookup(attr_code, seg, category=category, brand_concept_id=brand_concept_id)
                     if hs.matched and hs.concept_id and self._hit_allowed_by_policy(hs, pol):
-                        seg_hits.append(hs.concept_id)
+                        seg_hits.append((hs.concept_id, hs.matched_surface or seg))
                     elif allow_scan:
-                        for _, _, scid, _ in self._scan_clause_concepts(attr_code, seg, category=category, policy=pol, max_hits=3):
-                            seg_hits.append(scid)
+                        for _, _, scid, ssurf in self._scan_clause_concepts(attr_code, seg, category=category, policy=pol, max_hits=3):
+                            seg_hits.append((scid, ssurf))
             if seg_hits:
                 clause_hits.extend(seg_hits)
                 continue
 
             # Longest-first surface scan within clause
             if allow_scan:
-                for _, _, scid, _ in self._scan_clause_concepts(attr_code, cl_clean or cl, category=category, policy=pol, max_hits=4):
-                    clause_hits.append(scid)
+                for _, _, scid, ssurf in self._scan_clause_concepts(attr_code, cl_clean or cl, category=category, policy=pol, max_hits=4):
+                    clause_hits.append((scid, ssurf))
 
         # 5. Composite pair synthesis (e.g. groupA + groupB -> composite target concept)
         if clause_hits:
             pair_cid = self._check_composite_pairs(
                 attr_code,
                 " ".join(ordered_clauses),
-                clause_hits,
+                [cid for cid, _ in clause_hits],
                 category=category,
                 policy=pol,
             )
             if pair_cid is not None:
                 res_cid, label = self._canonical_output_for(attr_code, pair_cid)
-                return V4LexiconHit(True, res_cid, label, norm, "composite_pair", raw_concept_id=pair_cid)
+                return V4LexiconHit(
+                    True, res_cid, label, norm, "composite_pair", raw_concept_id=pair_cid, matched_surface=label
+                )
 
         # Pick primary base concept: declarative priorityConceptIds (when configured), else first-listed, refining to a strict descendant
         base_cid: str | None = None
+        base_surf: str | None = None
         if clause_hits:
             prio_list = [str(c).strip() for c in (pol.get("priorityConceptIds") or ()) if str(c).strip()]
             if prio_list:
                 prio_rank = {cid: idx for idx, cid in enumerate(prio_list)}
-                base_cid = min(clause_hits, key=lambda c: prio_rank.get(c, len(prio_list)))
+                base_cid, base_surf = min(clause_hits, key=lambda item: prio_rank.get(item[0], len(prio_list)))
             else:
-                base_cid = clause_hits[0]
+                base_cid, base_surf = clause_hits[0]
             if prefer_desc:
-                for other in clause_hits:
-                    if other != base_cid and self.is_descendant(other, base_cid):
-                        base_cid = other
+                for other_cid, other_surf in clause_hits:
+                    if other_cid != base_cid and self.is_descendant(other_cid, base_cid):
+                        base_cid, base_surf = other_cid, other_surf
 
         # 6. Composite feature synthesis (e.g. base concept + modifier feature -> child concept)
         if pol.get("compositeFeatureRules"):
@@ -1146,12 +1157,21 @@ class V4PublicLexicon:
                 category=category,
                 policy=pol,
             )
-            if synth_cid is not None:
+            if synth_cid is not None and synth_cid != base_cid:
                 base_cid = synth_cid
+                base_surf = None
 
         if base_cid is not None:
             res_cid, label = self._canonical_output_for(attr_code, base_cid)
-            final_hit = V4LexiconHit(True, res_cid, label, norm, "phrase_resolved", raw_concept_id=base_cid)
+            final_hit = V4LexiconHit(
+                True,
+                res_cid,
+                label,
+                norm,
+                "phrase_resolved",
+                raw_concept_id=base_cid,
+                matched_surface=base_surf or label,
+            )
             if self._hit_allowed_by_policy(final_hit, pol):
                 return final_hit
 
@@ -1180,7 +1200,7 @@ class V4PublicLexicon:
 
         # Strip declared trailing generic suffixes (e.g. collection/series markers) before script split
         strip_sfxs = sorted(
-            {str(x).strip() for x in (pol.get("glossStripSuffixes") or ()) if str(x).strip()},
+            dict.fromkeys(str(x).strip() for x in (pol.get("glossStripSuffixes") or ()) if str(x).strip()),
             key=len,
             reverse=True,
         )

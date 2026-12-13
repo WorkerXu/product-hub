@@ -491,6 +491,7 @@ def _normalize_slot_with_lexicon(
                 if stripped_hit.matched and (not hit.matched or lex_pol.get("preferBrandStrippedLexiconHit", True)):
                     hit = stripped_hit
 
+    hit_overridden_from_span = False
     # Also try rawValue / span if primary value failed (e.g. bilingual brand typo or stripped descriptive phrase)
     if not hit.matched and lex_pol.get("tryRawValueFallback", True):
         raw_v = slot.get("rawValue")
@@ -509,6 +510,8 @@ def _normalize_slot_with_lexicon(
         sp_v = str(slot.get("span") or "").strip()
         if sp_v and sp_v != val_str:
             hit = lex.resolve_phrase(code, sp_v, category=branch_cat, brand_concept_id=brand_cid, policy=lex_pol)
+            if hit.matched:
+                hit_overridden_from_span = True
 
     if hit.matched and hit.concept_id and hit.canonical_label:
         # Prevent upward hypernym collapse (or enforce first-listed on composite span) for specific/composite slots
@@ -527,14 +530,16 @@ def _normalize_slot_with_lexicon(
             if sp_hit.matched and sp_hit.concept_id and sp_hit.canonical_label:
                 if lex.is_descendant(sp_hit.concept_id, hit.concept_id):
                     hit = sp_hit
+                    hit_overridden_from_span = True
                 elif (
                     lex_pol.get("preferSpanFirstListedOnComposite")
                     and sp_hit.concept_id != hit.concept_id
                     and not lex.are_hierarchically_related(sp_hit.concept_id, hit.concept_id)
                 ):
                     hit = sp_hit
+                    hit_overridden_from_span = True
 
-        if preserve_surface:
+        if preserve_surface and not hit_overridden_from_span:
             # Keep clean exact synonym surface (e.g. CJK brand short name) iff it directly resolves to same concept
             direct_chk = lex.lookup(code, val_str, category=branch_cat, brand_concept_id=brand_cid)
             out_label = val_str if (direct_chk.matched and direct_chk.concept_id == hit.concept_id) else hit.canonical_label
@@ -543,6 +548,17 @@ def _normalize_slot_with_lexicon(
         slot["value"] = out_label
         slot["values"] = [out_label]
         slot["conceptId"] = hit.concept_id
+        if hit_overridden_from_span:
+            slot["rawValue"] = hit.matched_surface or out_label
+        if slot.get("source") != "derived":
+            cur_parsed = slot.get("parsedValue")
+            if isinstance(cur_parsed, dict):
+                if "category" in cur_parsed:
+                    cur_parsed["category"] = out_label
+                    if hit_overridden_from_span:
+                        cur_parsed["sourceValue"] = slot["rawValue"]
+            else:
+                slot["parsedValue"] = out_label
         return slot
 
     return _make_missing_slot(code, reason=f"lexicon_{hit.reason}")
@@ -1097,8 +1113,7 @@ def _has_unconsumed_text(
                     explained_tokens.append(str(sfx))
     explained_norms = sorted(
         {normalize_loose(t) for t in explained_tokens if len(normalize_loose(t)) >= 2},
-        key=len,
-        reverse=True,
+        key=lambda s: (-len(s), s),
     )
 
     for fk, fv in field_texts.items():
@@ -1113,7 +1128,7 @@ def _has_unconsumed_text(
                 if tok and tok in rem_l:
                     rem_l = rem_l.replace(tok, "")
             # Also strip nested key names that were already consumed
-            for cf in consumed_fields:
+            for cf in sorted(consumed_fields, key=lambda s: (-len(s), s)):
                 if "." in cf:
                     leaf_k = normalize_loose(cf.rsplit(".", 1)[-1])
                     if leaf_k and leaf_k in rem_l:
@@ -1553,7 +1568,10 @@ async def extract_branch_attributes_v4(
     branch_cat = branch.route_canonical_name
     fold_fn = _fold_fn_for(compiled)
     contracts = (binding or {}).get("fieldContracts") or {}
-    desc_fields = {str(f) for f in (contracts.get("descriptiveTextFields") or []) if str(f)}
+    desc_fields_ordered = list(
+        dict.fromkeys(str(f) for f in (contracts.get("descriptiveTextFields") or []) if str(f))
+    )
+    desc_fields = set(desc_fields_ordered)
     labeled_fields = {str(f) for f in (contracts.get("labeledTextFields") or []) if str(f)}
     text_ctx_fields = desc_fields | labeled_fields
     all_listing_text = " ".join(field_texts.values())
@@ -2097,6 +2115,8 @@ async def extract_branch_attributes_v4(
             ):
                 slot["value"] = re_clean["value"]
                 slot["values"] = [re_clean["value"]]
+                if isinstance(slot.get("parsedValue"), str):
+                    slot["parsedValue"] = re_clean.get("parsedValue", re_clean["value"])
             else:
                 audit_warnings.append({"attr": code, "reason": "invalid_after_parent_prefix_strip", "value": slot["value"]})
                 final_attrs[code] = _make_missing_slot(code, reason="invalid_after_parent_prefix_strip")
@@ -2289,10 +2309,13 @@ async def extract_branch_attributes_v4(
                 if mapped_cat is None and coarse_rules:
                     mapped_cat = derive_coarse_category(cur_slot["value"], pcfg)
                 if mapped_cat:
+                    prev_val = cur_slot.get("value")
                     cur_slot["rawValue"] = cur_slot.get("rawValue") or cur_slot["value"]
                     cur_slot["value"] = mapped_cat
                     cur_slot["values"] = [mapped_cat]
                     cur_slot["parsedValue"] = {"category": mapped_cat, "sourceValue": cur_slot["rawValue"]}
+                    if mapped_cat != prev_val:
+                        cur_slot.pop("conceptId", None)
 
     # Post-pass 2: deterministic attribute derivation & coarse-category canonicalization
     _run_derivations_and_coarse_canon()
@@ -2316,7 +2339,7 @@ async def extract_branch_attributes_v4(
                 for mv in (mslot.get("span"), mslot.get("value")):
                     if isinstance(mv, str) and len(mv.strip()) >= 2:
                         to_mask.append(fold_fn(nfkc_clean(mv)) if fold_fn is not None else nfkc_clean(mv))
-            for tok in sorted(set(to_mask), key=len, reverse=True):
+            for tok in sorted(dict.fromkeys(to_mask), key=len, reverse=True):
                 if tok.isascii() and tok.replace(" ", "").isalnum():
                     masked = re.sub(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
                 else:
@@ -2370,9 +2393,9 @@ async def extract_branch_attributes_v4(
         min_valid = int(dl_cfg.get("minValidItems") or 2)
         dl_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
         if dl_cfg.get("rejectConceptIds"):
-            dl_pol["rejectConceptIds"] = list(set(dl_pol.get("rejectConceptIds") or ()) | set(dl_cfg["rejectConceptIds"]))
+            dl_pol["rejectConceptIds"] = sorted(set(dl_pol.get("rejectConceptIds") or ()) | set(dl_cfg["rejectConceptIds"]))
         if dl_cfg.get("rejectAncestorConceptIds"):
-            dl_pol["rejectAncestorConceptIds"] = list(
+            dl_pol["rejectAncestorConceptIds"] = sorted(
                 set(dl_pol.get("rejectAncestorConceptIds") or ()) | set(dl_cfg["rejectAncestorConceptIds"])
             )
         sec_item_attrs = [str(a).strip() for a in (dl_cfg.get("secondaryItemAttrs") or []) if str(a).strip()]
@@ -2550,9 +2573,9 @@ async def extract_branch_attributes_v4(
                 if fb_cfg.get("negativeSuffixPatterns"):
                     lex_pol["negativeSuffixPatterns"] = list(fb_cfg["negativeSuffixPatterns"])
                 if fb_cfg.get("rejectConceptIds"):
-                    lex_pol["rejectConceptIds"] = list(set(lex_pol.get("rejectConceptIds") or ()) | set(fb_cfg["rejectConceptIds"]))
+                    lex_pol["rejectConceptIds"] = sorted(set(lex_pol.get("rejectConceptIds") or ()) | set(fb_cfg["rejectConceptIds"]))
                 if fb_cfg.get("rejectAncestorConceptIds"):
-                    lex_pol["rejectAncestorConceptIds"] = list(set(lex_pol.get("rejectAncestorConceptIds") or ()) | set(fb_cfg["rejectAncestorConceptIds"]))
+                    lex_pol["rejectAncestorConceptIds"] = sorted(set(lex_pol.get("rejectAncestorConceptIds") or ()) | set(fb_cfg["rejectAncestorConceptIds"]))
                 priority_cids = [str(x) for x in (fb_cfg.get("priorityConceptIds") or []) if str(x)]
                 pre_masked = apply_pre_normalize_patterns(masked, lex_pol.get("preNormalizePatterns"))
                 norm_masked_for_gap = compiled.lexicon.normalize(pre_masked, attr_code=code)
@@ -2834,6 +2857,7 @@ async def extract_branch_attributes_v4(
                 cur_slot["sourceField"] = ov_fk
                 cur_slot["span"] = ov_span
                 cur_slot.pop("isSecondaryStructured", None)
+                cur_slot.pop("conceptId", None)
 
         # (a) Deterministic CPU refinement from declared text fields for coarse structured/text values
         refine_fields = [str(f) for f in (pcfg.get("cpuRefineFromFields") or []) if str(f)]
@@ -2883,9 +2907,10 @@ async def extract_branch_attributes_v4(
                                 continue
                         cand_children.append(cs)
             if is_coarse_now and cand_children:
-                cand_children = sorted(set(cand_children), key=len, reverse=True)
+                ordered_children = list(dict.fromkeys(cand_children))
                 matched_ref: tuple[str, str, str] | None = None
                 refine_mask_cfg = fb_cfg if isinstance(fb_cfg, dict) else {}
+                prefer_desc_ref = bool(lex_pol.get("preferMostSpecificAmongRelated", True))
                 for rf in refine_fields:
                     ftxt = field_texts.get(rf, "")
                     if not ftxt:
@@ -2893,47 +2918,74 @@ async def extract_branch_attributes_v4(
                     clean_ft = _mask_text_for_scan(ftxt, refine_mask_cfg) if refine_mask_cfg else (fold_fn(nfkc_clean(ftxt)) if fold_fn is not None else nfkc_clean(ftxt))
                     if lex_pol.get("preNormalizePatterns"):
                         clean_ft = apply_pre_normalize_patterns(clean_ft, lex_pol.get("preNormalizePatterns"))
-                    for ch in cand_children:
+                    field_matches: list[tuple[tuple[int, int, int], str, str, str | None]] = []
+                    for vocab_rank, ch in enumerate(ordered_children):
                         ch_f = fold_fn(ch) if fold_fn is not None else ch
-                        m = re.search(re.escape(ch_f), clean_ft, flags=re.IGNORECASE)
-                        if not m:
-                            continue
-                        if ch_f.isascii() and ch_f.replace(" ", "").isalnum():
-                            if m.start() > 0 and clean_ft[m.start() - 1].isascii() and clean_ft[m.start() - 1].isalnum():
+                        is_ascii_word = bool(ch_f.isascii() and ch_f.replace(" ", "").isalnum())
+                        for m in re.finditer(re.escape(ch_f), clean_ft, flags=re.IGNORECASE):
+                            if is_ascii_word:
+                                if m.start() > 0 and clean_ft[m.start() - 1].isascii() and clean_ft[m.start() - 1].isalnum():
+                                    continue
+                                if m.end() < len(clean_ft) and clean_ft[m.end()].isascii() and clean_ft[m.end()].isalnum():
+                                    continue
+                            matched_text = m.group(0)
+                            chk = _parse_slot_value(
+                                attr, matched_text, compiled, branch_cat=branch_cat, span=matched_text, source_field=rf
+                            )
+                            if chk["status"] != "ok" or not chk.get("value"):
                                 continue
-                            if m.end() < len(clean_ft) and clean_ft[m.end()].isascii() and clean_ft[m.end()].isalnum():
-                                continue
-                        chk = _parse_slot_value(attr, ch_f, compiled, branch_cat=branch_cat, span=m.group(0), source_field=rf)
-                        if chk["status"] == "ok" and chk.get("value"):
+                            parsed_v = str(chk["value"])
                             probe_slot = {
                                 "status": "ok",
                                 "source": "text",
                                 "sourceField": rf,
-                                "span": m.group(0),
-                                "value": str(chk["value"]),
+                                "span": matched_text,
+                                "value": parsed_v,
                             }
                             ok_ctx, _ = _check_part_and_local_context(
                                 code, probe_slot, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
                             )
-                            if ok_ctx:
-                                matched_ref = (str(chk["value"]), m.group(0), rf)
-                                break
-                    if matched_ref:
+                            if not ok_ctx:
+                                continue
+                            cand_cid: str | None = None
+                            if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code):
+                                c_hit = compiled.lexicon.resolve_phrase(
+                                    code, parsed_v, category=branch_cat, policy=lex_pol
+                                )
+                                if not (c_hit.matched and c_hit.concept_id):
+                                    continue
+                                cand_cid = c_hit.concept_id
+                            field_matches.append(
+                                ((m.start(), -(m.end() - m.start()), vocab_rank), parsed_v, matched_text, cand_cid)
+                            )
+                    if field_matches:
+                        field_matches.sort(key=lambda item: item[0])
+                        chosen = field_matches[0]
+                        if compiled.lexicon is not None and prefer_desc_ref and chosen[3]:
+                            for cand_item in field_matches[1:]:
+                                if (
+                                    cand_item[3]
+                                    and cand_item[3] != chosen[3]
+                                    and compiled.lexicon.is_descendant(cand_item[3], chosen[3])
+                                ):
+                                    chosen = cand_item
+                        matched_ref = (chosen[1], chosen[2], rf)
                         break
                 if matched_ref:
                     ref_val, ref_span, ref_fk = matched_ref
                     cur_slot["refinedFromStructured"] = cur_slot["value"]
-                    cur_slot["rawValue"] = ref_val
+                    cur_slot["rawValue"] = ref_span
                     cur_slot["value"] = ref_val
                     cur_slot["values"] = [ref_val]
                     cur_slot["parsedValue"] = ref_val
                     cur_slot["source"] = "text"
                     cur_slot["sourceField"] = ref_fk
                     cur_slot["span"] = ref_span
+                    cur_slot.pop("conceptId", None)
 
         # (b) Unverifiable slash-range / dual-value detection on descriptive text (R3.1)
         if pcfg.get("unverifiableDetectPatterns") and (not cur_slot or cur_slot.get("status") == "missing"):
-            detect_fields = [str(f) for f in (pcfg.get("unverifiableDetectFields") or list(desc_fields) or ["title"]) if str(f)]
+            detect_fields = [str(f) for f in (pcfg.get("unverifiableDetectFields") or desc_fields_ordered or ["title"]) if str(f)]
             for dfk in detect_fields:
                 dft = field_texts.get(dfk, "")
                 if not dft:
@@ -3064,7 +3116,7 @@ async def extract_branch_attributes_v4(
             cur_cid = cur_norm_probe.get("conceptId") if cur_norm_probe.get("status") == "ok" else None
             if cur_cid:
                 cur_ent = compiled.lexicon.concepts.get(cur_cid)
-                check_fields = [str(f) for f in (pcfg.get("conflictCheckFields") or list(desc_fields) or ["title"]) if str(f)]
+                check_fields = [str(f) for f in (pcfg.get("conflictCheckFields") or desc_fields_ordered or ["title"]) if str(f)]
                 combined_desc = " ".join(field_texts.get(cf, "") for cf in check_fields if field_texts.get(cf))
                 masked_desc = _mask_text_for_scan(combined_desc, fb_cfg) if isinstance(fb_cfg, dict) else combined_desc
                 norm_desc = compiled.lexicon.normalize(combined_desc, attr_code=code)
@@ -3133,6 +3185,7 @@ async def extract_branch_attributes_v4(
                             )
                             if chk_sub["status"] != "ok":
                                 continue
+                            cur_slot["rawValue"] = surf
                             cur_slot["value"] = other_lbl
                             cur_slot["values"] = [other_lbl]
                             cur_slot["parsedValue"] = other_lbl
@@ -3176,7 +3229,7 @@ async def extract_branch_attributes_v4(
                             ),
                             re.IGNORECASE,
                         )
-                        sorted_parent_nks = sorted(cur_parent_nks, key=len, reverse=True)
+                        sorted_parent_nks = sorted(cur_parent_nks, key=lambda s: (-len(s), s))
                         for nk, surf, other_cid in compiled.lexicon.brand_scoped_series_surfaces(brand_cid, category=branch_cat):
                             if other_cid == cur_cid:
                                 continue
@@ -3235,6 +3288,7 @@ async def extract_branch_attributes_v4(
                             )
                             if chk_sub["status"] != "ok":
                                 continue
+                            cur_slot["rawValue"] = surf
                             cur_slot["value"] = other_lbl
                             cur_slot["values"] = [other_lbl]
                             cur_slot["parsedValue"] = other_lbl
@@ -3407,7 +3461,14 @@ async def extract_branch_attributes_v4(
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
         slot = final_attrs.get(code)
-        if slot and slot.get("status") == "ok" and slot.get("source") == "derived":
+        if slot and slot.get("status") == "ok" and (
+            slot.get("source") == "derived"
+            or (
+                not slot.get("conceptId")
+                and compiled.lexicon is not None
+                and not compiled.lexicon.is_open_value_attr(code)
+            )
+        ):
             final_attrs[code] = _normalize_slot_with_lexicon(compiled, branch_cat, attr, slot, brand_cid=brand_cid)
 
         # Declarative trailing-slot override (e.g. 2026-12-13 ruling: multicolor in description + single color in trailing color slot)
