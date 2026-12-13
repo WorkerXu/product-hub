@@ -1006,8 +1006,12 @@ def score_a6_a7(
     group_categories: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     group_member_records: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
 
-    # A7 structures: attr -> true_concept_id -> set of unique (record_id, group_id)
-    concept_members: dict[str, dict[str, set[tuple[str, str]]]] = defaultdict(lambda: defaultdict(set))
+    # A7 structures: attr -> true_concept_id -> record_id -> set of group_ids
+    # Deduplicated by (record_id, attr, atomic_concept_id) so each item contributes
+    # at most one member per (attr, true_concept_id).
+    concept_members: dict[str, dict[str, dict[str, set[str]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(set))
+    )
 
     total_grouped_members = 0
     ungrouped_members = 0
@@ -1083,7 +1087,7 @@ def score_a6_a7(
 
                         if cid in gold_set:
                             # State 1: enters A7 true-concept synonym pair stats
-                            concept_members[attr][cid].add((g.record_id, gid))
+                            concept_members[attr][cid][g.record_id].add(gid)
                         else:
                             # State 2: valid lexicon concept not in this record's gold
                             extra_lexicon_grouped_members += 1
@@ -1126,7 +1130,7 @@ def score_a6_a7(
             group_pred_concepts[attr][gid].add(pred_tag)
             group_categories[attr][gid].add(cat_label)
             group_member_records[attr][gid].add(g.record_id)
-            concept_members[attr][gold_cid].add((g.record_id, gid))
+            concept_members[attr][gold_cid][g.record_id].add(gid)
 
     # Compute A6 wrong merges
     wrong_merge_details: list[dict[str, Any]] = []
@@ -1198,20 +1202,28 @@ def score_a6_a7(
     }
 
     # Compute A7 synonym splits: C(n, 2) - sum C(n_i, 2)
+    # Members are deduplicated by (record_id, attr, atomic_concept_id): n is the number of
+    # distinct items carrying (attr, cid). Two distinct items form an unsplit pair iff both
+    # map uniquely to the same single group_id.
     total_syn_pairs = 0
     total_split_pairs = 0
+    same_item_multi_group_members = 0
     per_attr_a7: dict[str, dict[str, Any]] = {}
 
     for attr, cmap in sorted(concept_members.items()):
         attr_total_pairs = 0
         attr_split_pairs = 0
-        for cid, members in sorted(cmap.items()):
-            n = len(members)
+        for cid, item_groups in sorted(cmap.items()):
+            for gids in item_groups.values():
+                if len(gids) > 1:
+                    same_item_multi_group_members += 1
+            n = len(item_groups)
             if n < 2:
                 continue
             by_gid: dict[str, int] = defaultdict(int)
-            for _rid, gid in members:
-                by_gid[gid] += 1
+            for gids in item_groups.values():
+                if len(gids) == 1:
+                    by_gid[next(iter(gids))] += 1
             c_n_2 = n * (n - 1) // 2
             same_pairs = sum(cnt * (cnt - 1) // 2 for cnt in by_gid.values())
             attr_total_pairs += c_n_2
@@ -1244,6 +1256,7 @@ def score_a6_a7(
             "ungrouped_members": ungrouped_members,
             "oov_grouped_members": oov_grouped_members,
             "extra_lexicon_grouped_members": extra_lexicon_grouped_members,
+            "same_item_concept_multi_group_members": same_item_multi_group_members,
         },
     }
 

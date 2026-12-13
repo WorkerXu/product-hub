@@ -15,6 +15,7 @@ from tools.attr_eval.normalize import (
     HARD_PARAM_ATTRS,
     NORMALIZATION_VERSION,
     OPEN_IDENTIFIER_ATTRS,
+    R63_GENERIC_SERIES_TERMS,
     NormalizationConfig,
     OpenValueRule,
     clean_series_source_value,
@@ -25,7 +26,9 @@ from tools.attr_eval.normalize import (
     parse_open_value,
 )
 from tools.attr_eval.schema import (
+    ATTRIBUTE_ALLOWED_IMAGE_PARTS,
     CATEGORY_ATTRIBUTES,
+    CATEGORY_COLOR_IMAGE_PARTS,
     TRUTH_SCHEMA_VERSION,
     VISION_ALLOWED_ATTRIBUTES,
     FaultInjection,
@@ -35,6 +38,7 @@ from tools.attr_eval.schema import (
     LedgerSnapshot,
     PredictionRecord,
     SchemaValidationError,
+    get_allowed_image_parts,
     load_fault_manifest,
     load_gold_jsonl,
     load_ledger_snapshot,
@@ -58,7 +62,9 @@ from tools.attr_eval.score import (
 
 __all__ = [
     "ALL_OPEN_VALUE_ATTRS",
+    "ATTRIBUTE_ALLOWED_IMAGE_PARTS",
     "CATEGORY_ATTRIBUTES",
+    "CATEGORY_COLOR_IMAGE_PARTS",
     "ConceptEntry",
     "ConceptLexicon",
     "FaultInjection",
@@ -74,6 +80,7 @@ __all__ = [
     "OPEN_IDENTIFIER_ATTRS",
     "OpenValueRule",
     "PredictionRecord",
+    "R63_GENERIC_SERIES_TERMS",
     "SchemaValidationError",
     "TRUTH_SCHEMA_VERSION",
     "VISION_ALLOWED_ATTRIBUTES",
@@ -82,6 +89,7 @@ __all__ = [
     "compare_float_rate",
     "detect_status_sentinel",
     "evaluate_suite",
+    "get_allowed_image_parts",
     "load_fault_manifest",
     "load_gold_jsonl",
     "load_ledger_snapshot",

@@ -850,12 +850,67 @@ def parse_open_value(
     )
 
 
+R63_GENERIC_SERIES_TERMS: frozenset[str] = frozenset(
+    {
+        "logo",
+        "classic",
+        "signature",
+        "essentials",
+    }
+)
+
+_SERIES_SYMBOL_CONNECTORS: frozenset[str] = frozenset(
+    "&+×*/-–—−_·•・･'’‘~|@=:："
+)
+
+_SERIES_COLLAB_OR_PREP_RE = re.compile(
+    r"^(?:"
+    r"d['’]"
+    r"|(?:x|vs\.?|feat\.?|ft\.?|collab|collaboration|and|et|with|avec"
+    r"|de|du|des|di|da|del|della|degli|delle|by|for|of|in|on|at|to|from|par|pour|per|en|au|aux|sur|sous|à|von|van|der)"
+    r"(?=$|\s|[\u4e00-\u9fff&+×*/\-–—−_·•・･'’‘~|@=:：])"
+    r"|(?:联名|合作|跨界|与|和|及|之|的)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_latin_alnum(ch: str) -> bool:
+    if not ch:
+        return False
+    if ch.isascii():
+        return ch.isalnum()
+    return ch.isalpha() and "LATIN" in unicodedata.name(ch, "")
+
+
+def _strip_trailing_series_and_category(
+    value: str,
+    *,
+    sorted_category_terms: list[str],
+    cat_norms: set[str],
+    cfg: NormalizationConfig,
+) -> str:
+    out = value
+    if out.endswith("系列") and len(out) > 2:
+        out = out[:-2].strip()
+    for c in sorted_category_terms:
+        if len(out) > len(c) and out.endswith(c):
+            rem = out[: -len(c)].strip()
+            if rem and normalize_format(rem, config=cfg) not in cat_norms:
+                out = rem
+                break
+    if out.endswith("系列") and len(out) > 2:
+        out = out[:-2].strip()
+    return out
+
+
 def clean_series_source_value(
     raw_series: str,
     *,
     own_brand_names: Iterable[str] = (),
     category_terms: Iterable[str] = (),
     protected_series_names: Iterable[str] = (),
+    generic_series_terms: Iterable[str] | None = None,
     config: NormalizationConfig | None = None,
 ) -> str | None:
     """Public rule helper for cleaning raw source `series_name` fields (R6.1–R6.3).
@@ -874,9 +929,18 @@ def clean_series_source_value(
     if not text:
         return None
 
-    cat_norms = {normalize_format(c, config=cfg) for c in category_terms if normalize_format(c, config=cfg)}
+    sorted_cat_terms = sorted(
+        {unicodedata.normalize("NFKC", str(x)).strip() for x in category_terms if str(x).strip()},
+        key=len,
+        reverse=True,
+    )
+    cat_norms = {normalize_format(c, config=cfg) for c in sorted_cat_terms if normalize_format(c, config=cfg)}
     protected_norms = {
         normalize_format(p, config=cfg) for p in protected_series_names if normalize_format(p, config=cfg)
+    }
+    raw_generic = R63_GENERIC_SERIES_TERMS if generic_series_terms is None else generic_series_terms
+    generic_norms = {
+        normalize_format(g, config=cfg) for g in raw_generic if normalize_format(g, config=cfg)
     }
 
     # Check "品类/系列名" slash prefix
@@ -889,44 +953,77 @@ def clean_series_source_value(
     if normalize_format(text, config=cfg) in protected_norms:
         return text
 
-    # Strip leading own-brand name/alias at most ONCE when clearly separated
+    # Strip leading own-brand name/alias at most ONCE when clearly separated and R6.3 safeguards allow
     brand_candidates = sorted(
         {unicodedata.normalize("NFKC", str(b)).strip() for b in own_brand_names if str(b).strip()},
         key=len,
         reverse=True,
     )
+    brand_norms = {normalize_format(b, config=cfg) for b in brand_candidates if normalize_format(b, config=cfg)}
     text_low = text.lower()
     for b in brand_candidates:
         b_low = b.lower()
         if not text_low.startswith(b_low):
             continue
         rest = text[len(b) :]
+        # Guard 1a: stripping leaves empty string -> do not strip, preserve original
         if not rest:
-            continue
+            break
+        # Word-boundary guard: never slice inside a Latin word (Diorama, Diorever, DIORODEO, Guccissima)
         last_b = b_low[-1]
         first_r = rest[0].lower()
-        if last_b.isascii() and last_b.isalnum() and first_r.isascii() and first_r.isalnum():
+        if _is_latin_alnum(last_b) and _is_latin_alnum(first_r):
             continue
-        candidate = rest.lstrip(" -_/·:：")
-        if candidate:
-            text = candidate
+
+        rest_lws = rest.lstrip()
+        # Guard 1b: whitespace-only remainder -> empty after strip
+        if not rest_lws:
+            break
+        # Guard 4a: connected by symbol (&, +, ×, *, /, -, ·, ', etc.) -> preserve original
+        if rest_lws[0] in _SERIES_SYMBOL_CONNECTORS:
+            break
+        # Guard 4b: connected by collaboration marker or preposition (x ..., de ..., d'..., by ..., etc.)
+        if _SERIES_COLLAB_OR_PREP_RE.match(rest_lws):
             break
 
+        candidate = rest_lws
+        effective = (
+            ""
+            if candidate == "系列"
+            else _strip_trailing_series_and_category(
+                candidate,
+                sorted_category_terms=sorted_cat_terms,
+                cat_norms=cat_norms,
+                cfg=cfg,
+            )
+        )
+        norm_cand = normalize_format(candidate, config=cfg)
+        norm_eff = normalize_format(effective, config=cfg)
+
+        # Guard 1c: empty after stripping or only own brand name/alias remains (BVLGARI BVLGARI, GUCCI GUCCI)
+        if not norm_eff or norm_cand in brand_norms or norm_eff in brand_norms:
+            break
+        # Guard 2: only a single character remains (Tiffany T)
+        alnum_eff = [ch for ch in norm_eff if ch.isalnum()]
+        if len(effective) <= 1 or len(norm_eff) <= 1 or len(alnum_eff) <= 1:
+            break
+        # Guard 3: only pure digits remain (Dior 8, Gucci 100, Tiffany 1837)
+        if re.fullmatch(r"\d+", effective) or re.fullmatch(r"\d+", norm_eff):
+            break
+        # Guard 5: only a generic series word remains (Logo, Classic, Signature, Essentials)
+        if norm_cand in generic_norms or norm_eff in generic_norms:
+            break
+
+        text = candidate
+        break
+
     # Strip trailing "系列" and pure category/style suffixes
-    if text.endswith("系列") and len(text) > 2:
-        text = text[:-2].strip()
-    for c in sorted(
-        {unicodedata.normalize("NFKC", str(x)).strip() for x in category_terms if str(x).strip()},
-        key=len,
-        reverse=True,
-    ):
-        if len(text) > len(c) and text.endswith(c):
-            rem = text[: -len(c)].strip()
-            if rem and normalize_format(rem, config=cfg) not in cat_norms:
-                text = rem
-                break
-    if text.endswith("系列") and len(text) > 2:
-        text = text[:-2].strip()
+    text = _strip_trailing_series_and_category(
+        text,
+        sorted_category_terms=sorted_cat_terms,
+        cat_norms=cat_norms,
+        cfg=cfg,
+    )
 
     norm_final = normalize_format(text, config=cfg)
     if not norm_final or norm_final in cfg.placeholders or norm_final in cat_norms:

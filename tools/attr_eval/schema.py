@@ -152,6 +152,51 @@ VALID_IMAGE_PARTS: frozenset[str] = frozenset(
     }
 )
 
+# Official truth_schema_v3.json attribute -> allowed image_evidence.part constraints
+CATEGORY_COLOR_IMAGE_PARTS: dict[str, frozenset[str]] = {
+    "箱包": frozenset({"bag_body"}),
+    "首饰/饰品": frozenset({"jewelry_body"}),
+    "服装": frozenset({"garment"}),
+    "鞋靴": frozenset({"shoe"}),
+    "配饰": frozenset({"accessory_body"}),
+}
+
+COLOR_BODY_IMAGE_PARTS: frozenset[str] = frozenset(
+    {"bag_body", "jewelry_body", "garment", "shoe", "accessory_body"}
+)
+
+ATTRIBUTE_ALLOWED_IMAGE_PARTS: dict[str, frozenset[str]] = {
+    "category": frozenset({"overall"}),
+    "hardware_color": frozenset({"hardware"}),
+    "color": COLOR_BODY_IMAGE_PARTS,
+    "dial_color": frozenset({"dial"}),
+    "dial_shape": frozenset({"dial"}),
+    "strap_material": frozenset({"strap"}),
+    "bag_style": frozenset({"bag_body"}),
+    "shoe_style": frozenset({"shoe"}),
+    "apparel_style": frozenset({"garment"}),
+    "jewelry_style": frozenset({"jewelry_body"}),
+    "gemstone": frozenset({"jewelry_body"}),
+    "accessory_style": frozenset({"accessory_body"}),
+}
+
+_FALLBACK_CATEGORY_ID_TO_LABEL: dict[str, str] = {
+    "cat_watch": "腕表",
+    "cat_bag": "箱包",
+    "cat_jewelry": "首饰/饰品",
+    "cat_apparel": "服装",
+    "cat_shoes": "鞋靴",
+    "cat_accessory": "配饰",
+    "cat_non_target": "非主品类",
+    "cat:watch": "腕表",
+    "cat:bag": "箱包",
+    "cat:jewelry": "首饰/饰品",
+    "cat:apparel": "服装",
+    "cat:shoes": "鞋靴",
+    "cat:accessory": "配饰",
+    "cat:non_target": "非主品类",
+}
+
 _REQUIRED_ROOT_KEYS: frozenset[str] = frozenset(
     {"schema_version", "record_id", "dataset_name", "is_hard_negative", "category", "attributes"}
 )
@@ -327,6 +372,18 @@ def get_vision_allowed_attributes(category_label: str, lexicon: ConceptLexicon |
     return VISION_ALLOWED_ATTRIBUTES.get(category_label, frozenset())
 
 
+def get_allowed_image_parts(
+    attr_code: str,
+    category_label: str | None = None,
+) -> frozenset[str] | None:
+    """Return allowed `image_evidence.part` values for `(category_label, attr_code)` per `truth_schema_v3.json`."""
+    if attr_code == "color":
+        if category_label and category_label in CATEGORY_COLOR_IMAGE_PARTS:
+            return CATEGORY_COLOR_IMAGE_PARTS[category_label]
+        return COLOR_BODY_IMAGE_PARTS
+    return ATTRIBUTE_ALLOWED_IMAGE_PARTS.get(attr_code)
+
+
 def _validate_text_evidence(ev: Any, *, ctx: str) -> dict[str, Any]:
     if not isinstance(ev, dict):
         raise SchemaValidationError(f"{ctx} text_evidence must be an object.")
@@ -368,7 +425,12 @@ def _validate_text_evidence(ev: Any, *, ctx: str) -> dict[str, Any]:
     return dict(ev)
 
 
-def _validate_image_evidence(ev: Any, *, ctx: str) -> dict[str, Any]:
+def _validate_image_evidence(
+    ev: Any,
+    *,
+    ctx: str,
+    allowed_parts: frozenset[str] | None = None,
+) -> dict[str, Any]:
     if not isinstance(ev, dict):
         raise SchemaValidationError(f"{ctx} image_evidence must be an object.")
     missing = sorted(_REQUIRED_IMAGE_EV_KEYS - set(ev.keys()))
@@ -389,6 +451,19 @@ def _validate_image_evidence(ev: Any, *, ctx: str) -> dict[str, Any]:
     part = ev["part"]
     if not isinstance(part, str) or part not in VALID_IMAGE_PARTS:
         raise SchemaValidationError(f"{ctx} image_evidence invalid part={part!r}")
+    if allowed_parts is not None and part not in allowed_parts:
+        raise SchemaValidationError(
+            f"{ctx} image_evidence part={part!r} does not match attribute; "
+            f"expected one of {sorted(allowed_parts)}"
+        )
+
+    if "is_disputed_visual" in ev and not isinstance(ev["is_disputed_visual"], bool):
+        raise SchemaValidationError(f"{ctx} image_evidence is_disputed_visual must be boolean")
+
+    if ev.get("is_disputed_visual") is True and "bbox_norm" not in ev:
+        raise SchemaValidationError(
+            f"{ctx} image_evidence with is_disputed_visual=true requires 'bbox_norm'"
+        )
 
     if "bbox_norm" in ev:
         bbox = ev["bbox_norm"]
@@ -398,9 +473,11 @@ def _validate_image_evidence(ev: Any, *, ctx: str) -> dict[str, Any]:
             or not all(_is_strict_number(x) and 0.0 <= float(x) <= 1.0 for x in bbox)
         ):
             raise SchemaValidationError(f"{ctx} image_evidence bbox_norm must be 4 numbers in [0, 1], got {bbox!r}")
-
-    if "is_disputed_visual" in ev and not isinstance(ev["is_disputed_visual"], bool):
-        raise SchemaValidationError(f"{ctx} image_evidence is_disputed_visual must be boolean")
+        left, top, right, bottom = (float(x) for x in bbox)
+        if not (left < right and top < bottom):
+            raise SchemaValidationError(
+                f"{ctx} image_evidence bbox_norm must satisfy left < right and top < bottom, got {bbox!r}"
+            )
 
     return dict(ev)
 
@@ -410,6 +487,7 @@ def _validate_slot_common(
     *,
     allowed_keys: frozenset[str],
     ctx: str,
+    allowed_image_parts: frozenset[str] | None = None,
 ) -> tuple[str, str, tuple[dict[str, Any], ...], tuple[dict[str, Any], ...], tuple[str, ...], str | None]:
     if not isinstance(slot_raw, dict):
         raise SchemaValidationError(f"{ctx} must be an object.")
@@ -446,7 +524,10 @@ def _validate_slot_common(
     raw_img_evs = slot_raw["image_evidences"]
     if not isinstance(raw_img_evs, list):
         raise SchemaValidationError(f"{ctx} image_evidences must be a list.")
-    img_evs = tuple(_validate_image_evidence(ev, ctx=f"{ctx}.image_evidences[{i}]") for i, ev in enumerate(raw_img_evs))
+    img_evs = tuple(
+        _validate_image_evidence(ev, ctx=f"{ctx}.image_evidences[{i}]", allowed_parts=allowed_image_parts)
+        for i, ev in enumerate(raw_img_evs)
+    )
 
     rule_refs: tuple[str, ...] = ()
     if "rule_refs" in slot_raw:
@@ -563,6 +644,7 @@ def validate_gold_record(
         cat_raw,
         allowed_keys=_CONCEPT_SLOT_KEYS,
         ctx=f"Gold record '{rec_id}'.category",
+        allowed_image_parts=get_allowed_image_parts("category"),
     )
     if cat_raw_status != "ok":
         raise SchemaValidationError(
@@ -590,7 +672,11 @@ def validate_gold_record(
     )
 
     role = "hard_negative" if is_hn else "positive"
-    cat_label = lexicon.get_category_label(cat_cid) if lexicon is not None else cat_cid
+    cat_label = (
+        lexicon.get_category_label(cat_cid)
+        if lexicon is not None
+        else _FALLBACK_CATEGORY_ID_TO_LABEL.get(cat_cid, cat_cid)
+    )
     vision_allowed = get_vision_allowed_attributes(cat_label, lexicon)
 
     raw_attrs = raw["attributes"]
@@ -619,6 +705,7 @@ def validate_gold_record(
             slot_raw,
             allowed_keys=allowed_keys,
             ctx=ctx,
+            allowed_image_parts=get_allowed_image_parts(acode, cat_label),
         )
 
         if enforce_vision_whitelist and role == "positive" and img_evs and not is_vis_allowed:

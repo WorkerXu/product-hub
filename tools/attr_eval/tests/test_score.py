@@ -253,25 +253,25 @@ def _naive_a6_a7_oracle(
 ) -> tuple[int, int, int]:
     """Independent brute-force oracle for A6 wrong-merge count and A7 (split_pairs, total_pairs)."""
     grp_concepts: dict[tuple[str, str], set[str]] = {}
-    concept_obs: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    concept_obs: dict[tuple[str, str], dict[str, set[str]]] = {}
 
     for rid, attr, cid, gid in scalar_members:
         grp_concepts.setdefault((attr, gid), set()).add(cid)
-        concept_obs.setdefault((attr, cid), set()).add((rid, gid))
+        concept_obs.setdefault((attr, cid), {}).setdefault(rid, set()).add(gid)
 
     for rid, attr, cid, gid, in_gold in mv_members:
         grp_concepts.setdefault((attr, gid), set()).add(cid)
         if in_gold:
-            concept_obs.setdefault((attr, cid), set()).add((rid, gid))
+            concept_obs.setdefault((attr, cid), {}).setdefault(rid, set()).add(gid)
 
     wrong_merges = sum(1 for cs in grp_concepts.values() if len(cs) >= 2)
     total_pairs = 0
     split_pairs = 0
-    for members in concept_obs.values():
-        mlist = sorted(members)
+    for item_groups in concept_obs.values():
+        mlist = sorted(item_groups.items())
         for (_r1, g1), (_r2, g2) in combinations(mlist, 2):
             total_pairs += 1
-            if g1 != g2:
+            if not (len(g1) == 1 and len(g2) == 1 and g1 == g2):
                 split_pairs += 1
     return wrong_merges, split_pairs, total_pairs
 
@@ -620,7 +620,9 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
                 "strap_material": _concept_slot(
                     None,
                     status="无法判定",
-                    image_evidences=[{**_img_ev("w1s", part="strap"), "is_disputed_visual": True}],
+                    image_evidences=[
+                        {**_img_ev("w1s", part="strap", bbox=[0.2, 0.4, 0.7, 0.9]), "is_disputed_visual": True}
+                    ],
                 ),
                 "functions": _multi_concept_slot(
                     ["func_date", "func_chronograph"],
@@ -1191,6 +1193,467 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
         # CLI validate-lexicon works on both synthetic fixture and official concepts.json
         self.assertEqual(cli_main(["validate-lexicon", "--lexicon", str(FIXTURE_LEXICON_PATH)]), 0)
         self.assertEqual(cli_main(["validate-lexicon", "--lexicon", str(OFFICIAL_CONCEPTS_PATH)]), 0)
+
+    # 14. R6.3 brand-prefix stripping safeguards (all 5 classes + word boundary, positive & negative)
+    def test_r63_brand_prefix_safeguards_all_five_categories(self) -> None:
+        cfg = self.official.norm_config
+
+        # Word boundary (mid-word): MUST preserve full word; positive counterexamples strip cleanly
+        for raw, brands in [
+            ("Diorama", ["Dior"]),
+            ("Diorever", ["Dior"]),
+            ("DIORODEO", ["Dior"]),
+            ("Guccissima", ["Gucci"]),
+            ("Diorélita", ["Dior"]),
+        ]:
+            self.assertEqual(
+                clean_series_source_value(raw, own_brand_names=brands, config=cfg),
+                raw,
+                msg=f"Word-boundary safeguard failed on {raw!r}",
+            )
+        for raw, brands, exp in [
+            ("TIFFANY SOLESTE", ["Tiffany"], "SOLESTE"),
+            ("PIAGET ROSE", ["Piaget"], "ROSE"),
+            ("HERMES H08", ["Hermes"], "H08"),
+            ("星岸牌 月舟系列", ["星岸牌", "星岸"], "月舟"),
+        ]:
+            self.assertEqual(clean_series_source_value(raw, own_brand_names=brands, config=cfg), exp)
+
+        # Class 1: Empty or only brand itself remains -> do not strip, keep original
+        for raw, brands, exp in [
+            ("GUCCI", ["GUCCI"], "GUCCI"),
+            ("GUCCI系列", ["GUCCI"], "GUCCI"),
+            ("BVLGARI BVLGARI", ["BVLGARI"], "BVLGARI BVLGARI"),
+            ("BVLGARI BVLGARI系列", ["BVLGARI"], "BVLGARI BVLGARI"),
+            ("GUCCI GUCCI", ["GUCCI"], "GUCCI GUCCI"),
+            ("DIOR DIOR", ["Dior"], "DIOR DIOR"),
+            ("BVLGARI BULGARI", ["BVLGARI", "BULGARI"], "BVLGARI BULGARI"),
+            ("宝格丽 BVLGARI", ["宝格丽", "BVLGARI"], "宝格丽 BVLGARI"),
+        ]:
+            self.assertEqual(
+                clean_series_source_value(raw, own_brand_names=brands, config=cfg),
+                exp,
+                msg=f"Class-1 empty/brand safeguard failed on {raw!r}",
+            )
+        # Positive counterexamples for Class 1
+        self.assertEqual(clean_series_source_value("BVLGARI SERPENTI", own_brand_names=["BVLGARI"], config=cfg), "SERPENTI")
+        self.assertEqual(clean_series_source_value("GUCCI MARMONT", own_brand_names=["GUCCI"], config=cfg), "MARMONT")
+
+        # Class 2: Single character remains -> do not strip, keep original
+        for raw, brands, exp in [
+            ("Tiffany T", ["Tiffany"], "Tiffany T"),
+            ("Tiffany T系列", ["Tiffany"], "Tiffany T"),
+            ("Cartier C", ["Cartier"], "Cartier C"),
+            ("星岸 龙", ["星岸"], "星岸 龙"),
+            ("Tiffany T.", ["Tiffany"], "Tiffany T."),
+            ("单肩包/Tiffany T-废弃", ["Tiffany"], "Tiffany T"),
+        ]:
+            self.assertEqual(
+                clean_series_source_value(raw, own_brand_names=brands, category_terms=["单肩包"], config=cfg),
+                exp,
+                msg=f"Class-2 single-char safeguard failed on {raw!r}",
+            )
+        # Positive counterexamples for Class 2
+        self.assertEqual(clean_series_source_value("Tiffany T1", own_brand_names=["Tiffany"], config=cfg), "T1")
+        self.assertEqual(clean_series_source_value("Tiffany Lock", own_brand_names=["Tiffany"], config=cfg), "Lock")
+        self.assertEqual(clean_series_source_value("星岸 月舟", own_brand_names=["星岸"], config=cfg), "月舟")
+
+        # Class 3: Pure digits remain -> do not strip, keep original
+        for raw, brands, exp in [
+            ("Dior 8", ["Dior"], "Dior 8"),
+            ("Dior 8系列", ["Dior"], "Dior 8"),
+            ("Dior 8腕表", ["Dior"], "Dior 8"),
+            ("Gucci 100", ["Gucci"], "Gucci 100"),
+            ("Tiffany 1837", ["Tiffany"], "Tiffany 1837"),
+            ("TIFFANY 1837®", ["Tiffany"], "TIFFANY 1837®"),
+            ("Christian Dior 1947", ["Christian Dior", "Dior"], "Christian Dior 1947"),
+        ]:
+            self.assertEqual(
+                clean_series_source_value(raw, own_brand_names=brands, category_terms=["腕表"], config=cfg),
+                exp,
+                msg=f"Class-3 pure-digits safeguard failed on {raw!r}",
+            )
+        # Positive counterexamples for Class 3 (alphanumeric code is NOT pure digits)
+        self.assertEqual(clean_series_source_value("HERMES H08", own_brand_names=["Hermes"], config=cfg), "H08")
+        self.assertEqual(clean_series_source_value("Dior B23", own_brand_names=["Dior"], config=cfg), "B23")
+        self.assertEqual(clean_series_source_value("Chanel J12", own_brand_names=["Chanel"], config=cfg), "J12")
+
+        # Class 4: Collaboration, preposition, or symbol connector -> do not strip, keep original
+        for raw, brands, exp in [
+            ("Lady Dior", ["Dior"], "Lady Dior"),
+            ("Miss Dior", ["Dior"], "Miss Dior"),
+            ("Clash de Cartier", ["Cartier"], "Clash de Cartier"),
+            ("Adidas x Gucci", ["Gucci"], "Adidas x Gucci"),
+            ("Dior x KAWS", ["Dior"], "Dior x KAWS"),
+            ("DIOR X RIMOWA", ["Dior"], "DIOR X RIMOWA"),
+            ("Dior × Rimowa", ["Dior"], "Dior × Rimowa"),
+            ("Gucci 联名 Adidas", ["Gucci"], "Gucci 联名 Adidas"),
+            ("Cartier de Lune", ["Cartier"], "Cartier de Lune"),
+            ("CARTIER D'AMOUR", ["Cartier"], "CARTIER D'AMOUR"),
+            ("Dior by ERL", ["Dior"], "Dior by ERL"),
+            ("DIOR ET D'OPALES", ["Dior"], "DIOR ET D'OPALES"),
+            ("Dior for Men", ["Dior"], "Dior for Men"),
+            ("Tiffany & Co.", ["Tiffany"], "Tiffany & Co."),
+            ("Dior + KAWS", ["Dior"], "Dior + KAWS"),
+            ("Dior / Rimowa", ["Dior"], "Dior / Rimowa"),
+            ("Dior-ID", ["Dior"], "Dior-ID"),
+            ("Dior's Garden", ["Dior"], "Dior's Garden"),
+            ("BVLGARI· BVLGARI", ["BVLGARI"], "BVLGARI· BVLGARI"),
+        ]:
+            self.assertEqual(
+                clean_series_source_value(raw, own_brand_names=brands, config=cfg),
+                exp,
+                msg=f"Class-4 collab/prep/symbol safeguard failed on {raw!r}",
+            )
+        # Positive counterexamples for Class 4 (not a standalone prep/collab/symbol)
+        self.assertEqual(clean_series_source_value("Dior Saddle", own_brand_names=["Dior"], config=cfg), "Saddle")
+        self.assertEqual(clean_series_source_value("Dior Delices", own_brand_names=["Dior"], config=cfg), "Delices")
+        self.assertEqual(clean_series_source_value("Dior Xtreme", own_brand_names=["Dior"], config=cfg), "Xtreme")
+        self.assertEqual(clean_series_source_value("Cartier Santos", own_brand_names=["Cartier"], config=cfg), "Santos")
+
+        # Class 5: Only generic word remains (Logo, Classic, Signature, Essentials) -> do not strip
+        for raw, brands, exp in [
+            ("Gucci Logo", ["Gucci"], "Gucci Logo"),
+            ("Dior Classic", ["Dior"], "Dior Classic"),
+            ("Coach Signature", ["Coach"], "Coach Signature"),
+            ("Dior Essentials", ["Dior"], "Dior Essentials"),
+            ("DIOR ESSENTIALS系列", ["Dior"], "DIOR ESSENTIALS"),
+            ("Dior Classic 手袋", ["Dior"], "Dior Classic"),
+        ]:
+            self.assertEqual(
+                clean_series_source_value(raw, own_brand_names=brands, category_terms=["手袋"], config=cfg),
+                exp,
+                msg=f"Class-5 generic-word safeguard failed on {raw!r}",
+            )
+        # Positive counterexamples for Class 5 (generic word accompanied by distinctive token)
+        self.assertEqual(
+            clean_series_source_value("Balenciaga Classic City", own_brand_names=["Balenciaga"], config=cfg),
+            "Classic City",
+        )
+        self.assertEqual(
+            clean_series_source_value("Burberry Monogram Logo", own_brand_names=["Burberry"], config=cfg),
+            "Monogram Logo",
+        )
+        self.assertEqual(
+            clean_series_source_value("Dior CD Signature", own_brand_names=["Dior"], config=cfg),
+            "CD Signature",
+        )
+
+    # 15. A7 deduplication by (item, attr, atomic_concept) + multi-value & cross-item split controls
+    def test_a7_dedup_by_item_attr_atomic_concept_and_cross_item_splits(self) -> None:
+        off = self.official
+
+        # Minimal counterexample: 1 item puts 2 synonyms of the SAME function into 2 groups -> 0 syn pairs, 0 split pairs
+        gold_single = [
+            _gold_rec(
+                "d1",
+                "cat_watch",
+                attrs={"functions": GoldSlot("value", concept_ids=("func_date",), evidence_type="text")},
+            )
+        ]
+        preds_single_dup_split = {
+            "d1": _pred_rec(
+                "d1",
+                "腕表",
+                attrs={"functions": ["日期显示", "日历"]},
+                groups={"functions": ["g_d1", "g_d2"]},
+                lexicon=off,
+            )
+        }
+        a6_1, a7_1 = score_a6_a7(gold_single, preds_single_dup_split, off)
+        self.assertEqual(a6_1["wrong_merge_groups"], 0)
+        self.assertEqual(a7_1["total_synonym_pairs"], 0)
+        self.assertEqual(a7_1["split_pairs"], 0)
+        self.assertEqual(a7_1["per_attribute"]["functions"]["total_pairs"], 0)
+        self.assertEqual(a7_1["per_attribute"]["functions"]["split_pairs"], 0)
+        self.assertEqual(a7_1["diagnostics"]["same_item_concept_multi_group_members"], 1)
+        self.assertEqual(
+            _naive_a6_a7_oracle([], [("d1", "functions", "func_date", "g_d1", True), ("d1", "functions", "func_date", "g_d2", True)]),
+            (0, 0, 0),
+        )
+
+        # A6 still catches wrong merge when the second synonym shares a group with a different function
+        gold_a6_check = [
+            _gold_rec(
+                "d1",
+                "cat_watch",
+                attrs={"functions": GoldSlot("value", concept_ids=("func_date", "func_chronograph"), evidence_type="text")},
+            )
+        ]
+        preds_a6_check = {
+            "d1": _pred_rec(
+                "d1",
+                "腕表",
+                attrs={"functions": ["日期显示", "日历", "计时"]},
+                groups={"functions": ["g_d1", "g_mix", "g_mix"]},
+                lexicon=off,
+            )
+        }
+        a6_mix, a7_mix = score_a6_a7(gold_a6_check, preds_a6_check, off)
+        self.assertEqual(a6_mix["wrong_merge_groups"], 1)
+        self.assertEqual(a7_mix["total_synonym_pairs"], 0)
+        self.assertEqual(a7_mix["split_pairs"], 0)
+
+        # Control 1: 2 items, multi-value, cross-item true split on func_date & unified on func_chronograph
+        gold_two = [
+            _gold_rec(
+                "w1",
+                "cat_watch",
+                attrs={"functions": GoldSlot("value", concept_ids=("func_date", "func_chronograph"), evidence_type="text")},
+            ),
+            _gold_rec(
+                "w2",
+                "cat_watch",
+                attrs={"functions": GoldSlot("value", concept_ids=("func_date", "func_chronograph"), evidence_type="text")},
+            ),
+        ]
+        preds_cross_split = {
+            "w1": _pred_rec(
+                "w1",
+                "腕表",
+                attrs={"functions": ["日期显示", "计时"]},
+                groups={"functions": ["g_date_a", "g_chrono"]},
+                lexicon=off,
+            ),
+            "w2": _pred_rec(
+                "w2",
+                "腕表",
+                attrs={"functions": ["日历", "计时"]},
+                groups={"functions": ["g_date_b", "g_chrono"]},
+                lexicon=off,
+            ),
+        }
+        a6_cs, a7_cs = score_a6_a7(gold_two, preds_cross_split, off)
+        self.assertEqual(a6_cs["wrong_merge_groups"], 0)
+        self.assertEqual(a7_cs["total_synonym_pairs"], 2)
+        self.assertEqual(a7_cs["split_pairs"], 1)
+        self.assertEqual(a7_cs["status"], "fail")
+
+        # Control 2: item 1 has duplicate synonyms in same group g_date_a + item 2 in g_date_a -> 1 syn pair, 0 splits (NOT 3 pairs)
+        preds_dup_same_grp = {
+            "w1": _pred_rec(
+                "w1",
+                "腕表",
+                attrs={"functions": ["日期显示", "日历", "计时"]},
+                groups={"functions": ["g_date_a", "g_date_a", "g_chrono"]},
+                lexicon=off,
+            ),
+            "w2": _pred_rec(
+                "w2",
+                "腕表",
+                attrs={"functions": ["日历", "计时"]},
+                groups={"functions": ["g_date_a", "g_chrono"]},
+                lexicon=off,
+            ),
+        }
+        _, a7_same = score_a6_a7(gold_two, preds_dup_same_grp, off)
+        self.assertEqual(a7_same["total_synonym_pairs"], 2)
+        self.assertEqual(a7_same["split_pairs"], 0)
+        self.assertEqual(a7_same["status"], "pass")
+
+        # Control 3: item 1 splits func_date into 2 groups + item 2 has func_date in g_date_a -> n=2 (1 pair, 1 split), order-invariant
+        for w1_vals, w1_grps in [
+            (["日期显示", "日历", "计时"], ["g_date_a", "g_date_b", "g_chrono"]),
+            (["日历", "日期显示", "计时"], ["g_date_b", "g_date_a", "g_chrono"]),
+        ]:
+            preds_asym = {
+                "w1": _pred_rec("w1", "腕表", attrs={"functions": w1_vals}, groups={"functions": w1_grps}, lexicon=off),
+                "w2": _pred_rec(
+                    "w2",
+                    "腕表",
+                    attrs={"functions": ["日期显示", "计时"]},
+                    groups={"functions": ["g_date_a", "g_chrono"]},
+                    lexicon=off,
+                ),
+            }
+            _, a7_asym = score_a6_a7(gold_two, preds_asym, off)
+            self.assertEqual(a7_asym["total_synonym_pairs"], 2)
+            self.assertEqual(a7_asym["split_pairs"], 1)
+
+        # Control 4: both items split func_date identically into (g_date_a, g_date_b) -> still 1 syn pair & 1 split (cannot hide split)
+        preds_both_split = {
+            "w1": _pred_rec(
+                "w1",
+                "腕表",
+                attrs={"functions": ["日期显示", "日历", "计时"]},
+                groups={"functions": ["g_date_a", "g_date_b", "g_chrono"]},
+                lexicon=off,
+            ),
+            "w2": _pred_rec(
+                "w2",
+                "腕表",
+                attrs={"functions": ["日期显示", "日历", "计时"]},
+                groups={"functions": ["g_date_a", "g_date_b", "g_chrono"]},
+                lexicon=off,
+            ),
+        }
+        _, a7_both = score_a6_a7(gold_two, preds_both_split, off)
+        self.assertEqual(a7_both["total_synonym_pairs"], 2)
+        self.assertEqual(a7_both["split_pairs"], 1)
+
+        # Control 5: cross-category scalar true split still counted (bag + shoe + apparel color_black)
+        gold_xcat = [
+            _gold_rec("xc1", "cat_bag", attrs={"color": GoldSlot("value", concept_id="color_black", evidence_type="text")}),
+            _gold_rec("xc2", "cat_shoes", attrs={"color": GoldSlot("value", concept_id="color_black", evidence_type="text")}),
+            _gold_rec("xc3", "cat_apparel", attrs={"color": GoldSlot("value", concept_id="color_black", evidence_type="text")}),
+        ]
+        preds_xcat = {
+            "xc1": _pred_rec("xc1", "箱包", attrs={"color": "黑色"}, groups={"color": "gc1"}, lexicon=off),
+            "xc2": _pred_rec("xc2", "鞋靴", attrs={"color": "黑"}, groups={"color": "gc1"}, lexicon=off),
+            "xc3": _pred_rec("xc3", "服装", attrs={"color": "哑光黑"}, groups={"color": "gc2"}, lexicon=off),
+        }
+        a6_xc, a7_xc = score_a6_a7(gold_xcat, preds_xcat, off)
+        self.assertEqual(a6_xc["wrong_merge_groups"], 0)
+        self.assertEqual(a7_xc["total_synonym_pairs"], 3)
+        self.assertEqual(a7_xc["split_pairs"], 2)
+
+    # 16. Image evidence attribute->part mapping & is_disputed_visual bbox_norm validation
+    def test_image_evidence_part_mapping_and_disputed_bbox_validation(self) -> None:
+        off = self.official
+
+        # Valid bag record with matching category/color/bag_style/hardware_color parts
+        valid_bag = _truth_v3_record(
+            _rec_id(0xB0000001),
+            "cat_bag",
+            dataset_name="lxa_market_products",
+            cat_fragment="箱包",
+            attributes={
+                "color": _concept_slot(
+                    "color_black",
+                    image_evidences=[_img_ev("bag_col", part="bag_body", bbox=[0.1, 0.1, 0.9, 0.9])],
+                ),
+                "bag_style": _concept_slot(
+                    "bag_style_backpack",
+                    image_evidences=[_img_ev("bag_sty", part="bag_body")],
+                ),
+                "hardware_color": _concept_slot(
+                    "hw_gold",
+                    image_evidences=[
+                        {**_img_ev("bag_hw", part="hardware", bbox=[0.4, 0.3, 0.6, 0.5]), "is_disputed_visual": True}
+                    ],
+                ),
+            },
+        )
+        valid_bag["category"]["image_evidences"] = [_img_ev("bag_cat", part="overall")]
+
+        # Must pass with both official lexicon and lexicon=None
+        validate_gold_record(valid_bag, lexicon=off)
+        validate_gold_record(valid_bag, lexicon=None)
+
+        # Acceptance counterexample: swap bag_body and hardware (with or without bbox swap) MUST reject!
+        swapped_both = deepcopy(valid_bag)
+        swapped_both["attributes"]["color"]["image_evidences"], swapped_both["attributes"]["hardware_color"]["image_evidences"] = (
+            swapped_both["attributes"]["hardware_color"]["image_evidences"],
+            swapped_both["attributes"]["color"]["image_evidences"],
+        )
+        with self.assertRaises(SchemaValidationError):
+            validate_gold_record(swapped_both, lexicon=off)
+
+        swapped_hw_only = deepcopy(valid_bag)
+        swapped_hw_only["attributes"]["hardware_color"]["image_evidences"][0]["part"] = "bag_body"
+        with self.assertRaises(SchemaValidationError):
+            validate_gold_record(swapped_hw_only, lexicon=off)
+
+        swapped_col_only = deepcopy(valid_bag)
+        swapped_col_only["attributes"]["color"]["image_evidences"][0]["part"] = "hardware"
+        with self.assertRaises(SchemaValidationError):
+            validate_gold_record(swapped_col_only, lexicon=off)
+
+        # Cross-category body mismatch for color (bag color cannot use shoe/garment/jewelry_body/accessory_body/overall)
+        for wrong_part in ("shoe", "garment", "jewelry_body", "accessory_body", "overall", "dial"):
+            bad = deepcopy(valid_bag)
+            bad["attributes"]["color"]["image_evidences"][0]["part"] = wrong_part
+            with self.assertRaises(SchemaValidationError, msg=f"Bag color must reject part={wrong_part}"):
+                validate_gold_record(bad, lexicon=off)
+
+        # bag_style must reject hardware/overall
+        bad_bag_style = deepcopy(valid_bag)
+        bad_bag_style["attributes"]["bag_style"]["image_evidences"][0]["part"] = "hardware"
+        with self.assertRaises(SchemaValidationError):
+            validate_gold_record(bad_bag_style, lexicon=off)
+
+        # category must only accept overall
+        bad_cat = deepcopy(valid_bag)
+        bad_cat["category"]["image_evidences"][0]["part"] = "bag_body"
+        with self.assertRaises(SchemaValidationError):
+            validate_gold_record(bad_cat, lexicon=off)
+
+        # All other categories & attributes: positive allowed part + negative mismatched part
+        cat_attr_part_cases = [
+            ("cat_watch", "xbiao_watch_products", "腕表", "dial_color", "color_black", "dial", "strap"),
+            ("cat_watch", "xbiao_watch_products", "腕表", "dial_shape", "shape_round", "dial", "case"),
+            ("cat_watch", "xbiao_watch_products", "腕表", "strap_material", "mat_leather", "strap", "dial"),
+            ("cat_jewelry", "std_sku_products", "首饰/饰品", "color", "color_gold", "jewelry_body", "bag_body"),
+            ("cat_jewelry", "std_sku_products", "首饰/饰品", "jewelry_style", "jewelry_style_ring", "jewelry_body", "hardware"),
+            ("cat_jewelry", "std_sku_products", "首饰/饰品", "gemstone", "gem_none", "jewelry_body", "stone_setting"),
+            ("cat_apparel", "std_sku_products", "服装", "color", "color_black", "garment", "shoe"),
+            ("cat_apparel", "std_sku_products", "服装", "apparel_style", "apparel_style_coat", "garment", "bag_body"),
+            ("cat_shoes", "ahs_unmapped_sku_products", "鞋靴", "color", "color_white", "shoe", "garment"),
+            ("cat_shoes", "ahs_unmapped_sku_products", "鞋靴", "shoe_style", "shoe_style_boot", "shoe", "bag_body"),
+            ("cat_accessory", "ahs_unmapped_sku_products", "配饰", "color", "color_red", "accessory_body", "bag_body"),
+            ("cat_accessory", "ahs_unmapped_sku_products", "配饰", "accessory_style", "accessory_style_scarf", "accessory_body", "hardware"),
+        ]
+        for idx, (cat_cid, ds, frag, attr, cid, ok_part, bad_part) in enumerate(cat_attr_part_cases, start=1):
+            ok_rec = _truth_v3_record(
+                _rec_id(0xB1000000 + idx),
+                cat_cid,
+                dataset_name=ds,
+                cat_fragment=frag,
+                attributes={attr: _concept_slot(cid, image_evidences=[_img_ev(f"ok_{idx}", part=ok_part)])},
+            )
+            validate_gold_record(ok_rec, lexicon=off)
+
+            bad_rec = deepcopy(ok_rec)
+            bad_rec["attributes"][attr]["image_evidences"][0]["part"] = bad_part
+            with self.assertRaises(SchemaValidationError, msg=f"{cat_cid}.{attr} must reject part={bad_part}"):
+                validate_gold_record(bad_rec, lexicon=off)
+
+        # is_disputed_visual=true MUST have valid normalized bbox_norm with 0 <= left < right <= 1, 0 <= top < bottom <= 1
+        # Boundary [0.0, 0.0, 1.0, 1.0] passes
+        edge_ok = deepcopy(valid_bag)
+        edge_ok["attributes"]["hardware_color"]["image_evidences"][0]["bbox_norm"] = [0.0, 0.0, 1.0, 1.0]
+        validate_gold_record(edge_ok, lexicon=off)
+
+        # is_disputed_visual=false without bbox_norm passes
+        not_disputed_ok = deepcopy(valid_bag)
+        not_disputed_ok["attributes"]["hardware_color"]["image_evidences"][0] = {
+            **_img_ev("bag_hw_nd", part="hardware"),
+            "is_disputed_visual": False,
+        }
+        validate_gold_record(not_disputed_ok, lexicon=off)
+
+        # is_disputed_visual=true missing bbox_norm MUST reject
+        missing_bbox = deepcopy(valid_bag)
+        del missing_bbox["attributes"]["hardware_color"]["image_evidences"][0]["bbox_norm"]
+        with self.assertRaises(SchemaValidationError):
+            validate_gold_record(missing_bbox, lexicon=off)
+
+        # Invalid bbox_norm cases (out-of-bounds, degenerate, inverted, wrong type/length) MUST reject
+        bad_bboxes: list[tuple[str, Any]] = [
+            ("none", None),
+            ("neg_left", [-0.01, 0.1, 0.5, 0.5]),
+            ("over_right", [0.1, 0.1, 1.01, 0.5]),
+            ("neg_top", [0.1, -0.2, 0.5, 0.5]),
+            ("over_bottom", [0.1, 0.1, 0.5, 1.2]),
+            ("equal_x", [0.5, 0.1, 0.5, 0.5]),
+            ("inverted_x", [0.7, 0.1, 0.3, 0.5]),
+            ("equal_y", [0.1, 0.4, 0.5, 0.4]),
+            ("inverted_y", [0.1, 0.8, 0.5, 0.2]),
+            ("short_list", [0.1, 0.2, 0.5]),
+            ("bool_coord", [True, 0.2, 0.5, 0.8]),
+            ("nan_coord", [float("nan"), 0.2, 0.5, 0.8]),
+        ]
+        for label, bbox_val in bad_bboxes:
+            # Rejected on disputed visual evidence
+            bad_disp = deepcopy(valid_bag)
+            bad_disp["attributes"]["hardware_color"]["image_evidences"][0]["bbox_norm"] = bbox_val
+            with self.assertRaises(SchemaValidationError, msg=f"Disputed bbox {label} must reject"):
+                validate_gold_record(bad_disp, lexicon=off)
+            # Also rejected on non-disputed visual evidence when bbox_norm is supplied
+            bad_norm = deepcopy(valid_bag)
+            bad_norm["attributes"]["color"]["image_evidences"][0]["bbox_norm"] = bbox_val
+            with self.assertRaises(SchemaValidationError, msg=f"Non-disputed bbox {label} must reject"):
+                validate_gold_record(bad_norm, lexicon=off)
 
 
 def shrink_failing_items(items: list[Any], predicate: Callable[[list[Any]], bool]) -> list[Any]:
@@ -2103,7 +2566,7 @@ class TestOfficialV3EndToEndSmoke(unittest.TestCase):
                         p_attrs[attr] = self._pick_surface(rng, cid)
                         p_groups[attr] = f"grp_{attr}_{cid}"
                         add_group_member(attr, p_groups[attr], rid)
-                    for attr, part in (("color", "jewelry_body"), ("jewelry_style", "jewelry_body"), ("gemstone", "stone_setting")):
+                    for attr, part in (("color", "jewelry_body"), ("jewelry_style", "jewelry_body"), ("gemstone", "jewelry_body")):
                         cid = rng.choice(jew_pools[attr])
                         if i < 15:
                             g_attrs[attr] = _concept_slot(cid, image_evidences=[_img_ev(f"{rid}_{attr}", part=part)])
