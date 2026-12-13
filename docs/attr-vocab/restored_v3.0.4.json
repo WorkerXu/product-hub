@@ -1,0 +1,440 @@
+{
+  "version": "3.0.4",
+  "generated_at": "2026-12-13T01:57:32.422644+00:00",
+  "rule_basis": "R6.4",
+  "unified_rule": "以统一规则匹配 R6.4 受限词清单（1921、Ace、经典、运动、时尚、Force、Heritage、Signature 及其「X系列」写法）：被删系列概念按原 concept_id 从 git 历史（3.0.1 commit 7838c6e / 3.0.2 commit 642f1ff）恢复，被删同义词恢复至原概念；所有恢复概念及带受限同义词的概念均设 requires_brand_scope=true、export_global_key=false。R6.3 纯通用词（Logo、Classic、Essentials）及其他 3.0.2/3.0.3 删除维持不变。",
+  "restricted_terms": [
+    "1921",
+    "Ace",
+    "经典",
+    "运动",
+    "时尚",
+    "Force",
+    "Heritage",
+    "Signature"
+  ],
+  "restricted_normalized_keys": [
+    "1921",
+    "1921系列",
+    "ace",
+    "ace系列",
+    "force",
+    "force系列",
+    "heritage",
+    "heritage系列",
+    "signature",
+    "signature系列",
+    "时尚",
+    "时尚系列",
+    "经典",
+    "经典系列",
+    "运动",
+    "运动系列"
+  ],
+  "summary": {
+    "restored_series_concepts": 9,
+    "restored_synonyms": 11,
+    "affected_concepts_for_restored_synonyms": 6,
+    "total_restored_entries": 20,
+    "series_count_v3_0_1": 9481,
+    "series_count_v3_0_2": 8867,
+    "series_count_v3_0_3": 8596,
+    "series_count_v3_0_4": 8605,
+    "total_concepts_v3_0_3": 9226,
+    "total_concepts_v3_0_4": 9235
+  },
+  "items": [
+    {
+      "concept_id": "series_balenciaga_signature",
+      "canonical_name": "Signature",
+      "brand_scope": [
+        "brand_balenciaga"
+      ],
+      "restored_type": "series_concept",
+      "restored_content": {
+        "canonical_name": "Signature",
+        "synonyms": [],
+        "matched_restricted_keys": [
+          "signature"
+        ],
+        "brand_scope": [
+          "brand_balenciaga"
+        ],
+        "requires_brand_scope": true,
+        "export_global_key": false
+      },
+      "source_commit": "7838c6e",
+      "removed_in_version": "3.0.2",
+      "basis": "R6.4",
+      "reason": "命中 R6.4 通用受限词 ['signature']，属于跨品牌受限系列名，按原 concept_id 从 7838c6e 恢复并设 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_chanel_signature",
+      "canonical_name": "Signature",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "restored_type": "series_concept",
+      "restored_content": {
+        "canonical_name": "Signature",
+        "synonyms": [],
+        "matched_restricted_keys": [
+          "signature"
+        ],
+        "brand_scope": [
+          "brand_chanel"
+        ],
+        "requires_brand_scope": true,
+        "export_global_key": false
+      },
+      "source_commit": "7838c6e",
+      "removed_in_version": "3.0.2",
+      "basis": "R6.4",
+      "reason": "命中 R6.4 通用受限词 ['signature']，属于跨品牌受限系列名，按原 concept_id 从 7838c6e 恢复并设 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_coach_signature",
+      "canonical_name": "Signature",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "restored_type": "series_concept",
+      "restored_content": {
+        "canonical_name": "Signature",
+        "synonyms": [],
+        "matched_restricted_keys": [
+          "signature"
+        ],
+        "brand_scope": [
+          "brand_coach"
+        ],
+        "requires_brand_scope": true,
+        "export_global_key": false
+      },
+      "source_commit": "7838c6e",
+      "removed_in_version": "3.0.2",
+      "basis": "R6.4",
+      "reason": "命中 R6.4 通用受限词 ['signature']，属于跨品牌受限系列名，按原 concept_id 从 7838c6e 恢复并设 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_dior_signature",
+      "canonical_name": "SIGNATURE",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "restored_type": "series_concept",
+      "restored_content": {
+        "canonical_name": "SIGNATURE",
+        "synonyms": [],
+        "matched_restricted_keys": [
+          "signature"
+        ],
+        "brand_scope": [
+          "brand_dior"
+        ],
+        "requires_brand_scope": true,
+        "export_global_key": false
+      },
+      "source_commit": "7838c6e",
+      "removed_in_version": "3.0.2",
+      "basis": "R6.4",
+      "reason": "命中 R6.4 通用受限词 ['signature']，属于跨品牌受限系列名，按原 concept_id 从 7838c6e 恢复并设 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_gucci_signature",
+      "canonical_name": "Signature",
+      "brand_scope": [
+        "brand_gucci"
+      ],
+      "restored_type": "series_concept",
+      "restored_content": {
+        "canonical_name": "Signature",
+        "synonyms": [],
+        "matched_restricted_keys": [
+          "signature"
+        ],
+        "brand_scope": [
+          "brand_gucci"
+        ],
+        "requires_brand_scope": true,
+        "export_global_key": false
+      },
+      "source_commit": "7838c6e",
+      "removed_in_version": "3.0.2",
+      "basis": "R6.4",
+      "reason": "命中 R6.4 通用受限词 ['signature']，属于跨品牌受限系列名，按原 concept_id 从 7838c6e 恢复并设 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_michael_kors_signature",
+      "canonical_name": "Signature",
+      "brand_scope": [
+        "brand_michael_kors"
+      ],
+      "restored_type": "series_concept",
+      "restored_content": {
+        "canonical_name": "Signature",
+        "synonyms": [],
+        "matched_restricted_keys": [
+          "signature"
+        ],
+        "brand_scope": [
+          "brand_michael_kors"
+        ],
+        "requires_brand_scope": true,
+        "export_global_key": false
+      },
+      "source_commit": "7838c6e",
+      "removed_in_version": "3.0.2",
+      "basis": "R6.4",
+      "reason": "命中 R6.4 通用受限词 ['signature']，属于跨品牌受限系列名，按原 concept_id 从 7838c6e 恢复并设 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_montblanc_signature",
+      "canonical_name": "Signature",
+      "brand_scope": [
+        "brand_montblanc"
+      ],
+      "restored_type": "series_concept",
+      "restored_content": {
+        "canonical_name": "Signature",
+        "synonyms": [],
+        "matched_restricted_keys": [
+          "signature"
+        ],
+        "brand_scope": [
+          "brand_montblanc"
+        ],
+        "requires_brand_scope": true,
+        "export_global_key": false
+      },
+      "source_commit": "7838c6e",
+      "removed_in_version": "3.0.2",
+      "basis": "R6.4",
+      "reason": "命中 R6.4 通用受限词 ['signature']，属于跨品牌受限系列名，按原 concept_id 从 7838c6e 恢复并设 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_tiffany_signature",
+      "canonical_name": "Signature",
+      "brand_scope": [
+        "brand_tiffany"
+      ],
+      "restored_type": "series_concept",
+      "restored_content": {
+        "canonical_name": "Signature",
+        "synonyms": [],
+        "matched_restricted_keys": [
+          "signature"
+        ],
+        "brand_scope": [
+          "brand_tiffany"
+        ],
+        "requires_brand_scope": true,
+        "export_global_key": false
+      },
+      "source_commit": "7838c6e",
+      "removed_in_version": "3.0.2",
+      "basis": "R6.4",
+      "reason": "命中 R6.4 通用受限词 ['signature']，属于跨品牌受限系列名，按原 concept_id 从 7838c6e 恢复并设 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_versace_signature",
+      "canonical_name": "Signature",
+      "brand_scope": [
+        "brand_versace"
+      ],
+      "restored_type": "series_concept",
+      "restored_content": {
+        "canonical_name": "Signature",
+        "synonyms": [],
+        "matched_restricted_keys": [
+          "signature"
+        ],
+        "brand_scope": [
+          "brand_versace"
+        ],
+        "requires_brand_scope": true,
+        "export_global_key": false
+      },
+      "source_commit": "7838c6e",
+      "removed_in_version": "3.0.2",
+      "basis": "R6.4",
+      "reason": "命中 R6.4 通用受限词 ['signature']，属于跨品牌受限系列名，按原 concept_id 从 7838c6e 恢复并设 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_blancpain_villeret",
+      "canonical_name": "Villeret",
+      "brand_scope": [
+        "brand_blancpain"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "经典",
+      "normalized_key": "经典",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「经典」命中 R6.4 通用受限词（经典），从 642f1ff 恢复至原概念 series_blancpain_villeret，并确保 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_blancpain_villeret",
+      "canonical_name": "Villeret",
+      "brand_scope": [
+        "brand_blancpain"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "经典系列",
+      "normalized_key": "经典系列",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「经典系列」命中 R6.4 通用受限词（经典系列），从 642f1ff 恢复至原概念 series_blancpain_villeret，并确保 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_breguet_classique",
+      "canonical_name": "Classique",
+      "brand_scope": [
+        "brand_breguet"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "经典",
+      "normalized_key": "经典",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「经典」命中 R6.4 通用受限词（经典），从 642f1ff 恢复至原概念 series_breguet_classique，并确保 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_breguet_classique",
+      "canonical_name": "Classique",
+      "brand_scope": [
+        "brand_breguet"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "经典系列",
+      "normalized_key": "经典系列",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「经典系列」命中 R6.4 通用受限词（经典系列），从 642f1ff 恢复至原概念 series_breguet_classique，并确保 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_chopard_classic经典",
+      "canonical_name": "Classic经典",
+      "brand_scope": [
+        "brand_chopard"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "经典",
+      "normalized_key": "经典",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「经典」命中 R6.4 通用受限词（经典），从 642f1ff 恢复至原概念 series_chopard_classic经典，并确保 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_tissot_t_classic",
+      "canonical_name": "T-CLASSIC",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "经典",
+      "normalized_key": "经典",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「经典」命中 R6.4 通用受限词（经典），从 642f1ff 恢复至原概念 series_tissot_t_classic，并确保 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_tissot_t_classic",
+      "canonical_name": "T-CLASSIC",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "经典系列",
+      "normalized_key": "经典系列",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「经典系列」命中 R6.4 通用受限词（经典系列），从 642f1ff 恢复至原概念 series_tissot_t_classic，并确保 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_tissot_t_sport",
+      "canonical_name": "T-Sport",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "运动",
+      "normalized_key": "运动",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「运动」命中 R6.4 通用受限词（运动），从 642f1ff 恢复至原概念 series_tissot_t_sport，并确保 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_tissot_t_sport",
+      "canonical_name": "T-Sport",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "运动系列",
+      "normalized_key": "运动系列",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「运动系列」命中 R6.4 通用受限词（运动系列），从 642f1ff 恢复至原概念 series_tissot_t_sport，并确保 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_tissot_t_trend",
+      "canonical_name": "T-TREND",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "时尚",
+      "normalized_key": "时尚",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「时尚」命中 R6.4 通用受限词（时尚），从 642f1ff 恢复至原概念 series_tissot_t_trend，并确保 requires_brand_scope=true, export_global_key=false"
+    },
+    {
+      "concept_id": "series_tissot_t_trend",
+      "canonical_name": "T-TREND",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "restored_type": "synonym",
+      "restored_content": "时尚系列",
+      "normalized_key": "时尚系列",
+      "source_commit": "642f1ff",
+      "removed_in_version": "3.0.3",
+      "basis": "R6.4",
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "reason": "同义词「时尚系列」命中 R6.4 通用受限词（时尚系列），从 642f1ff 恢复至原概念 series_tissot_t_trend，并确保 requires_brand_scope=true, export_global_key=false"
+    }
+  ]
+}

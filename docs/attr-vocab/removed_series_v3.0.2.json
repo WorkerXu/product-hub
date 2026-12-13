@@ -11,6 +11,10 @@
     "R6.1_PURE_CATEGORY_OR_STYLE": 137,
     "R6.2_CATEGORY_STRIP_DUPLICATE": 109
   },
+  "restored_in_v3_0_4": 9,
+  "net_removed_as_of_v3_0_4": 605,
+  "restored_manifest_ref": "docs/attr-vocab/restored_v3.0.4.json",
+  "note": "3.0.2 原删除 614 条系列；3.0.4 依据 R6.4 恢复其中 9 条 Signature 系列（见 restored_v3.0.4.json），净保留删除 605 条（R6.3 纯通用词 Logo/Classic/Essentials 及其余 3.0.2 删除维持不变）。",
   "items": [
     {
       "concept_id": "series_alexander_mcqueen_box_bag",
@@ -142,7 +146,9 @@
       ],
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
-      "reason": "R6.1_GENERIC_ONLY"
+      "reason": "R6.1_GENERIC_ONLY",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_balenciaga_skincat太阳镜",
@@ -2227,7 +2233,9 @@
       ],
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
-      "reason": "R6.1_GENERIC_ONLY"
+      "reason": "R6.1_GENERIC_ONLY",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_chanel_slg",
@@ -2589,7 +2597,9 @@
       ],
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
-      "reason": "R6.1_GENERIC_ONLY"
+      "reason": "R6.1_GENERIC_ONLY",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_coach_zip_top_tote",
@@ -2945,7 +2955,9 @@
       ],
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
-      "reason": "R6.1_GENERIC_ONLY"
+      "reason": "R6.1_GENERIC_ONLY",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_dior_儿童发带套装",
@@ -3395,7 +3407,9 @@
       ],
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
-      "reason": "R6.1_GENERIC_ONLY"
+      "reason": "R6.1_GENERIC_ONLY",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_gucci_travel_bags",
@@ -5158,7 +5172,9 @@
       ],
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
-      "reason": "R6.1_GENERIC_ONLY"
+      "reason": "R6.1_GENERIC_ONLY",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_michael_kors_sport",
@@ -5210,7 +5226,9 @@
       ],
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
-      "reason": "R6.1_GENERIC_ONLY"
+      "reason": "R6.1_GENERIC_ONLY",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_montblanc_旅行时计",
@@ -6014,7 +6032,9 @@
       ],
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
-      "reason": "R6.1_GENERIC_ONLY"
+      "reason": "R6.1_GENERIC_ONLY",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_tiffany_tiffany_signature",
@@ -6347,7 +6367,9 @@
       ],
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
-      "reason": "R6.1_GENERIC_ONLY"
+      "reason": "R6.1_GENERIC_ONLY",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_zenith_pilot_chronograph",

@@ -301,6 +301,7 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
         self.assertEqual(len(lex_from_file.rule_registry), manifest["total_rules"])
         self.assertEqual(len(lex_from_file.hard_param_attrs), 8)
         self.assertEqual(len(lex_from_file.file_sha256s), len(manifest["files"]))
+        self.assertEqual(lex_from_file.warnings, ())
 
         # Verify tampering with concepts.json or test_vectors or removing manifest fails validation
         with tempfile.TemporaryDirectory() as td:
@@ -506,6 +507,24 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
         self.assertEqual(r_fh_none.reason, "ambiguous_brand_required")
         self.assertEqual(r_fh_h.concept_id, "series_hermes_bride_a_brac")
         self.assertEqual(r_fh_l.concept_id, "series_loewe_cubi")
+
+        # R6.4 restored Signature concepts & restricted Chinese synonyms require brand scope
+        self.assertEqual(off.lookup("series", "Signature", category="箱包", brand_concept_id=None).reason, "ambiguous_brand_required")
+        self.assertEqual(off.lookup("series", "Signature", category="箱包", brand_concept_id="brand_gucci").concept_id, "series_gucci_signature")
+        self.assertEqual(off.lookup("series", "Signature", category="箱包", brand_concept_id="brand_coach").concept_id, "series_coach_signature")
+        self.assertEqual(off.lookup("series", "经典", category="腕表", brand_concept_id=None).reason, "ambiguous_brand_required")
+        self.assertEqual(off.lookup("series", "经典系列", category="腕表", brand_concept_id="brand_tissot").concept_id, "series_tissot_t_classic")
+        self.assertEqual(off.lookup("series", "经典系列", category="腕表", brand_concept_id="brand_breguet").concept_id, "series_breguet_classique")
+        self.assertEqual(off.lookup("series", "经典系列", category="腕表", brand_concept_id="brand_blancpain").concept_id, "series_blancpain_villeret")
+        self.assertEqual(off.lookup("series", "经典", category="腕表", brand_concept_id="brand_chopard").concept_id, "series_chopard_classic经典")
+        self.assertEqual(off.lookup("series", "运动", category="腕表", brand_concept_id=None).reason, "ambiguous_brand_required")
+        self.assertEqual(off.lookup("series", "运动系列", category="腕表", brand_concept_id="brand_tissot").concept_id, "series_tissot_t_sport")
+        self.assertEqual(off.lookup("series", "时尚", category="腕表", brand_concept_id=None).reason, "ambiguous_brand_required")
+        self.assertEqual(off.lookup("series", "时尚系列", category="腕表", brand_concept_id="brand_tissot").concept_id, "series_tissot_t_trend")
+        # R6.3 generic terms (Logo, Classic, Essentials) remain removed
+        self.assertNotIn("series_balenciaga_logo", off.concepts)
+        self.assertNotIn("series_mikimoto_classic", off.concepts)
+        self.assertNotIn("series_armani_travel_essentials", off.concepts)
 
         # Hardware color maps via maps_to_color_concept_id to color_* while keeping hw_none distinct
         self.assertEqual(off.lookup("hardware_color", "浅金扣", category="箱包").concept_id, "color_gold")

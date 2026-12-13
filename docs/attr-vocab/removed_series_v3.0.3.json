@@ -45,6 +45,14 @@
       "reason": "按“官方名+高级珠宝”规则剥离尾部“高级珠宝”，保留官方系列名 GRAND LADY KALLA（原概念 ID 不变）"
     }
   ],
+  "restored_in_v3_0_4": 9,
+  "restored_in_v3_0_4_from_3_0_2": 9,
+  "restored_in_v3_0_4_from_3_0_3": 0,
+  "net_v3_0_2_removed_as_of_v3_0_4": 605,
+  "net_v3_0_3_removed_as_of_v3_0_4": 271,
+  "net_total_removed_as_of_v3_0_4": 876,
+  "restored_manifest_ref": "docs/attr-vocab/restored_v3.0.4.json",
+  "note": "历史原删除台账：3.0.2 删除 614 条、3.0.3 删除 271 条，累计原删除 885 条（系列数 9481 -> 8596）。3.0.4 依据 R6.4 恢复其中 9 条 Signature 系列（均出自 3.0.2 批次，见 restored_v3.0.4.json），净累计删除 876 条（3.0.2 净 605 条 + 3.0.3 净 271 条），对应 3.0.4 系列数 9481 - 876 = 8605 条。",
   "items": [
     {
       "concept_id": "series_alexander_mcqueen_box_bag",
@@ -189,7 +197,9 @@
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
       "reason": "R6.1_GENERIC_ONLY",
-      "removed_in_version": "3.0.2"
+      "removed_in_version": "3.0.2",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_balenciaga_skincat太阳镜",
@@ -2477,7 +2487,9 @@
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
       "reason": "R6.1_GENERIC_ONLY",
-      "removed_in_version": "3.0.2"
+      "removed_in_version": "3.0.2",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_chanel_slg",
@@ -2874,7 +2886,9 @@
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
       "reason": "R6.1_GENERIC_ONLY",
-      "removed_in_version": "3.0.2"
+      "removed_in_version": "3.0.2",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_coach_zip_top_tote",
@@ -3263,7 +3277,9 @@
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
       "reason": "R6.1_GENERIC_ONLY",
-      "removed_in_version": "3.0.2"
+      "removed_in_version": "3.0.2",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_dior_儿童发带套装",
@@ -3756,7 +3772,9 @@
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
       "reason": "R6.1_GENERIC_ONLY",
-      "removed_in_version": "3.0.2"
+      "removed_in_version": "3.0.2",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_gucci_travel_bags",
@@ -5692,7 +5710,9 @@
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
       "reason": "R6.1_GENERIC_ONLY",
-      "removed_in_version": "3.0.2"
+      "removed_in_version": "3.0.2",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_michael_kors_sport",
@@ -5749,7 +5769,9 @@
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
       "reason": "R6.1_GENERIC_ONLY",
-      "removed_in_version": "3.0.2"
+      "removed_in_version": "3.0.2",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_montblanc_旅行时计",
@@ -6630,7 +6652,9 @@
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
       "reason": "R6.1_GENERIC_ONLY",
-      "removed_in_version": "3.0.2"
+      "removed_in_version": "3.0.2",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_tiffany_tiffany_signature",
@@ -6994,7 +7018,9 @@
       "synonyms": [],
       "rule": "R6.1_GENERIC_ONLY",
       "reason": "R6.1_GENERIC_ONLY",
-      "removed_in_version": "3.0.2"
+      "removed_in_version": "3.0.2",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
     },
     {
       "concept_id": "series_zenith_pilot_chronograph",

@@ -1,6 +1,6 @@
 {
-  "version": "3.0.3",
-  "generated_at": "2026-12-13T01:46:34.595375+00:00",
+  "version": "3.0.4",
+  "generated_at": "2026-12-13T01:57:32.422644+00:00",
   "normalization_rule": "R9.1",
   "id_mappings": {
     "series_qeelin_bobo": "series_qeelin_bo_bo"
@@ -25,17 +25,17 @@
     "material": 134,
     "metal": 20,
     "movement_type": 9,
-    "series": 8596,
+    "series": 8605,
     "sex": 4,
     "shoe_style": 7,
     "size_class": 6,
     "strap_material": 130
   },
-  "total_concepts": 9226,
+  "total_concepts": 9235,
   "total_hierarchy_edges": 232,
   "series_scope_summary": {
-    "total_series_concepts": 8596,
-    "requires_brand_scope": 1459,
+    "total_series_concepts": 8605,
+    "requires_brand_scope": 1468,
     "export_global_key": 7137
   },
   "concepts": [
@@ -59010,6 +59010,54 @@
       "notes": "隶属品牌 Balenciaga/巴黎世家；与 Saint Laurent/圣罗兰 存在跨品牌重名或受限通用词，按 R6.4 必须结合 brand 解析作用域"
     },
     {
+      "concept_id": "series_balenciaga_signature",
+      "canonical_name": "Signature",
+      "synonyms": [],
+      "synonym_entries": [
+        {
+          "surface": "Signature",
+          "normalized_key": "signature",
+          "is_canonical": true
+        }
+      ],
+      "coarse_category": "Signature",
+      "applicable_attrs": [
+        "series"
+      ],
+      "applicable_categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "attr_category_scope": {
+        "series": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ]
+      },
+      "parent_concept_id": null,
+      "brand_scope": [
+        "brand_balenciaga"
+      ],
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "notes": "隶属品牌 Balenciaga/巴黎世家；跨品牌重名或通用受限词，必须带品牌作用域"
+    },
+    {
       "concept_id": "series_balenciaga_ski",
       "canonical_name": "ski",
       "synonyms": [
@@ -64828,12 +64876,25 @@
     {
       "concept_id": "series_blancpain_villeret",
       "canonical_name": "Villeret",
-      "synonyms": [],
+      "synonyms": [
+        "经典",
+        "经典系列"
+      ],
       "synonym_entries": [
         {
           "surface": "Villeret",
           "normalized_key": "villeret",
           "is_canonical": true
+        },
+        {
+          "surface": "经典",
+          "normalized_key": "经典",
+          "is_canonical": false
+        },
+        {
+          "surface": "经典系列",
+          "normalized_key": "经典系列",
+          "is_canonical": false
         }
       ],
       "coarse_category": "Villeret",
@@ -77983,12 +78044,25 @@
     {
       "concept_id": "series_breguet_classique",
       "canonical_name": "Classique",
-      "synonyms": [],
+      "synonyms": [
+        "经典",
+        "经典系列"
+      ],
       "synonym_entries": [
         {
           "surface": "Classique",
           "normalized_key": "classique",
           "is_canonical": true
+        },
+        {
+          "surface": "经典",
+          "normalized_key": "经典",
+          "is_canonical": false
+        },
+        {
+          "surface": "经典系列",
+          "normalized_key": "经典系列",
+          "is_canonical": false
         }
       ],
       "coarse_category": "Classique",
@@ -129014,6 +129088,54 @@
       "notes": "隶属品牌 Chanel/香奈儿；全局唯一，导出全局查找键"
     },
     {
+      "concept_id": "series_chanel_signature",
+      "canonical_name": "Signature",
+      "synonyms": [],
+      "synonym_entries": [
+        {
+          "surface": "Signature",
+          "normalized_key": "signature",
+          "is_canonical": true
+        }
+      ],
+      "coarse_category": "Signature",
+      "applicable_attrs": [
+        "series"
+      ],
+      "applicable_categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "attr_category_scope": {
+        "series": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ]
+      },
+      "parent_concept_id": null,
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "notes": "隶属品牌 Chanel/香奈儿；跨品牌重名或通用受限词，必须带品牌作用域"
+    },
+    {
       "concept_id": "series_chanel_signature_bowling",
       "canonical_name": "Signature Bowling",
       "synonyms": [],
@@ -137385,7 +137507,8 @@
       "canonical_name": "Classic经典",
       "synonyms": [
         "Classic经典系列",
-        "CLASSIC"
+        "CLASSIC",
+        "经典"
       ],
       "synonym_entries": [
         {
@@ -137401,6 +137524,11 @@
         {
           "surface": "CLASSIC",
           "normalized_key": "classic",
+          "is_canonical": false
+        },
+        {
+          "surface": "经典",
+          "normalized_key": "经典",
           "is_canonical": false
         }
       ],
@@ -155510,6 +155638,54 @@
         "R9.2"
       ],
       "notes": "隶属品牌 Coach/蔻驰；全局唯一，导出全局查找键"
+    },
+    {
+      "concept_id": "series_coach_signature",
+      "canonical_name": "Signature",
+      "synonyms": [],
+      "synonym_entries": [
+        {
+          "surface": "Signature",
+          "normalized_key": "signature",
+          "is_canonical": true
+        }
+      ],
+      "coarse_category": "Signature",
+      "applicable_attrs": [
+        "series"
+      ],
+      "applicable_categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "attr_category_scope": {
+        "series": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ]
+      },
+      "parent_concept_id": null,
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "notes": "隶属品牌 Coach/蔻驰；跨品牌重名或通用受限词，必须带品牌作用域"
     },
     {
       "concept_id": "series_coach_signature_chain",
@@ -177858,6 +178034,54 @@
         "R9.2"
       ],
       "notes": "隶属品牌 Dior/迪奥；全局唯一，导出全局查找键"
+    },
+    {
+      "concept_id": "series_dior_signature",
+      "canonical_name": "SIGNATURE",
+      "synonyms": [],
+      "synonym_entries": [
+        {
+          "surface": "SIGNATURE",
+          "normalized_key": "signature",
+          "is_canonical": true
+        }
+      ],
+      "coarse_category": "SIGNATURE",
+      "applicable_attrs": [
+        "series"
+      ],
+      "applicable_categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "attr_category_scope": {
+        "series": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ]
+      },
+      "parent_concept_id": null,
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "notes": "隶属品牌 Dior/迪奥；跨品牌重名或通用受限词，必须带品牌作用域"
     },
     {
       "concept_id": "series_dior_signature_bucket",
@@ -222122,6 +222346,54 @@
         "R9.2"
       ],
       "notes": "隶属品牌 Gucci/古驰；全局唯一，导出全局查找键"
+    },
+    {
+      "concept_id": "series_gucci_signature",
+      "canonical_name": "Signature",
+      "synonyms": [],
+      "synonym_entries": [
+        {
+          "surface": "Signature",
+          "normalized_key": "signature",
+          "is_canonical": true
+        }
+      ],
+      "coarse_category": "Signature",
+      "applicable_attrs": [
+        "series"
+      ],
+      "applicable_categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "attr_category_scope": {
+        "series": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ]
+      },
+      "parent_concept_id": null,
+      "brand_scope": [
+        "brand_gucci"
+      ],
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "notes": "隶属品牌 Gucci/古驰；跨品牌重名或通用受限词，必须带品牌作用域"
     },
     {
       "concept_id": "series_gucci_signoria",
@@ -372991,6 +373263,54 @@
       "notes": "隶属品牌 Michael Kors/迈克高仕；全局唯一，导出全局查找键"
     },
     {
+      "concept_id": "series_michael_kors_signature",
+      "canonical_name": "Signature",
+      "synonyms": [],
+      "synonym_entries": [
+        {
+          "surface": "Signature",
+          "normalized_key": "signature",
+          "is_canonical": true
+        }
+      ],
+      "coarse_category": "Signature",
+      "applicable_attrs": [
+        "series"
+      ],
+      "applicable_categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "attr_category_scope": {
+        "series": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ]
+      },
+      "parent_concept_id": null,
+      "brand_scope": [
+        "brand_michael_kors"
+      ],
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "notes": "隶属品牌 Michael Kors/迈克高仕；跨品牌重名或通用受限词，必须带品牌作用域"
+    },
+    {
       "concept_id": "series_michael_kors_simone",
       "canonical_name": "Simone",
       "synonyms": [],
@@ -383880,6 +384200,54 @@
         "R9.2"
       ],
       "notes": "隶属品牌 Montblanc/万宝龙；全局唯一，导出全局查找键"
+    },
+    {
+      "concept_id": "series_montblanc_signature",
+      "canonical_name": "Signature",
+      "synonyms": [],
+      "synonym_entries": [
+        {
+          "surface": "Signature",
+          "normalized_key": "signature",
+          "is_canonical": true
+        }
+      ],
+      "coarse_category": "Signature",
+      "applicable_attrs": [
+        "series"
+      ],
+      "applicable_categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "attr_category_scope": {
+        "series": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ]
+      },
+      "parent_concept_id": null,
+      "brand_scope": [
+        "brand_montblanc"
+      ],
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "notes": "隶属品牌 Montblanc/万宝龙；跨品牌重名或通用受限词，必须带品牌作用域"
     },
     {
       "concept_id": "series_montblanc_small_16",
@@ -442954,6 +443322,54 @@
       "notes": "隶属品牌 Tiffany & Co./蒂芙尼；全局唯一，导出全局查找键"
     },
     {
+      "concept_id": "series_tiffany_signature",
+      "canonical_name": "Signature",
+      "synonyms": [],
+      "synonym_entries": [
+        {
+          "surface": "Signature",
+          "normalized_key": "signature",
+          "is_canonical": true
+        }
+      ],
+      "coarse_category": "Signature",
+      "applicable_attrs": [
+        "series"
+      ],
+      "applicable_categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "attr_category_scope": {
+        "series": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ]
+      },
+      "parent_concept_id": null,
+      "brand_scope": [
+        "brand_tiffany"
+      ],
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "notes": "隶属品牌 Tiffany & Co./蒂芙尼；跨品牌重名或通用受限词，必须带品牌作用域"
+    },
+    {
       "concept_id": "series_tiffany_soleste",
       "canonical_name": "Soleste",
       "synonyms": [
@@ -450101,12 +450517,25 @@
     {
       "concept_id": "series_tissot_t_classic",
       "canonical_name": "T-CLASSIC",
-      "synonyms": [],
+      "synonyms": [
+        "经典",
+        "经典系列"
+      ],
       "synonym_entries": [
         {
           "surface": "T-CLASSIC",
           "normalized_key": "t-classic",
           "is_canonical": true
+        },
+        {
+          "surface": "经典",
+          "normalized_key": "经典",
+          "is_canonical": false
+        },
+        {
+          "surface": "经典系列",
+          "normalized_key": "经典系列",
+          "is_canonical": false
         }
       ],
       "coarse_category": "T-CLASSIC",
@@ -450727,7 +451156,9 @@
       "canonical_name": "T-Sport",
       "synonyms": [
         "T-Sport系列",
-        "Tissot T-Sport"
+        "Tissot T-Sport",
+        "运动",
+        "运动系列"
       ],
       "synonym_entries": [
         {
@@ -450743,6 +451174,16 @@
         {
           "surface": "Tissot T-Sport",
           "normalized_key": "tissot t-sport",
+          "is_canonical": false
+        },
+        {
+          "surface": "运动",
+          "normalized_key": "运动",
+          "is_canonical": false
+        },
+        {
+          "surface": "运动系列",
+          "normalized_key": "运动系列",
           "is_canonical": false
         }
       ],
@@ -451232,12 +451673,25 @@
     {
       "concept_id": "series_tissot_t_trend",
       "canonical_name": "T-TREND",
-      "synonyms": [],
+      "synonyms": [
+        "时尚",
+        "时尚系列"
+      ],
       "synonym_entries": [
         {
           "surface": "T-TREND",
           "normalized_key": "t-trend",
           "is_canonical": true
+        },
+        {
+          "surface": "时尚",
+          "normalized_key": "时尚",
+          "is_canonical": false
+        },
+        {
+          "surface": "时尚系列",
+          "normalized_key": "时尚系列",
+          "is_canonical": false
         }
       ],
       "coarse_category": "T-TREND",
@@ -469806,6 +470260,54 @@
         "R9.2"
       ],
       "notes": "隶属品牌 Versace/范思哲；全局唯一，导出全局查找键"
+    },
+    {
+      "concept_id": "series_versace_signature",
+      "canonical_name": "Signature",
+      "synonyms": [],
+      "synonym_entries": [
+        {
+          "surface": "Signature",
+          "normalized_key": "signature",
+          "is_canonical": true
+        }
+      ],
+      "coarse_category": "Signature",
+      "applicable_attrs": [
+        "series"
+      ],
+      "applicable_categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "attr_category_scope": {
+        "series": [
+          "腕表",
+          "箱包",
+          "首饰/饰品",
+          "服装",
+          "鞋靴",
+          "配饰"
+        ]
+      },
+      "parent_concept_id": null,
+      "brand_scope": [
+        "brand_versace"
+      ],
+      "requires_brand_scope": true,
+      "export_global_key": false,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "notes": "隶属品牌 Versace/范思哲；跨品牌重名或通用受限词，必须带品牌作用域"
     },
     {
       "concept_id": "series_versace_stardvst",

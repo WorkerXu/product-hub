@@ -1,5 +1,5 @@
 {
-  "version": "3.0.3",
+  "version": "3.0.4",
   "description": "开放取值属性（不列入静态概念枚举）的确定性解析、合法性校验与评测归一规则。",
   "open_attributes": {
     "model_code": {
