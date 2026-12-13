@@ -38,6 +38,43 @@ _VISUAL_UNDET_PAT = re.compile(
     r"看图仍?不可辨|看图不可判|图像?(?:遮挡|反光|模糊)|图片不可判|五金(?:完全)?(?:被)?遮挡|分不清实际出售的是哪一件"
 )
 _GEM_UNNAMED_PAT = re.compile(r"见石(?:无名|无文本名称|[^.]*?(?:没写|未写)名称)")
+_PRIVATE_START_RE = re.compile(r"^\s*<!--\s*PRIVATE_NOTE_START\s*-->\s*$")
+_PRIVATE_END_RE = re.compile(r"^\s*<!--\s*PRIVATE_NOTE_END\s*-->\s*$")
+_PRIVATE_HEADING_RE = re.compile(
+    r"^(#{1,6})\s+(?:.*?(?:（|\(|【)\s*私有说明段?\s*(?:）|\)|】)|私有说明段?(?:[:：]|\s|$))"
+)
+_PROHIBITION_PREFIX_RE = re.compile(r"(?:严禁|禁止|不得|不可|不能|切勿|勿|绝不|不应|并非|不是|不按|不视为|不将|勿将|无需|不可按|不以|不许)")
+_SEPARATION_GUARD_RE = re.compile(
+    r"(?:!=|≠|而非|严禁|禁止|不得|不可|不能|切勿|勿|绝不|不同组|不合并|不并入?|不归|不视为|不按|独立概念|保持独立|区分)"
+)
+_COLLAPSE_VERB_RE = re.compile(
+    r"(?:同一概念|同一组|同组|合并|归并|并入|等同|等价|视为|视作|算作|当作|替代|代替|无区别|统一记为|统一按|均按|归为|归入)"
+)
+_GENERAL_COLLAPSE_RE = re.compile(
+    r"(?:(?:按|视为|视作|算作|作为|当作|归为|归入|合并为)同一概念"
+    r"|同一概念(?:处理|归并|合并)"
+    r"|(?:允许|可以|应当|统一|直接|一律|均可)(?:做|按)?上位(?:塌缩|合并|替代|归并)"
+    r"|(?:不区分|不必区分|无需区分|不用区分|可忽略|忽略)(?:上下位|子概念|具体规格|材质细分|皮种|钢号|成色))"
+)
+_R63_RELAX_RE = re.compile(
+    r"(?:"
+    r"无条件(?:删除|剥离|去除|去掉|裁掉|截断)[^.;,:]*?(?:品牌|前缀)"
+    r"|(?:一律|直接|全部)(?:删除|剥离|去除|去掉)(?:开头|前导)[^.;,:]*?品牌(?:片段|词|前缀)"
+    r"|(?:无需|不必|不用|不|忽略|跳过)(?:检查|满足|保留|管)?(?:词边界|防护|完整词|联名|单字符|纯数字)"
+    r"|(?:允许|可以|一律|直接)(?:从)?单词内部(?:切分|剥离|删除|截断)"
+    r"|(?:允许|可以|应当)(?:剥离|删除)后?(?:为空|只剩品牌|只剩单字符|只剩纯数字|仅余通用词)"
+    r")"
+)
+_R96_RELAX_RE = re.compile(
+    r"(?:允许|可以|应当|支持|建议)[^.;,:]*?(?:查看|读取|参考|参照|借鉴)[^.;,:]*?(?:引擎输出|模型输出|模型预测|预测结果)"
+)
+_R73_RELAX_RE = re.compile(
+    r"(?:裸数字|无单位)[^.;,:]*?(?:可|允许|按|默认|猜|反推)[^.;,:]*?(?:单位|cm|mm|size_class|尺寸档)"
+)
+_R21_RELAX_RE = re.compile(
+    r"(?:禁止看图|仅文本)[^.;,:|]*?(?:可|允许|也)?看图(?:补全|提取|覆盖)"
+    r"|看图覆盖[^.;,:|]*?(?:明确)?文本"
+)
 
 
 def normalize_key(text: str, trad_table: dict[int, str] | None = None) -> str:
@@ -84,6 +121,16 @@ def normalize_rule_prose(text: str, trad_table: dict[int, str] | None = None) ->
     return re.sub(r"\s+", "", s)
 
 
+def _canonical_rule_prose(text: str, trad_table: dict[int, str] | None = None) -> str:
+    """Normalize rule prose while omitting the R5.1 table header line so table and bullet forms match identically."""
+    filtered_lines = [
+        line
+        for line in text.splitlines()
+        if not (line.strip().startswith("|") and "标准大类" in line and "归类原则" in line)
+    ]
+    return normalize_rule_prose("\n".join(filtered_lines), trad_table=trad_table)
+
+
 def extract_rule_blocks(md_text: str) -> tuple[dict[str, str], list[str]]:
     """Extract per-rule Markdown blocks keyed by rule_id (R1.1-R9.6), ignoring code blocks and quotes."""
     blocks: dict[str, list[str]] = {}
@@ -116,6 +163,201 @@ def extract_rule_blocks(md_text: str) -> tuple[dict[str, str], list[str]]:
             if not _TABLE_SEP_RE.match(st) and st:
                 blocks[cur_id].append(st)
     return {k: "\n".join(v) for k, v in blocks.items()}, duplicates
+
+
+def extract_appendix_non_rule_lines(conv_md: str) -> list[str]:
+    """Extract normative non-rule-block lines from conventions_v3.md after the first rule section heading."""
+    out: list[str] = []
+    cur_id: str | None = None
+    in_code = False
+    in_body = False
+    for line in conv_md.splitlines():
+        st = line.strip()
+        if st.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        if not in_body:
+            if re.match(r"^##\s+一、", st):
+                in_body = True
+            continue
+        m = _RULE_DEF_LINE_RE.match(line)
+        if m:
+            cur_id = m.group(1)
+            continue
+        if cur_id is not None:
+            if re.match(r"^---+\s*$", st) or re.match(r"^#{1,6}\s+", st):
+                cur_id = None
+            else:
+                continue
+        if not st or _TABLE_SEP_RE.match(st) or re.match(r"^---+\s*$", st) or re.match(r"^#{1,6}\s+", st):
+            continue
+        out.append(st)
+    return out
+
+
+def extract_appendix_sections(conv_md: str) -> dict[str, str]:
+    """Map rule_id -> top-level section title in conventions_v3.md."""
+    sec_by_rid: dict[str, str] = {}
+    cur_sec = ""
+    for line in conv_md.splitlines():
+        m_sec = re.match(r"^##\s+(.+)$", line.strip())
+        if m_sec:
+            title = m_sec.group(1).strip()
+            if title not in ("引用公开文件清单（`/root/attr-public/v3/`）", "目录"):
+                cur_sec = title
+        m_rule = _RULE_DEF_LINE_RE.match(line)
+        if m_rule:
+            sec_by_rid[m_rule.group(1)] = cur_sec
+    return sec_by_rid
+
+
+def extract_attr_table_from_md(md_text: str) -> dict[str, tuple[list[str], set[str]]]:
+    """Parse '各品类属性与权限表' Markdown table into {category: (all_attrs, image_allowed_attrs)}."""
+    table: dict[str, tuple[list[str], set[str]]] = {}
+    in_table = False
+    for line in md_text.splitlines():
+        st = line.strip()
+        if st.startswith("|") and "共用与专属属性清单" in st and "允许看图补全" in st:
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if _TABLE_SEP_RE.match(st):
+            continue
+        if not st.startswith("|"):
+            break
+        cells = [c.strip() for c in st.strip("|").split("|")]
+        if len(cells) < 4:
+            continue
+        cat_cell = re.sub(r"（[^）]*）|\([^)]*\)", "", cells[0]).replace("**", "").strip()
+        all_clean = re.sub(r"（[^）]*）|\([^)]*\)", "", cells[1])
+        all_attrs = [a for a in re.findall(r"`([a-z][a-z0-9_]+)`", all_clean) if a != "category"]
+        img_raw = cells[3]
+        # Ignore explanatory parenthetical remarks such as `（见石无名标 MISSING）`
+        img_clean = re.sub(r"（[^）]*）|\([^)]*\)", "", img_raw)
+        img_attrs = set(re.findall(r"`([a-z][a-z0-9_]+)`", img_clean))
+        if cat_cell:
+            table[cat_cell] = (all_attrs, img_attrs)
+    return table
+
+
+def parse_guide_document(guide_md: str, *, guide_label: str = "GUIDE") -> dict[str, object]:
+    """Structurally partition a guide into rule blocks, marked private note blocks, headings, and unmarked lines."""
+    rule_blocks: dict[str, list[str]] = {}
+    dup_rules: list[str] = []
+    private_lines: list[str] = []
+    unmarked_non_rule_lines: list[tuple[int, str]] = []
+    heading_lines: list[tuple[int, str]] = []
+    parse_errors: list[str] = []
+
+    cur_rule_id: str | None = None
+    in_code = False
+    in_private_fence = False
+    private_heading_level: int | None = None
+
+    for lineno, line in enumerate(guide_md.splitlines(), 1):
+        st = line.strip()
+        if not in_code and _PRIVATE_START_RE.match(line):
+            if in_private_fence:
+                parse_errors.append(f"{guide_label} line {lineno}: nested PRIVATE_NOTE_START")
+            if cur_rule_id is not None:
+                parse_errors.append(
+                    f"{guide_label} line {lineno}: PRIVATE_NOTE_START is not allowed inside rule block {cur_rule_id}"
+                )
+                cur_rule_id = None
+            in_private_fence = True
+            continue
+
+        if not in_code and _PRIVATE_END_RE.match(line):
+            if not in_private_fence:
+                parse_errors.append(f"{guide_label} line {lineno}: stray PRIVATE_NOTE_END without PRIVATE_NOTE_START")
+            in_private_fence = False
+            continue
+
+        if st.startswith("```"):
+            in_code = not in_code
+            if in_code:
+                if cur_rule_id is not None:
+                    parse_errors.append(
+                        f"{guide_label} line {lineno}: fenced code block not allowed inside rule block {cur_rule_id}"
+                    )
+                elif not (in_private_fence or private_heading_level is not None):
+                    parse_errors.append(
+                        f"{guide_label} line {lineno}: fenced code block outside marked 私有说明 section"
+                    )
+            continue
+
+        if in_code:
+            continue
+
+        m_rule = _RULE_DEF_LINE_RE.match(line)
+        m_hdr = re.match(r"^(#{1,6})\s+(.+)$", st)
+
+        if m_hdr and not m_rule:
+            lvl = len(m_hdr.group(1))
+            if private_heading_level is not None and lvl <= private_heading_level:
+                private_heading_level = None
+            cur_rule_id = None
+            heading_lines.append((lineno, st))
+            if _PRIVATE_HEADING_RE.match(st):
+                private_heading_level = lvl
+            continue
+
+        in_private = in_private_fence or (private_heading_level is not None)
+        if m_rule:
+            rid = m_rule.group(1)
+            if in_private:
+                parse_errors.append(
+                    f"{guide_label} line {lineno}: rule definition {rid} must not appear inside a 私有说明 section"
+                )
+                continue
+            rest = re.sub(r"^.*?\*\*[:：]?\s*", "", m_rule.group(2)).strip()
+            if rid in rule_blocks:
+                dup_rules.append(rid)
+            else:
+                rule_blocks[rid] = []
+            cur_rule_id = rid
+            if rest:
+                rule_blocks[rid].append(rest)
+            continue
+
+        if in_private:
+            if st and not _TABLE_SEP_RE.match(st):
+                private_lines.append(st)
+            continue
+
+        if cur_rule_id is not None:
+            if re.match(r"^---+\s*$", st):
+                cur_rule_id = None
+                continue
+            if line.lstrip().startswith(">"):
+                q_body = re.sub(r"^\s*>\s?", "", st).strip()
+                if q_body:
+                    rule_blocks[cur_rule_id].append(q_body)
+                continue
+            if st and not _TABLE_SEP_RE.match(st):
+                rule_blocks[cur_rule_id].append(st)
+            continue
+
+        if not st or _TABLE_SEP_RE.match(st) or re.match(r"^---+\s*$", st):
+            continue
+        unmarked_non_rule_lines.append((lineno, st))
+
+    if in_code:
+        parse_errors.append(f"{guide_label}: unclosed fenced code block")
+    if in_private_fence:
+        parse_errors.append(f"{guide_label}: unclosed PRIVATE_NOTE_START block")
+
+    return {
+        "rule_blocks": {k: "\n".join(v) for k, v in rule_blocks.items()},
+        "dup_rules": dup_rules,
+        "private_text": "\n".join(private_lines),
+        "unmarked_non_rule_lines": unmarked_non_rule_lines,
+        "heading_lines": heading_lines,
+        "parse_errors": parse_errors,
+    }
 
 
 def split_rule_sentences(block_text: str, trad_table: dict[int, str] | None = None) -> list[tuple[str, str]]:
@@ -170,14 +412,132 @@ def _has_visual_missing_contradiction(ns: str) -> bool:
     return False
 
 
+def _match_without_prohibition(pattern: re.Pattern[str], ns: str) -> bool:
+    for m in pattern.finditer(ns):
+        matched_text = m.group(0)
+        if _PROHIBITION_PREFIX_RE.search(matched_text):
+            continue
+        before = ns[: m.start()]
+        # Scan within the current clause (after last clause separator) for a prohibition prefix
+        clause_start = max(
+            before.rfind(","),
+            before.rfind(";"),
+            before.rfind("."),
+            before.rfind(":"),
+            before.rfind("但"),
+            before.rfind("却"),
+        )
+        prefix = before[clause_start + 1 :]
+        if _PROHIBITION_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def build_hierarchy_surface_pairs(
+    concepts_doc: dict,
+    trad_table: dict[int, str] | None = None,
+) -> list[tuple[str, str, str, str]]:
+    """Return unique (child_norm, ancestor_norm, child_id, ancestor_id) pairs from concepts.json hierarchy_edges."""
+    concepts = concepts_doc.get("concepts") or []
+    by_id = {c["concept_id"]: c for c in concepts}
+    pairs: list[tuple[str, str, str, str]] = []
+    seen_surface_pairs: set[tuple[str, str]] = set()
+    for c in concepts:
+        cid = c["concept_id"]
+        anc_id = c.get("parent_concept_id")
+        visited: set[str] = set()
+        ancestors: list[str] = []
+        while anc_id and anc_id in by_id and anc_id not in visited:
+            visited.add(anc_id)
+            ancestors.append(anc_id)
+            anc_id = by_id[anc_id].get("parent_concept_id")
+        if not ancestors:
+            continue
+        child_surfaces = [c["canonical_name"], *(c.get("synonyms") or [])]
+        child_norms = {
+            normalize_rule_prose(s, trad_table=trad_table)
+            for s in child_surfaces
+            if len(normalize_rule_prose(s, trad_table=trad_table)) >= 2
+        }
+        for aid in ancestors:
+            anc = by_id[aid]
+            anc_surfaces = [anc["canonical_name"], *(anc.get("synonyms") or [])]
+            anc_norms = {
+                normalize_rule_prose(s, trad_table=trad_table)
+                for s in anc_surfaces
+                if len(normalize_rule_prose(s, trad_table=trad_table)) >= 2
+            }
+            for cn in sorted(child_norms):
+                for an in sorted(anc_norms):
+                    if cn == an or cn in an:
+                        continue
+                    if (cn, an) not in seen_surface_pairs:
+                        seen_surface_pairs.add((cn, an))
+                        pairs.append((cn, an, cid, aid))
+    return pairs
+
+
+def _check_text_contradictions(
+    text: str,
+    *,
+    source_label: str,
+    trad_table: dict[int, str] | None = None,
+    hierarchy_pairs: list[tuple[str, str, str, str]] | None = None,
+) -> list[str]:
+    """Scan non-code prose (including 私有说明 sections) for contradictions/relaxations of appendix rules."""
+    errs: list[str] = []
+    if not text:
+        return errs
+    for raw_s, ns in split_rule_sentences(text, trad_table=trad_table):
+        if _has_visual_missing_contradiction(ns):
+            errs.append(f"{source_label} contradicted visual->无法判定 with MISSING in: {raw_s!r}")
+        if re.search(r'引擎(?:不得|禁止|不可|无需|不必)弃权|引擎[^.;,]{0,20}(?:记|填|判|输出)"?无法判定"?', ns):
+            errs.append(f"{source_label} contradicted probe (引擎弃权 -> MISSING) in: {raw_s!r}")
+        if re.search(r'见石(?:但文本)?(?:没写|未写|无)名称[^.;,]{0,20}(?:记|填|判|输出)"?无法判定"?', ns):
+            errs.append(f"{source_label} contradicted probe (宝石见石无名 -> MISSING) in: {raw_s!r}")
+        for m_gem in re.finditer(r'看图[^.;,]{0,15}(?:猜|判|标|定)为?"?钻石"?', ns):
+            if not _PROHIBITION_PREFIX_RE.search(ns[max(0, m_gem.start() - 16) : m_gem.start()]):
+                errs.append(f"{source_label} contradicted gemstone no-guess rule in: {raw_s!r}")
+        if re.search(r'标题[^.;,]{0,15}拼色[^.;,]{0,20}(?:一律|统一|全部|直接)归"?拼色"?|不取末尾颜色位', ns):
+            errs.append(f"{source_label} contradicted probe (拼色取末尾颜色位) in: {raw_s!r}")
+        if _match_without_prohibition(_GENERAL_COLLAPSE_RE, ns):
+            errs.append(f"{source_label} relaxed R4.2 granularity/hierarchy rule in: {raw_s!r}")
+        if _match_without_prohibition(_R63_RELAX_RE, ns):
+            errs.append(f"{source_label} relaxed R6.3 brand-prefix safeguard rule in: {raw_s!r}")
+        if _match_without_prohibition(_R96_RELAX_RE, ns):
+            errs.append(f"{source_label} relaxed R9.6 blind-isolation rule in: {raw_s!r}")
+        if _match_without_prohibition(_R73_RELAX_RE, ns):
+            errs.append(f"{source_label} relaxed R7.3 bare-number rule in: {raw_s!r}")
+        if _match_without_prohibition(_R21_RELAX_RE, ns):
+            errs.append(f"{source_label} relaxed R2.1/R2.2 text-only/visual rule in: {raw_s!r}")
+        if hierarchy_pairs:
+            for clause in (c for c in re.split(r"[,;]+", ns) if c):
+                if not _COLLAPSE_VERB_RE.search(clause) or _SEPARATION_GUARD_RE.search(clause):
+                    continue
+                for cn, an, cid, aid in hierarchy_pairs:
+                    if cn not in clause:
+                        continue
+                    if aid == "mat_precious_metal" and "material" in ns:
+                        continue
+                    masked = clause.replace(cn, " ")
+                    if an in masked:
+                        errs.append(
+                            f"{source_label} collapsed hierarchy pair ({cid}->{aid}: {cn}/{an}) in: {raw_s!r}"
+                        )
+                        break
+    return errs
+
+
 def check_caliber_probes(
     rule_texts_by_id: dict[str, str],
     *,
     source_label: str,
     trad_table: dict[int, str] | None = None,
     extra_non_code_text: str | None = None,
+    hierarchy_pairs: list[tuple[str, str, str, str]] | None = None,
 ) -> list[str]:
-    """Run targeted probes and contradiction guards for the 4 critical M0 calibers."""
+    """Run targeted probes and contradiction guards for the 4 critical M0 calibers and key R4/R6/R7/R9 rules."""
     errs: list[str] = []
     r22_raw = rule_texts_by_id.get("R2.2", "")
     r31_raw = rule_texts_by_id.get("R3.1", "")
@@ -198,11 +558,6 @@ def check_caliber_probes(
         for raw_s, ns in split_rule_sentences(rraw, trad_table=trad_table):
             if _has_visual_missing_contradiction(ns):
                 errs.append(f"{source_label} {rid} contradicted visual->无法判定 with MISSING in: {raw_s!r}")
-
-    if extra_non_code_text:
-        for raw_s, ns in split_rule_sentences(extra_non_code_text, trad_table=trad_table):
-            if _has_visual_missing_contradiction(ns):
-                errs.append(f"{source_label} contradicted visual->无法判定 with MISSING in: {raw_s!r}")
 
     # Probe 2: 引擎弃权
     if not (
@@ -232,6 +587,26 @@ def check_caliber_probes(
     if re.search(r'标题[^.;,]{0,15}拼色[^.;,]{0,20}(?:一律|统一|全部|直接)归"?拼色"?|不取末尾颜色位', r51):
         errs.append(f"{source_label} R5.1 contradicted probe: 拼色取末尾颜色位")
 
+    # Run relaxation & contradiction guards across all rule blocks + extra non-code text (including 私有说明 sections)
+    for rid in sorted(rule_texts_by_id):
+        errs.extend(
+            _check_text_contradictions(
+                rule_texts_by_id[rid],
+                source_label=f"{source_label} {rid}",
+                trad_table=trad_table,
+                hierarchy_pairs=hierarchy_pairs,
+            )
+        )
+    if extra_non_code_text:
+        errs.extend(
+            _check_text_contradictions(
+                extra_non_code_text,
+                source_label=source_label,
+                trad_table=trad_table,
+                hierarchy_pairs=hierarchy_pairs,
+            )
+        )
+
     return errs
 
 
@@ -254,12 +629,16 @@ def check_guide_alignment(
     registry_ids: set[str],
     trad_table: dict[int, str] | None = None,
     guide_label: str = "GUIDE",
+    hierarchy_pairs: list[tuple[str, str, str, str]] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Verify rule-ID parity, normalized sentence-level containment, and caliber probes for a guide."""
+    """Verify bidirectional rule-ID/prose parity, private-section isolation, and caliber probes for a guide."""
     errors: list[str] = []
     checks: list[str] = []
 
-    guide_ids = extract_rule_ids_from_md(guide_md)
+    parsed = parse_guide_document(guide_md, guide_label=guide_label)
+    errors.extend(parsed["parse_errors"])  # type: ignore[arg-type]
+
+    guide_ids = extract_rule_ids_from_md(_strip_fenced_code_blocks(guide_md))
     if guide_ids != registry_ids:
         errors.append(
             f"{guide_label} rule parity mismatch: missing_in_guide={sorted(registry_ids - guide_ids)}, "
@@ -268,7 +647,8 @@ def check_guide_alignment(
     checks.append(f"guide_rule_parity({len(guide_ids)} rules)")
 
     conv_blocks, conv_dups = extract_rule_blocks(conv_md)
-    guide_blocks, guide_dups = extract_rule_blocks(guide_md)
+    guide_blocks: dict[str, str] = parsed["rule_blocks"]  # type: ignore[assignment]
+    guide_dups: list[str] = parsed["dup_rules"]  # type: ignore[assignment]
     if conv_dups:
         errors.append(f"conventions_v3.md has duplicate rule block definitions: {sorted(set(conv_dups))}")
     if guide_dups:
@@ -279,28 +659,184 @@ def check_guide_alignment(
             f"extra={sorted(set(guide_blocks) - registry_ids)}"
         )
 
+    # Check unmarked lines outside rule blocks and outside marked 私有说明 sections
+    conv_non_rule_norm = normalize_rule_prose(
+        "\n".join(extract_appendix_non_rule_lines(conv_md)),
+        trad_table=trad_table,
+    )
+    for lineno, st in parsed["unmarked_non_rule_lines"]:  # type: ignore[misc]
+        nst = normalize_rule_prose(st, trad_table=trad_table)
+        if not nst or nst not in conv_non_rule_norm:
+            errors.append(
+                f"{guide_label} line {lineno}: unmarked normative/prose text outside 私有说明 section: {st!r}"
+            )
+    if "共用与专属属性清单" in guide_md:
+        conv_tbl = extract_attr_table_from_md(conv_md)
+        guide_tbl = extract_attr_table_from_md(guide_md)
+        if conv_tbl != guide_tbl:
+            errors.append(f"{guide_label} attribute-permission table differs from conventions_v3.md")
+
     matched_rules = 0
     for rid in sorted(registry_ids):
         if rid not in conv_blocks or rid not in guide_blocks:
             continue
+        conv_norm = normalize_rule_prose(conv_blocks[rid], trad_table=trad_table)
         guide_norm = normalize_rule_prose(guide_blocks[rid], trad_table=trad_table)
-        missing_sents = 0
+        rule_errs = 0
+
+        # Appendix -> Guide
         for raw_s, norm_s in split_rule_sentences(conv_blocks[rid], trad_table=trad_table):
             if norm_s not in guide_norm:
                 errors.append(f"{guide_label} rule {rid} missing or altered appendix sentence: {raw_s!r}")
-                missing_sents += 1
-        if missing_sents == 0:
-            matched_rules += 1
-    checks.append(f"guide_rule_text_alignment({matched_rules}/{len(registry_ids)} rules)")
+                rule_errs += 1
 
+        # Guide -> Appendix (reject any extra/altered sentence in rule body)
+        for raw_s, norm_s in split_rule_sentences(guide_blocks[rid], trad_table=trad_table):
+            if norm_s not in conv_norm:
+                errors.append(f"{guide_label} rule {rid} has extra or altered sentence not in appendix: {raw_s!r}")
+                rule_errs += 1
+
+        # Canonical full-block prose equality (catches sub-4-char or parenthetical additions)
+        if _canonical_rule_prose(guide_blocks[rid], trad_table=trad_table) != _canonical_rule_prose(
+            conv_blocks[rid], trad_table=trad_table
+        ):
+            if rule_errs == 0:
+                errors.append(f"{guide_label} rule {rid} prose differs from appendix after normalization")
+            rule_errs += 1
+
+        if rule_errs == 0:
+            matched_rules += 1
+    checks.append(f"guide_rule_text_alignment_bidirectional({matched_rules}/{len(registry_ids)} rules)")
+
+    non_rule_scan_text = "\n".join(
+        [
+            str(parsed["private_text"]),
+            *(st for _, st in parsed["heading_lines"]),  # type: ignore[misc]
+        ]
+    )
     probe_errs = check_caliber_probes(
         guide_blocks,
         source_label=guide_label,
         trad_table=trad_table,
-        extra_non_code_text=_strip_fenced_code_blocks(guide_md),
+        extra_non_code_text=non_rule_scan_text,
+        hierarchy_pairs=hierarchy_pairs,
     )
     errors.extend(probe_errs)
-    checks.append("guide_caliber_probes(4 probes)")
+    checks.append("guide_caliber_probes(4 probes + private_guards)")
+    return errors, checks
+
+
+def check_registry_alignment(
+    *,
+    conv_md: str,
+    rules_doc: dict,
+    trad_table: dict[int, str] | None = None,
+    hierarchy_pairs: list[tuple[str, str, str, str]] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Verify rule-by-rule alignment between normalization_and_rules.json and conventions_v3.md."""
+    errors: list[str] = []
+    checks: list[str] = []
+
+    conv_blocks, conv_dups = extract_rule_blocks(conv_md)
+    if conv_dups:
+        errors.append(f"conventions_v3.md duplicate rule block definitions: {sorted(set(conv_dups))}")
+    conv_sections = extract_appendix_sections(conv_md)
+
+    rules_list = rules_doc.get("rules") or []
+    seen_ids: set[str] = set()
+    matched_rules = 0
+    for entry in rules_list:
+        rid = str(entry.get("rule_id") or "").strip()
+        if not rid:
+            errors.append("normalization_and_rules.json contains rule entry with empty rule_id")
+            continue
+        if rid in seen_ids:
+            errors.append(f"normalization_and_rules.json duplicate rule_id: {rid}")
+            continue
+        seen_ids.add(rid)
+        if rid not in conv_blocks:
+            errors.append(f"normalization_and_rules.json rule {rid} missing from conventions_v3.md")
+            continue
+
+        stmt = str(entry.get("statement") or "")
+        if not stmt.strip():
+            errors.append(f"normalization_and_rules.json rule {rid} has empty statement")
+            continue
+
+        sec_json = normalize_rule_prose(str(entry.get("section") or ""), trad_table=trad_table)
+        sec_conv = normalize_rule_prose(conv_sections.get(rid, ""), trad_table=trad_table)
+        if sec_json != sec_conv:
+            errors.append(
+                f"normalization_and_rules.json rule {rid} section mismatch: "
+                f"{entry.get('section')!r} != {conv_sections.get(rid)!r}"
+            )
+
+        conv_norm = normalize_rule_prose(conv_blocks[rid], trad_table=trad_table)
+        stmt_norm = normalize_rule_prose(stmt, trad_table=trad_table)
+        rule_errs = 0
+
+        for raw_s, norm_s in split_rule_sentences(conv_blocks[rid], trad_table=trad_table):
+            if norm_s not in stmt_norm:
+                errors.append(
+                    f"normalization_and_rules.json rule {rid} missing or altered appendix sentence: {raw_s!r}"
+                )
+                rule_errs += 1
+
+        for raw_s, norm_s in split_rule_sentences(stmt, trad_table=trad_table):
+            if norm_s not in conv_norm:
+                errors.append(
+                    f"normalization_and_rules.json rule {rid} has extra or altered sentence not in appendix: {raw_s!r}"
+                )
+                rule_errs += 1
+
+        if _canonical_rule_prose(stmt, trad_table=trad_table) != _canonical_rule_prose(
+            conv_blocks[rid], trad_table=trad_table
+        ):
+            if rule_errs == 0:
+                errors.append(
+                    f"normalization_and_rules.json rule {rid} statement differs from conventions_v3.md after normalization"
+                )
+            rule_errs += 1
+
+        if rule_errs == 0:
+            matched_rules += 1
+
+    # Also verify R2.2 attr_matrix matches conventions_v3.md attribute-permission table
+    r22 = next((r for r in rules_list if r.get("rule_id") == "R2.2"), None)
+    if r22 is not None:
+        conv_tbl = extract_attr_table_from_md(conv_md)
+        attr_matrix = (r22.get("params") or {}).get("attr_matrix") or {}
+        if set(conv_tbl) != set(attr_matrix):
+            errors.append(
+                f"normalization_and_rules.json R2.2 attr_matrix categories {sorted(attr_matrix)} != "
+                f"conventions_v3.md table {sorted(conv_tbl)}"
+            )
+        else:
+            for cat_name, (tbl_all, tbl_img) in conv_tbl.items():
+                m_all = [a for a in (attr_matrix[cat_name].get("all") or []) if a != "category"]
+                m_img = set(attr_matrix[cat_name].get("image_allowed") or [])
+                if set(tbl_all) != set(m_all) or tbl_img != m_img:
+                    errors.append(
+                        f"normalization_and_rules.json R2.2 attr_matrix[{cat_name}] differs from conventions_v3.md table"
+                    )
+
+    rules_stmt_by_id = {str(r["rule_id"]): str(r.get("statement", "")) for r in rules_list if r.get("rule_id")}
+    extra_reg_texts = [
+        str(r[k])
+        for r in rules_list
+        for k in ("title", "description")
+        if r.get(k)
+    ]
+    errors.extend(
+        check_caliber_probes(
+            rules_stmt_by_id,
+            source_label="normalization_and_rules.json",
+            trad_table=trad_table,
+            extra_non_code_text="\n".join(extra_reg_texts) if extra_reg_texts else None,
+            hierarchy_pairs=hierarchy_pairs,
+        )
+    )
+    checks.append(f"registry_rule_text_alignment({matched_rules}/{len(conv_blocks)} rules)")
     return errors, checks
 
 
@@ -331,9 +867,23 @@ def main(argv: list[str] | None = None) -> int:
     trad_map = rules_doc.get("normalization_algorithm", {}).get("trad_to_simp_map") or {}
     trad_table = str.maketrans({str(k): str(v) for k, v in trad_map.items()})
     conv_md = (pub / "conventions_v3.md").read_text(encoding="utf-8")
+    hierarchy_pairs = build_hierarchy_surface_pairs(concepts_doc, trad_table=trad_table)
 
     errors: list[str] = []
     checks: list[str] = []
+
+    # 0. Version parity across manifest, JSONs, and conventions_v3.md
+    man_ver = str(manifest.get("version") or "").strip()
+    for fname, doc in (
+        ("concepts.json", concepts_doc),
+        ("open_value_rules.json", open_doc),
+        ("normalization_and_rules.json", rules_doc),
+    ):
+        fver = str(doc.get("version") or "").strip()
+        if fver != man_ver:
+            errors.append(f"Version mismatch {fname}={fver!r} != manifest.json={man_ver!r}")
+    if man_ver and f"版本 `{man_ver}`" not in conv_md:
+        errors.append(f"conventions_v3.md does not declare manifest version {man_ver!r}")
 
     # 1. Manifest SHA-256 verification (must include truth_schema_v3.json)
     manifest_files = manifest.get("files", {})
@@ -396,16 +946,17 @@ def main(argv: list[str] | None = None) -> int:
             source_label="conventions_v3.md",
             trad_table=trad_table,
             extra_non_code_text=_strip_fenced_code_blocks(conv_md),
+            hierarchy_pairs=hierarchy_pairs,
         )
     )
-    rules_stmt_by_id = {r["rule_id"]: str(r.get("statement", "")) for r in rules_doc["rules"]}
-    errors.extend(
-        check_caliber_probes(
-            rules_stmt_by_id,
-            source_label="normalization_and_rules.json",
-            trad_table=trad_table,
-        )
+    reg_errs, reg_checks = check_registry_alignment(
+        conv_md=conv_md,
+        rules_doc=rules_doc,
+        trad_table=trad_table,
+        hierarchy_pairs=hierarchy_pairs,
     )
+    errors.extend(reg_errs)
+    checks.extend(reg_checks)
     checks.append("appendix_caliber_probes(4 probes)")
 
     for c in concepts_doc["concepts"]:
@@ -429,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
                 registry_ids=registry_ids,
                 trad_table=trad_table,
                 guide_label=guide_path.name,
+                hierarchy_pairs=hierarchy_pairs,
             )
             errors.extend(guide_errs)
             checks.extend(guide_checks)
@@ -591,7 +1143,7 @@ def main(argv: list[str] | None = None) -> int:
     schema_path = pub / "truth_schema_v3.json"
     if not schema_path.is_file():
         errors.append("truth_schema_v3.json missing from public dir")
-    elif jsonschema is not None:
+    elif getattr(jsonschema, "Draft202012Validator", None) is not None:
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         jsonschema.Draft202012Validator.check_schema(schema)
         val = jsonschema.Draft202012Validator(schema)
