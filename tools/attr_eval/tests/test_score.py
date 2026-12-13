@@ -1339,6 +1339,345 @@ class TestAttrEvalUnitAndRegression(unittest.TestCase):
             "CD Signature",
         )
 
+    # 14b. R6.2 strip-before-protect ordering (protected list & lexicon canonical/synonym before R6.3 brand strip)
+    def test_r62_strip_before_protected_and_lexicon_match_before_r63_brand_strip(self) -> None:
+        cfg = self.official.norm_config
+
+        # Build a purely synthetic lexicon registering official name "Morrow Moon" (+ synonym "Morrow Crescent"),
+        # a real series "Starlight" (without brand prefix), a colliding series "Morrow Echo" across two brands,
+        # and another brand's series "Vesper Dawn".
+        syn_raw: dict[str, Any] = {
+            "schema_version": "attr-lexicon-v3",
+            "lexicon_version": "3.0.0-synthetic-r62",
+            "normalization_version": "R9.1",
+            "spec_commit": "synthetic",
+            "category_attributes": {
+                "箱包": ["brand", "series"],
+            },
+            "vision_allowed_attributes": {},
+            "attribute_rules": {
+                "brand": {"value_mode": "concept", "granularity": "exact", "multi_value": False},
+                "series": {
+                    "value_mode": "concept",
+                    "granularity": "exact",
+                    "brand_scoped": True,
+                    "unique_series_export_global": True,
+                    "multi_value": False,
+                },
+            },
+            "concepts": [
+                {
+                    "concept_id": "brand:morrow",
+                    "canonical_label": "Morrow",
+                    "attributes": ["brand"],
+                    "categories": ["箱包"],
+                },
+                {
+                    "concept_id": "brand:vesper",
+                    "canonical_label": "Vesper",
+                    "attributes": ["brand"],
+                    "categories": ["箱包"],
+                },
+                {
+                    "concept_id": "series:morrow:morrow_moon",
+                    "canonical_label": "Morrow Moon",
+                    "attributes": ["series"],
+                    "categories": ["箱包"],
+                    "brand_concept_id": "brand:morrow",
+                },
+                {
+                    "concept_id": "series:morrow:starlight",
+                    "canonical_label": "Starlight",
+                    "attributes": ["series"],
+                    "categories": ["箱包"],
+                    "brand_concept_id": "brand:morrow",
+                },
+                {
+                    "concept_id": "series:morrow:morrow_echo",
+                    "canonical_label": "Morrow Echo",
+                    "attributes": ["series"],
+                    "categories": ["箱包"],
+                    "brand_concept_id": "brand:morrow",
+                },
+                {
+                    "concept_id": "series:vesper:morrow_echo",
+                    "canonical_label": "Morrow Echo",
+                    "attributes": ["series"],
+                    "categories": ["箱包"],
+                    "brand_concept_id": "brand:vesper",
+                },
+                {
+                    "concept_id": "series:vesper:vesper_dawn",
+                    "canonical_label": "Vesper Dawn",
+                    "attributes": ["series"],
+                    "categories": ["箱包"],
+                    "brand_concept_id": "brand:vesper",
+                },
+            ],
+            "expressions": [
+                {
+                    "surface": "莫罗",
+                    "concept_id": "brand:morrow",
+                    "attributes": ["brand"],
+                    "categories": ["箱包"],
+                    "relation_type": "strict_synonym",
+                    "rule_id": "R9.4",
+                },
+                {
+                    "surface": "Morrow Crescent",
+                    "concept_id": "series:morrow:morrow_moon",
+                    "attributes": ["series"],
+                    "categories": ["箱包"],
+                    "brand_concept_id": "brand:morrow",
+                    "relation_type": "strict_synonym",
+                    "rule_id": "R9.2",
+                },
+                {
+                    "surface": "星光",
+                    "concept_id": "series:morrow:starlight",
+                    "attributes": ["series"],
+                    "categories": ["箱包"],
+                    "brand_concept_id": "brand:morrow",
+                    "relation_type": "strict_synonym",
+                    "rule_id": "R9.2",
+                },
+            ],
+        }
+        syn_raw["content_sha256"] = compute_lexicon_content_sha256(syn_raw)
+        syn_lex = ConceptLexicon(syn_raw, verify_sha256=True)
+
+        brands = ["Morrow", "莫罗"]
+        cats = ["手袋", "单肩包", "Bag"]
+
+        # 1. Exact three counterexamples from M0 re-acceptance (protected list + lexicon concept)
+        counterexamples = [
+            "Morrow Moon系列",
+            "Morrow Moon手袋",
+            "手袋/Morrow Moon手袋系列",
+        ]
+        for raw in counterexamples:
+            self.assertEqual(
+                clean_series_source_value(
+                    raw,
+                    own_brand_names=brands,
+                    category_terms=cats,
+                    protected_series_names=["Morrow Moon"],
+                    config=cfg,
+                ),
+                "Morrow Moon",
+                msg=f"Protected list failed on counterexample {raw!r}",
+            )
+            self.assertEqual(
+                clean_series_source_value(
+                    raw,
+                    own_brand_names=brands,
+                    category_terms=cats,
+                    lexicon=syn_lex,
+                    config=cfg,
+                ),
+                "Morrow Moon",
+                msg=f"Lexicon canonical match failed on counterexample {raw!r}",
+            )
+            self.assertEqual(
+                clean_series_source_value(
+                    raw,
+                    own_brand_names=brands,
+                    category_terms=cats,
+                    lexicon=syn_lex,
+                    category="箱包",
+                    brand_concept_id="brand:morrow",
+                    config=cfg,
+                ),
+                "Morrow Moon",
+                msg=f"Scoped lexicon canonical match failed on counterexample {raw!r}",
+            )
+
+        # 2. All three combinations: prefix-only, suffix-only, both prefix and suffix (+ -废弃/-重复 tags)
+        combo_cases = [
+            # Bare official name
+            ("Morrow Moon", "Morrow Moon"),
+            # Category prefix only
+            ("手袋/Morrow Moon", "Morrow Moon"),
+            ("手袋/Morrow Moon-废弃", "Morrow Moon"),
+            ("单肩包/Morrow Moon-重复", "Morrow Moon"),
+            # Trailing suffix only (category, 系列, both orders, spaces, English category)
+            ("Morrow Moon系列", "Morrow Moon"),
+            ("Morrow Moon手袋", "Morrow Moon"),
+            ("Morrow Moon手袋系列", "Morrow Moon"),
+            ("Morrow Moon系列手袋", "Morrow Moon"),
+            ("Morrow Moon 手袋 系列", "Morrow Moon"),
+            ("Morrow Moon Bag系列", "Morrow Moon"),
+            ("Morrow Moon系列-废弃", "Morrow Moon"),
+            # Both prefix and trailing suffix
+            ("手袋/Morrow Moon系列", "Morrow Moon"),
+            ("手袋/Morrow Moon手袋", "Morrow Moon"),
+            ("手袋/Morrow Moon手袋系列", "Morrow Moon"),
+            ("手袋/Morrow Moon系列手袋", "Morrow Moon"),
+            ("手袋/Morrow Moon手袋系列-废弃", "Morrow Moon"),
+            ("单肩包/Morrow Moon系列手袋-重复-废弃", "Morrow Moon"),
+        ]
+        for raw, exp in combo_cases:
+            self.assertEqual(
+                clean_series_source_value(
+                    raw,
+                    own_brand_names=brands,
+                    category_terms=cats,
+                    protected_series_names=["Morrow Moon"],
+                    config=cfg,
+                ),
+                exp,
+                msg=f"Protected combination failed on {raw!r}",
+            )
+            self.assertEqual(
+                clean_series_source_value(
+                    raw,
+                    own_brand_names=brands,
+                    category_terms=cats,
+                    lexicon=syn_lex,
+                    config=cfg,
+                ),
+                exp,
+                msg=f"Lexicon combination failed on {raw!r}",
+            )
+
+        # 3. Lexicon synonym spelling match & colliding brand-scoped series protection
+        synonym_cases = [
+            ("Morrow Crescent", "Morrow Crescent"),
+            ("手袋/Morrow Crescent", "Morrow Crescent"),
+            ("Morrow Crescent系列", "Morrow Crescent"),
+            ("Morrow Crescent手袋", "Morrow Crescent"),
+            ("手袋/Morrow Crescent手袋系列", "Morrow Crescent"),
+            ("手袋/Morrow Echo手袋系列", "Morrow Echo"),
+        ]
+        for raw, exp in synonym_cases:
+            self.assertEqual(
+                clean_series_source_value(
+                    raw,
+                    own_brand_names=brands,
+                    category_terms=cats,
+                    lexicon=syn_lex,
+                    config=cfg,
+                ),
+                exp,
+                msg=f"Lexicon synonym/colliding match failed on {raw!r}",
+            )
+
+        # Brand scope isolation: another brand's series does not protect under a mismatched brand_concept_id
+        self.assertEqual(
+            clean_series_source_value(
+                "手袋/Vesper Dawn手袋系列",
+                own_brand_names=["Vesper"],
+                category_terms=cats,
+                lexicon=syn_lex,
+                category="箱包",
+                brand_concept_id="brand:morrow",
+                config=cfg,
+            ),
+            "Dawn",
+        )
+        # Same input WITH matching brand_concept_id preserves official name
+        self.assertEqual(
+            clean_series_source_value(
+                "手袋/Vesper Dawn手袋系列",
+                own_brand_names=["Vesper"],
+                category_terms=cats,
+                lexicon=syn_lex,
+                category="箱包",
+                brand_concept_id="brand:vesper",
+                config=cfg,
+            ),
+            "Vesper Dawn",
+        )
+
+        # 4. True brand prefix stripping still strips brand + real series -> real series
+        true_brand_prefix_cases = [
+            ("Morrow Starlight", "Starlight"),
+            ("Morrow Starlight系列", "Starlight"),
+            ("Morrow Starlight手袋", "Starlight"),
+            ("手袋/Morrow Starlight", "Starlight"),
+            ("手袋/Morrow Starlight手袋系列", "Starlight"),
+            ("手袋/Morrow Starlight手袋系列-废弃", "Starlight"),
+            ("莫罗 星光手袋系列", "星光"),
+            ("手袋/莫罗 星光-重复", "星光"),
+        ]
+        for raw, exp in true_brand_prefix_cases:
+            self.assertEqual(
+                clean_series_source_value(
+                    raw,
+                    own_brand_names=brands,
+                    category_terms=cats,
+                    protected_series_names=["Morrow Moon"],
+                    config=cfg,
+                ),
+                exp,
+                msg=f"True brand-prefix strip failed (protected list) on {raw!r}",
+            )
+            self.assertEqual(
+                clean_series_source_value(
+                    raw,
+                    own_brand_names=brands,
+                    category_terms=cats,
+                    lexicon=syn_lex,
+                    config=cfg,
+                ),
+                exp,
+                msg=f"True brand-prefix strip failed (lexicon) on {raw!r}",
+            )
+
+        # Pure category terms and placeholders still resolve to None
+        for noise in ("手袋", "手袋系列", "手袋/手袋系列-废弃", "通用系列", "手袋/未知系列-重复"):
+            self.assertIsNone(
+                clean_series_source_value(
+                    noise,
+                    own_brand_names=brands,
+                    category_terms=cats,
+                    protected_series_names=["Morrow Moon"],
+                    lexicon=syn_lex,
+                    config=cfg,
+                ),
+                msg=f"Noise/category should return None: {noise!r}",
+            )
+
+        # 5. All five R6.3 safeguard classes + mid-word boundary hold with prefix + trailing suffixes
+        r63_with_affixes = [
+            # Word boundary (mid-word)
+            ("手袋/Morrowama手袋系列", "Morrowama"),
+            ("手袋/Morrow Handbag系列", "Handbag"),
+            # Class 1: empty or only brand remains
+            ("手袋/Morrow手袋系列", "Morrow"),
+            ("手袋/Morrow Morrow手袋系列", "Morrow Morrow"),
+            ("手袋/Morrow 莫罗系列", "Morrow 莫罗"),
+            # Class 2: single character remains
+            ("手袋/Morrow T手袋系列", "Morrow T"),
+            ("手袋/Morrow T.系列-废弃", "Morrow T."),
+            # Class 3: pure digits remain
+            ("手袋/Morrow 8手袋系列", "Morrow 8"),
+            ("手袋/Morrow 1947手袋-重复", "Morrow 1947"),
+            # Class 4: collaboration, preposition, or symbol connector
+            ("手袋/Morrow x Nova手袋系列", "Morrow x Nova"),
+            ("手袋/Morrow de Lune手袋系列", "Morrow de Lune"),
+            ("手袋/Morrow-ID手袋系列", "Morrow-ID"),
+            ("手袋/Morrow & Co.系列", "Morrow & Co."),
+            # Class 5: only generic series word remains
+            ("手袋/Morrow Logo手袋系列", "Morrow Logo"),
+            ("手袋/Morrow Classic手袋系列", "Morrow Classic"),
+            ("手袋/Morrow Signature手袋系列", "Morrow Signature"),
+            ("手袋/Morrow Essentials手袋系列", "Morrow Essentials"),
+        ]
+        for raw, exp in r63_with_affixes:
+            self.assertEqual(
+                clean_series_source_value(
+                    raw,
+                    own_brand_names=brands,
+                    category_terms=cats,
+                    protected_series_names=["Morrow Moon"],
+                    lexicon=syn_lex,
+                    config=cfg,
+                ),
+                exp,
+                msg=f"R6.3 safeguard regression with affixes failed on {raw!r}",
+            )
+
     # 15. A7 deduplication by (item, attr, atomic_concept) + multi-value & cross-item split controls
     def test_a7_dedup_by_item_attr_atomic_concept_and_cross_item_splits(self) -> None:
         off = self.official

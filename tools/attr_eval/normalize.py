@@ -891,17 +891,78 @@ def _strip_trailing_series_and_category(
     cfg: NormalizationConfig,
 ) -> str:
     out = value
-    if out.endswith("系列") and len(out) > 2:
-        out = out[:-2].strip()
-    for c in sorted_category_terms:
-        if len(out) > len(c) and out.endswith(c):
-            rem = out[: -len(c)].strip()
-            if rem and normalize_format(rem, config=cfg) not in cat_norms:
-                out = rem
-                break
-    if out.endswith("系列") and len(out) > 2:
-        out = out[:-2].strip()
+    while True:
+        prev = out
+        if out.endswith("系列") and len(out) > 2:
+            out = out[:-2].strip()
+        for c in sorted_category_terms:
+            c_low = c.lower()
+            if len(out) > len(c) and out[len(out) - len(c) :].lower() == c_low:
+                prefix = out[: -len(c)]
+                if _is_latin_alnum(c_low[0]) and prefix and _is_latin_alnum(prefix[-1]):
+                    continue
+                rem = prefix.strip()
+                if rem and normalize_format(rem, config=cfg) not in cat_norms:
+                    out = rem
+                    break
+        if out.endswith("系列") and len(out) > 2:
+            out = out[:-2].strip()
+        if out == prev:
+            break
     return out
+
+
+def _matches_lexicon_series(
+    text: str,
+    *,
+    lexicon: Any,
+    own_brand_names: Iterable[str],
+    category: str | None,
+    brand_concept_id: str | None,
+) -> bool:
+    lookup_fn = getattr(lexicon, "lookup", None)
+    if not callable(lookup_fn):
+        return False
+
+    if category is not None:
+        cats_to_probe: list[str | None] = [category]
+    else:
+        cats_to_probe = [None]
+        cat_attrs = getattr(lexicon, "category_attributes", None)
+        if isinstance(cat_attrs, Mapping) and cat_attrs:
+            for c in cat_attrs.keys():
+                if c and c not in cats_to_probe:
+                    cats_to_probe.append(c)
+        else:
+            concepts = getattr(lexicon, "concepts", None)
+            if isinstance(concepts, Mapping):
+                for entry in concepts.values():
+                    for c in getattr(entry, "categories", ()) or ():
+                        if c and c != "*" and c not in cats_to_probe:
+                            cats_to_probe.append(c)
+
+    brand_ids: list[str] = []
+    if brand_concept_id is not None:
+        brand_ids.append(brand_concept_id)
+    else:
+        for b in own_brand_names:
+            for cat in cats_to_probe:
+                bres = lookup_fn("brand", b, category=cat)
+                if getattr(bres, "matched", False) and getattr(bres, "concept_id", None):
+                    bid = str(bres.concept_id)
+                    if bid not in brand_ids:
+                        brand_ids.append(bid)
+                    break
+
+    probe_brands: list[str | None] = list(brand_ids) if brand_ids else [None]
+    for bid in probe_brands:
+        for cat in cats_to_probe:
+            sres = lookup_fn("series", text, category=cat, brand_concept_id=bid)
+            if getattr(sres, "matched", False) or (
+                bid is None and getattr(sres, "reason", None) == "ambiguous_brand_required"
+            ):
+                return True
+    return False
 
 
 def clean_series_source_value(
@@ -911,21 +972,39 @@ def clean_series_source_value(
     category_terms: Iterable[str] = (),
     protected_series_names: Iterable[str] = (),
     generic_series_terms: Iterable[str] | None = None,
+    lexicon: Any | None = None,
+    category: str | None = None,
+    brand_concept_id: str | None = None,
     config: NormalizationConfig | None = None,
 ) -> str | None:
     """Public rule helper for cleaning raw source `series_name` fields (R6.1–R6.3).
 
+    Order (aligned with conventions_v3 R6.2 & R6.3):
+    1. Strip trailing `"-废弃"` / `"-重复"` tags and leading `"品类/"` slash prefix.
+    2. Strip trailing generic category suffixes and `"系列"` suffix.
+    3. Exact-match the stripped string against `protected_series_names` and (when
+       provided) `lexicon` series concept canonical/synonym spellings; if matched,
+       return directly without brand-prefix stripping.
+    4. Strip leading own-brand name/alias at most once per R6.3 with all five
+       safeguard classes enforced.
+
     Note: This is an extraction/annotation source-cleaning rule, NOT an automatic synonym
     expander for scoring predictions.
     """
-    cfg = config or DEFAULT_NORMALIZATION_CONFIG
+    cfg = config or getattr(lexicon, "norm_config", None) or DEFAULT_NORMALIZATION_CONFIG
     text = str(raw_series or "").strip()
     if not text:
         return None
     text = unicodedata.normalize("NFKC", text).strip()
-    for suffix in ("-废弃", "-重复"):
-        if text.endswith(suffix):
-            text = text[: -len(suffix)].strip()
+
+    # Step 1a: Strip trailing "-废弃" / "-重复" tags (R6.2)
+    while True:
+        prev = text
+        for suffix in ("-废弃", "-重复"):
+            if text.endswith(suffix):
+                text = text[: -len(suffix)].strip()
+        if text == prev:
+            break
     if not text:
         return None
 
@@ -942,28 +1021,52 @@ def clean_series_source_value(
     generic_norms = {
         normalize_format(g, config=cfg) for g in raw_generic if normalize_format(g, config=cfg)
     }
-
-    # Check "品类/系列名" slash prefix
-    if "/" in text:
-        left, right = text.split("/", 1)
-        if normalize_format(left, config=cfg) in cat_norms and right.strip():
-            text = right.strip()
-
-    # Preserve protected inherent series names verbatim before brand-prefix stripping
-    if normalize_format(text, config=cfg) in protected_norms:
-        return text
-
-    # Strip leading own-brand name/alias at most ONCE when clearly separated and R6.3 safeguards allow
     brand_candidates = sorted(
         {unicodedata.normalize("NFKC", str(b)).strip() for b in own_brand_names if str(b).strip()},
         key=len,
         reverse=True,
     )
     brand_norms = {normalize_format(b, config=cfg) for b in brand_candidates if normalize_format(b, config=cfg)}
-    text_low = text.lower()
+
+    # Step 1b: Strip leading "品类/系列名" slash prefix (R6.2; preserves official slash names like 24/24)
+    if "/" in text:
+        left, right = text.split("/", 1)
+        if normalize_format(left, config=cfg) in cat_norms and right.strip():
+            text = right.strip()
+
+    norm_step1 = normalize_format(text, config=cfg)
+    if not norm_step1 or norm_step1 in cfg.placeholders:
+        return None
+
+    # Step 2: Strip trailing generic category terms and "系列" suffix (R6.2)
+    text = _strip_trailing_series_and_category(
+        text,
+        sorted_category_terms=sorted_cat_terms,
+        cat_norms=cat_norms,
+        cfg=cfg,
+    )
+    norm_after_r62 = normalize_format(text, config=cfg)
+    if not norm_after_r62 or norm_after_r62 in cfg.placeholders or norm_after_r62 in cat_norms:
+        return None
+
+    # Step 3: Exact-match stripped text against protected full official names and lexicon series
+    # canonical/synonym spellings; if matched, return immediately without brand-prefix stripping
+    if norm_after_r62 in protected_norms or (
+        lexicon is not None
+        and _matches_lexicon_series(
+            text,
+            lexicon=lexicon,
+            own_brand_names=brand_candidates,
+            category=category,
+            brand_concept_id=brand_concept_id,
+        )
+    ):
+        return text
+
+    # Step 4: Strip leading own-brand name/alias at most ONCE when clearly separated and R6.3 safeguards allow
     for b in brand_candidates:
         b_low = b.lower()
-        if not text_low.startswith(b_low):
+        if len(text) < len(b) or text[: len(b)].lower() != b_low:
             continue
         rest = text[len(b) :]
         # Guard 1a: stripping leaves empty string -> do not strip, preserve original
@@ -987,43 +1090,24 @@ def clean_series_source_value(
             break
 
         candidate = rest_lws
-        effective = (
-            ""
-            if candidate == "系列"
-            else _strip_trailing_series_and_category(
-                candidate,
-                sorted_category_terms=sorted_cat_terms,
-                cat_norms=cat_norms,
-                cfg=cfg,
-            )
-        )
         norm_cand = normalize_format(candidate, config=cfg)
-        norm_eff = normalize_format(effective, config=cfg)
 
         # Guard 1c: empty after stripping or only own brand name/alias remains (BVLGARI BVLGARI, GUCCI GUCCI)
-        if not norm_eff or norm_cand in brand_norms or norm_eff in brand_norms:
+        if not norm_cand or candidate == "系列" or norm_cand in brand_norms or norm_cand in cat_norms:
             break
         # Guard 2: only a single character remains (Tiffany T)
-        alnum_eff = [ch for ch in norm_eff if ch.isalnum()]
-        if len(effective) <= 1 or len(norm_eff) <= 1 or len(alnum_eff) <= 1:
+        alnum_cand = [ch for ch in norm_cand if ch.isalnum()]
+        if len(candidate) <= 1 or len(norm_cand) <= 1 or len(alnum_cand) <= 1:
             break
         # Guard 3: only pure digits remain (Dior 8, Gucci 100, Tiffany 1837)
-        if re.fullmatch(r"\d+", effective) or re.fullmatch(r"\d+", norm_eff):
+        if re.fullmatch(r"\d+", candidate) or re.fullmatch(r"\d+", norm_cand):
             break
         # Guard 5: only a generic series word remains (Logo, Classic, Signature, Essentials)
-        if norm_cand in generic_norms or norm_eff in generic_norms:
+        if norm_cand in generic_norms:
             break
 
         text = candidate
         break
-
-    # Strip trailing "系列" and pure category/style suffixes
-    text = _strip_trailing_series_and_category(
-        text,
-        sorted_category_terms=sorted_cat_terms,
-        cat_norms=cat_norms,
-        cfg=cfg,
-    )
 
     norm_final = normalize_format(text, config=cfg)
     if not norm_final or norm_final in cfg.placeholders or norm_final in cat_norms:
