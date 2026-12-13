@@ -146,23 +146,100 @@ def load_record_ids_json(path: str | Path) -> list[str]:
     return out
 
 
-def _normalize_record_entry(raw: dict[str, Any], idx: int) -> dict[str, Any]:
+def _extract_record_id(raw: dict[str, Any], *, allow_record_key: bool = False) -> str:
+    keys = ("id", "recordId", "record_id", "record_key") if allow_record_key else ("id", "recordId", "record_id")
+    for key in keys:
+        val = raw.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        s = str(val).strip()
+        if s:
+            return s
+    return ""
+
+
+def _extract_dataset_name(raw: dict[str, Any]) -> str:
+    for key in ("datasetName", "dataset_name", "sourceDataset", "source_dataset"):
+        val = raw.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        s = str(val).strip()
+        if s:
+            return s
+    return ""
+
+
+def _normalize_record_entry(
+    raw: dict[str, Any],
+    idx: int,
+    *,
+    require_id: bool = False,
+) -> dict[str, Any]:
     extra: dict[str, Any] = {}
     if isinstance(raw.get("images"), list):
         extra["images"] = [str(x).strip() for x in raw["images"] if str(x or "").strip()]
-    if isinstance(raw.get("expectedImageSha256ByIndex"), dict):
-        extra["expectedImageSha256ByIndex"] = {int(k): str(v) for k, v in raw["expectedImageSha256ByIndex"].items()}
+    raw_exp_shas = raw.get("expectedImageSha256ByIndex")
+    if raw_exp_shas is None:
+        raw_exp_shas = raw.get("expected_image_sha256_by_index")
+    if isinstance(raw_exp_shas, dict):
+        extra["expectedImageSha256ByIndex"] = {
+            int(k): str(v).strip()
+            for k, v in raw_exp_shas.items()
+            if v is not None and str(v).strip()
+        }
+    if isinstance(raw.get("text"), str) and raw.get("text"):
+        extra["text"] = str(raw["text"])
+
     if "payload" in raw and isinstance(raw["payload"], dict):
-        rec_id = str(raw.get("id") or raw.get("recordId") or f"rec_{idx}").strip()
-        ds = str(raw.get("datasetName") or raw.get("dataset_name") or raw.get("sourceDataset") or "").strip()
+        rec_id = _extract_record_id(raw, allow_record_key=False)
+        if not rec_id:
+            if require_id:
+                raise ValueError(
+                    f"Input record at index {idx} is missing required id (expected 'id', 'recordId', or 'record_id')."
+                )
+            rec_id = f"rec_{idx}"
+        ds = _extract_dataset_name(raw)
         return {"id": rec_id, "datasetName": ds, "payload": raw["payload"], **extra}
+
     if "payload_json" in raw and isinstance(raw["payload_json"], str):
-        rec_id = str(raw.get("id") or f"rec_{idx}").strip()
-        ds = str(raw.get("dataset_name") or raw.get("datasetName") or "").strip()
+        rec_id = _extract_record_id(raw, allow_record_key=False)
+        if not rec_id:
+            if require_id:
+                raise ValueError(
+                    f"Input record at index {idx} is missing required id (expected 'id', 'recordId', or 'record_id')."
+                )
+            rec_id = f"rec_{idx}"
+        ds = _extract_dataset_name(raw)
         return {"id": rec_id, "datasetName": ds, "payload": json.loads(raw["payload_json"]), **extra}
-    rec_id = str(raw.get("id") or raw.get("record_key") or f"rec_{idx}").strip()
-    ds = str(raw.get("datasetName") or raw.get("dataset_name") or "").strip()
+
+    rec_id = _extract_record_id(raw, allow_record_key=True)
+    if not rec_id:
+        if require_id:
+            raise ValueError(
+                f"Input record at index {idx} is missing required id (expected 'id', 'recordId', or 'record_id')."
+            )
+        rec_id = f"rec_{idx}"
+    ds = _extract_dataset_name(raw)
     return {"id": rec_id, "datasetName": ds, "payload": raw, **extra}
+
+
+def _normalize_and_validate_records(
+    records: list[dict[str, Any]],
+    *,
+    require_id: bool,
+) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            raise ValueError(f"Input record at index {idx} must be a JSON object, got {type(rec).__name__}.")
+        norm = _normalize_record_entry(rec, idx, require_id=require_id)
+        rid = norm["id"]
+        if rid in seen_ids:
+            raise ValueError(f"Duplicate record id '{rid}' in input records (index {idx}).")
+        seen_ids.add(rid)
+        normalized.append(norm)
+    return normalized
 
 
 def load_records_from_jsonl(
@@ -171,12 +248,20 @@ def load_records_from_jsonl(
     record_ids: list[str] | None = None,
     dataset: str | None = None,
     limit: int | None = None,
+    require_id: bool = False,
 ) -> list[dict[str, Any]]:
     """Read normalized emitted records from a local JSONL file."""
     src = Path(path).expanduser().resolve()
+    if record_ids is not None:
+        seen_req: set[str] = set()
+        for rid in record_ids:
+            if rid in seen_req:
+                raise ValueError(f"Duplicate record id '{rid}' in record_ids filter.")
+            seen_req.add(rid)
     id_set = set(record_ids) if record_ids is not None else None
     ds_filter = str(dataset or "").strip() or None
     records_by_id: dict[str, dict[str, Any]] = {}
+    seen_ids: set[str] = set()
     ordered: list[dict[str, Any]] = []
 
     with src.open("r", encoding="utf-8") as fh:
@@ -187,13 +272,17 @@ def load_records_from_jsonl(
             obj = json.loads(s)
             if not isinstance(obj, dict):
                 continue
-            rec = _normalize_record_entry(obj, idx)
+            rec = _normalize_record_entry(obj, idx, require_id=require_id)
             if ds_filter and rec["datasetName"] and rec["datasetName"] != ds_filter:
                 continue
+            rid = rec["id"]
+            if rid in seen_ids:
+                raise ValueError(f"Duplicate record id '{rid}' in {src} (line {idx + 1}).")
+            seen_ids.add(rid)
             if id_set is not None:
-                if rec["id"] not in id_set:
+                if rid not in id_set:
                     continue
-                records_by_id[rec["id"]] = rec
+                records_by_id[rid] = rec
             else:
                 ordered.append(rec)
                 if limit is not None and limit > 0 and len(ordered) >= limit:
@@ -1065,7 +1154,12 @@ async def run_offline_eval_v4(
     bundle_format_label: str = "off"
     bundle_integrity: dict[str, Any] | None = None
     bundle_seal: dict[str, Any] | None = None
-    effective_records: list[dict[str, Any]] = list(records or [])
+    require_id = mode in ("record", "replay")
+    normalized_records: list[dict[str, Any]] = (
+        _normalize_and_validate_records(list(records), require_id=require_id)
+        if records is not None
+        else []
+    )
 
     if mode == "replay" and resolved_replay_db is not None:
         if replay_format == "v2" or (replay_format == "auto" and is_replay_bundle_v2_path(resolved_replay_db)):
@@ -1073,10 +1167,15 @@ async def run_offline_eval_v4(
                 active_bundle = ReplayBundle.open_readonly(
                     resolved_replay_db, shared_blob_dirs=shared_blob_dirs, verify=True
                 )
-                bundle_integrity = active_bundle.verify_integrity()
-                bundle_format_label = REPLAY_BUNDLE_FORMAT_VERSION
-                if not effective_records:
-                    effective_records = active_bundle.load_frozen_input_records()
+                try:
+                    bundle_integrity = active_bundle.verify_integrity()
+                    bundle_format_label = REPLAY_BUNDLE_FORMAT_VERSION
+                    if records is None:
+                        frozen_records = active_bundle.load_frozen_input_records()
+                        normalized_records = _normalize_and_validate_records(frozen_records, require_id=True)
+                except Exception:
+                    active_bundle.close()
+                    raise
             elif replay_format == "v2" and not resolved_replay_db.is_file():
                 # Raise ReplayIntegrityError cleanly on missing bundle
                 active_bundle = ReplayBundle.open_readonly(
@@ -1190,11 +1289,10 @@ async def run_offline_eval_v4(
         t_cpu0 = time.process_time()
 
         try:
-            for offset in range(0, len(effective_records), chunk_sz):
-                raw_chunk = effective_records[offset : offset + chunk_sz]
+            for offset in range(0, len(normalized_records), chunk_sz):
+                norm_chunk = normalized_records[offset : offset + chunk_sz]
                 v4_inputs: list[dict[str, Any]] = []
-                for idx_in_chunk, rec in enumerate(raw_chunk):
-                    norm = _normalize_record_entry(rec, offset + idx_in_chunk)
+                for norm in norm_chunk:
                     ds = norm["datasetName"]
                     payload = norm["payload"]
                     binding = compiled.bindings_by_dataset.get(ds) or {}
@@ -1203,6 +1301,8 @@ async def run_offline_eval_v4(
                         text_fields=binding.get("textFields") or None,
                         image_fields=binding.get("imageFields") or None,
                     )
+                    if not txt and norm.get("text"):
+                        txt = str(norm["text"])
                     explicit_imgs = norm.get("images") or []
                     merged_imgs: list[str] = []
                     for im in [*explicit_imgs, *imgs]:
@@ -1396,6 +1496,11 @@ async def run_offline_eval(
     if mode not in ("replay", "mock"):
         raise ValueError(f"Unsupported offline eval mode: {mode!r}. Expected 'replay' or 'mock'.")
 
+    normalized_records = _normalize_and_validate_records(
+        list(records),
+        require_id=(mode in ("record", "replay")),
+    )
+
     if mode == "replay":
         resolved_replay_db = (
             Path(replay_db_path).expanduser().resolve()
@@ -1486,7 +1591,7 @@ async def run_offline_eval(
         run_cpu_start = time.process_time()
 
         try:
-            for chunk_idx, offset in enumerate(range(0, len(records), chunk_sz)):
+            for chunk_idx, offset in enumerate(range(0, len(normalized_records), chunk_sz)):
                 if max_duration_sec is not None and max_duration_sec > 0:
                     elapsed_now = time.perf_counter() - run_wall_start
                     if elapsed_now >= max_duration_sec:
@@ -1494,10 +1599,9 @@ async def run_offline_eval(
                         stop_reason = f"max_duration_exceeded({elapsed_now:.1f}s >= {max_duration_sec:.1f}s)"
                         break
 
-                raw_chunk = records[offset : offset + chunk_sz]
+                norm_chunk = normalized_records[offset : offset + chunk_sz]
                 v3_inputs: list[dict[str, Any]] = []
-                for idx_in_chunk, rec in enumerate(raw_chunk):
-                    norm = _normalize_record_entry(rec, offset + idx_in_chunk)
+                for norm in norm_chunk:
                     ds = norm["datasetName"]
                     payload = norm["payload"]
                     binding = bindings_by_ds.get(ds) or {}
@@ -1774,6 +1878,7 @@ def main(argv: list[str] | None = None) -> int:
                 record_ids=record_ids,
                 dataset=args.dataset,
                 limit=args.limit if args.limit > 0 else None,
+                require_id=True,
             )
         else:
             records = load_records_from_local_store(
@@ -1788,6 +1893,7 @@ def main(argv: list[str] | None = None) -> int:
             record_ids=record_ids,
             dataset=args.dataset,
             limit=args.limit if args.limit > 0 else None,
+            require_id=(args.mode in ("record", "replay")),
         )
     elif args.source_store_dir:
         records = load_records_from_local_store(
@@ -1817,7 +1923,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.export_only:
                 print(json.dumps({"exported": exported_cnt, "path": str(Path(args.export_jsonl).resolve())}, ensure_ascii=False, indent=2))
                 return 0
-            records = load_records_from_jsonl(args.export_jsonl)
+            records = load_records_from_jsonl(
+                args.export_jsonl,
+                require_id=(args.mode in ("record", "replay")),
+            )
         else:
             if args.export_only:
                 parser.error("--export-only requires --export-jsonl.")

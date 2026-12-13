@@ -42,6 +42,7 @@ from product_intel.replay_errors import (
 )
 
 REPLAY_BUNDLE_FORMAT_VERSION = "replay-bundle-v2"
+OLD_BUNDLE_UNORDERED_SNAPSHOT_ERROR = "旧包冻结输入不保序，请附 --records-jsonl 或重录"
 
 ReplayBundleMode = Literal["record", "replay"]
 
@@ -52,6 +53,24 @@ def _utc_now_iso() -> str:
 
 def canonical_json_dumps(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def preserve_order_json_dumps(obj: Any) -> str:
+    """Serialize JSON preserving exact dict key insertion order at every nesting level."""
+    return json.dumps(obj, ensure_ascii=False, sort_keys=False, separators=(",", ":"))
+
+
+def _normalize_expected_image_sha256_map(raw_map: Any) -> dict[int, str]:
+    if not isinstance(raw_map, dict):
+        return {}
+    out: dict[int, str] = {}
+    for k, v in raw_map.items():
+        if v is None:
+            continue
+        sv = str(v).strip()
+        if sv:
+            out[int(k)] = sv
+    return out
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -336,6 +355,7 @@ class ReplayBundle:
                     dataset_name TEXT NOT NULL DEFAULT '',
                     record_json TEXT NOT NULL,
                     record_sha256 TEXT NOT NULL,
+                    order_preserved INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS media_blobs (
@@ -371,10 +391,17 @@ class ReplayBundle:
                     ON record_events (record_id, attempt_id, event_seq);
                 """
             )
+            snap_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(input_snapshots)").fetchall()}
+            if "order_preserved" not in snap_cols:
+                conn.execute("ALTER TABLE input_snapshots ADD COLUMN order_preserved INTEGER NOT NULL DEFAULT 0")
             now = _utc_now_iso()
             existing = conn.execute("SELECT 1 FROM bundle_manifest WHERE id = 1").fetchone()
             if existing is None:
-                init_manifest = {"format_version": REPLAY_BUNDLE_FORMAT_VERSION, "expected_record_ids": []}
+                init_manifest = {
+                    "format_version": REPLAY_BUNDLE_FORMAT_VERSION,
+                    "expected_record_ids": [],
+                    "input_snapshot_order_preserved": True,
+                }
                 mjson = canonical_json_dumps(init_manifest)
                 msha = hashlib.sha256(mjson.encode("utf-8")).hexdigest()
                 conn.execute(
@@ -439,7 +466,29 @@ class ReplayBundle:
 
         raise ReplayIntegrityError(f"Missing media blob for sha256={expected_sha256}.")
 
-    def _compute_bundle_digest(self, conn: sqlite3.Connection, manifest_sha256: str) -> str:
+    def _input_snapshots_has_order_preserved_col(self, conn: sqlite3.Connection) -> bool:
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(input_snapshots)").fetchall()}
+        return "order_preserved" in cols
+
+    def _read_manifest_dict(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        mrow = conn.execute("SELECT manifest_json FROM bundle_manifest WHERE id = 1").fetchone()
+        if mrow is None:
+            raise ReplayIntegrityError("Replay bundle missing manifest row.")
+        try:
+            obj = json.loads(str(mrow["manifest_json"] or ""))
+        except json.JSONDecodeError as exc:
+            raise ReplayIntegrityError(f"Corrupt manifest_json in replay bundle: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ReplayIntegrityError("Corrupt manifest_json in replay bundle: expected JSON object.")
+        return obj
+
+    def _compute_bundle_digest(
+        self,
+        conn: sqlite3.Connection,
+        manifest_sha256: str,
+        *,
+        digest_version: int = 1,
+    ) -> str:
         commits = conn.execute(
             """
             SELECT record_id, attempt_id, event_count, image_event_count, llm_event_count, result_digest
@@ -479,14 +528,30 @@ class ReplayBundle:
             str(r["sha256"])
             for r in conn.execute("SELECT sha256 FROM media_blobs ORDER BY sha256 ASC").fetchall()
         ]
-        return sha256_json(
-            {
-                "format_version": REPLAY_BUNDLE_FORMAT_VERSION,
-                "manifest_sha256": manifest_sha256,
-                "commits": events_digest_rows,
-                "blobs": blob_shas,
-            }
-        )
+        digest_payload: dict[str, Any] = {
+            "format_version": REPLAY_BUNDLE_FORMAT_VERSION,
+            "manifest_sha256": manifest_sha256,
+            "commits": events_digest_rows,
+            "blobs": blob_shas,
+        }
+        if digest_version >= 2:
+            has_op = self._input_snapshots_has_order_preserved_col(conn)
+            if has_op:
+                snap_rows = [
+                    [str(r["record_id"]), str(r["record_sha256"]), int(r["order_preserved"] or 0)]
+                    for r in conn.execute(
+                        "SELECT record_id, record_sha256, order_preserved FROM input_snapshots ORDER BY record_id ASC"
+                    ).fetchall()
+                ]
+            else:
+                snap_rows = [
+                    [str(r["record_id"]), str(r["record_sha256"]), 0]
+                    for r in conn.execute(
+                        "SELECT record_id, record_sha256 FROM input_snapshots ORDER BY record_id ASC"
+                    ).fetchall()
+                ]
+            digest_payload["input_snapshots"] = snap_rows
+        return sha256_json(digest_payload)
 
     def verify_integrity(self) -> dict[str, Any]:
         """Verify format version, manifest SHA-256, committed record event sequences, blobs, and bundle seal."""
@@ -581,6 +646,16 @@ class ReplayBundle:
                         f"Corrupted media_blobs row: key={brow['sha256']}, actual={b_actual}."
                     )
 
+            # Verify all input_snapshots rows match stored record_sha256 on exact stored UTF-8 bytes
+            for srow in conn.execute("SELECT record_id, record_json, record_sha256 FROM input_snapshots").fetchall():
+                raw_json = str(srow["record_json"])
+                actual_rsha = sha256_bytes(raw_json.encode("utf-8"))
+                if actual_rsha != str(srow["record_sha256"]):
+                    raise ReplayIntegrityError(
+                        f"Corrupted input_snapshot for record '{srow['record_id']}': "
+                        f"declared={srow['record_sha256']}, actual={actual_rsha}."
+                    )
+
             # Verify expected_record_ids if sealed
             sealed = bool(mrow["sealed"])
             if sealed:
@@ -590,8 +665,9 @@ class ReplayBundle:
                     raise ReplayIntegrityError(
                         f"Sealed replay bundle missing committed records: {missing_commits[:10]}."
                     )
+                digest_version = int(manifest.get("bundle_digest_version") or 1)
                 declared_bsha = str(mrow["bundle_sha256"] or "")
-                actual_bsha = self._compute_bundle_digest(conn, declared_msha)
+                actual_bsha = self._compute_bundle_digest(conn, declared_msha, digest_version=digest_version)
                 if actual_bsha != declared_bsha:
                     raise ReplayIntegrityError(
                         f"Replay bundle overall SHA-256 mismatch: declared={declared_bsha}, actual={actual_bsha}."
@@ -604,32 +680,52 @@ class ReplayBundle:
                 "bundle_sha256": str(mrow["bundle_sha256"] or ""),
                 "committed_records": len(committed_ids),
                 "verified_blobs": len(referenced_blobs),
+                "input_snapshot_order_preserved": bool(manifest.get("input_snapshot_order_preserved") is True),
             }
 
     def load_frozen_input_records(self, *, record_ids: list[str] | None = None) -> list[dict[str, Any]]:
         """Load frozen input records stored inside the bundle (strictly offline, zero DB/SSH)."""
         with self._lock:
             conn = self._open_ro() if self.read_only else self._open_rw()
+            manifest = self._read_manifest_dict(conn)
+            has_op = self._input_snapshots_has_order_preserved_col(conn)
+            if manifest.get("input_snapshot_order_preserved") is not True or not has_op:
+                raise ReplayIntegrityError(OLD_BUNDLE_UNORDERED_SNAPSHOT_ERROR)
             rows = conn.execute(
-                "SELECT record_id, dataset_name, record_json, record_sha256 FROM input_snapshots ORDER BY rowid ASC"
+                "SELECT record_id, dataset_name, record_json, record_sha256, order_preserved "
+                "FROM input_snapshots ORDER BY rowid ASC"
             ).fetchall()
         by_id: dict[str, dict[str, Any]] = {}
         ordered: list[dict[str, Any]] = []
         for r in rows:
             raw_json = str(r["record_json"])
-            if hashlib.sha256(raw_json.encode("utf-8")).hexdigest() != str(r["record_sha256"]):
+            if sha256_bytes(raw_json.encode("utf-8")) != str(r["record_sha256"]):
                 raise ReplayIntegrityError(f"Corrupted input_snapshot for record '{r['record_id']}'.")
+            if int(r["order_preserved"] or 0) != 1:
+                raise ReplayIntegrityError(OLD_BUNDLE_UNORDERED_SNAPSHOT_ERROR)
             obj = json.loads(raw_json)
+            if isinstance(obj, dict) and isinstance(obj.get("expectedImageSha256ByIndex"), dict):
+                obj["expectedImageSha256ByIndex"] = _normalize_expected_image_sha256_map(
+                    obj["expectedImageSha256ByIndex"]
+                )
             by_id[str(r["record_id"])] = obj
             ordered.append(obj)
         if record_ids is not None:
+            seen_req: set[str] = set()
+            for rid in record_ids:
+                if rid in seen_req:
+                    raise ValueError(f"Duplicate record id '{rid}' in requested record_ids.")
+                seen_req.add(rid)
             missing = [rid for rid in record_ids if rid not in by_id]
             if missing:
                 raise ReplayIntegrityError(f"Frozen input_snapshots missing records: {missing[:10]}.")
             return [by_id[rid] for rid in record_ids]
-        exp_ids = self.manifest.get("expected_record_ids") or []
+        exp_ids = manifest.get("expected_record_ids") or []
         if exp_ids:
-            return [by_id[str(rid)] for rid in exp_ids if str(rid) in by_id]
+            missing = [str(rid) for rid in exp_ids if str(rid) not in by_id]
+            if missing:
+                raise ReplayIntegrityError(f"Frozen input_snapshots missing manifest records: {missing[:10]}.")
+            return [by_id[str(rid)] for rid in exp_ids]
         return ordered
 
     def get_recorded_semantic_result(self, record_id: str) -> dict[str, Any] | None:
@@ -722,15 +818,20 @@ class ReplayBundle:
                         (blob.sha256, len(blob.data), blob.mime_type, sqlite3.Binary(blob.data), now),
                     )
 
-                # 2. Persist frozen input snapshot if provided
+                # 2. Persist frozen input snapshot preserving exact original field order
                 if ctx.input_record is not None:
-                    rec_json = canonical_json_dumps(ctx.input_record)
-                    rec_sha = hashlib.sha256(rec_json.encode("utf-8")).hexdigest()
+                    snapshot_obj = dict(ctx.input_record)
+                    if ctx.expected_image_sha256_by_index and "expectedImageSha256ByIndex" not in snapshot_obj:
+                        snapshot_obj["expectedImageSha256ByIndex"] = {
+                            str(k): v for k, v in ctx.expected_image_sha256_by_index.items()
+                        }
+                    rec_json = preserve_order_json_dumps(snapshot_obj)
+                    rec_sha = sha256_bytes(rec_json.encode("utf-8"))
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO input_snapshots (
-                            record_id, dataset_name, record_json, record_sha256, created_at
-                        ) VALUES (?, ?, ?, ?, ?)
+                            record_id, dataset_name, record_json, record_sha256, order_preserved, created_at
+                        ) VALUES (?, ?, ?, ?, 1, ?)
                         """,
                         (ctx.record_id, ctx.dataset_name, rec_json, rec_sha, now),
                     )
@@ -838,6 +939,16 @@ class ReplayBundle:
                     f"Cannot seal replay bundle: missing committed records {missing[:10]}."
                 )
 
+            has_op = self._input_snapshots_has_order_preserved_col(conn)
+            if has_op:
+                non_preserved = conn.execute(
+                    "SELECT record_id FROM input_snapshots WHERE order_preserved != 1 LIMIT 1"
+                ).fetchone()
+                all_order_preserved = non_preserved is None
+            else:
+                any_snap = conn.execute("SELECT 1 FROM input_snapshots LIMIT 1").fetchone()
+                all_order_preserved = any_snap is None
+
             manifest_obj: dict[str, Any] = {
                 "format_version": REPLAY_BUNDLE_FORMAT_VERSION,
                 "expected_record_ids": exp_list,
@@ -847,6 +958,8 @@ class ReplayBundle:
                 "models": models or {},
                 "switches": switches or {},
                 "prep_params": prep_params or {},
+                "input_snapshot_order_preserved": bool(all_order_preserved),
+                "bundle_digest_version": 2,
                 "sealed_at": now,
             }
             if extra:
@@ -854,7 +967,7 @@ class ReplayBundle:
 
             mjson = canonical_json_dumps(manifest_obj)
             msha = hashlib.sha256(mjson.encode("utf-8")).hexdigest()
-            bsha = self._compute_bundle_digest(conn, msha)
+            bsha = self._compute_bundle_digest(conn, msha, digest_version=2)
 
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -903,12 +1016,14 @@ class ReplayBundle:
         if not rid:
             raise ReplayIntegrityError("Replay record_scope requires a non-empty record_id.")
 
+        exp_img_shas = _normalize_expected_image_sha256_map(expected_image_sha256_by_index)
         if self.mode == "replay":
             events = self.get_committed_record_events(rid)
             ctx = RecordReplayContext(
                 bundle=self,
                 record_id=rid,
                 mode="replay",
+                expected_image_sha256_by_index=exp_img_shas,
                 _replay_events=events,
                 _replay_cursor=0,
             )
@@ -919,7 +1034,7 @@ class ReplayBundle:
                 mode="record",
                 input_record=input_record,
                 dataset_name=dataset_name,
-                expected_image_sha256_by_index=dict(expected_image_sha256_by_index or {}),
+                expected_image_sha256_by_index=exp_img_shas,
             )
 
         token = _ACTIVE_REPLAY_CONTEXT.set(ctx)

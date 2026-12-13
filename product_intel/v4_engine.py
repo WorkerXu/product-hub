@@ -49,6 +49,17 @@ def _compact_v4_semantic_result(res: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _first_non_empty_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        val = mapping.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        s = str(val).strip()
+        if s:
+            return s
+    return ""
+
+
 async def run_single_v4(
     *,
     compiled: CompiledV4Profile,
@@ -64,12 +75,24 @@ async def run_single_v4(
 ) -> dict[str, Any]:
     """Run V4 M1 single-record path: binding -> route -> branch structured/text extraction -> strict fault handling."""
     t0 = time.perf_counter()
-    record_id = str(record.get("recordId") or record.get("id") or "").strip()
-    source_dataset = str(record.get("sourceDataset") or record.get("datasetName") or "").strip()
+    record_id = _first_non_empty_str(record, ("recordId", "id", "record_id"))
+    source_dataset = _first_non_empty_str(record, ("sourceDataset", "datasetName", "dataset_name", "source_dataset"))
     binding = compiled.bindings_by_dataset.get(source_dataset) if source_dataset else None
 
     field_texts, nested_kv, images = extract_record_fields(record, binding)
     raw_item = record.get("item") if isinstance(record.get("item"), dict) else None
+    raw_exp_img_shas = record.get("expectedImageSha256ByIndex")
+    if raw_exp_img_shas is None:
+        raw_exp_img_shas = record.get("expected_image_sha256_by_index")
+    expected_img_shas: dict[int, str] | None = (
+        {
+            int(k): str(v).strip()
+            for k, v in raw_exp_img_shas.items()
+            if v is not None and str(v).strip()
+        }
+        if isinstance(raw_exp_img_shas, dict)
+        else None
+    )
     content_hash = compute_content_hash(
         profile_id=compiled.profile_id,
         profile_version=compiled.profile_version,
@@ -86,26 +109,28 @@ async def run_single_v4(
 
     bundle = getattr(model_client, "replay_bundle", None)
     need_scope = bundle is not None and get_active_replay_context() is None
-    scope_cm = (
-        bundle.record_scope(
-            record_id or content_hash,
-            input_record={
-                "id": record_id or content_hash,
-                "datasetName": source_dataset,
-                "payload": raw_item if isinstance(raw_item, dict) else {"text": record.get("text") or ""},
-                "images": list(images),
-            },
+    if need_scope:
+        if not record_id:
+            raise ValueError("Record is missing required id/recordId/record_id in record/replay mode.")
+        frozen_input: dict[str, Any] = {
+            "id": record_id,
+            "datasetName": source_dataset,
+            "payload": raw_item if isinstance(raw_item, dict) else {"text": record.get("text") or ""},
+            "images": list(images),
+        }
+        if not isinstance(raw_item, dict) and record.get("text"):
+            frozen_input["text"] = str(record.get("text") or "")
+        if expected_img_shas is not None:
+            frozen_input["expectedImageSha256ByIndex"] = {str(k): v for k, v in expected_img_shas.items()}
+        scope_cm: Any = bundle.record_scope(
+            record_id,
+            input_record=frozen_input,
             dataset_name=source_dataset,
-            expected_image_sha256_by_index=(
-                record.get("expectedImageSha256ByIndex")
-                if isinstance(record.get("expectedImageSha256ByIndex"), dict)
-                else None
-            ),
+            expected_image_sha256_by_index=expected_img_shas,
             auto_commit=False,
         )
-        if need_scope
-        else nullcontext(None)
-    )
+    else:
+        scope_cm = nullcontext(None)
 
     with scope_cm as replay_ctx:
         try:
@@ -312,6 +337,16 @@ async def run_batch_v4(
     image_transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Run V4 M1 extraction across a batch of records with shared semaphores and aggregated stats."""
+    if getattr(model_client, "replay_bundle", None) is not None:
+        seen_ids: set[str] = set()
+        for idx, rec in enumerate(records):
+            rid = _first_non_empty_str(rec, ("recordId", "id", "record_id")) if isinstance(rec, dict) else ""
+            if not rid:
+                raise ValueError(f"Record at index {idx} is missing required id/recordId/record_id in record/replay mode.")
+            if rid in seen_ids:
+                raise ValueError(f"Duplicate record id '{rid}' in batch at index {idx}.")
+            seen_ids.add(rid)
+
     t_wall0 = time.perf_counter()
     t_cpu0 = time.process_time()
 

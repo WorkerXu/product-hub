@@ -452,6 +452,14 @@ async def acquire_and_prepare_image(
         # Always verify stored raw blob when present (catches corrupted blob even on decode_error / size_gate_skipped!)
         if raw_sha:
             ctx.bundle.read_blob_verified(str(raw_sha))
+            expected_sha = expected_raw_sha256
+            if expected_sha is None:
+                expected_sha = ctx.expected_image_sha256_by_index.get(int(image_index))
+            if expected_sha and str(raw_sha) != str(expected_sha):
+                raise ReplayInputConflictError(
+                    f"Replayed image raw SHA-256 conflicts with expected input SHA-256 for record '{ctx.record_id}' "
+                    f"idx={image_index}: expected={expected_sha}, recorded={raw_sha}."
+                )
 
         if rec_status != "attached":
             return ImageAcquireResult(
