@@ -73,6 +73,8 @@
             "橘": "color_orange", "米": "color_beige", "金": "color_gold", "银": "color_silver"
           },
           "compactTwoTokenExclude": ["蓝绿", "绿蓝", "黄绿", "绿黄", "灰蓝", "灰绿", "红棕", "灰棕", "米灰", "紫蓝", "青蓝"],
+          "compactTwoTokenStripSuffixes": ["色", "系"],
+          "detectConcatenatedMultiDistinct": true,
           "stripParentheticals": true,
           "allowSubstringScan": true,
           "minScanSurfaceLen": 2,
@@ -95,7 +97,7 @@
       "code": "material",
       "label": "主材质",
       "description": "鞋靴鞋面主体最具体物理材质（忽略鞋底/内衬/鞋垫）",
-      "extractionHint": "提取鞋靴鞋面主体最具体的物理材质（如小牛皮、小羊皮、麂皮、漆皮、帆布、网布、橡胶、牛仔布）；结构化为牛皮/皮革而标题写小牛皮/麂皮时取更具体的子概念；忽略鞋底（如橡胶底）与内衬材质。",
+      "extractionHint": "提取鞋靴鞋面主体最具体的物理材质（如小牛皮、粒面小牛皮、光滑小牛皮、蜡质小牛皮、小羊皮、麂皮/绒面、漆皮、帆布、网布、橡胶、牛仔布）；若结构化材质是鞋底材质（如 EVA、橡胶、TPU、聚氨酯）而标题写了鞋面材质，必须取标题中的鞋面主体材质；标题给出带工艺前缀的更细同一实体材质时按同实体细分取细；忽略鞋底与内衬材质。",
       "required": false,
       "multiValue": false,
       "enabled": true,
@@ -113,19 +115,43 @@
       "parseConfig": {
         "structuredMode": "refinable",
         "nestedKeyAliases": ["鞋面材质", "主材质", "材质", "帮面材质", "面料"],
+        "secondaryStructuredValues": ["EVA", "橡胶", "天然橡胶", "氟橡胶", "TPU", "聚氨酯", "PU", "发泡", "泡沫", "TPE"],
+        "valueMap": {
+          "绒面": "麂皮",
+          "绒面皮": "麂皮",
+          "绒面革": "麂皮",
+          "反绒": "麂皮",
+          "粒面皮": "粒面皮革",
+          "皮制": "皮革"
+        },
         "cpuRefineFromFields": ["title", "sku_name"],
+        "cpuRefineTextToo": true,
         "refineViaLexiconHierarchy": true,
         "lexiconResolvePolicy": {
           "enablePhraseResolution": true,
           "percentBlendRule": true,
           "stripParentheticals": true,
+          "preNormalizePatterns": [
+            {"pattern": "(?<!路易斯安那)绒面(?!(?:鳄鱼|革|皮))", "replacement": "麂皮"}
+          ],
           "primaryPartPatterns": ["鞋面", "帮面", "主体", "外层"],
           "secondaryPartPatterns": ["鞋底", "外底", "大底", "内底", "内衬", "里料", "鞋垫", "鞋带", "饰边", "鞋跟"],
           "allowSubstringScan": true,
           "minScanSurfaceLen": 2,
           "preferMostSpecificAmongRelated": true
         },
-        "coarseValues": ["皮革", "皮", "真皮", "牛皮", "羊皮", "织物", "帆布", "网布"],
+        "coarseValues": [
+          "皮革", "皮", "皮质", "皮制", "真皮", "牛皮", "牛皮革", "小牛皮", "小牛皮革",
+          "羊皮", "羊皮革", "小羊皮", "小羊皮革", "织物", "帆布", "网布"
+        ],
+        "refinementFamilies": {
+          "皮革": ["牛皮", "小牛皮", "粒面小牛皮", "光滑小牛皮", "蜡质小牛皮", "幻彩小牛皮", "Evercolor小牛皮", "Epsom牛皮", "Swift牛皮", "Togo牛皮", "压纹牛皮", "复古牛皮革", "Saffiano牛皮", "羊皮", "小羊皮", "山羊皮", "麂皮", "漆皮", "纳帕皮"],
+          "牛皮": ["小牛皮", "粒面牛皮", "粒面小牛皮", "光滑牛皮革", "光滑小牛皮", "蜡质小牛皮", "幻彩小牛皮", "Evercolor小牛皮", "Epsom牛皮", "Swift牛皮", "Togo牛皮", "压纹牛皮", "复古牛皮革", "Saffiano牛皮", "牛剖层皮革"],
+          "小牛皮": ["粒面小牛皮", "光滑小牛皮", "蜡质小牛皮", "幻彩小牛皮", "Evercolor小牛皮", "Epsom牛皮", "Swift牛皮", "Togo牛皮"],
+          "羊皮": ["小羊皮", "山羊皮", "麂皮"],
+          "帆布": ["涂层帆布", "Officier帆布"],
+          "织物": ["棉", "帆布", "涂层帆布", "网布", "牛仔布", "丝绒", "尼龙", "羊毛", "针织"]
+        },
         "fallbackScan": {
           "fields": ["title", "sku_name"],
           "mode": "lexicon_scan",

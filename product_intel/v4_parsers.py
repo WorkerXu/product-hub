@@ -31,11 +31,28 @@ _NUM_UNIT_RE = re.compile(
 _MIXED_FRAC_RE = re.compile(r"(?<!\d)(\d+)\s+(\d+)\s*/\s*(\d+)(?!\d)")
 _SLASH_RANGE_NUM_RE = re.compile(r"(?<!\d)\d+(?:\.\d+)?\s*[/／]\s*\d+(?:\.\d+)?(?!\d)")
 _STRICT_NUM_RE = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?$")
-_LEADING_CJK_CODE_PREFIX_RE = re.compile(r"^[\u4e00-\u9fff\s·•]+(?=[A-Za-z0-9])")
+_LEADING_CJK_CODE_PREFIX_RE = re.compile(r"^[\u4e00-\u9fff\s·•:：/／]+(?=[A-Za-z0-9])")
+_TRAILING_CJK_AFTER_CODE_RE = re.compile(r"(?<=[A-Za-z0-9])[\u4e00-\u9fff]+$")
 _TEXT_CODE_SHORT_NUM_ALPHA_RE = re.compile(r"^\d{1,2}[A-Za-z][a-z]{2,}$")
 _TEXT_CODE_ALPHA_SHORT_NUM_RE = re.compile(r"^[A-Z][a-z]{2,}\d{1,2}$")
 _TEXT_CODE_SHORT_UPPER_NUM_RE = re.compile(r"^[A-Z]{1,3}\s+\d{1,2}$")
 _ALL_CAPS_CODE_RE = re.compile(r"^[A-Z]{6,20}$")
+
+
+def apply_pre_normalize_patterns(text: str, patterns: list[dict[str, Any]] | None) -> str:
+    """Apply declarative regex replacement pairs in order (domain-agnostic)."""
+    if not text or not patterns:
+        return text
+    out = text
+    for rule in patterns:
+        if not isinstance(rule, dict):
+            continue
+        pat = str(rule.get("pattern") or "")
+        if not pat:
+            continue
+        repl = str(rule.get("replacement") if rule.get("replacement") is not None else "")
+        out = re.sub(pat, repl, out, flags=re.IGNORECASE)
+    return out
 
 
 def nfkc_clean(val: Any) -> str:
@@ -734,9 +751,16 @@ def parse_identifier_value(
     from_structured: bool = False,
 ) -> dict[str, Any]:
     """Deterministic identifier cleaner preserving case contract, leading zeros, and hyphens."""
-    s = nfkc_clean(raw_val)
+    raw_str = "" if raw_val is None else str(raw_val)
+    if parse_cfg.get("preReplaceRegexes") and raw_str:
+        raw_str = apply_pre_normalize_patterns(raw_str, parse_cfg.get("preReplaceRegexes"))
+    s = nfkc_clean(raw_str)
     if not s:
         return {"status": "missing", "value": None, "warning": "empty_identifier"}
+    if parse_cfg.get("replaceRegexes"):
+        s = apply_pre_normalize_patterns(s, parse_cfg.get("replaceRegexes")).strip()
+        if not s:
+            return {"status": "missing", "value": None, "warning": "empty_after_replace"}
     s = _TRAILING_BALANCED_PAREN_RE.sub("", s).strip()
     s = _TRAILING_OPEN_PAREN_RE.sub("", s).strip()
 
@@ -745,11 +769,24 @@ def parse_identifier_value(
         if s.endswith(tsfx):
             s = s[: -len(tsfx)].strip()
 
-    # Optional: strip leading CJK prefix (e.g. brand word prepended to alphanumeric code in structured field)
+    # Optional: strip leading CJK prefix (e.g. brand/color word prepended to alphanumeric code)
     if parse_cfg.get("stripLeadingCjkPrefix") and has_cjk(s):
         stripped = _LEADING_CJK_CODE_PREFIX_RE.sub("", s).strip()
         if stripped:
             s = stripped
+
+    # Check rejectPatterns BEFORE optional trailing CJK strip so unitful measurements are rejected intact
+    for rpat in parse_cfg.get("rejectPatterns") or []:
+        if re.search(str(rpat), s, flags=re.IGNORECASE):
+            return {"status": "missing", "value": None, "warning": f"rejected_pattern({s})"}
+
+    # Optional: strip trailing CJK descriptors glued after code (skip if matching declared exclude/unit patterns)
+    if parse_cfg.get("stripTrailingCjkAfterCode") and has_cjk(s):
+        excl_pats = [str(p) for p in (parse_cfg.get("stripTrailingCjkExcludePatterns") or []) if str(p).strip()]
+        if not any(re.search(ep, s, flags=re.IGNORECASE) for ep in excl_pats):
+            stripped_tail = _TRAILING_CJK_AFTER_CODE_RE.sub("", s).strip()
+            if stripped_tail:
+                s = stripped_tail
 
     # Regex prefix patterns (e.g. Cal. / Cal / Calibre with boundary check)
     for ppat in parse_cfg.get("stripPrefixPatterns") or []:
@@ -808,7 +845,16 @@ def parse_identifier_value(
         return {"status": "missing", "value": None, "warning": f"invalid_len({len(s)})"}
     if parse_cfg.get("rejectCjk", True) and has_cjk(s):
         return {"status": "missing", "value": None, "warning": "cjk_rejected"}
-    allow_struct_alpha = bool(from_structured and parse_cfg.get("allowAlphaWhenStructured") and _ALL_CAPS_CODE_RE.fullmatch(s))
+    reject_exact = {normalize_alias_key(str(x)) for x in (parse_cfg.get("rejectExactValues") or []) if str(x).strip()}
+    if reject_exact and normalize_alias_key(s) in reject_exact:
+        return {"status": "missing", "value": None, "warning": f"rejected_exact({s})"}
+    alpha_min = int(parse_cfg.get("allowAlphaWhenStructuredMinLen") or 6)
+    alpha_max = int(parse_cfg.get("allowAlphaWhenStructuredMaxLen") or 20)
+    allow_struct_alpha = bool(
+        from_structured
+        and parse_cfg.get("allowAlphaWhenStructured")
+        and re.fullmatch(rf"[A-Za-z]{{{alpha_min},{alpha_max}}}", s)
+    )
     if parse_cfg.get("requireDigit", True) and not allow_struct_alpha and not _DIGIT_RE.search(s):
         return {"status": "missing", "value": None, "warning": "digit_required"}
     if parse_cfg.get("uppercase", True) and not has_cjk(s):
@@ -816,6 +862,10 @@ def parse_identifier_value(
     for rpat in parse_cfg.get("rejectPatterns") or []:
         if re.search(str(rpat), s, flags=re.IGNORECASE):
             return {"status": "missing", "value": None, "warning": f"rejected_pattern({s})"}
+    if not from_structured:
+        for rpat in parse_cfg.get("rejectPatternsTextOnly") or []:
+            if re.search(str(rpat), s, flags=re.IGNORECASE):
+                return {"status": "missing", "value": None, "warning": f"rejected_text_pattern({s})"}
     return {"status": "ok", "value": s, "parsedValue": {"code": s}, "warning": None}
 
 
@@ -850,6 +900,8 @@ def apply_text_cleaners(
     s = nfkc_clean(raw_val)
     if fold_fn is not None and s:
         s = fold_fn(s)
+    if parse_cfg.get("preNormalizePatterns") and s:
+        s = apply_pre_normalize_patterns(s, parse_cfg.get("preNormalizePatterns")).strip()
     if not s:
         return {"status": "missing", "value": None, "warning": "empty_text"}
 

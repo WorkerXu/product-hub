@@ -721,6 +721,21 @@ class V4PublicLexicon:
                 return False
         return True
 
+    def _apply_policy_pre_normalize(self, text: str, policy: Mapping[str, Any]) -> str:
+        rules = policy.get("preNormalizePatterns") or ()
+        if not text or not rules:
+            return text
+        out = text
+        for rule in rules:
+            if not isinstance(rule, Mapping):
+                continue
+            pat = str(rule.get("pattern") or "")
+            if not pat:
+                continue
+            repl = str(rule.get("replacement") if rule.get("replacement") is not None else "")
+            out = re.sub(pat, repl, out, flags=re.IGNORECASE)
+        return out
+
     def _scan_clause_concepts(
         self,
         attr_code: str,
@@ -731,7 +746,8 @@ class V4PublicLexicon:
         max_hits: int = 8,
     ) -> list[tuple[int, int, str, str]]:
         """Scan a normalized clause for known concept surfaces, returning [(start, end, cid, surface), ...]."""
-        norm_clause = self.normalize(clause, attr_code=attr_code)
+        pre_clause = self._apply_policy_pre_normalize(clause, policy)
+        norm_clause = self.normalize(pre_clause, attr_code=attr_code)
         if not norm_clause:
             return []
         min_len = int(policy.get("minScanSurfaceLen", 2))
@@ -888,6 +904,14 @@ class V4PublicLexicon:
             if re.search(str(rej), text, re.IGNORECASE) or re.search(str(rej), norm, re.IGNORECASE):
                 return V4LexiconHit(False, None, None, norm, "rejected_by_policy")
 
+        if pol.get("preNormalizePatterns"):
+            pre_text = self._apply_policy_pre_normalize(text, pol).strip()
+            if pre_text and pre_text != text:
+                text = pre_text
+                norm = self.normalize(text, attr_code=attr_code)
+                if not norm or norm in self.placeholders:
+                    return V4LexiconHit(False, None, None, norm, "placeholder_or_empty")
+
         # 1. Exact lookup on full string
         direct = self.lookup(attr_code, text, category=category, brand_concept_id=brand_concept_id)
         if direct.matched and self._hit_allowed_by_policy(direct, pol):
@@ -968,12 +992,54 @@ class V4PublicLexicon:
                     only_cid = distinct_cids[0]
                     res_cid, label = self._canonical_output_for(attr_code, only_cid)
                     return V4LexiconHit(True, res_cid, label, norm, "multi_same_concept", raw_concept_id=only_cid)
-            elif isinstance(compact_map, Mapping) and len(norm) == 2 and norm not in compact_excl:
-                c0 = compact_map.get(norm[0])
-                c1 = compact_map.get(norm[1])
-                if c0 and c1 and c0 != c1:
+            elif isinstance(compact_map, Mapping):
+                strip_sfxs = [
+                    self.normalize(str(x), attr_code=attr_code)
+                    for x in (pol.get("compactTwoTokenStripSuffixes") or ())
+                    if str(x).strip()
+                ]
+                cand_compact = norm
+                if len(cand_compact) == 3 and strip_sfxs:
+                    for sfx in strip_sfxs:
+                        if sfx and cand_compact.endswith(sfx) and len(cand_compact) - len(sfx) == 2:
+                            cand_compact = cand_compact[: -len(sfx)]
+                            break
+                if len(cand_compact) == 2 and cand_compact not in compact_excl:
+                    c0 = compact_map.get(cand_compact[0])
+                    c1 = compact_map.get(cand_compact[1])
+                    if c0 and c1 and c0 != c1:
+                        res_cid, label = self._canonical_output_for(attr_code, multi_target)
+                        return V4LexiconHit(True, res_cid, label, norm, "compact_two_token_multi", raw_concept_id=multi_target)
+            if pol.get("detectConcatenatedMultiDistinct"):
+                target_src = cleaned or text
+                ws_parts = [p.strip() for p in re.split(r"\s+", target_src) if p.strip()]
+                if len(ws_parts) >= 2:
+                    ws_cids: list[str] = []
+                    for wp in ws_parts:
+                        wh = self.lookup(attr_code, wp, category=category, brand_concept_id=brand_concept_id)
+                        if wh.matched and wh.concept_id and self._hit_allowed_by_policy(wh, pol):
+                            if wh.concept_id not in ws_cids:
+                                ws_cids.append(wh.concept_id)
+                        elif isinstance(compact_map, Mapping):
+                            wpn = self.normalize(wp, attr_code=attr_code)
+                            ccid = str(compact_map.get(wpn) or "").strip()
+                            if ccid in self.concepts and ccid not in ws_cids:
+                                ws_cids.append(ccid)
+                    if len(ws_cids) >= 2:
+                        res_cid, label = self._canonical_output_for(attr_code, multi_target)
+                        return V4LexiconHit(True, res_cid, label, norm, "multi_whitespace_distinct", raw_concept_id=multi_target)
+                scan_pol = {**pol, "minScanSurfaceLen": max(2, int(pol.get("minScanSurfaceLen", 2)))}
+                scanned_concat = self._scan_clause_concepts(attr_code, target_src, category=category, policy=scan_pol, max_hits=6)
+                distinct_scan_cids: list[str] = []
+                covered = 0
+                for s_st, s_en, scid, _ in scanned_concat:
+                    covered += max(0, s_en - s_st)
+                    if scid not in distinct_scan_cids:
+                        distinct_scan_cids.append(scid)
+                norm_target = self.normalize(target_src, attr_code=attr_code)
+                if len(distinct_scan_cids) >= 2 and norm_target and (covered / max(1, len(norm_target))) >= 0.85:
                     res_cid, label = self._canonical_output_for(attr_code, multi_target)
-                    return V4LexiconHit(True, res_cid, label, norm, "compact_two_token_multi", raw_concept_id=multi_target)
+                    return V4LexiconHit(True, res_cid, label, norm, "multi_concatenated_distinct", raw_concept_id=multi_target)
 
         # 4. Clause splitting & primary/secondary part selection (R4.2 #2)
         clause_split = str(pol.get("clauseSplitRegex") or r"[,，;；。\n]+")
