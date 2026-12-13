@@ -24,6 +24,40 @@ from typing import Any
 
 from tools.attr_eval.schema import LedgerGroupRecord, LedgerSnapshot
 
+SHARED_STYLE_ATTRS: frozenset[str] = frozenset(
+    {"bag_style", "apparel_style", "shoe_style", "accessory_style", "jewelry_style"}
+)
+
+
+def is_legal_alias_group_scope(
+    attr_code: str,
+    alias_scope_key: str | None,
+    group_scope_key: str | None,
+    *,
+    group_attr_code: str | None = None,
+    obs_attr_code: str | None = None,
+    obs_scope_key: str | None = None,
+) -> bool:
+    """Return True iff alias/observation scope_key legally resolves to group scope_key.
+
+    Per M2 review ruling: brand-scoped aliases (`alias_scope_key != ""`) targeting a
+    parentless shared style group (`group_scope_key == ""` and `attr_code in SHARED_STYLE_ATTRS`)
+    are legal and must NOT be flagged as cross-domain errors.
+    """
+    g_attr = str(group_attr_code if group_attr_code is not None else attr_code).strip()
+    a_attr = str(attr_code).strip()
+    if not a_attr or a_attr != g_attr:
+        return False
+    if obs_attr_code is not None and str(obs_attr_code).strip() != a_attr:
+        return False
+    a_scope = "" if alias_scope_key is None else str(alias_scope_key).strip()
+    g_scope = "" if group_scope_key is None else str(group_scope_key).strip()
+    if obs_scope_key is not None and str(obs_scope_key).strip() != a_scope:
+        return False
+    if a_scope == g_scope:
+        return True
+    return bool(a_scope) and g_scope == "" and g_attr in SHARED_STYLE_ATTRS
+
 
 def _open_ro_sqlite(db_path: str | Path) -> sqlite3.Connection:
     p = Path(db_path).expanduser().resolve()
@@ -302,6 +336,9 @@ def export_ledger_snapshot_from_sqlite(
         has_obs = _table_exists(conn, "pi_item_observations")
         has_aliases = _table_exists(conn, "pi_attr_aliases")
         has_items = _table_exists(conn, "pi_items")
+        alias_cols = _table_columns(conn, "pi_attr_aliases") if has_aliases else set()
+        obs_cols = _table_columns(conn, "pi_item_observations") if has_obs else set()
+        has_scope_check = "scope_key" in group_cols and "scope_key" in alias_cols
 
         clauses = ["status IN ('active', 'pending')"]
         params: list[Any] = []
@@ -314,16 +351,42 @@ def export_ledger_snapshot_from_sqlite(
             params,
         ).fetchall()
 
-        active_gids = {str(r["id"]) for r in group_rows}
+        group_by_gid = {str(r["id"]): r for r in group_rows}
+        active_gids = set(group_by_gid.keys())
+        cross_domain_by_gid: dict[str, set[str]] = defaultdict(set)
+
+        if has_scope_check:
+            al_where = "WHERE profile_id = ?" if profile_id else ""
+            al_params = [profile_id] if profile_id else []
+            for arow in conn.execute(f"SELECT * FROM pi_attr_aliases {al_where}", al_params).fetchall():
+                gid = str(arow["group_id"])
+                grow = group_by_gid.get(gid)
+                if grow is None:
+                    continue
+                a_attr = str(arow["attr_code"]) if "attr_code" in alias_cols else str(grow["attr_code"])
+                if not is_legal_alias_group_scope(
+                    a_attr,
+                    arow["scope_key"],
+                    grow["scope_key"],
+                    group_attr_code=str(grow["attr_code"]),
+                ):
+                    cross_domain_by_gid[gid].add(
+                        f"alias:{arow['id']}(attr={a_attr},scope={arow['scope_key']!r})->group:{gid}(attr={grow['attr_code']},scope={grow['scope_key']!r})"
+                    )
 
         # Reconstruct observations -> group_id -> set[item_key] (when tables exist)
         obs_items_by_gid: dict[str, set[str]] = defaultdict(set)
         if has_obs and has_aliases:
             obs_where = "WHERE o.profile_id = ?" if profile_id else ""
             obs_params = [profile_id] if profile_id else []
+            sel_obs_attr = ", o.attr_code AS obs_attr_code" if "attr_code" in obs_cols else ""
+            sel_obs_scope = ", o.scope_key AS obs_scope_key" if "scope_key" in obs_cols else ""
+            sel_al_attr = ", a.attr_code AS alias_attr_code" if "attr_code" in alias_cols else ""
+            sel_al_scope = ", a.scope_key AS alias_scope_key" if "scope_key" in alias_cols else ""
             o_rows = conn.execute(
                 f"""
-                SELECT a.group_id, o.item_key
+                SELECT a.id AS alias_id, a.group_id, o.item_key
+                       {sel_obs_attr}{sel_obs_scope}{sel_al_attr}{sel_al_scope}
                 FROM pi_item_observations o
                 JOIN pi_attr_aliases a ON a.id = o.alias_id
                 {obs_where}
@@ -331,7 +394,27 @@ def export_ledger_snapshot_from_sqlite(
                 obs_params,
             ).fetchall()
             for row in o_rows:
-                obs_items_by_gid[str(row["group_id"])].add(str(row["item_key"]))
+                gid = str(row["group_id"])
+                if has_scope_check:
+                    grow = group_by_gid.get(gid)
+                    if grow is not None:
+                        a_attr = (
+                            str(row["alias_attr_code"])
+                            if "attr_code" in alias_cols
+                            else str(grow["attr_code"])
+                        )
+                        if not is_legal_alias_group_scope(
+                            a_attr,
+                            row["alias_scope_key"],
+                            grow["scope_key"],
+                            group_attr_code=str(grow["attr_code"]),
+                            obs_attr_code=row["obs_attr_code"] if "attr_code" in obs_cols else None,
+                            obs_scope_key=row["obs_scope_key"] if "scope_key" in obs_cols else None,
+                        ):
+                            cross_domain_by_gid[gid].add(
+                                f"obs({row['item_key']})->alias:{row['alias_id']}->group:{gid}"
+                            )
+                obs_items_by_gid[gid].add(str(row["item_key"]))
 
         # Reconstruct alias hit_count sums per group_id (for external ledger API read path)
         alias_hit_sum_by_gid: dict[str, int] = defaultdict(int)
@@ -391,6 +474,7 @@ def export_ledger_snapshot_from_sqlite(
                             has_recorded_field=True,
                             item_keys=None,
                             has_item_keys=False,
+                            cross_domain_conflicts=tuple(sorted(cross_domain_by_gid.get(gid, set()))),
                         )
                     )
                 else:
@@ -406,6 +490,7 @@ def export_ledger_snapshot_from_sqlite(
                             has_item_keys=True,
                             distinct_item_count=len(keys),
                             has_distinct_item_count=True,
+                            cross_domain_conflicts=tuple(sorted(cross_domain_by_gid.get(gid, set()))),
                         )
                     )
             actual_only = sorted(gid for gid in actual_map.keys() if gid not in active_gids)
@@ -423,6 +508,7 @@ def export_ledger_snapshot_from_sqlite(
                         status=str(r["status"]),
                         recorded_hit_count=None,
                         has_recorded_field=False,
+                        cross_domain_conflicts=tuple(sorted(cross_domain_by_gid.get(str(r["id"]), set()))),
                     )
                     for r in group_rows
                 ]
@@ -447,6 +533,7 @@ def export_ledger_snapshot_from_sqlite(
                             has_item_keys=True,
                             distinct_item_count=len(actual_keys),
                             has_distinct_item_count=True,
+                            cross_domain_conflicts=tuple(sorted(cross_domain_by_gid.get(gid, set()))),
                         )
                     )
                 actual_only = sorted(gid for gid in pi_items_by_gid.keys() if gid not in active_gids)
@@ -473,6 +560,11 @@ def export_ledger_snapshot_from_sqlite(
                     "recorded_hit_count": g.recorded_hit_count,
                     "item_keys": g.item_keys,
                     "distinct_item_count": g.distinct_item_count,
+                    **(
+                        {"cross_domain_conflicts": list(g.cross_domain_conflicts)}
+                        if g.cross_domain_conflicts
+                        else {}
+                    ),
                 }
                 for g in snapshot.groups
             ],

@@ -126,6 +126,7 @@ class ConceptLexicon:
         self.warnings: tuple[str, ...] = ()
         self.file_sha256s: dict[str, str] = {}
         self.manifest_verified: bool = False
+        self.manifest_sha256: str | None = None
         self.rule_registry: dict[str, dict[str, Any]] = {}
         self.norm_config: NormalizationConfig = DEFAULT_NORMALIZATION_CONFIG
         self.open_value_rules: dict[str, OpenValueRule] = dict(DEFAULT_OPEN_VALUE_RULES)
@@ -1146,7 +1147,7 @@ def load_lexicon(
     norm_data = json.loads(norm_p.read_text(encoding="utf-8")) if norm_p.is_file() else None
     man_data = json.loads(man_p.read_text(encoding="utf-8")) if man_p.is_file() else None
 
-    return ConceptLexicon(
+    lex = ConceptLexicon(
         raw,
         verify_sha256=verify_sha256,
         open_value_rules_data=open_data,
@@ -1154,3 +1155,166 @@ def load_lexicon(
         manifest_data=man_data,
         bundle_dir=bundle_dir,
     )
+    if man_p.is_file():
+        lex.manifest_sha256 = compute_file_sha256(man_p)
+    return lex
+
+
+_GRANDFATHERED_DIAL_SHAPE_EQUIV: frozenset[str] = frozenset({"shape_rectangle", "shape_rectangular"})
+
+
+@dataclass(frozen=True, slots=True)
+class EquivalenceGroup:
+    """Single approved concept-equivalence group mapping synonymous concepts onto one primary ID."""
+
+    group_id: str
+    attr: str
+    primary_id: str
+    member_ids: tuple[str, ...]
+    brand_scope: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EquivalenceTable:
+    """Validated 3.0.8 concept equivalence table for A6/A7/A12 scoring-time folding only."""
+
+    version: str
+    sha256: str
+    groups: tuple[EquivalenceGroup, ...]
+    concept_to_primary: Mapping[str, str]
+    group_by_concept: Mapping[str, str]
+
+    def fold(self, concept_id: str | None) -> str | None:
+        if concept_id is None:
+            return None
+        return self.concept_to_primary.get(concept_id, concept_id)
+
+
+def parse_equivalence_table(
+    raw: Mapping[str, Any],
+    *,
+    lexicon: ConceptLexicon | None = None,
+    sha256: str | None = None,
+) -> EquivalenceTable:
+    """Parse and validate equivalence.json (rejects pending/parent-child leaks, cycles, cross-attr, cross-brand, hierarchy collapse)."""
+    if not isinstance(raw, Mapping):
+        raise LexiconValidationError("Equivalence table root must be a JSON object.")
+    for forbidden in ("pending_review", "parent_child_relations"):
+        if raw.get(forbidden):
+            raise LexiconValidationError(
+                f"Equivalence table must contain only approved equivalence groups, found {forbidden!r}."
+            )
+    raw_groups = raw.get("groups")
+    if not isinstance(raw_groups, list):
+        raise LexiconValidationError("Equivalence table requires a 'groups' list.")
+
+    computed_sha = sha256 or hashlib.sha256(
+        json.dumps(dict(raw), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    version = str(raw.get("version") or "").strip()
+
+    groups: list[EquivalenceGroup] = []
+    concept_to_primary: dict[str, str] = {}
+    group_by_concept: dict[str, str] = {}
+    primaries_seen: set[str] = set()
+    errors: list[str] = []
+
+    for idx, g in enumerate(raw_groups):
+        if not isinstance(g, Mapping):
+            errors.append(f"groups[{idx}] must be an object")
+            continue
+        gid = str(g.get("group_id") or f"EQ_{idx + 1}").strip()
+        attr = str(g.get("attr") or "").strip()
+        pid = str(g.get("primary_id") or g.get("suggested_primary_id") or "").strip()
+        raw_mids = g.get("member_ids")
+        if raw_mids is None and isinstance(g.get("members"), list):
+            raw_mids = [m.get("concept_id") if isinstance(m, Mapping) else m for m in g["members"]]
+        if not isinstance(raw_mids, list):
+            errors.append(f"{gid}: member_ids must be a list")
+            continue
+        mids = [str(x).strip() for x in raw_mids if str(x).strip()]
+        bscope = str(g["brand_scope"]).strip() if g.get("brand_scope") else None
+
+        if not attr or not pid:
+            errors.append(f"{gid}: missing attr or primary_id")
+            continue
+        if len(mids) < 2 or len(set(mids)) != len(mids):
+            errors.append(f"{gid}: member_ids must contain >= 2 unique concept IDs")
+            continue
+        if pid not in mids:
+            errors.append(f"{gid}: primary_id {pid!r} not in member_ids")
+            continue
+
+        # Multi-target / cycle guards across groups
+        for mid in mids:
+            if mid in concept_to_primary:
+                errors.append(
+                    f"{gid}: duplicate concept {mid!r} already mapped in {group_by_concept[mid]}"
+                )
+        if pid in primaries_seen or pid in concept_to_primary:
+            errors.append(f"{gid}: cycle or multi-hop primary {pid!r}")
+
+        if lexicon is not None:
+            member_brand_sets: list[tuple[str, ...]] = []
+            for mid in mids:
+                entry = lexicon.concepts.get(mid)
+                if entry is None:
+                    errors.append(f"{gid}: unknown concept_id {mid!r}")
+                    continue
+                if attr not in entry.attributes:
+                    errors.append(f"{gid}: concept {mid!r} lacks attr {attr!r} ({entry.attributes})")
+                member_brand_sets.append(tuple(sorted(entry.brand_scopes)))
+                if bscope and entry.brand_scopes and bscope not in entry.brand_scopes:
+                    errors.append(f"{gid}: concept {mid!r} brand_scopes={entry.brand_scopes} != {bscope!r}")
+            if member_brand_sets and len(set(member_brand_sets)) != 1:
+                errors.append(f"{gid}: cross-brand equivalence disallowed: {member_brand_sets}")
+
+            is_grandfathered = attr == "dial_shape" and frozenset(mids) == _GRANDFATHERED_DIAL_SHAPE_EQUIV
+            if not is_grandfathered:
+                for i in range(len(mids)):
+                    for j in range(i + 1, len(mids)):
+                        if lexicon.are_hierarchically_related(mids[i], mids[j]):
+                            errors.append(
+                                f"{gid}: hierarchy collapse disallowed between {mids[i]!r} and {mids[j]!r}"
+                            )
+
+        for mid in mids:
+            concept_to_primary[mid] = pid
+            group_by_concept[mid] = gid
+        primaries_seen.add(pid)
+        groups.append(
+            EquivalenceGroup(
+                group_id=gid,
+                attr=attr,
+                primary_id=pid,
+                member_ids=tuple(mids),
+                brand_scope=bscope,
+            )
+        )
+
+    for target in set(concept_to_primary.values()):
+        if concept_to_primary.get(target) != target:
+            errors.append(f"Cycle or multi-hop target detected for primary_id {target!r}")
+
+    if errors:
+        raise LexiconValidationError("; ".join(errors[:10]))
+
+    return EquivalenceTable(
+        version=version,
+        sha256=computed_sha,
+        groups=tuple(groups),
+        concept_to_primary=concept_to_primary,
+        group_by_concept=group_by_concept,
+    )
+
+
+def load_equivalence_table(
+    path: str | Path,
+    *,
+    lexicon: ConceptLexicon | None = None,
+) -> EquivalenceTable:
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise LexiconValidationError(f"Equivalence table file not found: {p}")
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    return parse_equivalence_table(raw, lexicon=lexicon, sha256=compute_file_sha256(p))

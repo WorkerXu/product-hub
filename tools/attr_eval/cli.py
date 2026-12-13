@@ -12,10 +12,12 @@ from tools.attr_eval.adapter_product_intel import (
     export_ledger_snapshot_from_sqlite,
     export_predictions_from_sqlite,
 )
-from tools.attr_eval.lexicon import load_lexicon
+from tools.attr_eval.lexicon import load_equivalence_table, load_lexicon
 from tools.attr_eval.schema import (
+    load_a12_cases,
     load_fault_manifest,
     load_gold_jsonl,
+    load_group_index,
     load_ledger_snapshot,
     load_predictions_jsonl,
 )
@@ -61,6 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--ledger", help="Path to A10 ledger snapshot JSON.")
     p_score.add_argument("--fault-manifest", help="Path to A11 fault injection manifest JSON.")
     p_score.add_argument("--fault-predictions", help="Optional predictions JSONL specifically for A11.")
+    p_score.add_argument("--equivalence", help="Path to 3.0.8+ equivalence.json (applied ONLY inside A6/A7/A12).")
+    p_score.add_argument("--a12-cases", help="Path to sealed A12 cases JSON.")
+    p_score.add_argument("--group-index", help="Path to exported group-index JSON for A12 verification.")
     p_score.add_argument("--min-support", type=int, default=10)
     p_score.add_argument("--out-json", help="Write full JSON report to this path.")
     p_score.add_argument("--out-md", help="Write Markdown report to this path.")
@@ -168,6 +173,9 @@ def main(argv: list[str] | None = None) -> int:
         ledger = load_ledger_snapshot(args.ledger) if args.ledger else None
         faults = load_fault_manifest(args.fault_manifest) if args.fault_manifest else None
         fault_preds = load_predictions_jsonl(args.fault_predictions, lexicon=lex) if args.fault_predictions else None
+        equiv = load_equivalence_table(args.equivalence, lexicon=lex) if args.equivalence else None
+        a12_cases = load_a12_cases(args.a12_cases, lexicon=lex) if args.a12_cases else None
+        group_index = load_group_index(args.group_index) if args.group_index else None
 
         report = evaluate_suite(
             lexicon=lex,
@@ -179,6 +187,9 @@ def main(argv: list[str] | None = None) -> int:
             fault_injections=faults,
             fault_predictions=fault_preds,
             min_support=args.min_support,
+            equivalence=equiv,
+            a12_cases=a12_cases,
+            group_index=group_index,
         )
         md = render_markdown_report(report)
 

@@ -16,17 +16,24 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Literal, Mapping
 
-from tools.attr_eval.lexicon import ConceptLexicon, LookupResult
+from tools.attr_eval.adapter_product_intel import SHARED_STYLE_ATTRS
+from tools.attr_eval.lexicon import ConceptLexicon, EquivalenceTable, LookupResult
 from tools.attr_eval.normalize import (
+    ALL_OPEN_VALUE_ATTRS,
     HARD_PARAM_ATTRS,
     NORMALIZATION_VERSION,
     detect_status_sentinel,
     normalize_format,
 )
 from tools.attr_eval.schema import (
+    A12CaseSlot,
+    A12CaseSuite,
     FaultInjection,
     GoldRecord,
     GoldSlot,
+    GroupIndex,
+    GroupIndexEntry,
+    GroupMembershipEntry,
     LedgerSnapshot,
     PredictionRecord,
     get_category_attributes,
@@ -984,24 +991,40 @@ def score_a4(
 # ------------------------------------------------------------------------------
 
 
+def _resolve_equiv_map(equivalence: EquivalenceTable | Mapping[str, str] | None) -> Mapping[str, str]:
+    if equivalence is None:
+        return {}
+    if isinstance(equivalence, EquivalenceTable):
+        return equivalence.concept_to_primary
+    return equivalence
+
+
+def _fold_cid(cid: str | None, eq_map: Mapping[str, str]) -> str | None:
+    if cid is None:
+        return None
+    return eq_map.get(cid, cid)
+
+
 def score_a6_a7(
     gold_records: list[GoldRecord],
     predictions: Mapping[str, PredictionRecord],
     lexicon: ConceptLexicon,
     *,
     pending: PendingReviewCollector | None = None,
+    equivalence: EquivalenceTable | Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Score A6 & A7 globally per attribute across all categories.
 
-    Implements review risk #3 multi-value 3-state handling:
-    1. `v_i` hits lexicon concept `c` AND `c in gold_set`: enters A6 group concept set AND A7 pairs.
-    2. `v_i` hits lexicon concept `c` AND `c not in gold_set`: enters A6 group concept set only (extra_lexicon).
-    3. `v_i` is OOV: logged to `oov_grouped_members` (not fabricated); scalar collapse triggers A6 directly.
+    Equivalence ID folding (3.0.8+) is applied strictly inside `score_a6_a7` after
+    lexicon lookup / resolution, preserving raw IDs in diagnostics while keeping
+    `load_gold_jsonl` and A2/A3/A5 completely invariant.
     """
     target_cats = lexicon.target_category_ids()
+    eq_map = _resolve_equiv_map(equivalence)
 
     # A6 structures: attr -> group_id -> ...
     group_true_concepts: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    group_raw_true_concepts: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     group_pred_concepts: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     group_categories: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     group_member_records: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
@@ -1046,11 +1069,12 @@ def score_a6_a7(
             is_multi = _is_multi_attr(attr, lexicon) or isinstance(raw_val, list)
 
             if is_multi:
-                gold_set = (
+                raw_gold_set = (
                     {lexicon.resolve_concept_id(attr, c) for c in gslot.concept_ids}
                     if (gslot is not None and gslot.status == "value")
                     else set()
                 )
+                gold_set = {_fold_cid(c, eq_map) for c in raw_gold_set}
                 # Check scalar collapse of multiple gold concepts onto a single scalar group_id
                 if attr in pred.scalar_group_collapsed_multivalue:
                     collapsed_gid = pred.scalar_group_collapsed_multivalue[attr]
@@ -1058,7 +1082,10 @@ def score_a6_a7(
                         {"record_id": g.record_id, "attr_code": attr, "group_id": collapsed_gid}
                     )
                     if len(gold_set) >= 2:
-                        for gc in gold_set:
+                        for raw_gc in raw_gold_set:
+                            gc = _fold_cid(raw_gc, eq_map)
+                            assert gc is not None
+                            group_raw_true_concepts[attr][collapsed_gid].add(raw_gc)
                             group_true_concepts[attr][collapsed_gid].add(gc)
                         group_categories[attr][collapsed_gid].add(cat_label)
                         group_member_records[attr][collapsed_gid].add(g.record_id)
@@ -1074,12 +1101,15 @@ def score_a6_a7(
                     total_grouped_members += 1
                     lk = lexicon.lookup(attr, elem_val, category=cat_label, brand_concept_id=None)
                     if lk.matched and lk.concept_id is not None:
-                        cid = lk.concept_id
+                        raw_cid = lk.concept_id
+                        cid = _fold_cid(raw_cid, eq_map)
+                        assert cid is not None
                         if (cid, gid) in seen_item_concept_group:
                             continue
                         seen_item_concept_group.add((cid, gid))
 
                         # Both State 1 (in gold_set) and State 2 (extra valid lexicon concept) enter A6!
+                        group_raw_true_concepts[attr][gid].add(raw_cid)
                         group_true_concepts[attr][gid].add(cid)
                         group_pred_concepts[attr][gid].add(cid)
                         group_categories[attr][gid].add(cat_label)
@@ -1119,13 +1149,17 @@ def score_a6_a7(
                 category=cat_label,
                 brand_concept_id=brand_scope if attr == "series" else None,
             )
-            pred_tag = lk.concept_id if (lk.matched and lk.concept_id is not None) else f"OOV:{lk.normalized_key}"
+            folded_pred_cid = _fold_cid(lk.concept_id, eq_map) if (lk.matched and lk.concept_id is not None) else None
+            pred_tag = folded_pred_cid if folded_pred_cid is not None else f"OOV:{lk.normalized_key}"
 
             if gslot is None or gslot.status != "value" or not gslot.concept_id:
                 missing_gold_grouped_members += 1
                 continue
 
-            gold_cid = lexicon.resolve_concept_id(attr, gslot.concept_id)
+            raw_gold_cid = lexicon.resolve_concept_id(attr, gslot.concept_id)
+            gold_cid = _fold_cid(raw_gold_cid, eq_map)
+            assert gold_cid is not None
+            group_raw_true_concepts[attr][gid].add(raw_gold_cid)
             group_true_concepts[attr][gid].add(gold_cid)
             group_pred_concepts[attr][gid].add(pred_tag)
             group_categories[attr][gid].add(cat_label)
@@ -1144,6 +1178,7 @@ def score_a6_a7(
             if len(cset) >= 2:
                 wm_cnt += 1
                 sorted_cs = sorted(cset)
+                raw_sorted_cs = sorted(group_raw_true_concepts[attr].get(gid, set()))
                 pred_cs = sorted(group_pred_concepts[attr].get(gid, set()))
                 cats = sorted(group_categories[attr].get(gid, set()))
                 has_hierarchy = any(
@@ -1163,6 +1198,7 @@ def score_a6_a7(
                         "attr_code": attr,
                         "group_id": gid,
                         "true_concepts": sorted_cs,
+                        "raw_true_concepts": raw_sorted_cs,
                         "predicted_concepts": pred_cs,
                         "categories": cats,
                         "record_count": len(group_member_records[attr].get(gid, set())),
@@ -1448,6 +1484,17 @@ def score_a10(snapshot: LedgerSnapshot) -> dict[str, Any]:
     zero_zero_groups = 0
 
     for g in snapshot.groups:
+        if g.cross_domain_conflicts:
+            conflict_details.append(
+                {
+                    "group_id": g.group_id,
+                    "attr_code": g.attr_code,
+                    "reason": "cross_domain_conflict",
+                    "cross_domain_conflicts": list(g.cross_domain_conflicts),
+                }
+            )
+            continue
+
         # 1. Validate recorded_hit_count (0 IS valid; missing/NULL/negative/bool is incomplete!)
         if not g.has_recorded_field or not _is_valid_nonneg_int(g.recorded_hit_count):
             incomplete_details.append(
@@ -1676,6 +1723,746 @@ def score_a11(
 
 
 # ------------------------------------------------------------------------------
+# A12: Nickname Grouping & Cross-Brand Isolation
+# ------------------------------------------------------------------------------
+
+
+def _extract_brand_scope_tokens(scope_key: str | None) -> set[str]:
+    """Extract normalized brand scope identifiers from a Product Hub `scope_key` string."""
+    if not scope_key:
+        return set()
+    raw = scope_key.strip()
+    if not raw:
+        return set()
+    tokens: set[str] = set()
+    for part in raw.split("|"):
+        seg = part.strip()
+        if not seg:
+            continue
+        low = seg.lower()
+        if low.startswith("brand:"):
+            val = seg.split(":", 1)[1].strip().lower()
+            if val:
+                tokens.add(val)
+        elif low.startswith("brand_") and ":" not in low:
+            tokens.add(low)
+    return tokens
+
+
+def _scope_matches_expected(
+    actual_scope_key: str | None,
+    expected_scope_key: str | None,
+    brand_concept_id: str | None,
+    target_attr: str,
+) -> bool:
+    """Verify catalog group `scope_key` matches required semantic parent entity for the A12 slot."""
+    if actual_scope_key is None:
+        return False
+    actual = actual_scope_key.strip()
+    if expected_scope_key is not None:
+        exp = expected_scope_key.strip()
+        if exp == "":
+            return actual == ""
+        exp_tokens = _extract_brand_scope_tokens(exp)
+        act_tokens = _extract_brand_scope_tokens(actual)
+        if exp_tokens:
+            return act_tokens == exp_tokens
+        return actual.lower() == exp.lower()
+
+    if target_attr == "series":
+        if not brand_concept_id or not brand_concept_id.strip():
+            return False
+        exp_b = _extract_brand_scope_tokens(brand_concept_id) or {brand_concept_id.strip().lower()}
+        return _extract_brand_scope_tokens(actual) == exp_b
+
+    if target_attr in SHARED_STYLE_ATTRS:
+        return actual == ""
+    if actual == "":
+        return True
+    if brand_concept_id:
+        exp_b = _extract_brand_scope_tokens(brand_concept_id) or {brand_concept_id.strip().lower()}
+        return _extract_brand_scope_tokens(actual) == exp_b
+    return False
+
+
+def _fold_attr_concept(
+    attr_code: str,
+    concept_id: str | None,
+    lexicon: ConceptLexicon,
+    eq_map: Mapping[str, str],
+) -> str | None:
+    if not concept_id:
+        return None
+    cid = concept_id.strip()
+    if lexicon.is_concept_applicable(attr_code, cid):
+        cid = lexicon.resolve_concept_id(attr_code, cid)
+    return _fold_cid(cid, eq_map)
+
+
+def _extract_pred_slot_groups(
+    pred: PredictionRecord,
+    attr_code: str,
+    norm_nickname: str,
+    lexicon: ConceptLexicon,
+) -> tuple[bool, tuple[str, ...]]:
+    """Return `(is_failed, emitted_group_ids)` for `(pred, attr_code, norm_nickname)`."""
+    if _is_pred_record_failed(pred):
+        return True, ()
+    raw_attr = pred.attributes.get(attr_code)
+    if detect_status_sentinel(raw_attr, config=lexicon.norm_config) == "FAILED":
+        return True, ()
+
+    g_entry = pred.groups.get(attr_code)
+    if g_entry is None:
+        return False, ()
+    if isinstance(g_entry, str):
+        gs = g_entry.strip()
+        return (False, (gs,)) if gs else (False, ())
+    if isinstance(g_entry, dict):
+        matched: list[str] = []
+        for k, gv in g_entry.items():
+            kn = normalize_format(str(k), config=lexicon.norm_config)
+            if kn == norm_nickname or str(k).strip() == norm_nickname:
+                if isinstance(gv, str) and gv.strip():
+                    matched.append(gv.strip())
+        return False, tuple(matched)
+    if isinstance(g_entry, list):
+        pairs = pred.paired_multivalue.get(attr_code, ())
+        matched_list: list[str] = []
+        for elem_val, gid in pairs:
+            if gid and normalize_format(elem_val, config=lexicon.norm_config) == norm_nickname:
+                matched_list.append(gid)
+        if matched_list:
+            return False, tuple(matched_list)
+        non_empty = tuple(str(x).strip() for x in g_entry if isinstance(x, str) and x.strip())
+        return False, () if pairs else non_empty
+    return False, ()
+
+
+def _match_case_memberships(
+    case: A12CaseSlot,
+    mem_list: list[GroupMembershipEntry],
+    lexicon: ConceptLexicon,
+) -> list[GroupMembershipEntry]:
+    """Match committed membership rows belonging to one `(record_id, normalized_nickname, target_attr)` slot."""
+    if not mem_list:
+        return []
+    disambiguated = [
+        m
+        for m in mem_list
+        if m.normalized_surface
+        and (
+            m.normalized_surface == case.normalized_nickname
+            or normalize_format(m.normalized_surface, config=lexicon.norm_config) == case.normalized_nickname
+        )
+    ]
+    if disambiguated:
+        return disambiguated
+    has_other_surfaces = any(m.normalized_surface is not None for m in mem_list)
+    if has_other_surfaces:
+        return []
+    return mem_list
+
+
+def _validate_a12_materials(
+    *,
+    cases_suite: A12CaseSuite,
+    predictions: Mapping[str, PredictionRecord] | None,
+    group_index: GroupIndex | None,
+    lexicon: ConceptLexicon,
+    equivalence: EquivalenceTable | Mapping[str, str] | None,
+) -> tuple[
+    list[dict[str, Any]],
+    dict[str, GroupIndexEntry],
+    dict[tuple[str, str], list[GroupMembershipEntry]],
+    dict[str, tuple[bool, tuple[str, ...]]],
+]:
+    """Verify A12 materials: no missing rows, duplicate cases, incomplete catalog, dangling IDs, ledger/pred mismatches, or release drift."""
+    errors: list[dict[str, Any]] = list(cases_suite.parse_errors)
+    catalog_by_id: dict[str, GroupIndexEntry] = {}
+    memberships_by_rec_attr: dict[tuple[str, str], list[GroupMembershipEntry]] = defaultdict(list)
+    pred_groups_by_case: dict[str, tuple[bool, tuple[str, ...]]] = {}
+
+    if predictions is None:
+        errors.append({"code": "missing_predictions", "detail": "predictions input is required for A12"})
+    if group_index is None:
+        errors.append({"code": "missing_group_index", "detail": "--group-index input is required for A12"})
+        return errors, catalog_by_id, memberships_by_rec_attr, pred_groups_by_case
+
+    errors.extend(group_index.parse_errors)
+
+    release = group_index.release
+    rel_id = str(release.get("release_id") or release.get("releaseId") or release.get("id") or "").strip()
+    if release.get("vocab_version") and lexicon.lexicon_version and str(release["vocab_version"]).strip() != lexicon.lexicon_version:
+        errors.append(
+            {
+                "code": "release_mismatch",
+                "field": "vocab_version",
+                "expected": lexicon.lexicon_version,
+                "actual": release.get("vocab_version"),
+            }
+        )
+    if release.get("manifest_sha256") and lexicon.manifest_sha256 and str(release["manifest_sha256"]).strip() != lexicon.manifest_sha256:
+        errors.append(
+            {
+                "code": "release_mismatch",
+                "field": "manifest_sha256",
+                "expected": lexicon.manifest_sha256,
+                "actual": release.get("manifest_sha256"),
+            }
+        )
+    if (
+        isinstance(equivalence, EquivalenceTable)
+        and release.get("equivalence_sha256")
+        and str(release["equivalence_sha256"]).strip() != equivalence.sha256
+    ):
+        errors.append(
+            {
+                "code": "release_mismatch",
+                "field": "equivalence_sha256",
+                "expected": equivalence.sha256,
+                "actual": release.get("equivalence_sha256"),
+            }
+        )
+    for k, exp_v in cases_suite.expected_release.items():
+        if release.get(k) != exp_v:
+            errors.append(
+                {
+                    "code": "release_mismatch",
+                    "field": k,
+                    "expected": exp_v,
+                    "actual": release.get(k),
+                }
+            )
+
+    for entry in group_index.groups:
+        if entry.group_id and entry.group_id not in catalog_by_id:
+            catalog_by_id[entry.group_id] = entry
+        if entry.release_id and rel_id and entry.release_id != rel_id:
+            errors.append(
+                {
+                    "code": "release_mismatch",
+                    "group_id": entry.group_id,
+                    "expected": rel_id,
+                    "actual": entry.release_id,
+                }
+            )
+        if entry.status == "active" and entry.attr_code not in ALL_OPEN_VALUE_ATTRS and not entry.target_concept_id:
+            errors.append(
+                {
+                    "code": "incomplete_catalog",
+                    "group_id": entry.group_id,
+                    "detail": "active closed-attribute catalog entry missing target_concept_id",
+                }
+            )
+
+    for mem in group_index.memberships:
+        memberships_by_rec_attr[(mem.record_id, mem.attr_code)].append(mem)
+        if mem.release_id and rel_id and mem.release_id != rel_id:
+            errors.append(
+                {
+                    "code": "release_mismatch",
+                    "record_id": mem.record_id,
+                    "expected": rel_id,
+                    "actual": mem.release_id,
+                }
+            )
+        cat = catalog_by_id.get(mem.group_id)
+        if cat is None:
+            errors.append(
+                {
+                    "code": "dangling_group_id",
+                    "source": "group_index.memberships",
+                    "record_id": mem.record_id,
+                    "attr_code": mem.attr_code,
+                    "group_id": mem.group_id,
+                }
+            )
+            continue
+        if mem.attr_code != cat.attr_code:
+            errors.append(
+                {
+                    "code": "pred_actual_mismatch",
+                    "detail": "membership attr_code != catalog attr_code",
+                    "record_id": mem.record_id,
+                    "group_id": mem.group_id,
+                }
+            )
+        if mem.group_code and cat.group_code and mem.group_code != cat.group_code:
+            errors.append(
+                {
+                    "code": "incomplete_catalog",
+                    "detail": "membership group_code != catalog group_code",
+                    "group_id": mem.group_id,
+                }
+            )
+
+    if predictions is None:
+        return errors, catalog_by_id, memberships_by_rec_attr, pred_groups_by_case
+
+    for case in cases_suite.cases:
+        pred = predictions.get(case.record_id)
+        if pred is None:
+            errors.append(
+                {
+                    "code": "missing_prediction_row",
+                    "case_id": case.case_id,
+                    "record_id": case.record_id,
+                }
+            )
+            continue
+
+        for pattr, pgval in pred.groups.items():
+            pg_ids: list[str] = []
+            if isinstance(pgval, str) and pgval.strip():
+                pg_ids.append(pgval.strip())
+            elif isinstance(pgval, list):
+                pg_ids.extend(str(x).strip() for x in pgval if isinstance(x, str) and x.strip())
+            elif isinstance(pgval, dict):
+                pg_ids.extend(str(v).strip() for v in pgval.values() if isinstance(v, str) and v.strip())
+            for gid in pg_ids:
+                if gid not in catalog_by_id:
+                    errors.append(
+                        {
+                            "code": "dangling_group_id",
+                            "source": "predictions",
+                            "record_id": case.record_id,
+                            "attr_code": pattr,
+                            "group_id": gid,
+                        }
+                    )
+
+        pred_failed, emitted_gids = _extract_pred_slot_groups(
+            pred, case.target_attr, case.normalized_nickname, lexicon
+        )
+        pred_groups_by_case[case.case_id] = (pred_failed, emitted_gids)
+
+        if len(emitted_gids) > 1:
+            errors.append(
+                {
+                    "code": "duplicate_slot",
+                    "case_id": case.case_id,
+                    "record_id": case.record_id,
+                    "attr_code": case.target_attr,
+                    "group_ids": list(emitted_gids),
+                }
+            )
+
+        matched_mems = _match_case_memberships(
+            case, memberships_by_rec_attr.get((case.record_id, case.target_attr), []), lexicon
+        )
+        actual_gids = {m.group_id for m in matched_mems}
+
+        if emitted_gids:
+            gid = emitted_gids[0]
+            if gid in catalog_by_id and gid not in actual_gids:
+                errors.append(
+                    {
+                        "code": "pred_actual_mismatch",
+                        "case_id": case.case_id,
+                        "record_id": case.record_id,
+                        "attr_code": case.target_attr,
+                        "predicted_group_id": gid,
+                        "actual_group_ids": sorted(actual_gids),
+                    }
+                )
+        elif not pred_failed:
+            active_hidden = [
+                m.group_id
+                for m in matched_mems
+                if m.status == "active"
+                and catalog_by_id.get(m.group_id) is not None
+                and catalog_by_id[m.group_id].status == "active"
+            ]
+            if active_hidden:
+                errors.append(
+                    {
+                        "code": "hidden_actual_group",
+                        "case_id": case.case_id,
+                        "record_id": case.record_id,
+                        "attr_code": case.target_attr,
+                        "actual_group_ids": sorted(set(active_hidden)),
+                    }
+                )
+
+    return errors, catalog_by_id, memberships_by_rec_attr, pred_groups_by_case
+
+
+def _detect_cross_brand_slot_error(
+    case: A12CaseSlot,
+    cat: GroupIndexEntry,
+    lexicon: ConceptLexicon,
+    eq_map: Mapping[str, str],
+) -> str | None:
+    """Detect whether a predicted group points to a DIFFERENT brand's group/concept."""
+    if case.target_attr in SHARED_STYLE_ATTRS or not case.brand_concept_id:
+        return None
+    case_brand = case.brand_concept_id.strip().lower()
+    scope_brands = _extract_brand_scope_tokens(cat.scope_key)
+    if scope_brands and scope_brands != {case_brand}:
+        return f"group_scope_brands={sorted(scope_brands)} != case_brand={case_brand}"
+    if cat.target_concept_id:
+        folded_gid_cid = _fold_attr_concept(case.target_attr, cat.target_concept_id, lexicon, eq_map)
+        centry = lexicon.concepts.get(folded_gid_cid or "") or lexicon.concepts.get(cat.target_concept_id)
+        if centry is not None and centry.brand_scopes:
+            concept_brands = {b.lower() for b in centry.brand_scopes}
+            if case_brand not in concept_brands:
+                return f"group_concept_brands={sorted(concept_brands)} != case_brand={case_brand}"
+    return None
+
+
+def score_a12(
+    cases_suite: A12CaseSuite,
+    predictions: Mapping[str, PredictionRecord] | None,
+    group_index: GroupIndex | None,
+    lexicon: ConceptLexicon,
+    *,
+    equivalence: EquivalenceTable | Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Score A12 nickname grouping accuracy, recall, cross-brand isolation, and material integrity."""
+    eq_map = _resolve_equiv_map(equivalence)
+    material_errors, catalog_by_id, memberships_by_rec_attr, pred_groups_by_case = _validate_a12_materials(
+        cases_suite=cases_suite,
+        predictions=predictions,
+        group_index=group_index,
+        lexicon=lexicon,
+        equivalence=equivalence,
+    )
+
+    if material_errors:
+        return {
+            "metric": "A12",
+            "status": "fail",
+            "passed": False,
+            "material_valid": False,
+            "material_errors": material_errors,
+            "release": dict(group_index.release) if group_index is not None else {},
+            "precision": {"correct": 0, "predicted_grouped": 0, "rate": None, "threshold": ">= 95%", "passed": False},
+            "recall": {"correct": 0, "positive_total": 0, "rate": None, "threshold": ">= 90%", "passed": False},
+            "counts": {
+                "C": 0,
+                "P": 0,
+                "T": len([c for c in cases_suite.cases if c.polarity == "positive"]),
+                "wrong_count": 0,
+                "positive_wrong_count": 0,
+                "negative_false_group_count": 0,
+                "abstain_count": 0,
+                "negative_abstain_count": 0,
+                "failed_count": 0,
+                "pending_only_count": 0,
+                "pending_emitted_as_business_count": 0,
+                "total_cases": len(cases_suite.cases),
+            },
+            "cross_brand": {
+                "min_comparable_pairs": cases_suite.min_comparable_pairs,
+                "sealed_comparable_pair_specs": len(cases_suite.comparable_pairs),
+                "qualified_comparable_pairs": 0,
+                "both_emitted_comparable_pairs": 0,
+                "covered_nickname_brand_pairs": [],
+                "collision_pairs": 0,
+                "cross_brand_misassigned_slots": 0,
+                "collision_details": [],
+                "misassignment_details": [],
+                "coverage_sufficient": False,
+            },
+            "breakdowns": {"by_polarity": {}, "by_brand": {}, "by_attribute": {}},
+            "failure_reasons": [f"material_invalid({len(material_errors)} errors)"],
+            "threshold": ">= 95% precision, >= 90% recall, 0 cross-brand collisions/misassignments",
+        }
+
+    c_cnt = 0
+    p_cnt = 0
+    t_cnt = 0
+    pos_wrong = 0
+    neg_false_grp = 0
+    abstain_cnt = 0
+    neg_abstain_cnt = 0
+    failed_cnt = 0
+    pending_only_cnt = 0
+    pending_emitted_cnt = 0
+
+    def _new_bucket() -> dict[str, int]:
+        return {"C": 0, "P": 0, "T": 0, "wrong": 0, "abstain": 0, "failed": 0}
+
+    by_pol: dict[str, dict[str, Any]] = {"positive": _new_bucket(), "negative": _new_bucket()}
+    by_brand: dict[str, dict[str, Any]] = {}
+    by_attr: dict[str, dict[str, Any]] = {}
+
+    misassigned_slot_ids: set[str] = set()
+    misassignment_details: list[dict[str, Any]] = []
+    emitted_cat_by_case: dict[str, GroupIndexEntry | None] = {}
+    case_by_id: dict[str, A12CaseSlot] = {}
+
+    for case in cases_suite.cases:
+        case_by_id[case.case_id] = case
+        bkey = case.brand_concept_id or "MISSING_BRAND"
+        pol_b = by_pol[case.polarity]
+        br_b = by_brand.setdefault(bkey, _new_bucket())
+        at_b = by_attr.setdefault(case.target_attr, _new_bucket())
+
+        pred_failed, emitted_gids = pred_groups_by_case.get(case.case_id, (False, ()))
+        matched_mems = _match_case_memberships(
+            case, memberships_by_rec_attr.get((case.record_id, case.target_attr), []), lexicon
+        )
+        has_pending_mem = any(
+            (m.status == "pending")
+            or (catalog_by_id.get(m.group_id) is not None and catalog_by_id[m.group_id].status == "pending")
+            for m in matched_mems
+        )
+
+        if case.polarity == "positive":
+            t_cnt += 1
+            pol_b["T"] += 1
+            br_b["T"] += 1
+            at_b["T"] += 1
+
+        if pred_failed and not emitted_gids:
+            emitted_cat_by_case[case.case_id] = None
+            failed_cnt += 1
+            pol_b["failed"] += 1
+            br_b["failed"] += 1
+            at_b["failed"] += 1
+            continue
+
+        if not emitted_gids:
+            emitted_cat_by_case[case.case_id] = None
+            if case.polarity == "positive":
+                abstain_cnt += 1
+                pol_b["abstain"] += 1
+                br_b["abstain"] += 1
+                at_b["abstain"] += 1
+                if has_pending_mem:
+                    pending_only_cnt += 1
+            else:
+                neg_abstain_cnt += 1
+                pol_b["abstain"] += 1
+                br_b["abstain"] += 1
+                at_b["abstain"] += 1
+            continue
+
+        gid = emitted_gids[0]
+        cat = catalog_by_id[gid]
+        emitted_cat_by_case[case.case_id] = cat
+        p_cnt += 1
+        pol_b["P"] += 1
+        br_b["P"] += 1
+        at_b["P"] += 1
+
+        if cat.status == "pending":
+            pending_emitted_cnt += 1
+
+        slot_xb_err = _detect_cross_brand_slot_error(case, cat, lexicon, eq_map)
+        if slot_xb_err is not None:
+            misassigned_slot_ids.add(case.case_id)
+            misassignment_details.append(
+                {
+                    "case_id": case.case_id,
+                    "record_id": case.record_id,
+                    "attr_code": case.target_attr,
+                    "case_brand": case.brand_concept_id,
+                    "group_id": cat.group_id,
+                    "group_scope_key": cat.scope_key,
+                    "target_concept_id": cat.target_concept_id,
+                    "reason": slot_xb_err,
+                }
+            )
+
+        if case.polarity == "negative":
+            neg_false_grp += 1
+            pol_b["wrong"] += 1
+            br_b["wrong"] += 1
+            at_b["wrong"] += 1
+            continue
+
+        exp_folded = _fold_attr_concept(case.target_attr, case.expected_concept_id, lexicon, eq_map)
+        act_folded = _fold_attr_concept(case.target_attr, cat.target_concept_id, lexicon, eq_map)
+        is_correct = (
+            cat.status == "active"
+            and cat.attr_code == case.target_attr
+            and _scope_matches_expected(cat.scope_key, case.expected_scope_key, case.brand_concept_id, case.target_attr)
+            and exp_folded is not None
+            and act_folded == exp_folded
+        )
+        if is_correct:
+            c_cnt += 1
+            pol_b["C"] += 1
+            br_b["C"] += 1
+            at_b["C"] += 1
+        else:
+            pos_wrong += 1
+            pol_b["wrong"] += 1
+            br_b["wrong"] += 1
+            at_b["wrong"] += 1
+
+    # Evaluate pairwise cross-brand comparable checks & collision counts
+    qualified_pair_keys: set[tuple[str, str, tuple[str, str]]] = set()
+    both_emitted_pair_keys: set[tuple[str, str, tuple[str, str]]] = set()
+    collision_details: list[dict[str, Any]] = []
+
+    for spec in cases_suite.comparable_pairs:
+        ca = case_by_id.get(spec.case_id_a)
+        cb = case_by_id.get(spec.case_id_b)
+        if ca is None or cb is None or ca.case_id == cb.case_id or ca.record_id == cb.record_id:
+            continue
+        ba = (ca.brand_concept_id or spec.brand_a or "").strip()
+        bb = (cb.brand_concept_id or spec.brand_b or "").strip()
+        attr = spec.target_attr
+        if not ba or not bb or ba == bb or attr in SHARED_STYLE_ATTRS:
+            continue
+
+        ga = emitted_cat_by_case.get(ca.case_id)
+        gb = emitted_cat_by_case.get(cb.case_id)
+        if ga is not None and gb is not None:
+            if ga.group_id == gb.group_id or (ga.group_code and ga.group_code == gb.group_code):
+                collision_details.append(
+                    {
+                        "pair_id": spec.pair_id,
+                        "normalized_nickname": spec.normalized_nickname,
+                        "attr_code": attr,
+                        "brand_a": ba,
+                        "brand_b": bb,
+                        "group_id_a": ga.group_id,
+                        "group_id_b": gb.group_id,
+                        "group_code": ga.group_code,
+                    }
+                )
+
+        if ga is not None and cb.expected_concept_id and ca.case_id not in misassigned_slot_ids:
+            ga_cid = _fold_attr_concept(attr, ga.target_concept_id, lexicon, eq_map)
+            cb_cid = _fold_attr_concept(attr, cb.expected_concept_id, lexicon, eq_map)
+            if ga_cid and cb_cid and ga_cid == cb_cid:
+                misassigned_slot_ids.add(ca.case_id)
+                misassignment_details.append(
+                    {"case_id": ca.case_id, "pair_id": spec.pair_id, "reason": "matched_partner_brand_target"}
+                )
+        if gb is not None and ca.expected_concept_id and cb.case_id not in misassigned_slot_ids:
+            gb_cid = _fold_attr_concept(attr, gb.target_concept_id, lexicon, eq_map)
+            ca_cid = _fold_attr_concept(attr, ca.expected_concept_id, lexicon, eq_map)
+            if gb_cid and ca_cid and gb_cid == ca_cid:
+                misassigned_slot_ids.add(cb.case_id)
+                misassignment_details.append(
+                    {"case_id": cb.case_id, "pair_id": spec.pair_id, "reason": "matched_partner_brand_target"}
+                )
+
+        if (
+            ca.polarity == "positive"
+            and cb.polarity == "positive"
+            and ca.target_attr == cb.target_attr == attr
+            and ca.normalized_nickname == cb.normalized_nickname
+        ):
+            ea = _fold_attr_concept(attr, ca.expected_concept_id, lexicon, eq_map)
+            eb = _fold_attr_concept(attr, cb.expected_concept_id, lexicon, eq_map)
+            if ea and eb and ea != eb:
+                sorted_brands = tuple(sorted((ba.lower(), bb.lower())))
+                dedup_key = (attr, ca.normalized_nickname, (sorted_brands[0], sorted_brands[1]))
+                qualified_pair_keys.add(dedup_key)
+                if ga is not None and gb is not None and ga.status == "active" and gb.status == "active":
+                    both_emitted_pair_keys.add(dedup_key)
+
+    for bdict in (by_pol, by_brand, by_attr):
+        for bucket in bdict.values():
+            bucket["precision_rate"] = _safe_rate(bucket["C"], bucket["P"])
+            bucket["recall_rate"] = _safe_rate(bucket["C"], bucket["T"])
+
+    prec_ok = check_rate_gate(c_cnt, p_cnt, ">=", 95, 100) if p_cnt > 0 else None
+    rec_ok = check_rate_gate(c_cnt, t_cnt, ">=", 90, 100) if t_cnt > 0 else None
+    min_req = cases_suite.min_comparable_pairs
+    qualified_cnt = len(qualified_pair_keys)
+    both_emitted_cnt = len(both_emitted_pair_keys)
+    coverage_sufficient = bool(
+        min_req is not None and min_req >= 1 and qualified_cnt >= min_req and both_emitted_cnt >= min_req
+    )
+
+    collision_pairs = len(collision_details)
+    misassigned_cnt = len(misassignment_details)
+    failure_reasons: list[str] = []
+
+    if collision_pairs > 0:
+        failure_reasons.append(f"cross_brand_collisions={collision_pairs}")
+    if misassigned_cnt > 0:
+        failure_reasons.append(f"cross_brand_misassigned_slots={misassigned_cnt}")
+    if prec_ok is False:
+        failure_reasons.append(f"precision_below_95pct({c_cnt}/{p_cnt})")
+    if rec_ok is False:
+        failure_reasons.append(f"recall_below_90pct({c_cnt}/{t_cnt})")
+
+    if collision_pairs > 0 or misassigned_cnt > 0 or prec_ok is False or rec_ok is False:
+        status = "fail"
+        passed: bool | None = False
+    elif p_cnt == 0 or t_cnt == 0 or not coverage_sufficient:
+        status = "unverifiable"
+        passed = None
+        if min_req is None or min_req < 1:
+            failure_reasons.append("missing_min_comparable_pairs_spec")
+        elif qualified_cnt < min_req:
+            failure_reasons.append(f"insufficient_qualified_pairs({qualified_cnt}<{min_req})")
+        elif both_emitted_cnt < min_req:
+            failure_reasons.append(f"insufficient_both_emitted_comparable_pairs({both_emitted_cnt}<{min_req})")
+    else:
+        status = "pass"
+        passed = True
+
+    return {
+        "metric": "A12",
+        "status": status,
+        "passed": passed,
+        "material_valid": True,
+        "material_errors": [],
+        "release": dict(group_index.release) if group_index is not None else {},
+        "precision": {
+            "correct": c_cnt,
+            "predicted_grouped": p_cnt,
+            "rate": _safe_rate(c_cnt, p_cnt),
+            "threshold": ">= 95%",
+            "passed": prec_ok,
+        },
+        "recall": {
+            "correct": c_cnt,
+            "positive_total": t_cnt,
+            "rate": _safe_rate(c_cnt, t_cnt),
+            "threshold": ">= 90%",
+            "passed": rec_ok,
+        },
+        "counts": {
+            "C": c_cnt,
+            "P": p_cnt,
+            "T": t_cnt,
+            "wrong_count": pos_wrong + neg_false_grp,
+            "positive_wrong_count": pos_wrong,
+            "negative_false_group_count": neg_false_grp,
+            "abstain_count": abstain_cnt,
+            "negative_abstain_count": neg_abstain_cnt,
+            "failed_count": failed_cnt,
+            "pending_only_count": pending_only_cnt,
+            "pending_emitted_as_business_count": pending_emitted_cnt,
+            "total_cases": len(cases_suite.cases),
+        },
+        "cross_brand": {
+            "min_comparable_pairs": min_req,
+            "sealed_comparable_pair_specs": len(cases_suite.comparable_pairs),
+            "qualified_comparable_pairs": qualified_cnt,
+            "both_emitted_comparable_pairs": both_emitted_cnt,
+            "covered_nickname_brand_pairs": [
+                {"attr": k[0], "normalized_nickname": k[1], "brands": list(k[2])}
+                for k in sorted(both_emitted_pair_keys)
+            ],
+            "collision_pairs": collision_pairs,
+            "cross_brand_misassigned_slots": misassigned_cnt,
+            "collision_details": collision_details,
+            "misassignment_details": misassignment_details,
+            "coverage_sufficient": coverage_sufficient,
+        },
+        "breakdowns": {
+            "by_polarity": by_pol,
+            "by_brand": by_brand,
+            "by_attribute": by_attr,
+        },
+        "failure_reasons": failure_reasons,
+        "threshold": ">= 95% precision, >= 90% recall, 0 cross-brand collisions/misassignments",
+    }
+
+
+# ------------------------------------------------------------------------------
 # Unified Suite Evaluation & Shared-Object Markdown Renderer
 # ------------------------------------------------------------------------------
 
@@ -1707,8 +2494,11 @@ def evaluate_suite(
     fault_predictions: Mapping[str, PredictionRecord] | None = None,
     min_support: int = MIN_CELL_SUPPORT,
     include_pending_record_ids: bool = True,
+    equivalence: EquivalenceTable | Mapping[str, str] | None = None,
+    a12_cases: A12CaseSuite | None = None,
+    group_index: GroupIndex | None = None,
 ) -> dict[str, Any]:
-    """Run all provided A1–A11 evaluations and emit one canonical decision table."""
+    """Run all provided A1–A12 evaluations and emit one canonical decision table."""
     pending = PendingReviewCollector(lexicon)
     metrics: dict[str, Any] = {}
     gates: list[dict[str, Any]] = []
@@ -1717,7 +2507,7 @@ def evaluate_suite(
         a1 = score_a1(gold_records, predictions, lexicon, pending=pending)
         a2, a3, a5 = score_a2_a3_a5(gold_records, predictions, lexicon, pending=pending, min_support=min_support)
         a4 = score_a4(gold_records, predictions, lexicon, pending=pending)
-        a6, a7 = score_a6_a7(gold_records, predictions, lexicon, pending=pending)
+        a6, a7 = score_a6_a7(gold_records, predictions, lexicon, pending=pending, equivalence=equivalence)
 
         metrics.update({"A1": a1, "A2": a2, "A3": a3, "A4": a4, "A5": a5, "A6": a6, "A7": a7})
 
@@ -1849,6 +2639,22 @@ def evaluate_suite(
         )
     else:
         gates.append(_gate_entry("A11", "= 100% explicit FAILED", "not_evaluated", "fault manifest not supplied"))
+
+    if a12_cases is not None:
+        a12 = score_a12(a12_cases, predictions, group_index, lexicon, equivalence=equivalence)
+        metrics["A12"] = a12
+        gates.append(
+            _gate_entry(
+                "A12",
+                ">= 95% prec, >= 90% rec, 0 cross-brand",
+                a12["status"],
+                f"prec={a12['counts']['C']}/{a12['counts']['P']} ({_fmt_pct(a12['precision']['rate'])}), "
+                f"rec={a12['counts']['C']}/{a12['counts']['T']} ({_fmt_pct(a12['recall']['rate'])}), "
+                f"collisions={a12['cross_brand']['collision_pairs']}, "
+                f"misassigned={a12['cross_brand']['cross_brand_misassigned_slots']}, "
+                f"pairs={a12['cross_brand']['both_emitted_comparable_pairs']}/{a12['cross_brand']['min_comparable_pairs']}",
+            )
+        )
 
     evaluated_statuses = [g["status"] for g in gates if g["status"] != "not_evaluated"]
     if any(s == "fail" for s in evaluated_statuses):

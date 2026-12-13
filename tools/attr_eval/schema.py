@@ -25,12 +25,13 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from tools.attr_eval.lexicon import ConceptLexicon
 from tools.attr_eval.normalize import (
     ALL_OPEN_VALUE_ATTRS,
     detect_status_sentinel,
+    normalize_format,
     parse_open_value,
 )
 
@@ -320,6 +321,7 @@ class LedgerGroupRecord:
     has_item_keys: bool = False
     distinct_item_count: Any = None
     has_distinct_item_count: bool = False
+    cross_domain_conflicts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1073,6 +1075,7 @@ def parse_ledger_snapshot(raw: dict[str, Any]) -> LedgerSnapshot:
                 has_item_keys=has_keys,
                 distinct_item_count=g.get("distinct_item_count"),
                 has_distinct_item_count=has_cnt,
+                cross_domain_conflicts=tuple(str(x) for x in (g.get("cross_domain_conflicts") or [])),
             )
         )
 
@@ -1116,3 +1119,430 @@ def parse_fault_manifest(raw: dict[str, Any] | list[dict[str, Any]]) -> list[Fau
 def load_fault_manifest(path: str | Path) -> list[FaultInjection]:
     p = Path(path).expanduser().resolve()
     return parse_fault_manifest(json.loads(p.read_text(encoding="utf-8")))
+
+
+def _pick_str(obj: Mapping[str, Any], *keys: str) -> str | None:
+    for k in keys:
+        v = obj.get(k)
+        if v is not None and str(v).strip():
+            return str(v).strip()
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class GroupIndexEntry:
+    """Catalog entry exported by `--export-group-index` for A12 material & semantic verification."""
+
+    group_id: str
+    group_code: str
+    attr_code: str
+    scope_key: str | None
+    target_concept_id: str | None
+    canonical_name: str | None = None
+    status: str = "active"
+    release_id: str | None = None
+    missing_fields: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class GroupMembershipEntry:
+    """Committed item/attribute/atom -> group membership row in `--group-index`."""
+
+    record_id: str
+    attr_code: str
+    group_id: str
+    surface: str | None = None
+    normalized_surface: str | None = None
+    atom_index: int | None = None
+    item_key: str | None = None
+    scope_key: str | None = None
+    group_code: str | None = None
+    status: str = "active"
+    release_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GroupIndex:
+    """Parsed `--group-index` snapshot containing release digest, group catalog, and committed memberships."""
+
+    release: dict[str, Any]
+    groups: tuple[GroupIndexEntry, ...]
+    memberships: tuple[GroupMembershipEntry, ...]
+    has_groups_section: bool = True
+    has_memberships_section: bool = True
+    parse_errors: tuple[dict[str, Any], ...] = ()
+    schema_version: str = "attr-group-index-v1"
+
+
+def parse_group_index(raw: Mapping[str, Any]) -> GroupIndex:
+    """Parse `--group-index` JSON while capturing completeness/material issues for A12 verification."""
+    if not isinstance(raw, Mapping):
+        raise SchemaValidationError("Group index root must be a JSON object.")
+
+    parse_errors: list[dict[str, Any]] = []
+    release_raw = raw.get("release") or raw.get("release_digest") or raw.get("release_summary")
+    release = dict(release_raw) if isinstance(release_raw, Mapping) else {}
+    if not release or not _pick_str(release, "release_id", "releaseId", "id"):
+        parse_errors.append({"code": "incomplete_release_digest", "detail": "missing release or release_id"})
+
+    has_groups = "groups" in raw and isinstance(raw.get("groups"), (list, dict))
+    raw_groups_obj = raw.get("groups")
+    raw_groups_list: list[Any]
+    if isinstance(raw_groups_obj, list):
+        raw_groups_list = list(raw_groups_obj)
+    elif isinstance(raw_groups_obj, Mapping):
+        raw_groups_list = [
+            {"group_id": k, **v} if isinstance(v, Mapping) else {"group_id": k, "raw": v}
+            for k, v in raw_groups_obj.items()
+        ]
+    else:
+        raw_groups_list = []
+        parse_errors.append({"code": "incomplete_catalog", "detail": "missing or invalid 'groups' catalog"})
+
+    entries: list[GroupIndexEntry] = []
+    seen_gids: set[str] = set()
+    for idx, item in enumerate(raw_groups_list):
+        if not isinstance(item, Mapping):
+            parse_errors.append({"code": "incomplete_catalog", "detail": f"groups[{idx}] is not an object"})
+            continue
+        gid = _pick_str(item, "group_id", "groupId", "id") or ""
+        gcode = _pick_str(item, "group_code", "groupCode") or ""
+        acode = _pick_str(item, "attr_code", "attr", "attrCode") or ""
+        has_scope = any(k in item and item[k] is not None for k in ("scope_key", "scopeKey"))
+        scope_val: str | None = None
+        if has_scope:
+            raw_sk = item.get("scope_key") if "scope_key" in item else item.get("scopeKey")
+            scope_val = str(raw_sk).strip() if raw_sk is not None else None
+        status = (_pick_str(item, "status") or "").lower()
+        target_cid = _pick_str(item, "target_concept_id", "targetConceptId", "concept_id", "conceptId")
+        canon = _pick_str(item, "canonical_name", "canonicalName", "canonical_value")
+        rel_id = _pick_str(item, "release_id", "releaseId")
+
+        missing_fields: list[str] = []
+        if not gid:
+            missing_fields.append("group_id")
+        if not gcode:
+            missing_fields.append("group_code")
+        if not acode:
+            missing_fields.append("attr_code")
+        if scope_val is None:
+            missing_fields.append("scope_key")
+        if not status:
+            missing_fields.append("status")
+        if missing_fields:
+            parse_errors.append(
+                {
+                    "code": "incomplete_catalog",
+                    "group_id": gid or f"idx:{idx}",
+                    "detail": f"catalog entry missing fields: {missing_fields}",
+                }
+            )
+        if gid:
+            if gid in seen_gids:
+                parse_errors.append({"code": "duplicate_catalog_group", "group_id": gid})
+            else:
+                seen_gids.add(gid)
+
+        entries.append(
+            GroupIndexEntry(
+                group_id=gid,
+                group_code=gcode,
+                attr_code=acode,
+                scope_key=scope_val,
+                target_concept_id=target_cid,
+                canonical_name=canon,
+                status=status or "active",
+                release_id=rel_id,
+                missing_fields=tuple(missing_fields),
+            )
+        )
+
+    mem_raw = raw.get("memberships") if "memberships" in raw else raw.get("members")
+    has_memberships = mem_raw is not None and isinstance(mem_raw, (list, Mapping))
+    memberships: list[GroupMembershipEntry] = []
+    if isinstance(mem_raw, list):
+        for idx, m in enumerate(mem_raw):
+            if not isinstance(m, Mapping):
+                parse_errors.append({"code": "invalid_membership_row", "detail": f"memberships[{idx}] is not an object"})
+                continue
+            rid = _pick_str(m, "record_id", "recordId")
+            ikey = _pick_str(m, "item_key", "itemKey")
+            if not rid and ikey:
+                rid = ikey.split(":", 1)[1] if ":" in ikey else ikey
+            acode = _pick_str(m, "attr_code", "attr", "attrCode") or ""
+            gid = _pick_str(m, "group_id", "groupId") or ""
+            gcode = _pick_str(m, "group_code", "groupCode")
+            surf = _pick_str(m, "surface", "raw_value", "rawValue")
+            nsurf = _pick_str(m, "normalized_surface", "normalizedSurface", "normalized_nickname")
+            if nsurf is None and surf is not None:
+                nsurf = normalize_format(surf)
+            aidx_raw = m.get("atom_index") if "atom_index" in m else m.get("atomIndex")
+            aidx = int(aidx_raw) if isinstance(aidx_raw, int) and not isinstance(aidx_raw, bool) else None
+            sk = _pick_str(m, "scope_key", "scopeKey")
+            if sk is None and any(k in m and m[k] == "" for k in ("scope_key", "scopeKey")):
+                sk = ""
+            mst = (_pick_str(m, "status") or "active").lower()
+            mrel = _pick_str(m, "release_id", "releaseId")
+            if not rid or not acode or not gid:
+                parse_errors.append(
+                    {"code": "incomplete_membership", "detail": f"memberships[{idx}] missing record_id/attr_code/group_id"}
+                )
+                continue
+            memberships.append(
+                GroupMembershipEntry(
+                    record_id=rid,
+                    attr_code=acode,
+                    group_id=gid,
+                    surface=surf,
+                    normalized_surface=nsurf,
+                    atom_index=aidx,
+                    item_key=ikey,
+                    scope_key=sk,
+                    group_code=gcode,
+                    status=mst,
+                    release_id=mrel,
+                )
+            )
+    elif isinstance(mem_raw, Mapping):
+        for rid_k, attrs_map in mem_raw.items():
+            rid = str(rid_k).strip()
+            if not isinstance(attrs_map, Mapping):
+                continue
+            for acode, val in attrs_map.items():
+                items = val if isinstance(val, list) else [val]
+                for idx, it in enumerate(items):
+                    if it is None:
+                        continue
+                    if isinstance(it, str) and it.strip():
+                        memberships.append(
+                            GroupMembershipEntry(
+                                record_id=rid,
+                                attr_code=str(acode),
+                                group_id=it.strip(),
+                                atom_index=idx if isinstance(val, list) else None,
+                            )
+                        )
+                    elif isinstance(it, Mapping):
+                        gid = _pick_str(it, "group_id", "groupId") or ""
+                        surf = _pick_str(it, "surface", "raw_value", "value")
+                        nsurf = _pick_str(it, "normalized_surface", "normalized_nickname") or (
+                            normalize_format(surf) if surf else None
+                        )
+                        if gid:
+                            memberships.append(
+                                GroupMembershipEntry(
+                                    record_id=rid,
+                                    attr_code=str(acode),
+                                    group_id=gid,
+                                    surface=surf,
+                                    normalized_surface=nsurf,
+                                    atom_index=idx if isinstance(val, list) else None,
+                                    group_code=_pick_str(it, "group_code", "groupCode"),
+                                    status=(_pick_str(it, "status") or "active").lower(),
+                                )
+                            )
+    else:
+        parse_errors.append({"code": "incomplete_memberships", "detail": "missing or invalid 'memberships'"})
+
+    return GroupIndex(
+        release=release,
+        groups=tuple(entries),
+        memberships=tuple(memberships),
+        has_groups_section=has_groups,
+        has_memberships_section=has_memberships,
+        parse_errors=tuple(parse_errors),
+        schema_version=str(raw.get("schema_version") or "attr-group-index-v1"),
+    )
+
+
+def load_group_index(path: str | Path) -> GroupIndex:
+    p = Path(path).expanduser().resolve()
+    return parse_group_index(json.loads(p.read_text(encoding="utf-8")))
+
+
+@dataclass(frozen=True, slots=True)
+class A12CaseSlot:
+    """One sealed A12 evaluation slot: (record_id x normalized_nickname x target_attr)."""
+
+    case_id: str
+    record_id: str
+    normalized_nickname: str
+    target_attr: str
+    polarity: str  # "positive" | "negative"
+    brand_concept_id: str | None = None
+    expected_concept_id: str | None = None
+    expected_scope_key: str | None = None
+    raw_nickname: str | None = None
+    slot_role: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class A12ComparablePairSpec:
+    """One sealed cross-brand comparable pair over the same normalized nickname and attribute."""
+
+    pair_id: str
+    normalized_nickname: str
+    target_attr: str
+    case_id_a: str
+    case_id_b: str
+    brand_a: str | None = None
+    brand_b: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class A12CaseSuite:
+    """Sealed A12 evaluation suite with slots, locked cross-brand comparable pairs, and thresholds."""
+
+    cases: tuple[A12CaseSlot, ...]
+    comparable_pairs: tuple[A12ComparablePairSpec, ...]
+    min_comparable_pairs: int | None = None
+    expected_release: dict[str, Any] = field(default_factory=dict)
+    required_nickname_brand_pairs: tuple[dict[str, Any], ...] = ()
+    parse_errors: tuple[dict[str, Any], ...] = ()
+    schema_version: str = "a12-cases-v1"
+
+
+def parse_a12_cases(raw: Mapping[str, Any], *, lexicon: ConceptLexicon | None = None) -> A12CaseSuite:
+    """Parse sealed A12 cases JSON, preserving duplicate-slot errors for material checks."""
+    if not isinstance(raw, Mapping):
+        raise SchemaValidationError("A12 cases root must be a JSON object.")
+
+    parse_errors: list[dict[str, Any]] = []
+    raw_cases = raw.get("cases")
+    if not isinstance(raw_cases, list):
+        raise SchemaValidationError("A12 cases payload must contain a 'cases' list.")
+
+    parsed_cases: list[A12CaseSlot] = []
+    seen_case_ids: set[str] = set()
+    seen_slot_keys: set[tuple[str, str, str]] = set()
+    norm_cfg = lexicon.norm_config if lexicon is not None else None
+
+    for idx, c in enumerate(raw_cases):
+        if not isinstance(c, Mapping):
+            parse_errors.append({"code": "invalid_case_row", "detail": f"cases[{idx}] is not an object"})
+            continue
+        rid = _pick_str(c, "record_id", "recordId") or ""
+        raw_nick = _pick_str(c, "raw_nickname", "rawNickname", "nickname", "surface")
+        nnick = _pick_str(c, "normalized_nickname", "normalizedNickname")
+        if nnick is None and raw_nick is not None:
+            nnick = normalize_format(raw_nick, config=norm_cfg)
+        elif nnick is not None:
+            nnick = normalize_format(nnick, config=norm_cfg) or nnick
+        else:
+            nnick = ""
+        tattr = _pick_str(c, "target_attr", "attr_code", "targetAttr", "attr") or ""
+        pol = (_pick_str(c, "polarity") or ("positive" if _pick_str(c, "expected_concept_id", "target_concept_id") else "negative")).lower()
+        cid_val = _pick_str(c, "case_id", "caseId") or f"{rid}::{nnick}::{tattr}"
+        brand_cid = _pick_str(c, "brand_concept_id", "brandConceptId", "brand")
+        exp_cid = _pick_str(c, "expected_concept_id", "target_concept_id", "concept_id")
+        exp_scope = c.get("expected_scope_key") if "expected_scope_key" in c else c.get("expectedScopeKey")
+        exp_scope_str = str(exp_scope).strip() if exp_scope is not None else None
+        slot_role = _pick_str(c, "slot_role", "slotRole")
+
+        if not rid or not nnick or not tattr or pol not in ("positive", "negative"):
+            parse_errors.append(
+                {
+                    "code": "incomplete_case_row",
+                    "case_id": cid_val,
+                    "detail": "case missing record_id/normalized_nickname/target_attr or invalid polarity",
+                }
+            )
+            continue
+
+        if cid_val in seen_case_ids:
+            parse_errors.append({"code": "duplicate_case", "case_id": cid_val, "record_id": rid})
+        seen_case_ids.add(cid_val)
+
+        skey = (rid, nnick, tattr)
+        if skey in seen_slot_keys:
+            parse_errors.append(
+                {
+                    "code": "duplicate_case",
+                    "case_id": cid_val,
+                    "slot": list(skey),
+                }
+            )
+        seen_slot_keys.add(skey)
+
+        if pol == "positive" and not exp_cid:
+            parse_errors.append(
+                {
+                    "code": "incomplete_case_row",
+                    "case_id": cid_val,
+                    "detail": "positive A12 case requires expected_concept_id",
+                }
+            )
+
+        parsed_cases.append(
+            A12CaseSlot(
+                case_id=cid_val,
+                record_id=rid,
+                normalized_nickname=nnick,
+                target_attr=tattr,
+                polarity=pol,
+                brand_concept_id=brand_cid,
+                expected_concept_id=exp_cid,
+                expected_scope_key=exp_scope_str,
+                raw_nickname=raw_nick,
+                slot_role=slot_role,
+            )
+        )
+
+    raw_pairs = raw.get("comparable_pairs") or []
+    if not isinstance(raw_pairs, list):
+        raise SchemaValidationError("A12 'comparable_pairs' must be a list.")
+    pairs: list[A12ComparablePairSpec] = []
+    for idx, p in enumerate(raw_pairs):
+        if not isinstance(p, Mapping):
+            parse_errors.append({"code": "invalid_comparable_pair", "detail": f"comparable_pairs[{idx}] not an object"})
+            continue
+        pid = _pick_str(p, "pair_id", "pairId") or f"pair_{idx + 1}"
+        nnick = _pick_str(p, "normalized_nickname", "normalizedNickname", "nickname") or ""
+        if nnick:
+            nnick = normalize_format(nnick, config=norm_cfg) or nnick
+        tattr = _pick_str(p, "target_attr", "attr_code", "attr") or "series"
+        ca = _pick_str(p, "case_id_a", "caseIdA") or ""
+        cb = _pick_str(p, "case_id_b", "caseIdB") or ""
+        if not ca or not cb:
+            parse_errors.append({"code": "invalid_comparable_pair", "pair_id": pid})
+            continue
+        pairs.append(
+            A12ComparablePairSpec(
+                pair_id=pid,
+                normalized_nickname=nnick,
+                target_attr=tattr,
+                case_id_a=ca,
+                case_id_b=cb,
+                brand_a=_pick_str(p, "brand_a", "brandA"),
+                brand_b=_pick_str(p, "brand_b", "brandB"),
+            )
+        )
+
+    min_pairs_raw = raw.get("min_comparable_pairs")
+    min_pairs: int | None = None
+    if min_pairs_raw is not None:
+        if isinstance(min_pairs_raw, int) and not isinstance(min_pairs_raw, bool):
+            min_pairs = min_pairs_raw
+        else:
+            parse_errors.append({"code": "invalid_min_comparable_pairs", "detail": repr(min_pairs_raw)})
+
+    exp_rel_raw = raw.get("expected_release")
+    exp_rel = dict(exp_rel_raw) if isinstance(exp_rel_raw, Mapping) else {}
+    req_nb = tuple(
+        dict(x) for x in (raw.get("required_nickname_brand_pairs") or []) if isinstance(x, Mapping)
+    )
+
+    return A12CaseSuite(
+        cases=tuple(parsed_cases),
+        comparable_pairs=tuple(pairs),
+        min_comparable_pairs=min_pairs,
+        expected_release=exp_rel,
+        required_nickname_brand_pairs=req_nb,
+        parse_errors=tuple(parse_errors),
+        schema_version=str(raw.get("schema_version") or "a12-cases-v1"),
+    )
+
+
+def load_a12_cases(path: str | Path, *, lexicon: ConceptLexicon | None = None) -> A12CaseSuite:
+    p = Path(path).expanduser().resolve()
+    return parse_a12_cases(json.loads(p.read_text(encoding="utf-8")), lexicon=lexicon)
