@@ -21,15 +21,23 @@ _TM_SENTINEL = "\uE000"
 _PUNCT_MAP = str.maketrans({
     "，": ",", "、": ",", "；": ";", "：": ":", "。": ".",
     "（": "(", "）": ")", "【": "[", "】": "]", "“": '"', "”": '"',
-    "「": '"', "」": '"', "‘": "'", "’": "'", "—": "-", "–": "-",
-    "－": "-", "−": "-", "•": "·", "・": "·", "∙": "·",
-    "／": "/", "＋": "+", "＊": "*", "×": "*",
+    "「": '"', "」": '"', "『": '"', "』": '"', "‘": "'", "’": "'",
+    "—": "-", "–": "-", "－": "-", "−": "-", "•": "·", "・": "·", "∙": "·",
+    "／": "/", "＋": "+", "＊": "*", "×": "*", "！": "!", "？": "?",
 })
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u200e\u200f\ufeff\u00ad\u2060]")
 _AROUND_PUNCT_RE = re.compile(r"\s*([,;:.()\[\]\"'\-·/+*])\s*")
 _BETWEEN_ZH_EN_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[a-z0-9])|(?<=[a-z0-9])\s+(?=[\u4e00-\u9fff])")
 _BETWEEN_ZH_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 _STANDALONE_TM_RE = re.compile(r"(?<![a-z0-9])\s*tm\s*(?![a-z0-9])")
+_RULE_DEF_LINE_RE = re.compile(r"^(?:#{1,6}\s+(?:\d+\.\s+)?|\d+\.\s+|-\s+)\*\*\[(R[1-9]\.\d+)\]([^\n]*)")
+_TABLE_SEP_RE = re.compile(r"^\s*\|(?:\s*:?-+:?\s*\|)+\s*$")
+_ITALIC_LABEL_RE = re.compile(r"(?:^|(?<=[\s\-:：]))\*([\u4e00-\u9fff][^*\/\n]{0,24}?)\*(?=$|[\s:：,，.。;；])")
+_LABEL_ONLY_SENT_RE = re.compile(r"^(?:虚构正反例|正反例|正例|反例|示例|例|易混例|易混边界|变更说明|适用于):?$")
+_VISUAL_UNDET_PAT = re.compile(
+    r"看图仍?不可辨|看图不可判|图像?(?:遮挡|反光|模糊)|图片不可判|五金(?:完全)?(?:被)?遮挡|分不清实际出售的是哪一件"
+)
+_GEM_UNNAMED_PAT = re.compile(r"见石(?:无名|无文本名称|[^.]*?(?:没写|未写)名称)")
 
 
 def normalize_key(text: str, trad_table: dict[int, str] | None = None) -> str:
@@ -53,6 +61,249 @@ def extract_rule_ids_from_md(text: str) -> set[str]:
     return set(re.findall(r"\b(R[1-9]\.\d+)\b", text))
 
 
+def normalize_rule_prose(text: str, trad_table: dict[int, str] | None = None) -> str:
+    """Normalize Markdown rule prose for semantic comparison (strip spaces, unify punctuation, NFKC, trad->simp)."""
+    if not text:
+        return ""
+    s = _ZERO_WIDTH_RE.sub("", text)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    lines: list[str] = []
+    for line in s.splitlines():
+        st = line.strip()
+        if not st or _TABLE_SEP_RE.match(st):
+            continue
+        st = re.sub(r"^(?:[-*+]|\d+\.)\s+", "", st)
+        if st.startswith("|") and st.endswith("|"):
+            st = re.sub(r"\s*\|\s*", ":", st.strip("|").strip())
+        lines.append(st)
+    s = "\n".join(lines).replace("**", "").replace("`", "")
+    s = _ITALIC_LABEL_RE.sub(r"\1", s)
+    s = unicodedata.normalize("NFKC", s).lower().translate(_PUNCT_MAP)
+    if trad_table:
+        s = s.translate(trad_table)
+    return re.sub(r"\s+", "", s)
+
+
+def extract_rule_blocks(md_text: str) -> tuple[dict[str, str], list[str]]:
+    """Extract per-rule Markdown blocks keyed by rule_id (R1.1-R9.6), ignoring code blocks and quotes."""
+    blocks: dict[str, list[str]] = {}
+    duplicates: list[str] = []
+    cur_id: str | None = None
+    in_code = False
+    for line in md_text.splitlines():
+        st = line.strip()
+        if st.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or line.lstrip().startswith(">"):
+            continue
+        m = _RULE_DEF_LINE_RE.match(line)
+        if m:
+            rid = m.group(1)
+            rest = re.sub(r"^.*?\*\*[:：]?\s*", "", m.group(2)).strip()
+            if rid in blocks:
+                duplicates.append(rid)
+            else:
+                blocks[rid] = []
+            cur_id = rid
+            if rest:
+                blocks[rid].append(rest)
+            continue
+        if cur_id is not None:
+            if re.match(r"^---+\s*$", st) or re.match(r"^#{1,6}\s+", st):
+                cur_id = None
+                continue
+            if not _TABLE_SEP_RE.match(st) and st:
+                blocks[cur_id].append(st)
+    return {k: "\n".join(v) for k, v in blocks.items()}, duplicates
+
+
+def split_rule_sentences(block_text: str, trad_table: dict[int, str] | None = None) -> list[tuple[str, str]]:
+    """Split a rule block into (raw_sentence, normalized_sentence) pairs outside parentheses."""
+    out: list[tuple[str, str]] = []
+    for raw_line in block_text.splitlines():
+        st = raw_line.strip()
+        if not st or _TABLE_SEP_RE.match(st):
+            continue
+        if st.startswith("|") and "标准大类" in st and "归类原则" in st:
+            continue
+        parts: list[str] = []
+        buf: list[str] = []
+        depth = 0
+        for ch in st:
+            if ch in "（([【":
+                depth += 1
+            elif ch in "）)]】":
+                depth = max(0, depth - 1)
+            if depth == 0 and ch in "。；;":
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+            else:
+                buf.append(ch)
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+        for p in parts:
+            np = normalize_rule_prose(p, trad_table=trad_table)
+            if len(np) < 4 or _LABEL_ONLY_SENT_RE.match(np):
+                continue
+            out.append((p, np))
+    return out
+
+
+def _has_visual_missing_contradiction(ns: str) -> bool:
+    """Return True if a normalized sentence maps visual undeterminability to MISSING (outside engine/gemstone)."""
+    if not _VISUAL_UNDET_PAT.search(ns):
+        return False
+    for m in re.finditer(r"(?<![a-z0-9_])missing(?![a-z0-9_])", ns):
+        prefix = ns[:m.start()]
+        if not prefix:
+            continue
+        last_comma_chunk = prefix.rsplit(",", 1)[-1]
+        if "引擎" in last_comma_chunk or "弃权" in last_comma_chunk:
+            continue
+        if _GEM_UNNAMED_PAT.search(prefix[-45:]):
+            continue
+        return True
+    return False
+
+
+def check_caliber_probes(
+    rule_texts_by_id: dict[str, str],
+    *,
+    source_label: str,
+    trad_table: dict[int, str] | None = None,
+    extra_non_code_text: str | None = None,
+) -> list[str]:
+    """Run targeted probes and contradiction guards for the 4 critical M0 calibers."""
+    errs: list[str] = []
+    r22_raw = rule_texts_by_id.get("R2.2", "")
+    r31_raw = rule_texts_by_id.get("R3.1", "")
+    r51_raw = rule_texts_by_id.get("R5.1", "")
+    r22 = normalize_rule_prose(r22_raw, trad_table=trad_table)
+    r31 = normalize_rule_prose(r31_raw, trad_table=trad_table)
+    r51 = normalize_rule_prose(r51_raw, trad_table=trad_table)
+
+    # Probe 1: 看图不可辨 -> 无法判定
+    if not re.search(r"真值.*?看图白名单属性.*?看图仍不可辨.*?分不清实际出售的是哪一件.*?无法判定.*?a5排除", r22):
+        errs.append(f"{source_label} R2.2 failed probe: 看图不可辨 -> 无法判定 (真值/A5排除)")
+    if not re.search(r"五金.*?遮挡.*?不可辨.*?真值.*?无法判定", r22):
+        errs.append(f"{source_label} R2.2 failed probe: hardware_color 五金遮挡/不可辨 -> 真值无法判定")
+    if not re.search(r"无法判定.*?看图白名单属性.*?看图仍不可辨.*?分不清实际出售的是哪一件", r31):
+        errs.append(f"{source_label} R3.1 failed probe: 看图不可辨 -> 无法判定")
+
+    for rid, rraw in (("R2.2", r22_raw), ("R3.1", r31_raw)):
+        for raw_s, ns in split_rule_sentences(rraw, trad_table=trad_table):
+            if _has_visual_missing_contradiction(ns):
+                errs.append(f"{source_label} {rid} contradicted visual->无法判定 with MISSING in: {raw_s!r}")
+
+    if extra_non_code_text:
+        for raw_s, ns in split_rule_sentences(extra_non_code_text, trad_table=trad_table):
+            if _has_visual_missing_contradiction(ns):
+                errs.append(f"{source_label} contradicted visual->无法判定 with MISSING in: {raw_s!r}")
+
+    # Probe 2: 引擎弃权
+    if not (
+        re.search(r"引擎[^.]*?无法确判[^.]*?弃权[^.]*?missing", r22)
+        and re.search(r"引擎弃权[^.]*?missing", r22)
+    ):
+        errs.append(f"{source_label} R2.2 failed probe: 引擎弃权 -> MISSING")
+    if not re.search(r"引擎[^.]*?无法确判[^.]*?弃权[^.]*?missing", r31):
+        errs.append(f"{source_label} R3.1 failed probe: 引擎弃权 -> MISSING")
+    if re.search(r'引擎(?:不得|禁止|不可)弃权|引擎[^.;,]{0,20}(?:记|填|判|输出)"?无法判定"?', f"{r22};{r31}"):
+        errs.append(f"{source_label} contradicted probe: 引擎弃权")
+
+    # Probe 3: 宝石见石无名 -> MISSING
+    if not re.search(r"gemstone[^.]*?见石[^.]*?(?:没写|未写)名称[^.]*?missing[^.]*?严禁[^.]*?猜[^.]*?钻石", r22):
+        errs.append(f"{source_label} R2.2 failed probe: 宝石见石无名 -> MISSING")
+    if not re.search(r"missing[^.]*?gemstone[^.]*?见石(?:无文本名称|[^.]*?(?:没写|未写)名称)", r31):
+        errs.append(f"{source_label} R3.1 failed probe: 宝石见石无名 -> MISSING")
+    if re.search(r'见石(?:但文本)?(?:没写|未写)名称[^.;,]{0,20}(?:记|填|判|输出)"?无法判定"?', f"{r22};{r31}"):
+        errs.append(f"{source_label} contradicted probe: 宝石见石无名 -> MISSING")
+
+    # Probe 4: 拼色取末尾颜色位
+    if not (
+        re.search(r'服装标题的描述里写"拼色"[^.]*?末尾颜色位[^.]*?取末尾颜色位', r51)
+        and re.search(r"只有颜色位本身写拼色[^.]*?才归拼色", r51)
+    ):
+        errs.append(f"{source_label} R5.1 failed probe: 拼色取末尾颜色位")
+    if re.search(r'标题[^.;,]{0,15}拼色[^.;,]{0,20}(?:一律|统一|全部|直接)归"?拼色"?|不取末尾颜色位', r51):
+        errs.append(f"{source_label} R5.1 contradicted probe: 拼色取末尾颜色位")
+
+    return errs
+
+
+def _strip_fenced_code_blocks(md_text: str) -> str:
+    out: list[str] = []
+    in_code = False
+    for line in md_text.splitlines():
+        if line.strip().startswith("```"):
+            in_code = not in_code
+            continue
+        if not in_code:
+            out.append(line)
+    return "\n".join(out)
+
+
+def check_guide_alignment(
+    *,
+    conv_md: str,
+    guide_md: str,
+    registry_ids: set[str],
+    trad_table: dict[int, str] | None = None,
+    guide_label: str = "GUIDE",
+) -> tuple[list[str], list[str]]:
+    """Verify rule-ID parity, normalized sentence-level containment, and caliber probes for a guide."""
+    errors: list[str] = []
+    checks: list[str] = []
+
+    guide_ids = extract_rule_ids_from_md(guide_md)
+    if guide_ids != registry_ids:
+        errors.append(
+            f"{guide_label} rule parity mismatch: missing_in_guide={sorted(registry_ids - guide_ids)}, "
+            f"extra_in_guide={sorted(guide_ids - registry_ids)}"
+        )
+    checks.append(f"guide_rule_parity({len(guide_ids)} rules)")
+
+    conv_blocks, conv_dups = extract_rule_blocks(conv_md)
+    guide_blocks, guide_dups = extract_rule_blocks(guide_md)
+    if conv_dups:
+        errors.append(f"conventions_v3.md has duplicate rule block definitions: {sorted(set(conv_dups))}")
+    if guide_dups:
+        errors.append(f"{guide_label} has duplicate rule block definitions: {sorted(set(guide_dups))}")
+    if set(guide_blocks) != registry_ids:
+        errors.append(
+            f"{guide_label} rule block definition mismatch: missing={sorted(registry_ids - set(guide_blocks))}, "
+            f"extra={sorted(set(guide_blocks) - registry_ids)}"
+        )
+
+    matched_rules = 0
+    for rid in sorted(registry_ids):
+        if rid not in conv_blocks or rid not in guide_blocks:
+            continue
+        guide_norm = normalize_rule_prose(guide_blocks[rid], trad_table=trad_table)
+        missing_sents = 0
+        for raw_s, norm_s in split_rule_sentences(conv_blocks[rid], trad_table=trad_table):
+            if norm_s not in guide_norm:
+                errors.append(f"{guide_label} rule {rid} missing or altered appendix sentence: {raw_s!r}")
+                missing_sents += 1
+        if missing_sents == 0:
+            matched_rules += 1
+    checks.append(f"guide_rule_text_alignment({matched_rules}/{len(registry_ids)} rules)")
+
+    probe_errs = check_caliber_probes(
+        guide_blocks,
+        source_label=guide_label,
+        trad_table=trad_table,
+        extra_non_code_text=_strip_fenced_code_blocks(guide_md),
+    )
+    errors.extend(probe_errs)
+    checks.append("guide_caliber_probes(4 probes)")
+    return errors, checks
+
+
 def is_ancestor(by_id: dict[str, dict], child_id: str, ancestor_id: str) -> bool:
     cur = by_id[child_id].get("parent_concept_id")
     seen = set()
@@ -66,11 +317,11 @@ def is_ancestor(by_id: dict[str, dict], child_id: str, ancestor_id: str) -> bool
     return False
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Check alignment across conventions_v3, lexicon JSONs, truth_schema, and annotation guide.")
     ap.add_argument("--public-dir", default="/root/attr-public/v3", help="Public lexicon v3 directory")
-    ap.add_argument("--guide", default=None, help="Optional ANNOTATION_GUIDE.md path to check rule parity")
-    args = ap.parse_args()
+    ap.add_argument("--guide", default=None, help="Optional ANNOTATION_GUIDE.md path to check rule parity & prose alignment")
+    args = ap.parse_args(argv)
 
     pub = Path(args.public_dir)
     manifest = json.loads((pub / "manifest.json").read_text(encoding="utf-8"))
@@ -117,7 +368,7 @@ def main() -> int:
                     errors.append(f"Leak pattern {lname} matched in {p.name}: {m.group(0)}")
     checks.append("zero_leakage_scan")
 
-    # 3. Rule ID parity across normalization_and_rules.json, conventions_v3.md, concepts, open_rules, and GUIDE
+    # 3. Rule ID parity, prose alignment, and caliber probes across normalization_and_rules.json, conventions_v3.md, concepts, open_rules, and GUIDE
     registry_ids = {r["rule_id"] for r in rules_doc["rules"]}
     conv_ids = extract_rule_ids_from_md(conv_md)
     conv_strict_defs = set(re.findall(r"\*\*\[(R[1-9]\.\d+)\]", conv_md))
@@ -131,6 +382,32 @@ def main() -> int:
             f"Rule mention mismatch rules vs conventions_v3: diff={sorted(registry_ids ^ conv_ids)}"
         )
 
+    conv_blocks, conv_dups = extract_rule_blocks(conv_md)
+    if conv_dups:
+        errors.append(f"conventions_v3.md duplicate rule block definitions: {sorted(set(conv_dups))}")
+    if set(conv_blocks) != registry_ids:
+        errors.append(
+            f"conventions_v3.md rule block definition mismatch: missing={sorted(registry_ids - set(conv_blocks))}, "
+            f"extra={sorted(set(conv_blocks) - registry_ids)}"
+        )
+    errors.extend(
+        check_caliber_probes(
+            conv_blocks,
+            source_label="conventions_v3.md",
+            trad_table=trad_table,
+            extra_non_code_text=_strip_fenced_code_blocks(conv_md),
+        )
+    )
+    rules_stmt_by_id = {r["rule_id"]: str(r.get("statement", "")) for r in rules_doc["rules"]}
+    errors.extend(
+        check_caliber_probes(
+            rules_stmt_by_id,
+            source_label="normalization_and_rules.json",
+            trad_table=trad_table,
+        )
+    )
+    checks.append("appendix_caliber_probes(4 probes)")
+
     for c in concepts_doc["concepts"]:
         for rref in c.get("rule_refs", []):
             if rref not in registry_ids:
@@ -141,13 +418,20 @@ def main() -> int:
                 errors.append(f"Open attr {oa} references unknown rule {rref}")
 
     if args.guide:
-        guide_txt = Path(args.guide).read_text(encoding="utf-8")
-        guide_ids = extract_rule_ids_from_md(guide_txt)
-        if guide_ids != registry_ids:
-            errors.append(
-                f"GUIDE rule parity mismatch: missing_in_guide={sorted(registry_ids - guide_ids)}, extra_in_guide={sorted(guide_ids - registry_ids)}"
+        guide_path = Path(args.guide)
+        if not guide_path.is_file():
+            errors.append(f"GUIDE file not found: {guide_path}")
+        else:
+            guide_txt = guide_path.read_text(encoding="utf-8")
+            guide_errs, guide_checks = check_guide_alignment(
+                conv_md=conv_md,
+                guide_md=guide_txt,
+                registry_ids=registry_ids,
+                trad_table=trad_table,
+                guide_label=guide_path.name,
             )
-        checks.append(f"guide_rule_parity({len(guide_ids)} rules)")
+            errors.extend(guide_errs)
+            checks.extend(guide_checks)
     checks.append(f"appendix_rule_parity({len(registry_ids)} rules)")
 
     # 4. Open attributes MUST NOT be enumerated in concepts.json

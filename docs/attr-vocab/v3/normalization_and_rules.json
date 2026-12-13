@@ -1,5 +1,5 @@
 {
-  "version": "3.0.5",
+  "version": "3.0.6",
   "normalization_algorithm": {
     "rule_id": "R9.1",
     "punct_map": {

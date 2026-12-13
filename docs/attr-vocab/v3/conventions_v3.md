@@ -1,9 +1,9 @@
 # 全品类属性抽取与分组标注口径（公开规格附录 v3）
 
-本附录为全品类属性抽取的公开单一真相源口径（版本 `3.0.5`），依据 `product-hub/docs/attr-spec.md`、`product-hub/docs/attr-spec-conventions.md`、`product-hub/docs/design/attr-m0-redesign.md`、`product-hub/docs/design/attr-m0-redesign-review.md` 与评测标注规范整理。所有规则采用统一规则编号（`R1.1`–`R9.6`），与标注规范 GUIDE 及机器校验文件严格一一对应；本目录及本文档**不含任何具体评测样本 id、原文证据、图片或频次**（[R9.5]）。以下示例均采用**完全虚构**的商品名、数值与型号。
+本附录为全品类属性抽取的公开单一真相源口径（版本 `3.0.6`），依据 `product-hub/docs/attr-spec.md`、`product-hub/docs/attr-spec-conventions.md`、`product-hub/docs/design/attr-m0-redesign.md`、`product-hub/docs/design/attr-m0-redesign-review.md` 与评测标注规范整理。所有规则采用统一规则编号（`R1.1`–`R9.6`），与标注规范 GUIDE 及机器校验文件严格一一对应；本目录及本文档**不含任何具体评测样本 id、原文证据、图片或频次**（[R9.5]）。以下示例均采用**完全虚构**的商品名、数值与型号。
 
 ## 引用公开文件清单（`/root/attr-public/v3/`）
-- `concepts.json`：全品类公开概念词表 v3.0.5（含概念 id、标准写法、同义写法、所属大类、适用属性/品类、品牌作用域 `brand_scope`/`export_global_key`、规格上下位父子边 `parent_concept_id` 及旧到新 `id_mappings`；[R9.5]）。
+- `concepts.json`：全品类公开概念词表 v3.0.6（含概念 id、标准写法、同义写法、所属大类、适用属性/品类、品牌作用域 `brand_scope`/`export_global_key`、规格上下位父子边 `parent_concept_id` 及旧到新 `id_mappings`；[R9.5]）。
 - `open_value_rules.json`：开放取值属性（`model_code`、`movement_model` 与 8 项 A4 硬参数）的确定性解析、合法性校验与比对归一规则（[R4.4]、[R4.5]、[R7.1]）。
 - `normalization_and_rules.json`：格式归一参数、`R1.1`–`R9.6` 规则结构化注册表及合成测试向量（[R9.1]）。
 - `truth_schema_v3.json`：封存真值 JSON Schema（Draft 2020-12；含 `missing_slot` 定义、属性到图部位 `part` 约束，以及 `is_disputed_visual=true` 时必填归一化矩形框 `bbox_norm`；[R9.5]、[R9.6]）。

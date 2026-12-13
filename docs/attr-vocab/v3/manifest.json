@@ -1,6 +1,6 @@
 {
-  "version": "3.0.5",
-  "generated_at": "2026-12-13T03:21:43.095569+00:00",
+  "version": "3.0.6",
+  "generated_at": "2026-12-13T04:12:31.586172+00:00",
   "source_provenance": [
     "product-hub/docs/attr-spec.md",
     "product-hub/docs/attr-spec-conventions.md",
@@ -43,16 +43,16 @@
   "total_rules": 33,
   "files": {
     "concepts.json": {
-      "sha256": "035860611a8343bdf44c42a02d2d87c1c54401de1f55c58e126c28e1a3db1781"
+      "sha256": "9dc7df579af152070e4e9bf37fdf0e20167f5af5a746b619fbe3b3411aa89604"
     },
     "open_value_rules.json": {
-      "sha256": "799b0e093d2d7cf39620c9726e1bbcfd2cf24fffd592354422e934dec98c4453"
+      "sha256": "d02c7467b060a20248b52929bf426c0acdaace354757329bc2855bc409b284be"
     },
     "normalization_and_rules.json": {
-      "sha256": "4af11f45af0484bacbaca661fb353f2d60047114c0b0a7483d150f1b971bda37"
+      "sha256": "8d7af3f7e501eda57126ac7dc664393682adfdeb857d09f4d31d87f97b94e3fd"
     },
     "conventions_v3.md": {
-      "sha256": "307b3ec1dfc8a09faf31784e289c5ecd0e2d0545313cc0b23a2bd587c116c306"
+      "sha256": "1e4affc28749a3d5a17c7edb11ad01c76009673d409063df6250bb7709e68e9c"
     },
     "truth_schema_v3.json": {
       "sha256": "9e1db3ca8686b29dc03ab8716bff4e6677fbc8b031107e093ec4e3fdb5ca1531"
