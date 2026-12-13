@@ -116,6 +116,13 @@ async def run_single_v4(
     calls_4b_text = 0
     calls_4b_image = 0
     calls_9b_text = 0
+    call_tracker: dict[str, int] = {
+        "calls9bText": 0,
+        "calls9bVisual": 0,
+        "calls4b": 0,
+        "calls4bText": 0,
+        "calls4bImage": 0,
+    }
     failed_step: str | None = None
 
     bundle = getattr(model_client, "replay_bundle", None)
@@ -144,14 +151,13 @@ async def run_single_v4(
         scope_cm = nullcontext(None)
 
     def _build_failed_result(exc: ModelClientError) -> dict[str, Any]:
-        nonlocal calls_4b, calls_9b_text
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         err_type = getattr(exc, "error_type", "client_error")
         err_msg = str(exc)
-        if failed_step == "route":
-            calls_4b = max(calls_4b, 1)
-        elif failed_step == "text_extract":
-            calls_9b_text = max(calls_9b_text, 1)
+        eff_calls_4b = max(calls_4b, int(call_tracker.get("calls4b", 0)))
+        eff_calls_4b_text = max(calls_4b_text, int(call_tracker.get("calls4bText", 0)))
+        eff_calls_4b_image = max(calls_4b_image, int(call_tracker.get("calls4bImage", 0)))
+        eff_calls_9b_text = max(calls_9b_text, int(call_tracker.get("calls9bText", 0)))
 
         failed_result: dict[str, Any] = {
             "recordId": record_id,
@@ -165,11 +171,11 @@ async def run_single_v4(
             "failedStep": failed_step or "unknown",
             "errorMessage": err_msg,
             "calls": {
-                "calls9bText": calls_9b_text,
+                "calls9bText": eff_calls_9b_text,
                 "calls9bVisual": 0,
-                "calls4b": calls_4b,
-                "calls4bText": calls_4b_text,
-                "calls4bImage": calls_4b_image,
+                "calls4b": eff_calls_4b,
+                "calls4bText": eff_calls_4b_text,
+                "calls4bImage": eff_calls_4b_image,
             },
             "spanStats": {"checked": 0, "directHit": 0, "fallbackHit": 0, "rejected": 0, "byAttr": {}},
             "contentHash": content_hash,
@@ -223,6 +229,7 @@ async def run_single_v4(
                     sem_secondary=sem_secondary,
                     allow_visual_routing=allow_visual_routing,
                     strict_image_faults=strict_image_faults,
+                    call_tracker=call_tracker,
                 )
                 calls_4b = int(route_res.get("calls4b") or 0)
                 calls_4b_text = int(route_res.get("calls4bText") or 0)
@@ -266,6 +273,7 @@ async def run_single_v4(
                             binding=binding,
                             model_client=model_client,
                             sem_primary=sem_primary,
+                            call_tracker=call_tracker,
                         )
                     calls_9b_text = int(extract_res.get("calls9bText") or 0)
                     node_path = [

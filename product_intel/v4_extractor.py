@@ -1465,6 +1465,7 @@ async def extract_branch_attributes_v4(
     binding: dict[str, Any] | None,
     model_client: ModelClient,
     sem_primary: asyncio.Semaphore | None = None,
+    call_tracker: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Run V4 structured direct read + optional single 9B pure-text joint extraction + CPU audit."""
     if branch.terminal or not branch.effective_attrs:
@@ -1518,6 +1519,8 @@ async def extract_branch_attributes_v4(
         user_msg = f"Product listing:\n{listing_str}"
 
         async def _invoke_9b() -> Any:
+            if call_tracker is not None:
+                call_tracker["calls9bText"] = int(call_tracker.get("calls9bText", 0)) + 1
             return await model_client.chat_completion(
                 static_system_prompt=sys_prompt,
                 user_content=user_msg,
@@ -2697,7 +2700,7 @@ async def extract_branch_attributes_v4(
                     if not re.search(r"\d", cand_tok):
                         continue
                     # Walk leftwards across immediately preceding valid space-separated code segments
-                    # (e.g. "654321 AAA01" or "AS1160 B04852 94305" when scanning right-to-left)
+                    # (e.g. "654321 AAA01" or "XX1234 Y00001 99999" when scanning right-to-left)
                     anchor_tok = cand_tok
                     anchor_start = m_tok.start(1)
                     if pcfg.get("extendSpaceCodeSegments"):

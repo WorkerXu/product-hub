@@ -35,7 +35,8 @@ from product_intel.v4_profile import CompiledV4Profile
 
 _NESTED_SEG_SPLIT_RE = re.compile(r"[;；\n]+")
 _NESTED_KV_RE = re.compile(r"^([^:：]{1,32})\s*[:：]\s*(.+)$")
-_THRESHOLD_NUM_UNIT_RE = re.compile(r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*([A-Za-z\u4e00-\u9fff]*)")
+_THRESHOLD_CLAUSE_SPLIT_RE = re.compile(r"[,，;；\n/／]+")
+_THRESHOLD_NUM_UNIT_RE = re.compile(r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*([A-Za-z][A-Za-z0-9]*|[\u4e00-\u9fff]+)?")
 _IMAGE_FETCH_FAULT_STATUSES = frozenset(
     {
         "download_timeout",
@@ -53,37 +54,96 @@ def _extract_max_converted_measure(
     raw_val: Any,
     unit_conversions: dict[str, float],
     default_unit: str = "",
+    *,
+    require_explicit_unit: bool = True,
 ) -> float | None:
-    """Parse one or more numeric axes from a structured field and return max converted scalar."""
+    """Parse one or more numeric axes from a structured field and return max converted scalar.
+
+    Only units explicitly declared in `unit_conversions` are accepted. Numbers carrying an
+    explicit unknown/non-matching unit (e.g. weight) are always ignored and never inherit
+    another axis's unit or `default_unit`. When `require_explicit_unit` is True, bare numbers
+    without a declared unit (or without a trailing declared unit in the same axis expression)
+    are ignored.
+    """
     s = nfkc_clean(raw_val)
     if not s:
         return None
     conv_map = {nfkc_clean(k).casefold(): float(v) for k, v in (unit_conversions or {}).items() if nfkc_clean(k)}
-    matches = list(_THRESHOLD_NUM_UNIT_RE.finditer(s))
-    if not matches:
+    if not conv_map:
         return None
-    shared_u = ""
-    for m in reversed(matches):
-        u_cand = nfkc_clean(m.group(2)).casefold()
-        if u_cand and u_cand in conv_map:
-            shared_u = u_cand
-            break
-    if not shared_u and default_unit:
+    cjk_keys = sorted((k for k in conv_map if any("\u4e00" <= ch <= "\u9fff" for ch in k)), key=len, reverse=True)
+    ascii_keys = sorted((k for k in conv_map if k.isascii()), key=len, reverse=True)
+    unit_x_alt = "".join(rf"(?<={re.escape(k)})[xX](?=\s*\d)|" for k in ascii_keys)
+    axis_split_re = re.compile(
+        rf"\s*(?:[×*＊]|{unit_x_alt}(?<![A-Za-z])[xX](?=\s*(?:\d|[^\d\s,]{{1,4}}\s*[:：=]?\s*\d))|\bby\b)\s*",
+        flags=re.IGNORECASE,
+    )
+    fallback_unit = ""
+    if not require_explicit_unit and default_unit:
         du = nfkc_clean(default_unit).casefold()
         if du in conv_map:
-            shared_u = du
+            fallback_unit = du
+
+    def _match_declared_unit(tail: str) -> tuple[str | None, bool]:
+        """Return (matched_unit_key, has_explicit_unit_token)."""
+        t = nfkc_clean(tail).casefold()
+        if not t:
+            return (None, False)
+        if t.isascii():
+            return (t if t in conv_map else None, True)
+        for ck in cjk_keys:
+            if t.startswith(ck):
+                return (ck, True)
+        return (None, True)
+
     vals: list[float] = []
-    for m in matches:
-        num_s = m.group(1).replace(",", "")
-        try:
-            num = float(num_s)
-        except ValueError:
+    for clause in _THRESHOLD_CLAUSE_SPLIT_RE.split(s):
+        clause = clause.strip()
+        if not clause:
             continue
-        u_raw = nfkc_clean(m.group(2)).casefold()
-        eff_u = u_raw if (u_raw and u_raw in conv_map) else shared_u
-        if not eff_u or eff_u not in conv_map:
+        axis_segs = [seg.strip() for seg in axis_split_re.split(clause) if seg.strip()]
+        if not axis_segs:
             continue
-        vals.append(num * conv_map[eff_u])
+        if len(axis_segs) >= 2:
+            # Multi-axis expression (e.g. "12 x 15 u"): each segment represents one axis.
+            # Bare axes may share a trailing valid declared unit from the same axis expression,
+            # while any axis with an explicit non-matching unit (e.g. "120w") is rejected.
+            seg_entries: list[tuple[float, str | None, bool]] = []
+            for seg in axis_segs:
+                ms = list(_THRESHOLD_NUM_UNIT_RE.finditer(seg))
+                if not ms:
+                    continue
+                m = ms[-1]
+                try:
+                    num = float(m.group(1).replace(",", ""))
+                except ValueError:
+                    continue
+                matched_u, has_u = _match_declared_unit(m.group(2) or "")
+                seg_entries.append((num, matched_u, has_u))
+            shared_axis_u = ""
+            for _, matched_u, _ in reversed(seg_entries):
+                if matched_u:
+                    shared_axis_u = matched_u
+                    break
+            for num, matched_u, has_u in seg_entries:
+                if matched_u:
+                    vals.append(num * conv_map[matched_u])
+                elif not has_u:
+                    eff_u = shared_axis_u or fallback_unit
+                    if eff_u:
+                        vals.append(num * conv_map[eff_u])
+        else:
+            # Single non-axis clause (e.g. "135u", "40u 120w", "135"): evaluate each token strictly.
+            for m in _THRESHOLD_NUM_UNIT_RE.finditer(axis_segs[0]):
+                try:
+                    num = float(m.group(1).replace(",", ""))
+                except ValueError:
+                    continue
+                matched_u, has_u = _match_declared_unit(m.group(2) or "")
+                if matched_u:
+                    vals.append(num * conv_map[matched_u])
+                elif not has_u and fallback_unit:
+                    vals.append(num * conv_map[fallback_unit])
     return max(vals) if vals else None
 
 
@@ -568,6 +628,7 @@ def route_cpu(
         gt_num = float(gt_val)
         u_conv = rule.get("unitConversions") or {}
         def_u = str(rule.get("defaultUnit") or "").strip()
+        req_explicit_u = bool(rule.get("requireExplicitUnit", not bool(def_u)))
         cand_vals: list[tuple[str, Any]] = []
         if isinstance(raw_item, dict):
             for fk in rule.get("fields") or []:
@@ -579,7 +640,12 @@ def route_cpu(
             if nv:
                 cand_vals.append((str(nk), nv))
         for src_k, raw_v in cand_vals:
-            max_v = _extract_max_converted_measure(raw_v, u_conv, default_unit=def_u)
+            max_v = _extract_max_converted_measure(
+                raw_v,
+                u_conv,
+                default_unit=def_u,
+                require_explicit_unit=req_explicit_u,
+            )
             if max_v is not None and max_v > gt_num:
                 target_ov = str(rule.get("targetCategory") or terminal_cat).strip() or terminal_cat
                 trace["terminalThresholdOverride"] = {"field": src_k, "value": max_v, "gt": gt_num}
@@ -840,6 +906,7 @@ async def route_record_v4(
     sem_secondary: asyncio.Semaphore | None = None,
     allow_visual_routing: bool = True,
     strict_image_faults: bool = False,
+    call_tracker: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Execute V4 primary sale-object routing: CPU first, at most ONE 4B call on ambiguity."""
     cpu_res = route_cpu(compiled, record, field_texts, nested_kv, binding)
@@ -854,6 +921,14 @@ async def route_record_v4(
             "calls4bImage": 0,
             "trace": cpu_res["trace"],
         }
+
+    # V4 budget invariant: ambiguous routing MUST use the secondary 4B model and never
+    # silently fall back to the primary 9B model (at most 1x 4B and 1x 9B per record).
+    if not model_client.has_secondary_model():
+        raise ModelClientError(
+            "Secondary 4B routing model is unavailable; refusing to fall back to primary 9B model.",
+            error_type="secondary_model_unavailable",
+        )
 
     sys_prompt, schema = build_v4_route_prompt_and_schema(compiled)
     use_image = bool(allow_visual_routing and cpu_res.get("needImage") and images)
@@ -973,10 +1048,16 @@ async def route_record_v4(
             )
 
         async def _invoke_4b() -> Any:
+            if call_tracker is not None:
+                call_tracker["calls4b"] = int(call_tracker.get("calls4b", 0)) + 1
+                if image_used:
+                    call_tracker["calls4bImage"] = int(call_tracker.get("calls4bImage", 0)) + 1
+                else:
+                    call_tracker["calls4bText"] = int(call_tracker.get("calls4bText", 0)) + 1
             return await model_client.chat_completion(
                 static_system_prompt=sys_prompt,
                 user_content=user_content,
-                tier="advanced" if model_client.has_secondary_model() else "default",
+                tier="advanced",
                 thinking=False,
                 expect_json=True,
                 max_completion_tokens_override=220,

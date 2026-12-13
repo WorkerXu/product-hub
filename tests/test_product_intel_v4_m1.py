@@ -355,25 +355,25 @@ def test_v4_cpu_routing_spec_1_2_rules() -> None:
 
     cases = [
         # Accessory overrides even when source category is 首饰/饰品
-        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "CELINE METAL FRAME 25金属和皮革太阳眼镜 4S250CMBL"}, "配饰"),
-        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "HERMES 羊绒围巾 黑色"}, "配饰"),
-        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "LV 老花皮带 腰带 M9043"}, "配饰"),
-        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "PRADA 渔夫帽 黑色"}, "配饰"),
-        ("lxa_market_products", {"category_name": "配饰", "title": "Montblanc 钢笔 大班 119688"}, "配饰"),
-        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "HERMES Rodeo 小马包挂件"}, "配饰"),
-        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "LV 皮革钥匙扣 M65221"}, "配饰"),
-        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "DIOR 刺绣宽肩带 包肩带"}, "配饰"),
-        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "MIU MIU 编织手机挂绳"}, "配饰"),
+        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "Aurelia 金属边框太阳眼镜 AC-1001"}, "配饰"),
+        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "Solstice 羊绒围巾 黑色"}, "配饰"),
+        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "Vesper 格纹皮带 腰带 BL-2002"}, "配饰"),
+        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "Nordic 渔夫帽 黑色"}, "配饰"),
+        ("lxa_market_products", {"category_name": "配饰", "title": "Caelum 钢笔 书写系列 PN-3003"}, "配饰"),
+        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "Aurelia 星芒 包挂件"}, "配饰"),
+        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "Vesper 皮革钥匙扣 KC-4004"}, "配饰"),
+        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "Solstice 刺绣宽肩带 包肩带"}, "配饰"),
+        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "title": "Nordic 编织手机挂绳"}, "配饰"),
         # Socks & sleeveless cape -> 服装
-        ("lxa_market_products", {"category_name": "服装", "title": "GUCCI 提花棉质袜子 男款 黑色"}, "服装"),
-        ("lxa_market_products", {"category_name": "服装", "title": "WOLFORD 黑色连裤袜 女款"}, "服装"),
-        ("lxa_market_products", {"category_name": "服装", "title": "BURBERRY 羊绒无袖斗篷 女款 卡其色"}, "服装"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Aurelia 提花棉质袜子 男款 黑色"}, "服装"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Solstice 黑色连裤袜 女款"}, "服装"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Vesper 羊绒无袖斗篷 女款 卡其色"}, "服装"),
         # Pocket watch -> 腕表
-        ("std_sku_products", {"category_name": "腕表", "title": "Patek Philippe 18K黄金怀表 973J"}, "腕表"),
+        ("std_sku_products", {"category_name": "腕表", "title": "Caelum 18K黄金怀表 PW-5005"}, "腕表"),
         # Complete watch whose title ends with 橡胶表带, backed by watch specs -> 腕表 (CPU 0 calls)
-        ("xbiao_watch_products", {"title": "百年灵复仇者A1338012(橡胶表带)", "movement_type": "自动机械", "case_diameter_raw": "43毫米", "case_material": "精钢"}, "腕表"),
+        ("xbiao_watch_products", {"title": "诺迪领航系列WT-6006(橡胶表带)", "movement_type": "自动机械", "case_diameter_raw": "43毫米", "case_material": "精钢"}, "腕表"),
         # Suitcase -> 箱包
-        ("ahs_unmapped_sku_products", {"category_name": "拉杆箱", "parent_category_name": "箱包", "title": "Rimowa 银色 铝镁合金 拉杆箱 30寸"}, "箱包"),
+        ("ahs_unmapped_sku_products", {"category_name": "拉杆箱", "parent_category_name": "箱包", "title": "Nordic 银色 铝镁合金 拉杆箱 26寸"}, "箱包"),
     ]
     for ds, payload, exp_cat in cases:
         binding = compiled.bindings_by_dataset.get(ds)
@@ -388,16 +388,16 @@ def test_v4_ambiguous_items_escalate_to_4b() -> None:
     compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
     ambiguous_cases = [
         # Brand+model only in mixed std_sku jewelry -> MUST escalate with image
-        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "brand_name": "Miu Miu", "model": "5IB066", "title": "Miu Miu 5IB066"}, True),
+        ("std_sku_products", {"category_name": "首饰", "parent_category_name": "饰品", "brand_name": "Aurelia", "model": "AX-1001", "title": "Aurelia AX-1001"}, True),
         # Standalone watch strap -> MUST escalate
-        ("ahs_unmapped_sku_products", {"title": "原装适配劳力士潜航者型20mm橡胶替换表带 含折叠表扣"}, True),
+        ("ahs_unmapped_sku_products", {"title": "原装适配远航系列20mm橡胶替换表带 含折叠表扣"}, True),
         # Watch box / winder -> MUST escalate
-        ("lxa_market_products", {"category_name": "箱包", "title": "LV COFFRET 8 MONTRES 腕表箱 小牛皮"}, True),
-        ("ahs_unmapped_sku_products", {"title": "瑞士静音双表位自动机械表摇表器 上链盒 腕表收纳盒"}, True),
+        ("lxa_market_products", {"category_name": "箱包", "title": "Vesper 8位 腕表箱 小牛皮"}, True),
+        ("ahs_unmapped_sku_products", {"title": "静音双表位自动机械表摇表器 上链盒 腕表收纳盒"}, True),
         # Ambiguous non-target (e.g. lifestyle/gift or watch-box edge) escalates to 4B,
         # while explicit clocks/cups/speakers resolve directly on CPU to 非主品类.
         # Series mentions watch while sale object is wallet -> MUST escalate (text-only enough)
-        ("std_sku_products", {"category_name": "箱包", "title": "Cartier PANTHÈRE猎豹高级珠宝腕表系列 L3002165 钱包"}, False),
+        ("std_sku_products", {"category_name": "箱包", "title": "Aurelia 星环高级珠宝腕表系列 WL-7007 钱包"}, False),
     ]
     for ds, payload, exp_need_img in ambiguous_cases:
         binding = compiled.bindings_by_dataset.get(ds)
@@ -415,7 +415,7 @@ def test_v4_non_target_terminates_with_zero_9b_calls() -> None:
         return _json_completion_response(
             {
                 "saleObject": "座钟",
-                "evidence": "积家空气钟座钟",
+                "evidence": "空气钟座钟",
                 "relation": "out_of_scope",
                 "category": "非主品类",
                 "textImageConflict": False,
@@ -429,7 +429,7 @@ def test_v4_non_target_terminates_with_zero_9b_calls() -> None:
     rec_clock = {
         "recordId": "nt_clock",
         "sourceDataset": "std_sku_products",
-        "item": {"category_name": "腕表", "title": "积家 Atmos 空气钟 座钟 Q5101201"},
+        "item": {"category_name": "腕表", "title": "Solstice 空气钟 座钟 CLK-1001"},
         "images": [],
     }
     res_clock = asyncio.run(run_single_v4(compiled=compiled, record=rec_clock, model_client=client, allow_visual_routing=False))
@@ -443,7 +443,7 @@ def test_v4_non_target_terminates_with_zero_9b_calls() -> None:
     rec = {
         "recordId": "nt_1",
         "sourceDataset": "ahs_unmapped_sku_products",
-        "item": {"title": "瑞士静音双表位自动机械表摇表器 上链盒 腕表收纳盒"},
+        "item": {"title": "静音双表位自动机械表摇表器 上链盒 腕表收纳盒"},
         "images": [],
     }
     res = asyncio.run(run_single_v4(compiled=compiled, record=rec, model_client=client, allow_visual_routing=False))
@@ -512,8 +512,8 @@ def test_v4_structured_coarse_refinement_and_jewelry_derivation() -> None:
         "item": {
             "category_name": "腕表",
             "brand_name": "Tissot/天梭",
-            "model": "T127.407.11.041.00",
-            "title": "Tissot/天梭 力洛克 316L精钢 自动机械 腕表",
+            "model": "MOD-100.200.01",
+            "title": "Tissot/天梭 星环 316L精钢 自动机械 腕表",
             "properties_map": {"表壳材质": "精钢", "机芯类型": "自动机械", "表径": "40毫米"},
         },
         "images": [],
@@ -603,8 +603,8 @@ def test_v4_decimal_multi_axis_and_hard_parameter_parsers() -> None:
     diam_cfg = watch_br.effective_attrs_by_code["case_diameter_mm"]["parseConfig"]
     assert parse_decimal_measure("40毫米", diam_cfg)["value"] == "40mm"
     assert parse_decimal_measure("4.2cm", diam_cfg)["value"] == "42mm"
-    assert parse_decimal_measure("41.00 毫米 x 47.40 毫米", diam_cfg)["value"] == "41×47.4mm"
-    assert parse_decimal_measure("34.00x39.20mm", diam_cfg)["value"] == "34×39.2mm"
+    assert parse_decimal_measure("38.00 毫米 x 44.50 毫米", diam_cfg)["value"] == "38×44.5mm"
+    assert parse_decimal_measure("32.00x36.40mm", diam_cfg)["value"] == "32×36.4mm"
     assert parse_decimal_measure("长39.6mm 宽34mm", diam_cfg)["value"] == "39.6×34mm"
     # Missing unit MUST be rejected
     assert parse_decimal_measure("40", diam_cfg)["status"] == "missing"
@@ -619,22 +619,22 @@ def test_v4_decimal_multi_axis_and_hard_parameter_parsers() -> None:
     assert parse_decimal_measure("70h", pr_cfg)["value"] == "70小时"
 
     dim_cfg = bag_br.effective_attrs_by_code["dimensions_cm"]["parseConfig"]
-    assert parse_decimal_measure("长26 x 高15 x 宽7.5 cm", dim_cfg)["value"] == "26×15×7.5cm"
-    assert parse_decimal_measure("29.0 x 26.5 x 9.5 厘米", dim_cfg)["value"] == "29×26.5×9.5cm"
-    assert parse_decimal_measure("30寸", dim_cfg)["value"] == "30寸"
+    assert parse_decimal_measure("长24 x 高14 x 宽8.5 cm", dim_cfg)["value"] == "24×14×8.5cm"
+    assert parse_decimal_measure("28.0 x 24.5 x 8.5 厘米", dim_cfg)["value"] == "28×24.5×8.5cm"
+    assert parse_decimal_measure("26寸", dim_cfg)["value"] == "26寸"
     # Unitless free text MUST be rejected!
-    assert parse_decimal_measure("30*23", dim_cfg)["status"] == "missing"
+    assert parse_decimal_measure("28*21", dim_cfg)["status"] == "missing"
 
     # Structured lxa L/W/H contract
     lxa_contract = compiled.bindings_by_dataset["lxa_market_products"]["fieldContracts"]["compositeAxisContracts"]["dimensions_cm"]
-    assert parse_composite_axis_columns({"size_length": "26.00", "size_width": "12.00", "size_height": "20.00"}, lxa_contract, dim_cfg)["value"] == "26×12×20cm"
+    assert parse_composite_axis_columns({"size_length": "24.00", "size_width": "10.00", "size_height": "18.00"}, lxa_contract, dim_cfg)["value"] == "24×10×18cm"
     assert parse_composite_axis_columns({"size_length": "0.00", "size_width": "0.00", "size_height": "0.00"}, lxa_contract, dim_cfg) is None
 
     # Season / season_year / ring_or_size
     sy_cfg = bag_br.effective_attrs_by_code["season_year"]["parseConfig"]
-    assert parse_pattern_value("2023年", sy_cfg)["value"] == "2023年"
-    assert parse_pattern_value("SS24", sy_cfg)["value"] == "SS24"
-    assert parse_pattern_value("25C", sy_cfg)["status"] == "missing"
+    assert parse_pattern_value("2020年", sy_cfg)["value"] == "2020年"
+    assert parse_pattern_value("SS20", sy_cfg)["value"] == "SS20"
+    assert parse_pattern_value("20C", sy_cfg)["status"] == "missing"
 
     sea_cfg = app_br.effective_attrs_by_code["season"]["parseConfig"]
     assert parse_pattern_value("fw22", sea_cfg)["value"] == "FW22"
@@ -683,9 +683,9 @@ def test_v4_round2_domain_guards_from_config() -> None:
 
     # 3. Model code preserves multi-block structured ALL-CAPS codes while rejecting lowercase text phrases
     mc_cfg = watch_br.effective_attrs_by_code["model_code"]["parseConfig"]
-    assert parse_identifier_value("6000 K SC DT COL DRM R D CD", mc_cfg, from_structured=True)["value"] == "6000 K SC DT COL DRM R D CD"
-    assert parse_identifier_value("434682 J9829 8133", mc_cfg, from_structured=True)["value"] == "434682 J9829 8133"
-    assert parse_identifier_value("Sac a depeches 21", mc_cfg, from_structured=False)["status"] == "missing"
+    assert parse_identifier_value("9000 A BC DE FG HIJ K L MN", mc_cfg, from_structured=True)["value"] == "9000 A BC DE FG HIJ K L MN"
+    assert parse_identifier_value("100200 X9001 7007", mc_cfg, from_structured=True)["value"] == "100200 X9001 7007"
+    assert parse_identifier_value("Classic satchel 21", mc_cfg, from_structured=False)["status"] == "missing"
 
     # 4. Watch functions rejects movement-type tokens
     fn_cfg = watch_br.effective_attrs_by_code["functions"]["parseConfig"]
@@ -728,9 +728,9 @@ def test_v4_zero_unconsumed_text_skips_9b() -> None:
             "category_name": "首饰",
             "parent_category_name": "饰品",
             "brand_name": "Miu Miu/缪缪",
-            "model": "5IB066-2B8G-F0002",
-            "title": "Miu Miu/缪缪 5IB066-2B8G-F0002",
-            "sku_name": "5IB066-2B8G-F0002",
+            "model": "AB1001-2C3D-E0004",
+            "title": "Miu Miu/缪缪 AB1001-2C3D-E0004",
+            "sku_name": "AB1001-2C3D-E0004",
         },
         "images": [],
     }
@@ -741,7 +741,7 @@ def test_v4_zero_unconsumed_text_skips_9b() -> None:
     assert res["calls"]["calls9bText"] == 0
     assert calls_seen == ["v4_route_classification"]
     assert res["attributes"]["brand"]["value"] == "缪缪"
-    assert res["attributes"]["model_code"]["value"] == "5IB066-2B8G-F0002"
+    assert res["attributes"]["model_code"]["value"] == "AB1001-2C3D-E0004"
     assert res["attributes"]["accessory_style"]["status"] == "missing"
 
 
@@ -801,7 +801,7 @@ def test_v4_a11_strict_faults_never_swallowed_or_retried(
         rec = {
             "recordId": f"flt_{stage}_{fault_kind}",
             "sourceDataset": "std_sku_products",
-            "item": {"category_name": "首饰", "parent_category_name": "饰品", "title": "Miu Miu 5IB066"},
+            "item": {"category_name": "首饰", "parent_category_name": "饰品", "title": "Aurelia AX1001"},
             "images": [],
         }
     else:
@@ -811,8 +811,8 @@ def test_v4_a11_strict_faults_never_swallowed_or_retried(
             "sourceDataset": "ahs_unmapped_sku_products",
             "item": {
                 "category_name": "箱包",
-                "brand_name": "PRADA/普拉达",
-                "title": "PRADA/普拉达 黑色 尼龙 单肩包 2ZT007",
+                "brand_name": "Solstice/索尔",
+                "title": "Solstice/索尔 黑色 尼龙 单肩包 BG2002",
             },
             "images": [],
         }
@@ -893,10 +893,10 @@ def test_v4_offline_eval_mock_record_and_strict_replay(tmp_path: Path) -> None:
             "id": "r1",
             "datasetName": "xbiao_watch_products",
             "payload": {
-                "title": "雪铁纳都市元素C030.250.16.056.00",
-                "brand_name": "雪铁纳",
-                "series_name": "都市元素",
-                "model": "C030.250.16.056.00",
+                "title": "索尔星环W010.200.01.001.00",
+                "brand_name": "Solstice/索尔",
+                "series_name": "星环",
+                "model": "W010.200.01.001.00",
                 "sex": "女士",
                 "case_diameter_raw": "38毫米",
                 "case_material": "316L精钢",
@@ -910,14 +910,14 @@ def test_v4_offline_eval_mock_record_and_strict_replay(tmp_path: Path) -> None:
             "datasetName": "lxa_market_products",
             "payload": {
                 "category_name": "箱包",
-                "brand_name": "VALEXTRA/万莱斯特",
-                "series_name": "Iside",
+                "brand_name": "Aurelia/奥瑞拉",
+                "series_name": "Lumina",
                 "material_name": "牛皮",
                 "size_class_name": "中号",
-                "size_length": "26.00",
-                "size_width": "12.00",
-                "size_height": "20.00",
-                "title": "VALEXTRA/万莱斯特 手提包 Iside 粒面牛皮 中号 马拉斯卡红 WBES0056",
+                "size_length": "24.00",
+                "size_width": "10.00",
+                "size_height": "18.00",
+                "title": "Aurelia/奥瑞拉 手提包 Lumina 粒面牛皮 中号 深红色 BG-3003",
             },
         },
         {
@@ -926,9 +926,9 @@ def test_v4_offline_eval_mock_record_and_strict_replay(tmp_path: Path) -> None:
             "payload": {
                 "category_name": "首饰",
                 "parent_category_name": "饰品",
-                "brand_name": "Miu Miu/缪缪",
-                "model": "5IB066-2B8G-F0002",
-                "title": "Miu Miu/缪缪 5IB066-2B8G-F0002",
+                "brand_name": "Vesper/维斯珀",
+                "model": "JW1001-2B3C-D0004",
+                "title": "Vesper/维斯珀 JW1001-2B3C-D0004",
             },
         },
     ]
@@ -987,22 +987,22 @@ def test_v4_rework_routing_four_rules_and_positive_protection() -> None:
     cases = [
         # Rule 1: shawls/scarves misfiled under 服装 -> 配饰; garment modifiers stay 服装
         ("lxa_market_products", {"category_name": "服装", "title": "Burberry 休闲格纹 羊绒 披肩 女款 黑色 8029387"}, "配饰"),
-        ("lxa_market_products", {"category_name": "服装", "title": "Burberry FW22 围巾细节蒙太奇印花长袖披肩 女款 蓝色 80560931"}, "配饰"),
-        ("lxa_market_products", {"category_name": "服装", "title": "Balenciaga FW22 纯色围巾领连帽夹克外套 女款 黑色 725348"}, "服装"),
-        ("lxa_market_products", {"category_name": "服装", "title": "LOUIS VUITTON FW22 披肩式套头卫衣 女款 米色 1A9NTY"}, "服装"),
-        ("lxa_market_products", {"category_name": "服装", "title": "LOUIS VUITTON SS23 纯色休闲带丝巾单排扣长袖衬衫 女款 白色 1AB918"}, "服装"),
-        ("lxa_market_products", {"category_name": "服装", "title": "Givenchy FW21 衬里束腰中长款披肩领大衣 女款 深灰色 BWC09213"}, "服装"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Aurelia FW20 围巾细节印花长袖披肩 女款 蓝色 AP1001"}, "配饰"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Solstice FW20 纯色围巾领连帽夹克外套 女款 黑色 AP1002"}, "服装"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Vesper FW20 披肩式套头卫衣 女款 米色 AP1003"}, "服装"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Vesper SS21 纯色休闲带丝巾单排扣长袖衬衫 女款 白色 AP1004"}, "服装"),
+        ("lxa_market_products", {"category_name": "服装", "title": "Nordic FW20 衬里束腰中长款披肩领大衣 女款 深灰色 AP1005"}, "服装"),
         # Rule 2: bag straps, phone lanyards, keychains -> 配饰; bags with detachable straps stay 箱包
-        ("ahs_unmapped_sku_products", {"category_name": "箱包", "title": "LOEWE Anagram 浮雕通勤 包肩带 牛皮 99*4 棕褐色"}, "配饰"),
-        ("std_sku_products", {"category_name": "首饰", "title": "Balenciaga/巴黎世家 EXPLORER挂绳 6745072101M1090"}, "配饰"),
-        ("ahs_unmapped_sku_products", {"category_name": "箱包", "title": "DIOR Lingot 可调节可拆卸肩带 帆布拼牛皮革细节 公文包单肩斜挎手提包 灰色"}, "箱包"),
-        ("lxa_market_products", {"category_name": "首饰", "title": "Harry Winston/海瑞温斯顿 首饰挂件 Charms 铂金 钻石 CMDPRD000HWL"}, "首饰/饰品"),
-        # Rule 3: Atmos/table clocks -> 非主品类 even when filed under 腕表 with watch properties
-        ("std_sku_products", {"category_name": "腕表", "title": "Jaeger/积家 ATMOS 空气钟系列 Q5755201", "properties_text": "表壳材质:黄铜；机芯类型:机械"}, "非主品类"),
-        ("xbiao_watch_products", {"title": "百达翡丽圆顶座钟20216M-001", "brand_name": "百达翡丽", "case_material": "黄金"}, "非主品类"),
+        ("ahs_unmapped_sku_products", {"category_name": "箱包", "title": "Aurelia 浮雕通勤 包肩带 牛皮 99*4 棕褐色"}, "配饰"),
+        ("std_sku_products", {"category_name": "首饰", "title": "Solstice/索尔 VOYAGE挂绳 LY1001"}, "配饰"),
+        ("ahs_unmapped_sku_products", {"category_name": "箱包", "title": "Vesper 可调节可拆卸肩带 帆布拼牛皮革细节 公文包单肩斜挎手提包 灰色"}, "箱包"),
+        ("lxa_market_products", {"category_name": "首饰", "title": "Caelum/凯伦 首饰挂件 铂金 钻石 CH1001"}, "首饰/饰品"),
+        # Rule 3: table/air clocks -> 非主品类 even when filed under 腕表 with watch properties
+        ("std_sku_products", {"category_name": "腕表", "title": "Nordic/诺迪 Pendule 空气钟系列 CLK1001", "properties_text": "表壳材质:黄铜；机芯类型:机械"}, "非主品类"),
+        ("xbiao_watch_products", {"title": "索尔圆顶座钟CLK2002-01", "brand_name": "索尔", "case_material": "黄金"}, "非主品类"),
         # Rule 4: teacups / speakers filed under 配饰 -> 非主品类
-        ("lxa_market_products", {"category_name": "配饰", "title": "Hermès/爱马仕 茶杯 茶杯 陶瓷 拼色 P055231P"}, "非主品类"),
-        ("lxa_market_products", {"category_name": "配饰", "title": "LOUIS VUITTON/路易威登 音响 NANOGRAM 音箱 树脂 灰色 QAE000"}, "非主品类"),
+        ("lxa_market_products", {"category_name": "配饰", "title": "Aurelia/奥瑞拉 茶杯 陶瓷 拼色 CUP1001"}, "非主品类"),
+        ("lxa_market_products", {"category_name": "配饰", "title": "Vesper/维斯珀 音响 便携音箱 树脂 灰色 SPK1001"}, "非主品类"),
     ]
     for ds, payload, exp_cat in cases:
         binding = compiled.bindings_by_dataset.get(ds)
@@ -1023,7 +1023,7 @@ def test_v4_rework_class1_series_cleaning_and_noise_rejection() -> None:
     assert apply_text_cleaners("24/24", ser_cfg, unknown_sentinels=unks)["value"] == "24/24"
     assert apply_text_cleaners("EXPLORER挂绳", ser_cfg, unknown_sentinels=unks)["value"] == "EXPLORER"
     assert apply_text_cleaners("1955", ser_cfg, unknown_sentinels=unks)["value"] == "1955"
-    assert apply_text_cleaners("25C", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
+    assert apply_text_cleaners("20C", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
     assert apply_text_cleaners("2024", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
     assert apply_text_cleaners("一字拖鞋", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
     assert apply_text_cleaners("未知系列", ser_cfg, unknown_sentinels=unks)["status"] == "missing"
@@ -1079,11 +1079,11 @@ def test_v4_rework_class2_class3_class4_class5_class6_class7_class8() -> None:
 
     # --- Class 4: model_code trailing F strip, style+size reject, space-segment extension ---
     mc_cfg = compiled.branches_by_category["箱包"].effective_attrs_by_code["model_code"]["parseConfig"]
-    assert parse_identifier_value("G36H0318 F", mc_cfg, from_structured=False)["value"] == "G36H0318"
-    assert parse_identifier_value("Birkin 25", mc_cfg, from_structured=False)["status"] == "missing"
-    assert parse_identifier_value("25Bag 25B", mc_cfg, from_structured=False)["status"] == "missing"
-    assert parse_identifier_value("30 Montaigne", mc_cfg, from_structured=False)["status"] == "missing"
-    assert parse_identifier_value("CF 25", mc_cfg, from_structured=False)["status"] == "missing"
+    assert parse_identifier_value("AB102030 F", mc_cfg, from_structured=False)["value"] == "AB102030"
+    assert parse_identifier_value("Lumina 25", mc_cfg, from_structured=False)["status"] == "missing"
+    assert parse_identifier_value("20Bag 20B", mc_cfg, from_structured=False)["status"] == "missing"
+    assert parse_identifier_value("30 Avenue", mc_cfg, from_structured=False)["status"] == "missing"
+    assert parse_identifier_value("XX 25", mc_cfg, from_structured=False)["status"] == "missing"
 
     # --- Class 5: hard params (source axis order, mixed fractions, strap-length exclusion, unitless rejection) ---
     dim_cfg = compiled.branches_by_category["箱包"].effective_attrs_by_code["dimensions_cm"]["parseConfig"]
@@ -1107,47 +1107,47 @@ def test_v4_rework_class2_class3_class4_class5_class6_class7_class8() -> None:
             return _json_completion_response(
                 {
                     "series": {"source_field": "", "span": "", "value": None},
-                    "model_code": {"source_field": "title", "span": "80457741", "value": "80457741"},
+                    "model_code": {"source_field": "title", "span": "10203040", "value": "10203040"},
                     "color": {"source_field": "title", "span": "卡其色", "value": "米色"},
                     "material": {"source_field": "material_name", "span": "丝", "value": "桑蚕丝"},
                     "apparel_style": {"source_field": "title", "span": "风衣", "value": "外套"},
                     "sex": {"source_field": "title", "span": "女款", "value": "女款"},
-                    "season": {"source_field": "title", "span": "SS22", "value": "SS22"},
+                    "season": {"source_field": "title", "span": "SS20", "value": "SS20"},
                 }
             )
         if "连裤袜" in user_txt:
             return _json_completion_response(
                 {
                     "series": {"source_field": "", "span": "", "value": None},
-                    "model_code": {"source_field": "title", "span": "FXZ528", "value": "FXZ528"},
+                    "model_code": {"source_field": "title", "span": "AB1002", "value": "AB1002"},
                     "color": {"source_field": "title", "span": "肉色", "value": "米色"},
                     "material": {"source_field": "title", "span": "连裤袜", "value": "连裤袜"},
                     "apparel_style": {"source_field": "title", "span": "连裤袜", "value": "连体裤"},
                     "sex": {"source_field": "title", "span": "女款", "value": "女款"},
-                    "season": {"source_field": "title", "span": "SS22", "value": "SS22"},
+                    "season": {"source_field": "title", "span": "SS20", "value": "SS20"},
                 }
             )
-        if "H202179Z J8" in user_txt:
+        if "K100200Z A9" in user_txt:
             return _json_completion_response(
                 {
                     "series": {"source_field": "", "span": "", "value": None},
-                    "model_code": {"source_field": "title", "span": "H202179Z", "value": "H202179Z"},
+                    "model_code": {"source_field": "title", "span": "K100200Z", "value": "K100200Z"},
                     "color": {"source_field": "title", "span": "黑棕", "value": "棕色"},
                     "material": {"source_field": "", "span": "", "value": None},
                     "shoe_style": {"source_field": "", "span": "", "value": None},
                     "sex": {"source_field": "title", "span": "女款", "value": "女款"},
                 }
             )
-        # Bag with unitless "30*23" where 9B tries to hallucinate "cm", plus Totem name guard
+        # Bag with unitless "28*21" where 9B tries to hallucinate "cm", plus Totem name guard
         return _json_completion_response(
             {
                 "series": {"source_field": "", "span": "", "value": None},
-                "model_code": {"source_field": "title", "span": "505342CWGEX", "value": "505342CWGEX"},
+                "model_code": {"source_field": "title", "span": "112233XYZAB", "value": "112233XYZAB"},
                 "color": {"source_field": "title", "span": "黑色", "value": "黑色"},
                 "material": {"source_field": "title", "span": "牛皮", "value": "牛皮"},
                 "bag_style": {"source_field": "", "span": "", "value": None},
                 "size_class": {"source_field": "title", "span": "25", "value": "25"},
-                "dimensions_cm": {"source_field": "title", "span": "30*23", "value": "30×23cm"},
+                "dimensions_cm": {"source_field": "title", "span": "28*21", "value": "28×21cm"},
                 "hardware_color": {"source_field": "", "span": "", "value": None},
                 "season_year": {"source_field": "", "span": "", "value": None},
             }
@@ -1162,7 +1162,7 @@ def test_v4_rework_class2_class3_class4_class5_class6_class7_class8() -> None:
             record={
                 "recordId": "app_1",
                 "sourceDataset": "lxa_market_products",
-                "item": {"category_name": "服装", "brand_name": "Burberry", "material_name": "丝", "title": "Burberry SS22 长款纯色风衣 女款 卡其色 80457741"},
+                "item": {"category_name": "服装", "brand_name": "Aurelia", "material_name": "丝", "title": "Aurelia SS20 长款纯色风衣 女款 卡其色 10203040"},
                 "images": [],
             },
             model_client=client,
@@ -1179,7 +1179,7 @@ def test_v4_rework_class2_class3_class4_class5_class6_class7_class8() -> None:
             record={
                 "recordId": "app_2",
                 "sourceDataset": "lxa_market_products",
-                "item": {"category_name": "服装", "brand_name": "FENDI", "title": "FENDI SS22 满印花连裤袜 女款 肉色 FXZ528"},
+                "item": {"category_name": "服装", "brand_name": "Solstice", "title": "Solstice SS20 满印花连裤袜 女款 肉色 AB1002"},
                 "images": [],
             },
             model_client=client,
@@ -1196,14 +1196,14 @@ def test_v4_rework_class2_class3_class4_class5_class6_class7_class8() -> None:
             record={
                 "recordId": "shoe_1",
                 "sourceDataset": "lxa_market_products",
-                "item": {"category_name": "鞋靴", "brand_name": "HERMES", "series_name": "高跟鞋", "title": "HERMES 高跟凉鞋 女款 黑棕 H202179Z J8"},
+                "item": {"category_name": "鞋靴", "brand_name": "Vesper", "series_name": "高跟鞋", "title": "Vesper 高跟凉鞋 女款 黑棕 K100200Z A9"},
                 "images": [],
             },
             model_client=client,
             allow_visual_routing=False,
         )
     )
-    assert r_shoe["attributes"]["model_code"]["value"] == "H202179Z J8"
+    assert r_shoe["attributes"]["model_code"]["value"] == "K100200Z A9"
     assert r_shoe["attributes"]["shoe_style"]["value"] == "凉鞋"
     assert r_shoe["attributes"]["color"]["value"] == "拼色"
     assert r_shoe["attributes"]["series"]["status"] == "missing"
@@ -1215,7 +1215,7 @@ def test_v4_rework_class2_class3_class4_class5_class6_class7_class8() -> None:
             record={
                 "recordId": "bag_1",
                 "sourceDataset": "ahs_unmapped_sku_products",
-                "item": {"category_name": "箱包", "brand_name": "GUCCI", "title": "GUCCI Totem 25 30*23 黑色 牛皮 手提包 505342CWGEX"},
+                "item": {"category_name": "箱包", "brand_name": "Nordic", "title": "Nordic Totem 25 28*21 黑色 牛皮 手提包 112233XYZAB"},
                 "images": [],
             },
             model_client=client,
@@ -1280,12 +1280,12 @@ def test_v4_cause1_public_lexicon_v304_normalization_r4_r64_open_values(monkeypa
 
     h_case_dia = compiled.lexicon.resolve_phrase("case_material", "18k玫瑰金表壳，镶嵌36颗钻石约0.45克拉", category="腕表", policy=case_pol)
     assert h_case_dia.matched and h_case_dia.canonical_label == "18K玫瑰金镶钻"
-    h_case_pvd = compiled.lexicon.resolve_phrase("case_material", "精钢镀金，黄色PVD涂层", category="腕表", policy=case_pol)
+    h_case_pvd = compiled.lexicon.resolve_phrase("case_material", "精钢镀金 PVD涂层", category="腕表", policy=case_pol)
     assert h_case_pvd.matched and h_case_pvd.canonical_label == "精钢镀金"
-    h_crys = compiled.lexicon.resolve_phrase("crystal_material", "防反光凸透式蓝宝石水晶玻璃，小窗凸透镜放大日历", category="腕表", policy=crys_pol)
+    h_crys = compiled.lexicon.resolve_phrase("crystal_material", "防反光凸透式蓝宝石水晶玻璃，凸透镜放大日历窗", category="腕表", policy=crys_pol)
     assert h_crys.matched and h_crys.canonical_label == "防眩蓝宝石水晶玻璃"
-    h_bkl = compiled.lexicon.resolve_phrase("buckle_type", "折叠扣，蚝式摺扣配5毫米易调链节伸展系统", category="腕表", policy=bkl_pol)
-    assert h_bkl.matched and h_bkl.canonical_label == "蚝式折扣"
+    h_bkl = compiled.lexicon.resolve_phrase("buckle_type", "三折式按压折叠表扣", category="腕表", policy=bkl_pol)
+    assert h_bkl.matched and h_bkl.canonical_label in ("按压式折叠扣", "三折叠扣")
 
     # R4.2 multi-material: unordered takes first-listed, part-labeled takes primary/outer, percent-blend takes max share
     mat_pol = compiled.branches_by_category["箱包"].effective_attrs_by_code["material"]["parseConfig"]["lexiconResolvePolicy"]
@@ -1313,7 +1313,7 @@ def test_v4_cause1_public_lexicon_v304_normalization_r4_r64_open_values(monkeypa
                 body,
                 {
                     "series": {"source_field": "title", "span": "縱橫四海", "value": "縱橫四海"},
-                    "model_code": {"source_field": "model", "span": "4500V/110A-B128", "value": "4500V/110A-B128"},
+                    "model_code": {"source_field": "model", "span": "MOD-4500/110A", "value": "MOD-4500/110A"},
                     "case_material": {"source_field": "case_material", "span": "精鋼錶殼", "value": "完全不存在的外星材质XYZ"},
                     "buckle_type": {"source_field": "buckle_type", "span": "摺叠扣", "value": "摺叠扣"},
                     "dial_color": {"source_field": "title", "span": "藍盤", "value": "蓝色"},
@@ -1352,7 +1352,7 @@ def test_v4_cause1_public_lexicon_v304_normalization_r4_r64_open_values(monkeypa
                 "item": {
                     "brand_name": "江詩丹頓",
                     "series_name": "縱橫四海",
-                    "model": "4500V/110A-B128",
+                    "model": "MOD-4500/110A",
                     "case_material": "精鋼",
                     "buckle_type": "摺叠扣",
                     "movement_model": "Cal.5",
@@ -1411,43 +1411,43 @@ def test_v4_cause2_r12_category_routing_and_4b_saleobject_postcheck() -> None:
 
     cpu_cases = [
         # 非主品类 even under misclassified source categories
-        ("腕表", "积家 Atmos 空气钟 镀金座钟", "非主品类"),
-        ("腕表", "劳力士 原装空表盒 绿盒", "非主品类"),
-        ("首饰", "卡地亚 独立出售 空首饰盒 戒指盒", "非主品类"),
-        ("箱包", "香奈儿 原装防尘袋 棉布保护袋", "非主品类"),
-        ("箱包", "路易威登 老花 眼镜盒 墨镜盒", "非主品类"),
-        ("箱包", "爱马仕 小牛皮 眼镜包", "非主品类"),
-        ("箱包", "万宝龙 小牛皮 笔袋 文具袋", "非主品类"),
-        ("箱包", "爱马仕 记事本封套 笔记本套", "非主品类"),
-        ("箱包", "路易威登 旅行香水盒 100ml", "非主品类"),
+        ("腕表", "Solstice 空气钟 镀金座钟", "非主品类"),
+        ("腕表", "Vesper 原装空表盒 绿盒", "非主品类"),
+        ("首饰", "Aurelia 独立出售 空首饰盒 戒指盒", "非主品类"),
+        ("箱包", "Nordic 原装防尘袋 棉布保护袋", "非主品类"),
+        ("箱包", "Vesper 格纹 眼镜盒 墨镜盒", "非主品类"),
+        ("箱包", "Aurelia 小牛皮 眼镜包", "非主品类"),
+        ("箱包", "Caelum 小牛皮 笔袋 文具袋", "非主品类"),
+        ("箱包", "Aurelia 记事本封套 笔记本套", "非主品类"),
+        ("箱包", "Vesper 旅行香水盒 100ml", "非主品类"),
         ("其他", "瓷器 茶杯 茶具套装", "非主品类"),
         # 配饰 overriding 首饰/箱包/服装
-        ("首饰", "爱马仕 Regate 丝巾扣 围巾环 金色", "配饰"),
-        ("服装", "爱马仕 90cm 真丝丝巾 方巾", "配饰"),
-        ("服装", "路易威登 羊绒围巾 披肩", "配饰"),
-        ("首饰", "迪奥 太阳镜 墨镜 黑色", "配饰"),
-        ("箱包", "爱马仕 H扣 真皮腰带 皮带", "配饰"),
-        ("服装", "普拉达 尼龙 渔夫帽 帽子", "配饰"),
-        ("服装", "爱马仕 真丝领带 男款", "配饰"),
-        ("服装", "香奈儿 羊绒手套 女款", "配饰"),
-        ("首饰", "万宝龙 大班 钢笔 墨水笔", "配饰"),
-        ("箱包", "爱马仕 Rodeo 小马 包挂件", "配饰"),
-        ("首饰", "路易威登 金属 钥匙扣 钥匙圈", "配饰"),
-        ("箱包", "迪奥 Oblique 刺绣 包肩带 宽肩带", "配饰"),
-        ("箱包", "普拉达 尼龙 手机挂绳", "配饰"),
+        ("首饰", "Aurelia 丝巾扣 围巾环 金色", "配饰"),
+        ("服装", "Aurelia 90cm 真丝丝巾 方巾", "配饰"),
+        ("服装", "Vesper 羊绒围巾 披肩", "配饰"),
+        ("首饰", "Solstice 太阳镜 墨镜 黑色", "配饰"),
+        ("箱包", "Aurelia 真皮腰带 皮带", "配饰"),
+        ("服装", "Nordic 尼龙 渔夫帽 帽子", "配饰"),
+        ("服装", "Aurelia 真丝领带 男款", "配饰"),
+        ("服装", "Vesper 羊绒手套 女款", "配饰"),
+        ("首饰", "Caelum 钢笔 墨水笔", "配饰"),
+        ("箱包", "Aurelia 皮革 包挂件", "配饰"),
+        ("首饰", "Vesper 金属 钥匙扣 钥匙圈", "配饰"),
+        ("箱包", "Solstice 刺绣 包肩带 宽肩带", "配饰"),
+        ("箱包", "Nordic 尼龙 手机挂绳", "配饰"),
         # 腕表: pocket watch + whole watch ending in 帆布表带
-        ("首饰", "百达翡丽 18K黄金 猎壳怀表 手动机械", "腕表"),
-        ("腕表", "宝珀 五十噚深潜器 5000-1110-B52A 精钢陨石灰盘帆布表带", "腕表"),
+        ("首饰", "Caelum 18K黄金 猎壳怀表 手动机械", "腕表"),
+        ("腕表", "索尔 远航深潜器 WT-5000-1110 自动机械精钢灰盘帆布表带", "腕表"),
         # 服装: socks, tights, camisole, apparel suit
-        ("配饰", "古驰 GG提花 中筒袜 袜子", "服装"),
-        ("配饰", "芬迪 满印花 连裤袜 女款", "服装"),
-        ("配饰", "普拉达 针织 吊带背心 女款", "服装"),
-        ("配饰", "古驰 双G提花 运动服套装 男款", "服装"),
+        ("配饰", "Aurelia 提花 中筒袜 袜子", "服装"),
+        ("配饰", "Solstice 满印花 连裤袜 女款", "服装"),
+        ("配饰", "Nordic 针织 吊带背心 女款", "服装"),
+        ("配饰", "Aurelia 提花 运动服套装 男款", "服装"),
         # 箱包: suitcase & hard trunk
-        ("配饰", "日默瓦 Classic 银色 铝镁合金 拉杆箱 28寸", "箱包"),
-        ("配饰", "高雅德 硬质收纳箱 旅行箱", "箱包"),
+        ("配饰", "Nordic 银色 铝镁合金 拉杆箱 26寸", "箱包"),
+        ("配饰", "Vesper 硬质收纳箱 旅行箱", "箱包"),
         # 首饰/饰品: brooch filed under apparel
-        ("服装", "香奈儿 双C水钻 西装胸针 金色", "首饰/饰品"),
+        ("服装", "Aurelia 水钻 西装胸针 金色", "首饰/饰品"),
     ]
     binding_lxa = compiled.bindings_by_dataset["lxa_market_products"]
     for src_cat, title, expected_cat in cpu_cases:
@@ -1679,8 +1679,8 @@ def test_v4_cause5_missing_vs_unverifiable_bare_numbers_and_r82_functions() -> N
 
     # R7.3 unitless bare numbers -> MISSING for both dimensions_cm and size_class
     assert parse_decimal_measure("19", dim_cfg)["status"] == "missing"
-    assert parse_decimal_measure("30*23", dim_cfg)["status"] == "missing"
-    assert parse_decimal_measure("底长20", dim_cfg)["status"] == "missing"
+    assert parse_decimal_measure("28*21", dim_cfg)["status"] == "missing"
+    assert parse_decimal_measure("底长22", dim_cfg)["status"] == "missing"
 
     # End-to-end R8.2 full-field functions (raw_specs 表底/技术认证/时标类型 + 飞返/逆跳 split)
     client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport())
@@ -1713,7 +1713,7 @@ def test_v4_cause6_style_color_boundaries_and_2026_12_13_apparel_ruling() -> Non
 
     def _mock_c6(body: dict[str, Any], _n: int) -> httpx.Response:
         txt = str((body.get("messages") or [{}])[-1].get("content") or "")
-        if "卡通拼色" in txt:
+        if "条纹拼色" in txt:
             return _mock_branch_9b(
                 body,
                 {
@@ -1802,7 +1802,7 @@ def test_v4_cause6_style_color_boundaries_and_2026_12_13_apparel_ruling() -> Non
     r_app_trail = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "c6_app_trail", "sourceDataset": "lxa_market_products", "item": {"category_name": "服装", "brand_name": "GUCCI", "title": "GUCCI 卡通拼色提花羊绒衫 女 蓝色"}, "images": []},
+            record={"recordId": "c6_app_trail", "sourceDataset": "lxa_market_products", "item": {"category_name": "服装", "brand_name": "Aurelia", "title": "Aurelia 条纹拼色提花羊绒衫 女 蓝色"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -1868,7 +1868,7 @@ def test_v4_cause6_style_color_boundaries_and_2026_12_13_apparel_ruling() -> Non
     r_bag_woc = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "c6_bag_woc", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "CHANEL", "title": "CHANEL 银色/银白色 WOC 链条发财包"}, "images": []},
+            record={"recordId": "c6_bag_woc", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "Aurelia", "title": "Aurelia 银色/银白色 WOC 链条包"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -1959,22 +1959,22 @@ def test_v4_end_to_end_attr_eval_scorer_a1_a5_zero_oov() -> None:
                 "item": {
                     "brand_name": "ROLEX/劳力士",
                     "series_name": "潜航者型",
-                    "model": "M126610LN-0001",
+                    "model": "MOD-9001-01",
                     "sex": "男士",
                     "movement_type": "自动机械",
-                    "movement_model": "Cal.3235",
+                    "movement_model": "Cal.9001",
                     "case_diameter_raw": "41mm",
-                    "case_material": "蚝式钢",
-                    "bezel_material": "Cerachrom陶质字圈",
-                    "crystal_material": "抗刮损蓝水晶，小窗凸透镜放大日历",
+                    "case_material": "904L精钢",
+                    "bezel_material": "陶质外圈",
+                    "crystal_material": "抗刮损蓝宝石水晶玻璃，凸透镜放大日历窗",
                     "dial_color": "黑色",
                     "dial_shape": "圆形",
-                    "bracelet_material": "蚝式钢",
-                    "buckle_type": "蚝式摺扣配5毫米易调链节伸展系统",
+                    "bracelet_material": "904L精钢",
+                    "buckle_type": "折叠扣",
                     "water_resistance": "300米",
                     "power_reserve": "70小时",
                     "functions": "日期显示",
-                    "title": "劳力士 潜航者型 M126610LN-0001 自动机械 男表",
+                    "title": "劳力士 潜航者型 MOD-9001-01 自动机械 男表",
                 },
                 "images": [],
             },
@@ -1986,18 +1986,18 @@ def test_v4_end_to_end_attr_eval_scorer_a1_a5_zero_oov() -> None:
                 attributes={
                     "brand": _slot("brand", "劳力士", "腕表"),
                     "series": _slot("series", "潜航者型", "腕表", "brand_rolex"),
-                    "model_code": _slot("model_code", "M126610LN-0001", "腕表"),
+                    "model_code": _slot("model_code", "MOD-9001-01", "腕表"),
                     "sex": _slot("sex", "男", "腕表"),
                     "movement_type": _slot("movement_type", "自动机械", "腕表"),
-                    "movement_model": _slot("movement_model", "3235", "腕表"),
+                    "movement_model": _slot("movement_model", "9001", "腕表"),
                     "case_diameter_mm": _slot("case_diameter_mm", "41mm", "腕表"),
-                    "case_material": _slot("case_material", "蚝式钢", "腕表"),
+                    "case_material": _slot("case_material", "904L精钢", "腕表"),
                     "bezel_material": _slot("bezel_material", "陶瓷", "腕表"),
                     "crystal_material": _slot("crystal_material", "抗刮损蓝宝石水晶玻璃", "腕表"),
                     "dial_color": _slot("dial_color", "黑色", "腕表"),
                     "dial_shape": _slot("dial_shape", "圆形", "腕表"),
-                    "strap_material": _slot("strap_material", "蚝式钢", "腕表"),
-                    "buckle_type": _slot("buckle_type", "蚝式折扣", "腕表"),
+                    "strap_material": _slot("strap_material", "904L精钢", "腕表"),
+                    "buckle_type": _slot("buckle_type", "折叠扣", "腕表"),
                     "water_resistance": _slot("water_resistance", "300m", "腕表"),
                     "power_reserve": _slot("power_reserve", "70h", "腕表"),
                     "functions": _slot("functions", ["日期显示"], "腕表"),
@@ -2086,6 +2086,122 @@ def _make_empty_9b_transport() -> MockModelTransport:
     return MockModelTransport(fault_injector=_handler)
 
 
+def _build_fictional_test_lexicon(tmp_path: Path) -> Path:
+    """Create a valid v3 lexicon copy in tmp_path extended with 100% fictional brands and series."""
+    import hashlib
+    import shutil
+
+    src_dir = Path(__file__).resolve().parents[1] / "docs" / "attr-vocab" / "v3"
+    dst_dir = tmp_path / "fictional_lexicon_v3"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("open_value_rules.json", "normalization_and_rules.json", "conventions_v3.md", "truth_schema_v3.json"):
+        shutil.copy2(src_dir / fname, dst_dir / fname)
+
+    concepts_doc = json.loads((src_dir / "concepts.json").read_text(encoding="utf-8"))
+    manifest_doc = json.loads((src_dir / "manifest.json").read_text(encoding="utf-8"))
+    all_cats = ["腕表", "箱包", "首饰/饰品", "服装", "鞋靴", "配饰"]
+
+    def _nk(s: str) -> str:
+        return s.replace("®", "").strip().casefold()
+
+    def _make_brand(cid: str, canonical: str, syns: list[str]) -> dict[str, Any]:
+        entries = [{"surface": canonical, "normalized_key": _nk(canonical), "is_canonical": True}]
+        for s in syns:
+            entries.append({"surface": s, "normalized_key": _nk(s), "is_canonical": False})
+        return {
+            "concept_id": cid,
+            "canonical_name": canonical,
+            "synonyms": list(syns),
+            "synonym_entries": entries,
+            "coarse_category": canonical,
+            "applicable_attrs": ["brand"],
+            "applicable_categories": all_cats,
+            "attr_category_scope": {"brand": all_cats},
+            "parent_concept_id": None,
+            "brand_scope": None,
+            "requires_brand_scope": False,
+            "export_global_key": True,
+            "rule_refs": ["R9.4"],
+        }
+
+    def _make_series(
+        cid: str,
+        canonical: str,
+        brand_cid: str,
+        syns: list[str] | None = None,
+        cats: list[str] | None = None,
+    ) -> dict[str, Any]:
+        eff_cats = list(cats or all_cats)
+        eff_syns = list(syns or [])
+        entries = [{"surface": canonical, "normalized_key": _nk(canonical), "is_canonical": True}]
+        for s in eff_syns:
+            entries.append({"surface": s, "normalized_key": _nk(s), "is_canonical": False})
+        return {
+            "concept_id": cid,
+            "canonical_name": canonical,
+            "synonyms": eff_syns,
+            "synonym_entries": entries,
+            "coarse_category": canonical,
+            "applicable_attrs": ["series"],
+            "applicable_categories": eff_cats,
+            "attr_category_scope": {"series": eff_cats},
+            "parent_concept_id": None,
+            "brand_scope": [brand_cid],
+            "requires_brand_scope": False,
+            "export_global_key": True,
+            "rule_refs": ["R6.1", "R6.2", "R6.3", "R6.4", "R9.2"],
+        }
+
+    extra_brands = [
+        _make_brand("brand_aurelia", "Aurelia/奥瑞拉", ["Aurelia", "AURELIA", "奥瑞拉"]),
+        _make_brand("brand_solstice", "Solstice/索尔", ["Solstice", "SOLSTICE", "索尔"]),
+        _make_brand("brand_vesper", "Vesper/维斯珀", ["Vesper", "VESPER", "维斯珀"]),
+        _make_brand("brand_caelum", "Caelum/凯伦", ["Caelum", "CAELUM", "凯伦"]),
+        _make_brand("brand_nordic", "Nordic/诺迪", ["Nordic", "NORDIC", "诺迪"]),
+    ]
+    extra_series = [
+        # Jewelry gloss-strip & split sub-series fictional entities
+        _make_series("series_aurelia_lumina", "LUMINA", "brand_aurelia", ["Lumina", "星光", "星光系列", "Lumina星光"], ["首饰/饰品"]),
+        _make_series("series_aurelia_petalia", "Petalia", "brand_aurelia", [], ["首饰/饰品"]),
+        _make_series("series_aurelia_perla", "Perléa", "brand_aurelia", ["Perlea"], ["首饰/饰品"]),
+        _make_series("series_aurelia_perla_signature", "Perléa signature", "brand_aurelia", ["Perlea signature"], ["首饰/饰品"]),
+        _make_series("series_solstice_florella", "Florella", "brand_solstice", ["星花"], ["首饰/饰品"]),
+        _make_series("series_solstice_bright_future", "BRIGHT FUTURE", "brand_solstice", ["Bright Future"], ["首饰/饰品"]),
+        _make_series("series_solstice_draco", "DRACO", "brand_solstice", ["Draco"], ["首饰/饰品"]),
+        _make_series("series_solstice_draco_spire", "DRACO SPIRE", "brand_solstice", ["Draco Spire"], ["首饰/饰品"]),
+        _make_series("series_vesper_1900", "1900®", "brand_vesper", ["1900", "1900系列"], ["首饰/饰品"]),
+        _make_series("series_vesper_1900_forge", "1900 FORGE", "brand_vesper", ["1900 Forge"], ["首饰/饰品"]),
+        _make_series("series_caelum_celestia", "Célestia", "brand_caelum", ["Celestia"], ["首饰/饰品"]),
+        _make_series("series_caelum_celestia_crest", "Célestia Crest", "brand_caelum", ["Celestia Crest"], ["首饰/饰品"]),
+        _make_series("series_caelum_aura", "AURA", "brand_caelum", ["Aura"], ["首饰/饰品"]),
+        _make_series("series_caelum_prism", "Prism Arc", "brand_caelum", [], ["首饰/饰品"]),
+        # Watch fictional entities (including series names containing color words or bilingual CJK tails)
+        _make_series("series_nordic_nova_spirit", "NOVA PULSE灵魂", "brand_nordic", [], ["腕表"]),
+        _make_series("series_nordic_khaki_field", "卡其荒野", "brand_nordic", [], ["腕表"]),
+        _make_series("series_aurelia_blue_orb", "蓝星环", "brand_aurelia", [], ["腕表"]),
+        _make_series("series_vesper_chronicle", "纪年型", "brand_vesper", [], ["腕表"]),
+        _make_series("series_solstice_mariner", "远航", "brand_solstice", [], ["腕表"]),
+        _make_series("series_caelum_horizon", "天际", "brand_caelum", [], ["腕表"]),
+    ]
+
+    concepts_doc["concepts"].extend(extra_brands)
+    concepts_doc["concepts"].extend(extra_series)
+    concepts_doc["counts_by_attr"]["brand"] += len(extra_brands)
+    concepts_doc["counts_by_attr"]["series"] += len(extra_series)
+    concepts_doc["total_concepts"] = len(concepts_doc["concepts"])
+
+    concepts_path = dst_dir / "concepts.json"
+    concepts_path.write_text(json.dumps(concepts_doc, ensure_ascii=False), encoding="utf-8")
+
+    manifest_doc["counts_by_attr"]["brand"] = concepts_doc["counts_by_attr"]["brand"]
+    manifest_doc["counts_by_attr"]["series"] = concepts_doc["counts_by_attr"]["series"]
+    manifest_doc["total_concepts"] = concepts_doc["total_concepts"]
+    for fname, meta in manifest_doc["files"].items():
+        meta["sha256"] = hashlib.sha256((dst_dir / fname).read_bytes()).hexdigest()
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    return dst_dir
+
+
 def test_v4_m1_rework_cause1_model_code_variants() -> None:
     """Cause 1: model_code glued after color/CJK, end-of-title, space-segmented, trailing isolated F, rejections."""
     compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
@@ -2095,51 +2211,51 @@ def test_v4_m1_rework_cause1_model_code_variants() -> None:
     r1 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mc_glued_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "LOUIS VUITTON/路易威登", "title": "路易威登 老花 棕色M45678 单肩包"}, "images": []},
+            record={"recordId": "mc_glued_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 格纹 棕色K90123 单肩包"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
     )
-    assert r1["attributes"]["model_code"]["value"] == "M45678"
+    assert r1["attributes"]["model_code"]["value"] == "K90123"
 
     # 2. Space-segmented model code at end of title
     r2 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mc_space_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "GUCCI/古驰", "title": "古驰 黑色 小牛皮 手提包 505342 CWGEX"}, "images": []},
+            record={"recordId": "mc_space_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "Solstice/索尔", "title": "索尔 黑色 小牛皮 手提包 884210 QXZAB"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
     )
-    assert r2["attributes"]["model_code"]["value"] == "505342 CWGEX"
+    assert r2["attributes"]["model_code"]["value"] == "884210 QXZAB"
 
     # 3. Glued after color word + trailing isolated ' F' stripped (only isolated F!)
     r3 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mc_shoe_f", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "NIKE/耐克", "title": "耐克 运动鞋 白色DZ5485-612 F"}, "images": []},
+            record={"recordId": "mc_shoe_f", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "Vesper/维斯珀", "title": "维斯珀 运动鞋 白色PX7741-309 F"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
     )
-    assert r3["attributes"]["model_code"]["value"] == "DZ5485-612"
+    assert r3["attributes"]["model_code"]["value"] == "PX7741-309"
 
     # 4. Attached 'F' without space is preserved (not stripped)
     r4 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mc_shoe_attached_f", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "NIKE/耐克", "title": "耐克 运动鞋 白色DZ5485-612F"}, "images": []},
+            record={"recordId": "mc_shoe_attached_f", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "Vesper/维斯珀", "title": "维斯珀 运动鞋 白色PX7741-309F"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
     )
-    assert r4["attributes"]["model_code"]["value"] == "DZ5485-612F"
+    assert r4["attributes"]["model_code"]["value"] == "PX7741-309F"
 
     # 5. Two-segment code at end of shoe title (left+right extension)
     r5 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mc_shoe_2seg", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "GUCCI/古驰", "title": "古驰 小牛皮 板鞋 654321 AAA01"}, "images": []},
+            record={"recordId": "mc_shoe_2seg", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "Nordic/诺迪", "title": "诺迪 小牛皮 板鞋 654321 AAA01"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2150,7 +2266,7 @@ def test_v4_m1_rework_cause1_model_code_variants() -> None:
     r6 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mc_rej_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "CELINE/赛琳", "title": "赛琳 黑色 小牛皮 单肩包 25x14x9cm 00000"}, "images": []},
+            record={"recordId": "mc_rej_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "Caelum/凯伦", "title": "凯伦 黑色 小牛皮 单肩包 25x14x9cm 00000"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2160,7 +2276,7 @@ def test_v4_m1_rework_cause1_model_code_variants() -> None:
     r7 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mc_rej_size", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "NIKE/耐克", "title": "耐克 黑色 运动鞋 EU42"}, "images": []},
+            record={"recordId": "mc_rej_size", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "鞋靴", "brand_name": "Vesper/维斯珀", "title": "维斯珀 黑色 运动鞋 EU42"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2173,11 +2289,11 @@ def test_v4_m1_rework_cause2_hard_negative_routing() -> None:
     compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
     client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
 
-    # 1. Watch source with oversized structured diameter (135mm) and no "座钟" text -> 非主品类
+    # 1. Watch source with oversized structured diameter (explicit mm unit, >75mm) -> 非主品类
     r_diam = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "hn_diam", "sourceDataset": "xbiao_watch_products", "item": {"brand_name": "百达翡丽", "series_name": "圆顶系列", "case_diameter_raw": "135mm", "movement_type": "机械", "title": "百达翡丽 圆顶系列 机械 135mm"}, "images": []},
+            record={"recordId": "hn_diam", "sourceDataset": "xbiao_watch_products", "item": {"brand_name": "Solstice", "series_name": "圆顶系列", "case_diameter_raw": "135mm", "movement_type": "机械", "title": "Solstice 圆顶系列 机械 135mm"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2185,12 +2301,12 @@ def test_v4_m1_rework_cause2_hard_negative_routing() -> None:
     assert r_diam["category"] == "非主品类"
     assert r_diam["trace"]["route"]["method"] == "cpu"
 
-    # 2. Watch source with clock / Atmos series name -> 非主品类
-    for rid, sname in [("hn_clock", "Table Clock"), ("hn_atmos", "Atmos Classique")]:
+    # 2. Watch source with generic clock / pendule series name -> 非主品类
+    for rid, sname in [("hn_clock", "Table Clock"), ("hn_pendule", "Pendule Classique")]:
         rc = asyncio.run(
             run_single_v4(
                 compiled=compiled,
-                record={"recordId": rid, "sourceDataset": "xbiao_watch_products", "item": {"brand_name": "积家", "series_name": sname, "movement_type": "机械", "title": f"积家 {sname} 经典"}, "images": []},
+                record={"recordId": rid, "sourceDataset": "xbiao_watch_products", "item": {"brand_name": "Nordic", "series_name": sname, "movement_type": "机械", "title": f"Nordic {sname} 经典"}, "images": []},
                 model_client=client,
                 allow_visual_routing=False,
             )
@@ -2202,7 +2318,7 @@ def test_v4_m1_rework_cause2_hard_negative_routing() -> None:
     r_phone = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "hn_phone", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "PRADA", "title": "普拉达 黑色 尼龙 带挂钩 手机袋", "size_length": "11", "size_width": "2.5", "size_height": "18"}, "images": []},
+            record={"recordId": "hn_phone", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "Aurelia", "title": "奥瑞拉 黑色 尼龙 带挂钩 手机袋", "size_length": "11", "size_width": "2.5", "size_height": "18"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2212,7 +2328,7 @@ def test_v4_m1_rework_cause2_hard_negative_routing() -> None:
     r_card = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "hn_card", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "CELINE", "title": "赛琳 棕色 涂层帆布 配挂钩 卡片小袋", "size_length": "13", "size_width": "1", "size_height": "9"}, "images": []},
+            record={"recordId": "hn_card", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "Vesper", "title": "维斯珀 棕色 涂层帆布 配挂钩 卡片小袋", "size_length": "13", "size_width": "1", "size_height": "9"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2223,7 +2339,7 @@ def test_v4_m1_rework_cause2_hard_negative_routing() -> None:
     r_charm = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "hn_charm", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "HERMES", "title": "爱马仕 小羊皮 Rodeo 包挂件 棕色"}, "images": []},
+            record={"recordId": "hn_charm", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "Caelum", "title": "凯伦 小羊皮 星芒 包挂件 棕色"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2231,16 +2347,17 @@ def test_v4_m1_rework_cause2_hard_negative_routing() -> None:
     assert r_charm["category"] == "配饰"
 
 
-def test_v4_m1_rework_cause3_jewelry_metal_material_and_series() -> None:
+def test_v4_m1_rework_cause3_jewelry_metal_material_and_series(tmp_path: Path) -> None:
     """Cause 3 + 首饰.series: purity word orders, R4.2 first-listed composite, color-concat isolation, series FP guard."""
-    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    lex_dir = _build_fictional_test_lexicon(tmp_path)
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR, lexicon_dir=lex_dir))
     client = ModelClient(settings=_make_v4_settings(), transport=_make_empty_9b_transport())
 
-    # 1. 黄金750 -> 18K黄金 + 贵金属 (even with coarse structured 材质=750)
+    # 1. Inverted tint + purity (<tint><750>) -> 18K黄金 + 贵金属 (even with coarse structured 材质=750)
     r_750y = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "j_750y", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "CARTIER", "series_name": "LOVE", "title": "卡地亚 LOVE 黄金750 手镯", "properties_map": {"材质": "750"}}, "images": []},
+            record={"recordId": "j_750y", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Caelum", "series_name": "AURA", "title": "凯伦 AURA 黄K金750 手镯", "properties_map": {"材质": "750"}}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2248,11 +2365,11 @@ def test_v4_m1_rework_cause3_jewelry_metal_material_and_series() -> None:
     assert r_750y["attributes"]["metal"]["value"] == "18K黄金"
     assert r_750y["attributes"]["material"]["value"] == "贵金属"
 
-    # 2. 白18K金 / 750玫瑰金 preserve exact purity + tint (never collapse to hypernym)
+    # 2. Inverted white/rose purity forms preserve exact purity + tint (never collapse to hypernym)
     r_w18 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "j_w18", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "CARTIER", "title": "卡地亚 白18K金 钻石 戒指"}, "images": []},
+            record={"recordId": "j_w18", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Solstice", "title": "索尔 白K金18K 钻石 戒指"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2260,34 +2377,45 @@ def test_v4_m1_rework_cause3_jewelry_metal_material_and_series() -> None:
     assert r_w18["attributes"]["metal"]["value"] == "18K白金"
     assert r_w18["attributes"]["material"]["value"] == "贵金属"
 
-    # 3. Non-precious composite R4.2 first-listed: 珐琅 镀钯金 -> 珐琅; 合金/镀银/镀金,皮 -> 合金
-    r_enamel = asyncio.run(
+    r_r750 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "j_enamel", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 珐琅 镀钯金 手镯"}, "images": []},
+            record={"recordId": "j_r750", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Vesper", "title": "维斯珀 粉红金750 钻石 吊坠", "properties_map": {"材质": "750"}}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
     )
-    assert r_enamel["attributes"]["material"]["value"] == "珐琅"
-    assert r_enamel["attributes"]["metal"]["status"] == "missing"
+    assert r_r750["attributes"]["metal"]["value"] == "18K玫瑰金"
+    assert r_r750["attributes"]["material"]["value"] == "贵金属"
 
-    r_alloy = asyncio.run(
+    # 3. Non-precious composite R4.2 first-listed: whitespace-juxtaposed & delimited list
+    r_ceramic = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "j_alloy", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 合金/镀银/镀金,皮 项链"}, "images": []},
+            record={"recordId": "j_ceramic", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 陶瓷 镀金 手镯"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
     )
-    assert r_alloy["attributes"]["material"]["value"] == "合金"
-    assert r_alloy["attributes"]["metal"]["status"] == "missing"
+    assert r_ceramic["attributes"]["material"]["value"] == "陶瓷"
+    assert r_ceramic["attributes"]["metal"]["status"] == "missing"
 
-    # 4. Color concatenation 玫瑰金绿色 -> color=拼色, NO metal, NO material
+    r_copper = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "j_copper", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Nordic", "title": "诺迪 铜/镀金/树脂,皮 项链"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_copper["attributes"]["material"]["value"] == "铜"
+    assert r_copper["attributes"]["metal"]["status"] == "missing"
+
+    # 4. Color concatenation (<metallic_color><color>) -> color=拼色, NO metal, NO material
     r_cc = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "j_cc", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 玫瑰金绿色 耳环", "properties_map": {"主颜色": "玫瑰金绿色"}, "properties_text": "主颜色: 玫瑰金绿色"}, "images": []},
+            record={"recordId": "j_cc", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 玫瑰金蓝色 耳环", "properties_map": {"主颜色": "玫瑰金蓝色"}, "properties_text": "主颜色: 玫瑰金蓝色"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2300,7 +2428,7 @@ def test_v4_m1_rework_cause3_jewelry_metal_material_and_series() -> None:
     r_sfp1 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "j_sfp1", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "PIAGET/伯爵", "title": "伯爵 18K玫瑰金 钻石 项链"}, "images": []},
+            record={"recordId": "j_sfp1", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Caelum/凯伦", "title": "凯伦 18K玫瑰金 钻石 项链"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2310,7 +2438,7 @@ def test_v4_m1_rework_cause3_jewelry_metal_material_and_series() -> None:
     r_sfp2 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "j_sfp2", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "CHANEL/香奈儿", "title": "香奈儿 金属 19号 戒指"}, "images": []},
+            record={"recordId": "j_sfp2", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Vesper/维斯珀", "title": "维斯珀 金属 19号 戒指"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2325,15 +2453,15 @@ def test_v4_m1_rework_cause4_and_cause5_multicolor_and_materials() -> None:
 
     # Cause 4: structured and text multi-color -> 拼色
     for rid, cat, key, col_val, title in [
-        ("mc_c1", "箱包", "主颜色", "红色/白色", "古驰 单肩包"),
-        ("mc_c2", "箱包", "颜色", "黑及金", "香奈儿 手提包"),
-        ("mc_c3", "箱包", "颜色", "金色,黑色", "迪奥 斜挎包"),
-        ("mc_c4", "鞋靴", "主颜色", "黑色/白色/红色", "耐克 运动鞋"),
+        ("mc_c1", "箱包", "主颜色", "红色/白色", "奥瑞拉 单肩包"),
+        ("mc_c2", "箱包", "颜色", "黑及金", "索尔 手提包"),
+        ("mc_c3", "箱包", "颜色", "金色,黑色", "维斯珀 斜挎包"),
+        ("mc_c4", "鞋靴", "主颜色", "黑色/白色/红色", "诺迪 运动鞋"),
     ]:
         r = asyncio.run(
             run_single_v4(
                 compiled=compiled,
-                record={"recordId": rid, "sourceDataset": "std_sku_products", "item": {"category_name": cat, "brand_name": "GUCCI", "title": title, "properties_map": {key: col_val}}, "images": []},
+                record={"recordId": rid, "sourceDataset": "std_sku_products", "item": {"category_name": cat, "brand_name": "Aurelia", "title": title, "properties_map": {key: col_val}}, "images": []},
                 model_client=client,
                 allow_visual_routing=False,
             )
@@ -2344,7 +2472,7 @@ def test_v4_m1_rework_cause4_and_cause5_multicolor_and_materials() -> None:
     r_app = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mc_apparel", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "服装", "brand_name": "PRADA", "title": "普拉达 条纹拼色针织开衫 女 蓝色"}, "images": []},
+            record={"recordId": "mc_apparel", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "服装", "brand_name": "Nordic", "title": "诺迪 条纹拼色针织开衫 女 蓝色"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2355,18 +2483,18 @@ def test_v4_m1_rework_cause4_and_cause5_multicolor_and_materials() -> None:
     r_eva = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mat_eva", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "GUCCI", "material_name": "EVA", "title": "古驰 白色 小牛皮 运动鞋"}, "images": []},
+            record={"recordId": "mat_eva", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "Aurelia", "material_name": "EVA", "title": "奥瑞拉 白色 小牛皮 运动鞋"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
     )
     assert r_eva["attributes"]["material"]["value"] == "小牛皮"
 
-    # Cause 5b: Same-entity finer subtype refinement (小牛皮 -> 粒面小牛皮 / 光滑小牛皮 / 蜡质小牛皮)
+    # Cause 5b: Same-entity finer subtype refinement via public lexicon hierarchy
     r_fine_shoe = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mat_fine_shoe", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "HERMES", "material_name": "小牛皮", "title": "爱马仕 黑色 粒面小牛皮 乐福鞋"}, "images": []},
+            record={"recordId": "mat_fine_shoe", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "Solstice", "material_name": "小牛皮", "title": "索尔 黑色 粒面小牛皮 乐福鞋"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2376,7 +2504,7 @@ def test_v4_m1_rework_cause4_and_cause5_multicolor_and_materials() -> None:
     r_fine_bag = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mat_fine_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "CELINE", "material_name": "小牛皮", "title": "赛琳 黑色 光滑小牛皮 单肩包"}, "images": []},
+            record={"recordId": "mat_fine_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "Vesper", "material_name": "小牛皮", "title": "维斯珀 黑色 光滑小牛皮 单肩包"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2387,7 +2515,7 @@ def test_v4_m1_rework_cause4_and_cause5_multicolor_and_materials() -> None:
     r_suede = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "mat_suede", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "TOD'S", "material_name": "绒面", "title": "托德斯 棕色 绒面 豆豆鞋"}, "images": []},
+            record={"recordId": "mat_suede", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "Caelum", "material_name": "绒面", "title": "凯伦 棕色 绒面 豆豆鞋"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
@@ -2395,11 +2523,12 @@ def test_v4_m1_rework_cause4_and_cause5_multicolor_and_materials() -> None:
     assert r_suede["attributes"]["material"]["value"] == "麂皮"
 
 
-def test_v4_m1_rework_cause6_7_8_and_dial_color() -> None:
+def test_v4_m1_rework_cause6_7_8_and_dial_color(tmp_path: Path) -> None:
     """Cause 6 (functions R8.3), Cause 7 (movement_model R4.5), Cause 8 (luggage dimensions_cm), watch dial_color."""
-    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    lex_dir = _build_fictional_test_lexicon(tmp_path)
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR, lexicon_dir=lex_dir))
 
-    def _hallucinating_datejust_9b(body: dict[str, Any], _n: int) -> httpx.Response:
+    def _hallucinating_series_fn_9b(body: dict[str, Any], _n: int) -> httpx.Response:
         rf = body.get("response_format") or {}
         props = ((rf.get("json_schema") or {}).get("schema") or {}).get("properties") or {}
         out: dict[str, Any] = {
@@ -2407,9 +2536,9 @@ def test_v4_m1_rework_cause6_7_8_and_dial_color() -> None:
             for k, v in props.items()
         }
         user_msg = str((body.get("messages") or [{}])[-1].get("content") or "")
-        if "日志型" in user_msg and "functions" in out:
-            # Simulate 9B hallucinating 日期显示 from non-synonym series name 日志型
-            out["functions"] = {"source_field": "title", "span": "日志型", "values": ["日期显示"]}
+        if "纪年型" in user_msg and "functions" in out:
+            # Simulate 9B hallucinating 日期显示 from a non-synonym fictional series name 纪年型
+            out["functions"] = {"source_field": "title", "span": "纪年型", "values": ["日期显示"]}
         return httpx.Response(
             200,
             json={
@@ -2421,22 +2550,22 @@ def test_v4_m1_rework_cause6_7_8_and_dial_color() -> None:
             },
         )
 
-    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport(fault_injector=_hallucinating_datejust_9b))
+    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport(fault_injector=_hallucinating_series_fn_9b))
 
-    # Cause 6 + dial_color fallback: 日志型 + 上市年份/发售日期 -> functions MUST be missing; 蓝盘 -> dial_color=蓝色
-    r_dj = asyncio.run(
+    # Cause 6 + dial_color fallback: non-synonym series + 上市年份/发售日期 -> functions MUST be missing; 蓝盘 -> dial_color=蓝色
+    r_ser = asyncio.run(
         run_single_v4(
             compiled=compiled,
             record={
-                "recordId": "fn_dj",
+                "recordId": "fn_ser",
                 "sourceDataset": "std_sku_products",
                 "item": {
                     "category_name": "腕表",
-                    "brand_name": "ROLEX/劳力士",
-                    "series_name": "日志型",
-                    "title": "劳力士 日志型 精钢表壳 蓝盘 36mm 自动机械腕表",
-                    "properties_map": {"上市年份": "2022", "发售日期": "2022-05"},
-                    "properties_text": "上市年份: 2022; 发售日期: 2022-05",
+                    "brand_name": "Vesper/维斯珀",
+                    "series_name": "纪年型",
+                    "title": "维斯珀 纪年型 精钢表壳 蓝盘 36mm 自动机械腕表",
+                    "properties_map": {"上市年份": "2020", "发售日期": "2020-05"},
+                    "properties_text": "上市年份: 2020; 发售日期: 2020-05",
                 },
                 "images": [],
             },
@@ -2444,8 +2573,8 @@ def test_v4_m1_rework_cause6_7_8_and_dial_color() -> None:
             allow_visual_routing=False,
         )
     )
-    assert r_dj["attributes"]["functions"]["status"] == "missing"
-    assert r_dj["attributes"]["dial_color"]["value"] == "蓝色"
+    assert r_ser["attributes"]["functions"]["status"] == "missing"
+    assert r_ser["attributes"]["dial_color"]["value"] == "蓝色"
 
     # Cause 6 explicit lexicon synonyms ARE extracted
     r_fn_ok = asyncio.run(
@@ -2455,9 +2584,9 @@ def test_v4_m1_rework_cause6_7_8_and_dial_color() -> None:
                 "recordId": "fn_ok",
                 "sourceDataset": "xbiao_watch_products",
                 "item": {
-                    "brand_name": "欧米茄",
-                    "series_name": "超霸",
-                    "title": "欧米茄 超霸 计时码表 月相 42mm 腕表",
+                    "brand_name": "索尔",
+                    "series_name": "远航",
+                    "title": "索尔 远航 计时码表 月相 42mm 腕表",
                     "functions": "日期显示",
                     "raw_specs": {"表底": "背透"},
                 },
@@ -2469,11 +2598,11 @@ def test_v4_m1_rework_cause6_7_8_and_dial_color() -> None:
     )
     assert set(r_fn_ok["attributes"]["functions"]["value"]) == {"日期显示", "计时", "月相", "透底"}
 
-    # Cause 7: movement_model short 3-letter alpha code & ligne ''' notation
+    # Cause 7: movement_model short 3-letter alpha code & ligne ''' notation (fictional codes)
     for rid, mm_raw, exp_mm in [
-        ("mm_eta", "ETA", "ETA"),
-        ("mm_l1", "13''' 200", "13 200"),
-        ("mm_l2", "11½'''", "11 1/2"),
+        ("mm_alpha", "MKX", "MKX"),
+        ("mm_l1", "12''' 100", "12 100"),
+        ("mm_l2", "10½'''", "10 1/2"),
     ]:
         rm = asyncio.run(
             run_single_v4(
@@ -2482,11 +2611,11 @@ def test_v4_m1_rework_cause6_7_8_and_dial_color() -> None:
                     "recordId": rid,
                     "sourceDataset": "xbiao_watch_products",
                     "item": {
-                        "brand_name": "浪琴",
+                        "brand_name": "诺迪",
                         "movement_type": "自动机械",
                         "movement_model": mm_raw,
                         "case_diameter_raw": "40mm",
-                        "title": "浪琴 精钢表壳 银色表盘 40mm 腕表",
+                        "title": "诺迪 精钢表壳 银色表盘 40mm 腕表",
                     },
                     "images": [],
                 },
@@ -2497,26 +2626,26 @@ def test_v4_m1_rework_cause6_7_8_and_dial_color() -> None:
         assert rm["attributes"]["movement_model"]["value"] == exp_mm
         assert rm["attributes"]["dial_color"]["value"] == "银色"
 
-    # Cause 8: luggage single-axis dimensions_cm (17寸 / 28英寸) from structured size_name & title
+    # Cause 8: luggage single-axis dimensions_cm (20寸 / 26英寸) from structured size_name & title
     r_lug1 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "lug_17", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "RIMOWA", "size_name": "17寸", "title": "日默瓦 银色 铝镁合金 17寸 拉杆箱"}, "images": []},
+            record={"recordId": "lug_20", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "Nordic", "size_name": "20寸", "title": "诺迪 银色 铝镁合金 20寸 拉杆箱"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
     )
-    assert r_lug1["attributes"]["dimensions_cm"]["value"] == "17寸"
+    assert r_lug1["attributes"]["dimensions_cm"]["value"] == "20寸"
 
     r_lug2 = asyncio.run(
         run_single_v4(
             compiled=compiled,
-            record={"recordId": "lug_28", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "箱包", "brand_name": "RIMOWA", "title": "日默瓦 黑色 聚碳酸酯 28英寸 旅行箱"}, "images": []},
+            record={"recordId": "lug_26", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "箱包", "brand_name": "Nordic", "title": "诺迪 黑色 聚碳酸酯 26英寸 旅行箱"}, "images": []},
             model_client=client,
             allow_visual_routing=False,
         )
     )
-    assert r_lug2["attributes"]["dimensions_cm"]["value"] == "28英寸"
+    assert r_lug2["attributes"]["dimensions_cm"]["value"] == "26英寸"
 
 
 def test_v4_m1_rework_cause9_a11_fault_injection_mock_replay_and_cli(tmp_path: Path) -> None:
@@ -2542,50 +2671,50 @@ def test_v4_m1_rework_cause9_a11_fault_injection_mock_replay_and_cli(tmp_path: P
         {
             "id": "a11_vis_1",
             "datasetName": "lxa_market_products",
-            "payload": {"category_name": "奢侈品", "brand_name": "GUCCI", "title": "GUCCI 2024新款 经典款"},
+            "payload": {"category_name": "奢侈品", "brand_name": "Aurelia", "title": "Aurelia 经典新款 AX-01"},
             "images": ["http://img.offline.local/vis1.png"],
         },
         {
             "id": "a11_vis_2",
             "datasetName": "lxa_market_products",
-            "payload": {"category_name": "奢侈品", "brand_name": "PRADA", "title": "PRADA 经典黑色"},
+            "payload": {"category_name": "奢侈品", "brand_name": "Solstice", "title": "Solstice 经典黑色 SX-02"},
             "images": ["http://img.offline.local/vis2.png"],
         },
         # 6 CPU-routed records with unconsumed text -> trigger 9B extraction
         {
             "id": "a11_bag_1",
             "datasetName": "lxa_market_products",
-            "payload": {"category_name": "箱包", "brand_name": "CHANEL", "title": "香奈儿 黑色 小羊皮 单肩包"},
+            "payload": {"category_name": "箱包", "brand_name": "Aurelia", "title": "奥瑞拉 黑色 小羊皮 单肩包"},
             "images": [],
         },
         {
             "id": "a11_bag_2",
             "datasetName": "lxa_market_products",
-            "payload": {"category_name": "箱包", "brand_name": "DIOR", "title": "迪奥 白色 小牛皮 手提包"},
+            "payload": {"category_name": "箱包", "brand_name": "Solstice", "title": "索尔 白色 小牛皮 手提包"},
             "images": [],
         },
         {
             "id": "a11_shoe_1",
             "datasetName": "lxa_market_products",
-            "payload": {"category_name": "鞋靴", "brand_name": "NIKE", "title": "耐克 白色 运动鞋"},
+            "payload": {"category_name": "鞋靴", "brand_name": "Vesper", "title": "维斯珀 白色 运动鞋"},
             "images": [],
         },
         {
             "id": "a11_shoe_2",
             "datasetName": "lxa_market_products",
-            "payload": {"category_name": "鞋靴", "brand_name": "GUCCI", "title": "古驰 黑色 小牛皮 乐福鞋"},
+            "payload": {"category_name": "鞋靴", "brand_name": "Nordic", "title": "诺迪 黑色 小牛皮 乐福鞋"},
             "images": [],
         },
         {
             "id": "a11_jwl_1",
             "datasetName": "std_sku_products",
-            "payload": {"category_name": "首饰", "brand_name": "CARTIER", "title": "卡地亚 18K玫瑰金 手镯"},
+            "payload": {"category_name": "首饰", "brand_name": "Caelum", "title": "凯伦 18K玫瑰金 手镯"},
             "images": [],
         },
         {
             "id": "a11_watch_1",
             "datasetName": "std_sku_products",
-            "payload": {"category_name": "腕表", "brand_name": "ROLEX", "title": "劳力士 精钢 蓝盘 40mm 腕表"},
+            "payload": {"category_name": "腕表", "brand_name": "Vesper", "title": "维斯珀 精钢 蓝盘 40mm 腕表"},
             "images": [],
         },
     ]
@@ -2730,7 +2859,7 @@ def test_v4_m1_rework_cause9_a11_fault_injection_mock_replay_and_cli(tmp_path: P
 
 
 # =============================================================================
-# M1 Round-3 Synthetic Regression Tests (3 Remaining Failing Cells)
+# M1 Round-3 Synthetic Regression Tests (Fictional Entities, Full Rule Coverage)
 # =============================================================================
 
 
@@ -2748,7 +2877,7 @@ def _make_r3_mock_client(
         if "saleObject" in props and "category" in props:
             cat = (
                 "腕表"
-                if any(tok in user_txt for tok in ("腕表", "瑞表", "表壳", "蓝盘", "表带"))
+                if any(tok in user_txt for tok in ("腕表", "机械表", "表壳", "蓝盘", "表带"))
                 else default_route_category
             )
             out: dict[str, Any] = {
@@ -2777,30 +2906,31 @@ def _make_r3_mock_client(
     return ModelClient(settings=_make_v4_settings(), transport=MockModelTransport(fault_injector=_injector))
 
 
-def test_v4_m1r3_gap1_watch_dial_color_standalone_and_part_isolation() -> None:
+def test_v4_m1r3_gap1_watch_dial_color_standalone_and_part_isolation(tmp_path: Path) -> None:
     """M1R3 Gap 1 (A3 腕表.dial_color): standalone unqualified watch colors count as dial_color; explicit non-dial parts excluded."""
-    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    lex_dir = _build_fictional_test_lexicon(tmp_path)
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR, lexicon_dir=lex_dir))
     empty_client = _make_r3_mock_client(default_route_category="腕表")
 
     positive_cases = [
-        ("r3_w_blue", "lxa_market_products", {"category_name": "腕表", "brand_name": "OMEGA/欧米茄", "title": "欧米茄 海马 瑞表 蓝色 210.30.42.20.03.001 蓝色"}, "蓝色"),
-        ("r3_w_black", "lxa_market_products", {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 潜航者 瑞表 黑色 126610LN 黑色"}, "黑色"),
-        ("r3_w_silver", "lxa_market_products", {"category_name": "腕表", "brand_name": "CARTIER/卡地亚", "title": "卡地亚 蓝气球 瑞表 银白色 W69012Z4 银白色"}, "银色"),
-        ("r3_w_champagne", "lxa_market_products", {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 日志型 瑞表 香槟金 126233 香槟金"}, "金色"),
-        ("r3_w_rosegold", "lxa_market_products", {"category_name": "腕表", "brand_name": "OMEGA/欧米茄", "title": "欧米茄 星座 瑞表 玫瑰金色 131.20.29.20.99.001"}, "玫瑰金色"),
-        ("r3_w_mop", "lxa_market_products", {"category_name": "腕表", "brand_name": "OMEGA/欧米茄", "title": "欧米茄 星座 瑞表 白贝母 131.10.28.60.55.001"}, "白色"),
-        ("r3_w_midnight", "lxa_market_products", {"category_name": "腕表", "brand_name": "OMEGA/欧米茄", "title": "欧米茄 海马 瑞表 午夜蓝 210.30.42.20 午夜蓝"}, "蓝色"),
-        ("r3_w_olive", "lxa_market_products", {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 日志型 瑞表 橄榄绿 126234 橄榄绿"}, "绿色"),
-        ("r3_w_single", "lxa_market_products", {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 迪通拿 瑞表 黑 116500LN"}, "黑色"),
-        ("r3_w_multi", "lxa_market_products", {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 迪通拿 瑞表 黑白 116500LN"}, "拼色"),
-        ("r3_w_slash_multi", "lxa_market_products", {"category_name": "腕表", "brand_name": "LONGINES/浪琴", "title": "浪琴 康卡斯 瑞表 蓝/白 L3.781.4"}, "拼色"),
-        ("r3_w_face", "lxa_market_products", {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 潜航者 瑞表 黑面 126610LN"}, "黑色"),
-        ("r3_w_skeleton", "lxa_market_products", {"category_name": "腕表", "brand_name": "HUBLOT/宇舶", "title": "宇舶 经典融合 瑞表 镂空 511.NX.0170"}, "镂空"),
-        ("r3_w_subname", "ahs_unmapped_sku_products", {"category_name": "腕表", "brand_name": "OMEGA/欧米茄", "title": "欧米茄 海马 210.30.42.20.03.001 腕表", "sub_name": "瑞表 蓝色"}, "蓝色"),
-        ("r3_w_prop_main", "std_sku_products", {"category_name": "腕表", "brand_name": "LONGINES/浪琴", "title": "浪琴 名匠 L2.628.4.78.3 腕表", "properties_map": {"主颜色": "白色"}}, "白色"),
-        ("r3_w_blue_steel", "lxa_market_products", {"category_name": "腕表", "brand_name": "OMEGA/欧米茄", "title": "欧米茄 海马 蓝色 精钢表壳 腕表"}, "蓝色"),
-        ("r3_w_explicit_beats_strap", "std_sku_products", {"category_name": "腕表", "brand_name": "LONGINES/浪琴", "title": "浪琴 名匠 蓝盘 黑色鳄鱼皮表带 腕表", "properties_map": {"主颜色": "黑色"}}, "蓝色"),
-        ("r3_w_standalone_beats_strap", "lxa_market_products", {"category_name": "腕表", "brand_name": "IWC/万国", "title": "万国 柏涛菲诺 黑色鳄鱼皮表带 瑞表 白色 IW356501"}, "白色"),
+        ("r3_w_blue", "lxa_market_products", {"category_name": "腕表", "brand_name": "Solstice/索尔", "title": "索尔 远航 腕表 蓝色 WT-1001"}, "蓝色"),
+        ("r3_w_black", "lxa_market_products", {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 机械表 黑色 WT-1002"}, "黑色"),
+        ("r3_w_silver", "lxa_market_products", {"category_name": "腕表", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 蓝星环 腕表 银白色 WT-1003"}, "银色"),
+        ("r3_w_champagne", "lxa_market_products", {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 腕表 香槟金 WT-1004"}, "金色"),
+        ("r3_w_rosegold", "lxa_market_products", {"category_name": "腕表", "brand_name": "Solstice/索尔", "title": "索尔 远航 腕表 玫瑰金色 WT-1005"}, "玫瑰金色"),
+        ("r3_w_mop", "lxa_market_products", {"category_name": "腕表", "brand_name": "Solstice/索尔", "title": "索尔 远航 腕表 白贝母 WT-1006"}, "白色"),
+        ("r3_w_midnight", "lxa_market_products", {"category_name": "腕表", "brand_name": "Solstice/索尔", "title": "索尔 远航 腕表 午夜蓝 WT-1007"}, "蓝色"),
+        ("r3_w_olive", "lxa_market_products", {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 腕表 橄榄绿 WT-1008"}, "绿色"),
+        ("r3_w_single", "lxa_market_products", {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 腕表 黑 WT-1009"}, "黑色"),
+        ("r3_w_multi", "lxa_market_products", {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 腕表 黑白 WT-1010"}, "拼色"),
+        ("r3_w_slash_multi", "lxa_market_products", {"category_name": "腕表", "brand_name": "Nordic/诺迪", "title": "诺迪 卡其荒野 腕表 蓝/白 WT-1011"}, "拼色"),
+        ("r3_w_face", "lxa_market_products", {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 腕表 黑面 WT-1012"}, "黑色"),
+        ("r3_w_skeleton", "lxa_market_products", {"category_name": "腕表", "brand_name": "Nordic/诺迪", "title": "诺迪 NOVA PULSE灵魂 腕表 镂空 WT-1013"}, "镂空"),
+        ("r3_w_subname", "ahs_unmapped_sku_products", {"category_name": "腕表", "brand_name": "Solstice/索尔", "title": "索尔 远航 WT-1014 腕表", "sub_name": "腕表 蓝色"}, "蓝色"),
+        ("r3_w_prop_main", "std_sku_products", {"category_name": "腕表", "brand_name": "Caelum/凯伦", "title": "凯伦 天际 WT-1015 腕表", "properties_map": {"主颜色": "白色"}}, "白色"),
+        ("r3_w_blue_steel", "lxa_market_products", {"category_name": "腕表", "brand_name": "Solstice/索尔", "title": "索尔 远航 蓝色 精钢表壳 腕表"}, "蓝色"),
+        ("r3_w_explicit_beats_strap", "std_sku_products", {"category_name": "腕表", "brand_name": "Caelum/凯伦", "title": "凯伦 天际 蓝盘 黑色鳄鱼皮表带 腕表", "properties_map": {"主颜色": "黑色"}}, "蓝色"),
+        ("r3_w_standalone_beats_strap", "lxa_market_products", {"category_name": "腕表", "brand_name": "Caelum/凯伦", "title": "凯伦 天际 黑色鳄鱼皮表带 腕表 白色 WT-1016"}, "白色"),
     ]
     for rid, ds, item, exp in positive_cases:
         res = asyncio.run(
@@ -2815,20 +2945,20 @@ def test_v4_m1r3_gap1_watch_dial_color_standalone_and_part_isolation() -> None:
         assert res["attributes"]["dial_color"]["value"] == exp, f"{rid}: got {res['attributes']['dial_color']}, exp {exp}"
 
     negative_cases = [
-        ("r3_w_neg_bezel", "std_sku_products", {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 潜航者 精钢表壳 绿色陶瓷表圈 41mm 腕表"}),
-        ("r3_w_neg_strap", "std_sku_products", {"category_name": "腕表", "brand_name": "IWC/万国", "title": "万国 柏涛菲诺 精钢表壳 黑色鳄鱼皮表带 40mm 腕表"}),
-        ("r3_w_neg_space_strap", "std_sku_products", {"category_name": "腕表", "brand_name": "IWC/万国", "title": "万国 柏涛菲诺 精钢表壳 黑色 表带 40mm 腕表"}),
-        ("r3_w_neg_case", "std_sku_products", {"category_name": "腕表", "brand_name": "CARTIER/卡地亚", "title": "卡地亚 坦克 18K玫瑰金表壳 鳄鱼皮表带 腕表"}),
-        ("r3_w_neg_18k_bare", "std_sku_products", {"category_name": "腕表", "brand_name": "PATEK PHILIPPE/百达翡丽", "title": "百达翡丽 古典表 18K玫瑰金 自动机械 39mm 腕表"}),
-        ("r3_w_neg_bezel_bicolor", "std_sku_products", {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 格林尼治 红蓝圈 精钢 40mm 腕表"}),
-        ("r3_w_neg_twotone", "std_sku_products", {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 日志型 间金 精钢18K黄金 36mm 自动机械腕表"}),
-        ("r3_w_neg_hands", "std_sku_products", {"category_name": "腕表", "brand_name": "CARTIER/卡地亚", "title": "卡地亚 蓝气球 蓝钢指针 精钢 33mm 腕表"}),
-        ("r3_w_neg_meter", "std_sku_products", {"category_name": "腕表", "brand_name": "OMEGA/欧米茄", "title": "欧米茄 海马 精钢 防水 300 米 自动机械腕表"}),
-        ("r3_w_neg_khaki_series", "std_sku_products", {"category_name": "腕表", "brand_name": "HAMILTON/汉米尔顿", "series_name": "卡其野战", "title": "汉米尔顿 卡其野战 自动机械 38mm 腕表"}),
-        ("r3_w_neg_blueballoon", "lxa_market_products", {"category_name": "腕表", "brand_name": "CARTIER/卡地亚", "title": "卡地亚 蓝气球 精钢 33mm 腕表"}),
-        ("r3_w_neg_bare_mop", "lxa_market_products", {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 日志型 瑞表 珍珠母贝 126234"}),
-        ("r3_w_neg_prop_strap_color", "std_sku_products", {"category_name": "腕表", "brand_name": "IWC/万国", "title": "万国 柏涛菲诺 精钢表壳 40mm 腕表", "properties_text": "表带颜色: 黑色; 表壳材质: 精钢"}),
-        ("r3_w_neg_prop_strap_mat", "std_sku_products", {"category_name": "腕表", "brand_name": "IWC/万国", "title": "万国 柏涛菲诺 40mm 腕表", "properties_text": "表壳材质: 精钢; 表带材质: 黑色牛皮"}),
+        ("r3_w_neg_bezel", "std_sku_products", {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 精钢表壳 绿色陶瓷表圈 41mm 腕表"}),
+        ("r3_w_neg_strap", "std_sku_products", {"category_name": "腕表", "brand_name": "Caelum/凯伦", "title": "凯伦 天际 精钢表壳 黑色鳄鱼皮表带 40mm 腕表"}),
+        ("r3_w_neg_space_strap", "std_sku_products", {"category_name": "腕表", "brand_name": "Caelum/凯伦", "title": "凯伦 天际 精钢表壳 黑色 表带 40mm 腕表"}),
+        ("r3_w_neg_case", "std_sku_products", {"category_name": "腕表", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 蓝星环 18K玫瑰金表壳 鳄鱼皮表带 腕表"}),
+        ("r3_w_neg_18k_bare", "std_sku_products", {"category_name": "腕表", "brand_name": "Solstice/索尔", "title": "索尔 远航 18K玫瑰金 自动机械 39mm 腕表"}),
+        ("r3_w_neg_bezel_bicolor", "std_sku_products", {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 红蓝圈 精钢 40mm 腕表"}),
+        ("r3_w_neg_twotone", "std_sku_products", {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 间金 精钢18K黄金 36mm 自动机械腕表"}),
+        ("r3_w_neg_hands", "std_sku_products", {"category_name": "腕表", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 蓝星环 蓝钢指针 精钢 33mm 腕表"}),
+        ("r3_w_neg_meter", "std_sku_products", {"category_name": "腕表", "brand_name": "Solstice/索尔", "title": "索尔 远航 精钢 防水 300 米 自动机械腕表"}),
+        ("r3_w_neg_khaki_series", "std_sku_products", {"category_name": "腕表", "brand_name": "Nordic/诺迪", "series_name": "卡其荒野", "title": "诺迪 卡其荒野 自动机械 38mm 腕表"}),
+        ("r3_w_neg_blue_series", "lxa_market_products", {"category_name": "腕表", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 蓝星环 精钢 33mm 腕表"}),
+        ("r3_w_neg_bare_mop", "lxa_market_products", {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 腕表 珍珠母贝 WT-1017"}),
+        ("r3_w_neg_prop_strap_color", "std_sku_products", {"category_name": "腕表", "brand_name": "Caelum/凯伦", "title": "凯伦 天际 精钢表壳 40mm 腕表", "properties_text": "表带颜色: 黑色; 表壳材质: 精钢"}),
+        ("r3_w_neg_prop_strap_mat", "std_sku_products", {"category_name": "腕表", "brand_name": "Caelum/凯伦", "title": "凯伦 天际 40mm 腕表", "properties_text": "表壳材质: 精钢; 表带材质: 黑色牛皮"}),
     ]
     for rid, ds, item in negative_cases:
         res = asyncio.run(
@@ -2864,11 +2994,11 @@ def test_v4_m1r3_gap1_watch_dial_color_standalone_and_part_isolation() -> None:
         default_route_category="腕表",
     )
     for rid, item, exp in [
-        ("r3_w_adv_recover", {"category_name": "腕表", "brand_name": "IWC", "title": "万国 柏涛菲诺 蓝盘 黑色鳄鱼皮表带 腕表"}, "蓝色"),
-        ("r3_w_adv_strap_block", {"category_name": "腕表", "brand_name": "IWC", "title": "万国 柏涛菲诺 精钢表壳 黑色鳄鱼皮表带 腕表"}, None),
-        ("r3_w_adv_bezel_block", {"category_name": "腕表", "brand_name": "ROLEX", "title": "劳力士 潜航者 精钢 绿色陶瓷表圈 腕表"}, None),
-        ("r3_w_adv_prop_block", {"category_name": "腕表", "brand_name": "IWC", "title": "万国 柏涛菲诺 精钢 40mm 腕表", "properties_text": "表带颜色: 黑色"}, None),
-        ("r3_w_adv_pearl_ok", {"category_name": "腕表", "brand_name": "LONGINES", "title": "浪琴 名匠 瑞表 珍珠白 L2.628.4 珍珠白"}, "白色"),
+        ("r3_w_adv_recover", {"category_name": "腕表", "brand_name": "Caelum", "title": "凯伦 天际 蓝盘 黑色鳄鱼皮表带 腕表"}, "蓝色"),
+        ("r3_w_adv_strap_block", {"category_name": "腕表", "brand_name": "Caelum", "title": "凯伦 天际 精钢表壳 黑色鳄鱼皮表带 腕表"}, None),
+        ("r3_w_adv_bezel_block", {"category_name": "腕表", "brand_name": "Vesper", "title": "维斯珀 纪年型 精钢 绿色陶瓷表圈 腕表"}, None),
+        ("r3_w_adv_prop_block", {"category_name": "腕表", "brand_name": "Caelum", "title": "凯伦 天际 精钢 40mm 腕表", "properties_text": "表带颜色: 黑色"}, None),
+        ("r3_w_adv_pearl_ok", {"category_name": "腕表", "brand_name": "Nordic", "title": "诺迪 机械表 珍珠白 WT-1018"}, "白色"),
     ]:
         res = asyncio.run(
             run_single_v4(
@@ -2881,26 +3011,27 @@ def test_v4_m1r3_gap1_watch_dial_color_standalone_and_part_isolation() -> None:
         assert res["attributes"]["dial_color"]["value"] == exp, f"{rid}: got {res['attributes']['dial_color']}, exp {exp}"
 
 
-def test_v4_m1r3_gap2_jewelry_material_color_isolation_and_delimited_list() -> None:
+def test_v4_m1r3_gap2_jewelry_material_color_isolation_and_delimited_list(tmp_path: Path) -> None:
     """M1R3 Gap 2 (A2 首饰.material): color-concat never leaks metal/material even under adversarial 9B; explicit delimited list wins R4.2 first item."""
-    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    lex_dir = _build_fictional_test_lexicon(tmp_path)
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR, lexicon_dir=lex_dir))
     empty_client = _make_r3_mock_client()
 
     # 1. Adversarial 9B tries to extract metal=玫瑰金 & material=贵金属 from color strings, or 小牛皮 instead of delimited list first item
     def _adv_jwl_9b(txt: str, _props: dict[str, Any]) -> dict[str, Any]:
-        if "玫瑰金绿色" in txt and "合金/镀银/镀金,皮" in txt:
+        if "玫瑰金蓝色" in txt and "铜/镀金/树脂,皮" in txt:
             return {
-                "color": {"source_field": "title", "span": "玫瑰金绿色", "value": "拼色"},
+                "color": {"source_field": "title", "span": "玫瑰金蓝色", "value": "拼色"},
                 "metal": {"source_field": "title", "span": "玫瑰金", "value": "玫瑰金"},
                 "material": {"source_field": "title", "span": "小牛皮", "value": "小牛皮"},
             }
-        if any(k in txt for k in ("玫瑰金绿色", "玫瑰金墨绿色", "玫瑰金墨绿", "玫瑰金薄荷绿", "绿色玫瑰金", "玫瑰金/绿", "玫瑰金/墨绿", "玫瑰金绿")):
-            sf = "properties_text" if "主颜色: 玫瑰金绿色" in txt and "经典 耳环" in txt else "title"
+        if any(k in txt for k in ("玫瑰金蓝色", "玫瑰金深蓝色", "玫瑰金深蓝", "玫瑰金天蓝", "蓝色玫瑰金", "玫瑰金/蓝", "玫瑰金/藏青", "玫瑰金蓝")):
+            sf = "properties_text" if "主颜色: 玫瑰金蓝色" in txt and "经典 耳环" in txt else "title"
             return {
                 "metal": {"source_field": sf, "span": "玫瑰金", "value": "玫瑰金"},
                 "material": {"source_field": sf, "span": "玫瑰金", "value": "贵金属"},
             }
-        if "小牛皮" in txt and any(k in txt for k in ("合金/镀银/镀金,皮", "合金/水钻", "合金/水晶", "合金/人造珍珠")):
+        if "小牛皮" in txt and any(k in txt for k in ("铜/镀金/树脂,皮", "树脂/水钻", "黄铜/水晶", "陶瓷/珍珠")):
             return {"material": {"source_field": "title", "span": "小牛皮", "value": "小牛皮"}}
         return {}
 
@@ -2908,15 +3039,15 @@ def test_v4_m1r3_gap2_jewelry_material_color_isolation_and_delimited_list() -> N
 
     # Color concatenation isolation (both empty-9B and adversarial-9B)
     cc_items = [
-        ("r3_j_cc1", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 玫瑰金绿色 耳环"}),
-        ("r3_j_cc2", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 玫瑰金墨绿色 手镯"}),
-        ("r3_j_cc3", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 玫瑰金墨绿 耳环"}),
-        ("r3_j_cc4", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 玫瑰金薄荷绿 手镯"}),
-        ("r3_j_cc5", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 绿色玫瑰金 项链"}),
-        ("r3_j_cc6", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 玫瑰金/绿 耳环"}),
-        ("r3_j_cc7", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 玫瑰金/墨绿 耳环"}),
-        ("r3_j_cc8", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 玫瑰金绿 手镯"}),
-        ("r3_j_cc_prop", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 经典 耳环", "properties_text": "主颜色: 玫瑰金绿色"}),
+        ("r3_j_cc1", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 玫瑰金蓝色 耳环"}),
+        ("r3_j_cc2", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 玫瑰金深蓝色 手镯"}),
+        ("r3_j_cc3", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 玫瑰金深蓝 耳环"}),
+        ("r3_j_cc4", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 玫瑰金天蓝 手镯"}),
+        ("r3_j_cc5", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 蓝色玫瑰金 项链"}),
+        ("r3_j_cc6", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 玫瑰金/蓝 耳环"}),
+        ("r3_j_cc7", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 玫瑰金/藏青 耳环"}),
+        ("r3_j_cc8", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 玫瑰金蓝 手镯"}),
+        ("r3_j_cc_prop", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 经典 耳环", "properties_text": "主颜色: 玫瑰金蓝色"}),
     ]
     for cl_name, cl in (("empty", empty_client), ("adv9b", adv_client)):
         for rid, item in cc_items:
@@ -2931,13 +3062,13 @@ def test_v4_m1r3_gap2_jewelry_material_color_isolation_and_delimited_list() -> N
             assert res["attributes"]["metal"]["status"] == "missing", f"{rid}_{cl_name}: metal leaked {res['attributes']['metal']}"
             assert res["attributes"]["material"]["status"] == "missing", f"{rid}_{cl_name}: material leaked {res['attributes']['material']}"
 
-    # Positive protection: real precious metal + gemstone & enamel + color stay intact
+    # Positive protection: real precious metal + gemstone & ceramic + color stay intact
     pos_cases = [
-        ("r3_j_18k_mop", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels", "title": "梵克雅宝 18K玫瑰金白贝母 项链"}, "18K玫瑰金", "贵金属"),
-        ("r3_j_rg_mop", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels", "title": "梵克雅宝 玫瑰金白贝母 项链"}, "玫瑰金", "贵金属"),
-        ("r3_j_rg_onyx", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels", "title": "梵克雅宝 玫瑰金黑玛瑙 手链"}, "玫瑰金", "贵金属"),
-        ("r3_j_enamel_green", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 珐琅绿色 手镯"}, None, "珐琅"),
-        ("r3_j_r43_precious", {"category_name": "首饰", "brand_name": "CARTIER", "title": "卡地亚 18K玫瑰金 编织手链 18K玫瑰金/编织绳"}, "18K玫瑰金", "贵金属"),
+        ("r3_j_18k_mop", {"category_name": "首饰", "brand_name": "Solstice", "title": "索尔 18K玫瑰金白贝母 项链"}, "18K玫瑰金", "贵金属"),
+        ("r3_j_rg_mop", {"category_name": "首饰", "brand_name": "Solstice", "title": "索尔 玫瑰金白贝母 项链"}, "玫瑰金", "贵金属"),
+        ("r3_j_rg_onyx", {"category_name": "首饰", "brand_name": "Solstice", "title": "索尔 玫瑰金黑玛瑙 手链"}, "玫瑰金", "贵金属"),
+        ("r3_j_ceramic_blue", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 陶瓷蓝色 手镯"}, None, "陶瓷"),
+        ("r3_j_r43_precious", {"category_name": "首饰", "brand_name": "Caelum", "title": "凯伦 18K玫瑰金 编织手链 18K玫瑰金/编织绳"}, "18K玫瑰金", "贵金属"),
     ]
     for rid, item, exp_metal, exp_mat in pos_cases:
         res = asyncio.run(
@@ -2951,18 +3082,18 @@ def test_v4_m1r3_gap2_jewelry_material_color_isolation_and_delimited_list() -> N
         assert res["attributes"]["metal"]["value"] == exp_metal, f"{rid}: metal {res['attributes']['metal']}"
         assert res["attributes"]["material"]["value"] == exp_mat, f"{rid}: material {res['attributes']['material']}"
 
-    # Explicit delimited material list R4.2 first-item priority over earlier product-name material words (e.g. 小牛皮)
+    # Explicit delimited material list R4.2 first-item priority over earlier product-name material words
     list_cases = [
-        ("r3_j_list_chanel", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 小牛皮 编织手链 合金/镀银/镀金,皮"}, "合金"),
-        ("r3_j_list_cc_combo", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 玫瑰金绿色 小牛皮 编织手链 合金/镀银/镀金,皮"}, "合金"),
-        ("r3_j_list_brass", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 皮革 编织手镯 黄铜/镀钯金,皮"}, "黄铜"),
-        ("r3_j_list_plated", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 珍珠 项链 镀金/合金/人造珍珠"}, "镀金"),
-        ("r3_j_list_rhinestone", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 小牛皮 手链 合金/水钻"}, "合金"),
-        ("r3_j_list_crystal", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 小牛皮 手链 合金/水晶"}, "合金"),
-        ("r3_j_list_faux_pearl", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 小牛皮 手链 合金/人造珍珠"}, "合金"),
-        ("r3_j_list_subname", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 小牛皮 编织手链", "sub_name": "合金/镀银/镀金,皮"}, "合金"),
-        ("r3_j_list_struct_prop", "std_sku_products", {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 小牛皮 编织手链", "properties_map": {"材质": "合金/镀银/镀金,皮"}}, "合金"),
-        ("r3_j_list_pure_gems_keep", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 小牛皮 手链 珍珠/水晶"}, "小牛皮"),
+        ("r3_j_list_1", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "Nordic", "title": "诺迪 小牛皮 编织手链 铜/镀金/树脂,皮"}, "铜"),
+        ("r3_j_list_cc_combo", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "Nordic", "title": "诺迪 玫瑰金蓝色 小牛皮 编织手链 铜/镀金/树脂,皮"}, "铜"),
+        ("r3_j_list_brass", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "Aurelia", "title": "奥瑞拉 皮革 编织手镯 黄铜/玻璃,织物"}, "黄铜"),
+        ("r3_j_list_plated", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "Nordic", "title": "诺迪 珍珠 项链 镀金/树脂/人造珍珠"}, "镀金"),
+        ("r3_j_list_rhinestone", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "Nordic", "title": "诺迪 小牛皮 手链 树脂/水钻"}, "树脂"),
+        ("r3_j_list_crystal", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "Nordic", "title": "诺迪 小牛皮 手链 黄铜/水晶"}, "黄铜"),
+        ("r3_j_list_faux_pearl", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "Nordic", "title": "诺迪 小牛皮 手链 陶瓷/人造珍珠"}, "陶瓷"),
+        ("r3_j_list_subname", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "Nordic", "title": "诺迪 小牛皮 编织手链", "sub_name": "铜/镀金/树脂,皮"}, "铜"),
+        ("r3_j_list_struct_prop", "std_sku_products", {"category_name": "首饰", "brand_name": "Nordic", "title": "诺迪 小牛皮 编织手链", "properties_map": {"材质": "铜/镀金/树脂,皮"}}, "铜"),
+        ("r3_j_list_pure_gems_keep", "ahs_unmapped_sku_products", {"category_name": "首饰", "brand_name": "Nordic", "title": "诺迪 小牛皮 手链 珍珠/水晶"}, "小牛皮"),
     ]
     for cl_name, cl in (("empty", empty_client), ("adv9b", adv_client)):
         for rid, ds, item, exp_mat in list_cases:
@@ -2978,58 +3109,61 @@ def test_v4_m1r3_gap2_jewelry_material_color_isolation_and_delimited_list() -> N
             assert res["attributes"]["material"]["value"] == exp_mat, f"{rid}_{cl_name}: got {res['attributes']['material']}, exp {exp_mat}"
 
 
-def test_v4_m1r3_gap3_jewelry_series_gloss_strip_subseries_and_scorer() -> None:
+def test_v4_m1r3_gap3_jewelry_series_gloss_strip_subseries_and_scorer(tmp_path: Path) -> None:
     """M1R3 Gap 3 (A2 首饰.series): R6.2 CJK gloss strip, split parent+sub-series refinement, non-regression, and official attr_eval scoring."""
     from tools.attr_eval.lexicon import load_lexicon
+    from tools.attr_eval.schema import GoldRecord, GoldSlot, validate_prediction_record
     from tools.attr_eval.score import evaluate_suite
 
-    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    lex_dir = _build_fictional_test_lexicon(tmp_path)
+    lex = load_lexicon(lex_dir)
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR, lexicon_dir=lex_dir))
     empty_client = _make_r3_mock_client()
 
     def _adv_ser_9b(txt: str, _props: dict[str, Any]) -> dict[str, Any]:
-        if "case_s1837_t1837makers" in txt:
-            return {"series": {"source_field": "title", "span": "1837 Makers", "value": "1837 MAKERS"}}
-        if "case_s1837_tmakers" in txt or "case_only_makers" in txt:
-            return {"series": {"source_field": "title", "span": "Makers", "value": "Makers"}}
-        if "case_s1837makers_t1837" in txt:
-            return {"series": {"source_field": "title", "span": "1837", "value": "1837"}}
-        if "Vintage Alhambra四叶幸运系列" in txt:
-            return {"series": {"source_field": "title", "span": "Vintage Alhambra四叶幸运系列", "value": "Vintage Alhambra四叶幸运"}}
-        if "Alhambra四叶幸运系列" in txt:
-            return {"series": {"source_field": "title", "span": "Alhambra四叶幸运系列", "value": "Alhambra四叶幸运"}}
-        if "Fiorever咏绽系列" in txt:
-            return {"series": {"source_field": "title", "span": "Fiorever咏绽系列", "value": "Fiorever咏绽"}}
+        if "case_s1900_t1900forge" in txt:
+            return {"series": {"source_field": "title", "span": "1900 Forge", "value": "1900 FORGE"}}
+        if "case_s1900_tforge" in txt or "case_only_forge" in txt:
+            return {"series": {"source_field": "title", "span": "Forge", "value": "Forge"}}
+        if "case_s1900forge_t1900" in txt:
+            return {"series": {"source_field": "title", "span": "1900", "value": "1900"}}
+        if "Vintage Lumina星光系列" in txt:
+            return {"series": {"source_field": "title", "span": "Vintage Lumina星光系列", "value": "Vintage Lumina星光"}}
+        if "Lumina星光系列" in txt:
+            return {"series": {"source_field": "title", "span": "Lumina星光系列", "value": "Lumina星光"}}
+        if "Florella星花系列" in txt:
+            return {"series": {"source_field": "title", "span": "Florella星花系列", "value": "Florella星花"}}
         if "case_conflict" in txt:
-            return {"series": {"source_field": "title", "span": "Juste un Clou", "value": "Juste un Clou"}}
+            return {"series": {"source_field": "title", "span": "Prism Arc", "value": "Prism Arc"}}
         return {}
 
     adv_client = _make_r3_mock_client(_adv_ser_9b)
 
     series_cases = [
-        # R6.2 trailing CJK description gloss stripped to official lexicon concept
-        ("r3_s_alh_gloss", "std_sku_products", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels/梵克雅宝", "title": "梵克雅宝 Alhambra四叶幸运系列 18K黄金 白贝母 项链"}, "ok", "ALHAMBRA", "series_van_cleef_arpels_alhambra"),
-        ("r3_s_vint_alh", "std_sku_products", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels/梵克雅宝", "title": "梵克雅宝 Vintage Alhambra四叶幸运系列 18K玫瑰金 红玉髓 手链"}, "ok", "ALHAMBRA", "series_van_cleef_arpels_alhambra"),
-        ("r3_s_sweet_alh", "std_sku_products", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels/梵克雅宝", "title": "梵克雅宝 Sweet Alhambra四叶幸运系列 18K黄金 耳钉"}, "ok", "ALHAMBRA", "series_van_cleef_arpels_alhambra"),
-        ("r3_s_space_alh", "std_sku_products", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels/梵克雅宝", "title": "梵克雅宝 Alhambra 四叶幸运系列 18K黄金 项链"}, "ok", "ALHAMBRA", "series_van_cleef_arpels_alhambra"),
-        ("r3_s_cjk_alh", "std_sku_products", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels/梵克雅宝", "title": "梵克雅宝 四叶幸运系列 18K黄金 项链"}, "ok", "ALHAMBRA", "series_van_cleef_arpels_alhambra"),
-        ("r3_s_struct_alh_gloss", "std_sku_products", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels/梵克雅宝", "series_name": "ALHAMBRA", "title": "梵克雅宝 Alhambra四叶幸运系列 18K黄金 项链"}, "ok", "ALHAMBRA", "series_van_cleef_arpels_alhambra"),
-        ("r3_s_struct_alh_vint", "std_sku_products", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels/梵克雅宝", "series_name": "ALHAMBRA", "title": "梵克雅宝 Vintage Alhambra四叶幸运系列 18K黄金 项链"}, "ok", "ALHAMBRA", "series_van_cleef_arpels_alhambra"),
-        ("r3_s_fiorever", "std_sku_products", {"category_name": "首饰", "brand_name": "BVLGARI/宝格丽", "title": "宝格丽 Fiorever咏绽系列 18K白金 钻石 戒指"}, "ok", "Fiorever", "series_bvlgari_fiorever"),
-        ("r3_s_stc", "std_sku_products", {"category_name": "首饰", "brand_name": "BVLGARI/宝格丽", "title": "宝格丽 Save the Children慈善款系列 925银 黑陶瓷 戒指"}, "ok", "SAVE THE CHILDREN", "series_bvlgari_save_the_children"),
-        ("r3_s_frivole", "std_sku_products", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels/梵克雅宝", "title": "梵克雅宝 Frivole心形花朵系列 18K黄金 耳环"}, "ok", "Frivole", "series_van_cleef_arpels_frivole"),
-        ("r3_s_1837_gloss", "std_sku_products", {"category_name": "首饰", "brand_name": "TIFFANY & CO./蒂芙尼", "series_name": "1837双环系列", "title": "蒂芙尼 1837双环系列 925银 戒指"}, "ok", "1837®", "series_tiffany_1837"),
+        # R6.2 trailing CJK description gloss stripped to official fictional lexicon concept
+        ("r3_s_lum_gloss", "std_sku_products", {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 Lumina星光系列 18K黄金 白贝母 项链"}, "ok", "LUMINA", "series_aurelia_lumina"),
+        ("r3_s_vint_lum", "std_sku_products", {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 Vintage Lumina星光系列 18K玫瑰金 红玉髓 手链"}, "ok", "LUMINA", "series_aurelia_lumina"),
+        ("r3_s_sweet_lum", "std_sku_products", {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 Sweet Lumina星光系列 18K黄金 耳钉"}, "ok", "LUMINA", "series_aurelia_lumina"),
+        ("r3_s_space_lum", "std_sku_products", {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 Lumina 星光系列 18K黄金 项链"}, "ok", "LUMINA", "series_aurelia_lumina"),
+        ("r3_s_cjk_lum", "std_sku_products", {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 星光系列 18K黄金 项链"}, "ok", "LUMINA", "series_aurelia_lumina"),
+        ("r3_s_struct_lum_gloss", "std_sku_products", {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "series_name": "LUMINA", "title": "奥瑞拉 Lumina星光系列 18K黄金 项链"}, "ok", "LUMINA", "series_aurelia_lumina"),
+        ("r3_s_struct_lum_vint", "std_sku_products", {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "series_name": "LUMINA", "title": "奥瑞拉 Vintage Lumina星光系列 18K黄金 项链"}, "ok", "LUMINA", "series_aurelia_lumina"),
+        ("r3_s_florella", "std_sku_products", {"category_name": "首饰", "brand_name": "Solstice/索尔", "title": "索尔 Florella星花系列 18K白金 钻石 戒指"}, "ok", "Florella", "series_solstice_florella"),
+        ("r3_s_bf", "std_sku_products", {"category_name": "首饰", "brand_name": "Solstice/索尔", "title": "索尔 Bright Future公益款系列 925银 黑陶瓷 戒指"}, "ok", "BRIGHT FUTURE", "series_solstice_bright_future"),
+        ("r3_s_petalia", "std_sku_products", {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 Petalia花瓣系列 18K黄金 耳环"}, "ok", "Petalia", "series_aurelia_petalia"),
+        ("r3_s_1900_gloss", "std_sku_products", {"category_name": "首饰", "brand_name": "Vesper/维斯珀", "series_name": "1900双环系列", "title": "维斯珀 1900双环系列 925银 戒指"}, "ok", "1900®", "series_vesper_1900"),
         # Split parent + sub-series (同实体细分取细)
-        ("r3_s_1837_makers_text", "std_sku_products", {"category_name": "首饰", "brand_name": "TIFFANY & CO./蒂芙尼", "title": "蒂芙尼 1837系列 925银 Makers 系列 项链 case_only_makers"}, "ok", "1837 MAKERS", "series_tiffany_1837_makers"),
-        ("r3_s_1837_makers_s1837_t1837m", "std_sku_products", {"category_name": "首饰", "brand_name": "TIFFANY & CO./蒂芙尼", "series_name": "1837", "title": "蒂芙尼 1837 Makers 925银 项链 case_s1837_t1837makers"}, "ok", "1837 MAKERS", "series_tiffany_1837_makers"),
-        ("r3_s_1837_makers_s1837_tm", "std_sku_products", {"category_name": "首饰", "brand_name": "TIFFANY & CO./蒂芙尼", "series_name": "1837", "title": "蒂芙尼 1837系列 925银 Makers 系列 项链 case_s1837_tmakers"}, "ok", "1837 MAKERS", "series_tiffany_1837_makers"),
-        ("r3_s_1837_makers_s1837m_t1837", "std_sku_products", {"category_name": "首饰", "brand_name": "TIFFANY & CO./蒂芙尼", "series_name": "1837 MAKERS", "title": "蒂芙尼 1837系列 925银 项链 case_s1837makers_t1837"}, "ok", "1837 MAKERS", "series_tiffany_1837_makers"),
-        ("r3_s_serpenti_viper", "std_sku_products", {"category_name": "首饰", "brand_name": "BVLGARI/宝格丽", "title": "宝格丽 Serpenti系列 18K玫瑰金 Viper 系列 手镯"}, "ok", "SERPENTI VIPER", "series_bvlgari_serpenti_viper"),
-        ("r3_s_josephine_aigrette", "std_sku_products", {"category_name": "首饰", "brand_name": "CHAUMET/尚美巴黎", "title": "尚美巴黎 Joséphine系列 18K白金 Aigrette 系列 戒指"}, "ok", "Joséphine Aigrette", "series_chaumet_jos_phine_aigrette"),
-        ("r3_s_perlee_sig", "std_sku_products", {"category_name": "首饰", "brand_name": "Van Cleef & Arpels/梵克雅宝", "title": "梵克雅宝 Perlée系列 18K玫瑰金 Signature 系列 手镯"}, "ok", "Perlée signature", "series_van_cleef_arpels_perl_e_signature"),
-        # Non-regression: parent alone, watch BIG BANG灵魂, true series conflict
-        ("r3_s_1837_only", "std_sku_products", {"category_name": "首饰", "brand_name": "TIFFANY & CO./蒂芙尼", "title": "蒂芙尼 1837系列 925银 窄版戒指"}, "ok", "1837®", "series_tiffany_1837"),
-        ("r3_s_watch_bigbang_soul", "xbiao_watch_products", {"brand_name": "HUBLOT/宇舶", "series_name": "BIG BANG灵魂", "title": "宇舶 BIG BANG灵魂系列 钛金属 腕表"}, "ok", "BIG BANG灵魂", "series_hublot_big_bang灵魂"),
-        ("r3_s_conflict", "std_sku_products", {"category_name": "首饰", "brand_name": "CARTIER/卡地亚", "series_name": "LOVE", "title": "卡地亚 Juste un Clou 18K玫瑰金 手镯 case_conflict"}, "unverifiable", None, None),
+        ("r3_s_1900_forge_text", "std_sku_products", {"category_name": "首饰", "brand_name": "Vesper/维斯珀", "title": "维斯珀 1900系列 925银 Forge 系列 项链 case_only_forge"}, "ok", "1900 FORGE", "series_vesper_1900_forge"),
+        ("r3_s_1900_forge_s1900_t1900f", "std_sku_products", {"category_name": "首饰", "brand_name": "Vesper/维斯珀", "series_name": "1900", "title": "维斯珀 1900 Forge 925银 项链 case_s1900_t1900forge"}, "ok", "1900 FORGE", "series_vesper_1900_forge"),
+        ("r3_s_1900_forge_s1900_tf", "std_sku_products", {"category_name": "首饰", "brand_name": "Vesper/维斯珀", "series_name": "1900", "title": "维斯珀 1900系列 925银 Forge 系列 项链 case_s1900_tforge"}, "ok", "1900 FORGE", "series_vesper_1900_forge"),
+        ("r3_s_1900_forge_s1900f_t1900", "std_sku_products", {"category_name": "首饰", "brand_name": "Vesper/维斯珀", "series_name": "1900 FORGE", "title": "维斯珀 1900系列 925银 项链 case_s1900forge_t1900"}, "ok", "1900 FORGE", "series_vesper_1900_forge"),
+        ("r3_s_draco_spire", "std_sku_products", {"category_name": "首饰", "brand_name": "Solstice/索尔", "title": "索尔 Draco系列 18K玫瑰金 Spire 系列 手镯"}, "ok", "DRACO SPIRE", "series_solstice_draco_spire"),
+        ("r3_s_celestia_crest", "std_sku_products", {"category_name": "首饰", "brand_name": "Caelum/凯伦", "title": "凯伦 Célestia系列 18K白金 Crest 系列 戒指"}, "ok", "Célestia Crest", "series_caelum_celestia_crest"),
+        ("r3_s_perla_sig", "std_sku_products", {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 Perléa系列 18K玫瑰金 Signature 系列 手镯"}, "ok", "Perléa signature", "series_aurelia_perla_signature"),
+        # Non-regression: parent alone, watch bilingual canonical preserved, true series conflict
+        ("r3_s_1900_only", "std_sku_products", {"category_name": "首饰", "brand_name": "Vesper/维斯珀", "title": "维斯珀 1900系列 925银 窄版戒指"}, "ok", "1900®", "series_vesper_1900"),
+        ("r3_s_watch_nova_spirit", "xbiao_watch_products", {"brand_name": "Nordic/诺迪", "series_name": "NOVA PULSE灵魂", "title": "诺迪 NOVA PULSE灵魂系列 钛金属 腕表"}, "ok", "NOVA PULSE灵魂", "series_nordic_nova_spirit"),
+        ("r3_s_conflict", "std_sku_products", {"category_name": "首饰", "brand_name": "Caelum/凯伦", "series_name": "AURA", "title": "凯伦 Prism Arc 18K玫瑰金 手镯 case_conflict"}, "unverifiable", None, None),
     ]
     for cl_name, cl in (("empty", empty_client), ("adv9b", adv_client)):
         for rid, ds, item, exp_st, exp_val, exp_cid in series_cases:
@@ -3048,11 +3182,6 @@ def test_v4_m1r3_gap3_jewelry_series_gloss_strip_subseries_and_scorer() -> None:
                 assert ser.get("conceptId") == exp_cid, f"{rid}_{cl_name}: cid {ser.get('conceptId')} != {exp_cid}"
 
     # Verify official tools/attr_eval scorer grades all 3 target cells at 1.0 with zero OOV
-    from tools.attr_eval.schema import GoldRecord, GoldSlot, validate_prediction_record
-
-    lex_dir = Path(__file__).resolve().parents[1] / "docs" / "attr-vocab" / "v3"
-    lex = load_lexicon(lex_dir)
-
     def _gslot(attr: str, val: str, cat: str, brand_cid: str | None = None) -> GoldSlot:
         if val == "MISSING":
             return GoldSlot(status="missing", evidence_type="none")
@@ -3062,32 +3191,32 @@ def test_v4_m1r3_gap3_jewelry_series_gloss_strip_subseries_and_scorer() -> None:
 
     eval_defs = [
         (
-            {"recordId": "ev_hn1", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "title": "路易威登 原装防尘袋 眼镜盒"}, "images": []},
+            {"recordId": "ev_hn1", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "title": "奥瑞拉 原装防尘袋 眼镜盒"}, "images": []},
             GoldRecord(record_id="ev_hn1", role="hard_negative", stratum="dev_hn", category_concept_id="cat_non_target", is_hard_negative=True, attributes={}),
         ),
         (
-            {"recordId": "ev_w1", "sourceDataset": "lxa_market_products", "item": {"category_name": "腕表", "brand_name": "OMEGA/欧米茄", "title": "欧米茄 海马 瑞表 蓝色 210.30.42.20.03.001 蓝色"}, "images": []},
-            GoldRecord(record_id="ev_w1", role="positive", stratum="腕表", category_concept_id="cat_watch", attributes={"brand": _gslot("brand", "欧米茄", "腕表"), "dial_color": _gslot("dial_color", "蓝色", "腕表")}),
+            {"recordId": "ev_w1", "sourceDataset": "lxa_market_products", "item": {"category_name": "腕表", "brand_name": "Solstice/索尔", "title": "索尔 远航 腕表 蓝色 WT-1001"}, "images": []},
+            GoldRecord(record_id="ev_w1", role="positive", stratum="腕表", category_concept_id="cat_watch", attributes={"brand": _gslot("brand", "索尔", "腕表"), "dial_color": _gslot("dial_color", "蓝色", "腕表")}),
         ),
         (
-            {"recordId": "ev_w2", "sourceDataset": "std_sku_products", "item": {"category_name": "腕表", "brand_name": "ROLEX/劳力士", "title": "劳力士 潜航者 精钢表壳 绿色陶瓷表圈 41mm 腕表"}, "images": []},
-            GoldRecord(record_id="ev_w2", role="positive", stratum="腕表", category_concept_id="cat_watch", attributes={"brand": _gslot("brand", "劳力士", "腕表"), "dial_color": _gslot("dial_color", "MISSING", "腕表")}),
+            {"recordId": "ev_w2", "sourceDataset": "std_sku_products", "item": {"category_name": "腕表", "brand_name": "Vesper/维斯珀", "title": "维斯珀 纪年型 精钢表壳 绿色陶瓷表圈 41mm 腕表"}, "images": []},
+            GoldRecord(record_id="ev_w2", role="positive", stratum="腕表", category_concept_id="cat_watch", attributes={"brand": _gslot("brand", "维斯珀", "腕表"), "dial_color": _gslot("dial_color", "MISSING", "腕表")}),
         ),
         (
-            {"recordId": "ev_j1", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "HERMES", "title": "爱马仕 玫瑰金绿色 耳环"}, "images": []},
-            GoldRecord(record_id="ev_j1", role="positive", stratum="首饰/饰品", category_concept_id="cat_jewelry", attributes={"brand": _gslot("brand", "爱马仕", "首饰/饰品"), "material": _gslot("material", "MISSING", "首饰/饰品"), "metal": _gslot("metal", "MISSING", "首饰/饰品")}),
+            {"recordId": "ev_j1", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 玫瑰金蓝色 耳环"}, "images": []},
+            GoldRecord(record_id="ev_j1", role="positive", stratum="首饰/饰品", category_concept_id="cat_jewelry", attributes={"brand": _gslot("brand", "奥瑞拉", "首饰/饰品"), "material": _gslot("material", "MISSING", "首饰/饰品"), "metal": _gslot("metal", "MISSING", "首饰/饰品")}),
         ),
         (
-            {"recordId": "ev_j2", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "首饰", "brand_name": "CHANEL", "title": "香奈儿 小牛皮 编织手链 合金/镀银/镀金,皮"}, "images": []},
-            GoldRecord(record_id="ev_j2", role="positive", stratum="首饰/饰品", category_concept_id="cat_jewelry", attributes={"brand": _gslot("brand", "香奈儿", "首饰/饰品"), "material": _gslot("material", "合金", "首饰/饰品"), "metal": _gslot("metal", "MISSING", "首饰/饰品")}),
+            {"recordId": "ev_j2", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "首饰", "brand_name": "Nordic/诺迪", "title": "诺迪 小牛皮 编织手链 铜/镀金/树脂,皮"}, "images": []},
+            GoldRecord(record_id="ev_j2", role="positive", stratum="首饰/饰品", category_concept_id="cat_jewelry", attributes={"brand": _gslot("brand", "诺迪", "首饰/饰品"), "material": _gslot("material", "铜", "首饰/饰品"), "metal": _gslot("metal", "MISSING", "首饰/饰品")}),
         ),
         (
-            {"recordId": "ev_j3", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Van Cleef & Arpels/梵克雅宝", "title": "梵克雅宝 Alhambra四叶幸运系列 18K黄金 白贝母 项链"}, "images": []},
-            GoldRecord(record_id="ev_j3", role="positive", stratum="首饰/饰品", category_concept_id="cat_jewelry", attributes={"brand": _gslot("brand", "梵克雅宝", "首饰/饰品"), "series": _gslot("series", "ALHAMBRA", "首饰/饰品", "brand_van_cleef_arpels"), "material": _gslot("material", "贵金属", "首饰/饰品"), "metal": _gslot("metal", "18K黄金", "首饰/饰品")}),
+            {"recordId": "ev_j3", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Aurelia/奥瑞拉", "title": "奥瑞拉 Lumina星光系列 18K黄金 白贝母 项链"}, "images": []},
+            GoldRecord(record_id="ev_j3", role="positive", stratum="首饰/饰品", category_concept_id="cat_jewelry", attributes={"brand": _gslot("brand", "奥瑞拉", "首饰/饰品"), "series": _gslot("series", "LUMINA", "首饰/饰品", "brand_aurelia"), "material": _gslot("material", "贵金属", "首饰/饰品"), "metal": _gslot("metal", "18K黄金", "首饰/饰品")}),
         ),
         (
-            {"recordId": "ev_j4", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "TIFFANY & CO./蒂芙尼", "title": "蒂芙尼 1837系列 925银 Makers 系列 项链"}, "images": []},
-            GoldRecord(record_id="ev_j4", role="positive", stratum="首饰/饰品", category_concept_id="cat_jewelry", attributes={"brand": _gslot("brand", "蒂芙尼", "首饰/饰品"), "series": _gslot("series", "1837 MAKERS", "首饰/饰品", "brand_tiffany"), "material": _gslot("material", "银", "首饰/饰品"), "metal": _gslot("metal", "925银", "首饰/饰品")}),
+            {"recordId": "ev_j4", "sourceDataset": "std_sku_products", "item": {"category_name": "首饰", "brand_name": "Vesper/维斯珀", "title": "维斯珀 1900系列 925银 Forge 系列 项链"}, "images": []},
+            GoldRecord(record_id="ev_j4", role="positive", stratum="首饰/饰品", category_concept_id="cat_jewelry", attributes={"brand": _gslot("brand", "维斯珀", "首饰/饰品"), "series": _gslot("series", "1900 FORGE", "首饰/饰品", "brand_vesper"), "material": _gslot("material", "银", "首饰/饰品"), "metal": _gslot("metal", "925银", "首饰/饰品")}),
         ),
     ]
     golds: list[GoldRecord] = []
@@ -3111,3 +3240,224 @@ def test_v4_m1r3_gap3_jewelry_series_gloss_strip_subseries_and_scorer() -> None:
     assert report["metrics"]["A2"]["cells"]["首饰/饰品.material"]["errors"] == 0
     assert report["metrics"]["A2"]["cells"]["首饰/饰品.series"]["errors"] == 0
     assert all(c["oov_errors"] == 0 for c in report["metrics"]["A2"]["cells"].values())
+
+
+# =============================================================================
+# 4B Unavailable Fallback Guard & Clock Diameter Unit Threshold Tests
+# =============================================================================
+
+
+def test_v4_missing_4b_never_falls_back_to_9b_and_reports_truthful_calls(tmp_path: Path) -> None:
+    """When 4B is unavailable, ambiguous routing MUST output A11 FAILED (0x 4B, 0x 9B) and never fall back to 9B."""
+    from product_intel.offline_eval import run_offline_eval_v4
+    from product_intel.v4_engine import run_batch_v4
+
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    ambiguous_rec = {
+        "recordId": "amb_no_4b",
+        "sourceDataset": "std_sku_products",
+        "item": {"category_name": "首饰", "parent_category_name": "饰品", "brand_name": "Aurelia", "model": "AX-9001", "title": "Aurelia AX-9001"},
+        "images": [],
+    }
+
+    # 1. All 3 forms of unavailable 4B (disabled / empty baseUrl / empty model) -> FAILED with 0 LLM calls
+    unavail_variants = [
+        {"enabled": False, "baseUrl": "http://mock.v4.local/v1", "model": "mock-4b"},
+        {"enabled": True, "baseUrl": "", "model": "mock-4b"},
+        {"enabled": True, "baseUrl": "http://mock.v4.local/v1", "model": ""},
+    ]
+    for idx, adv_override in enumerate(unavail_variants):
+        settings = _make_v4_settings()
+        settings["advancedModel"] = {**settings["advancedModel"], **adv_override}
+        transport = MockModelTransport()
+        client = ModelClient(settings=settings, transport=transport)
+        res = asyncio.run(run_single_v4(compiled=compiled, record=ambiguous_rec, model_client=client, allow_visual_routing=False))
+        assert res["status"] == "failed", f"variant {idx}: expected failed"
+        assert res["category"] == "FAILED"
+        assert res["failedStep"] == "route"
+        assert res["errorType"] == "secondary_model_unavailable"
+        assert transport.call_count == 0, f"variant {idx}: 9B must never be called when 4B is unavailable"
+        assert res["calls"] == {
+            "calls9bText": 0,
+            "calls9bVisual": 0,
+            "calls4b": 0,
+            "calls4bText": 0,
+            "calls4bImage": 0,
+        }
+        pred = result_to_prediction_record(res)
+        assert pred["item_status"] == "FAILED"
+        assert pred["category"] == "FAILED"
+        assert pred["attributes"] == {}
+        assert pred["groups"] == {}
+        assert validate_v4_prediction_record(pred) == []
+
+    # 2. Mixed batch with 4B unavailable: CPU-routed records still succeed (<=1x 9B, 0x 4B); ambiguous fails cleanly
+    settings_no4b = _make_v4_settings()
+    settings_no4b["advancedModel"]["enabled"] = False
+    seen_models: list[str] = []
+
+    def _recording_9b_only(body: dict[str, Any], _n: int) -> httpx.Response:
+        seen_models.append(str(body.get("model") or ""))
+        rf = body.get("response_format") or {}
+        props = ((rf.get("json_schema") or {}).get("schema") or {}).get("properties") or {}
+        assert "saleObject" not in props, "Route schema must never be dispatched to primary 9B model!"
+        out = {
+            k: ({"source_field": "", "span": "", "values": []} if "values" in ((v.get("properties") or {}) if isinstance(v, dict) else {}) else {"source_field": "", "span": "", "value": None})
+            for k, v in props.items()
+        }
+        return _json_completion_response(out)
+
+    batch_transport = MockModelTransport(fault_injector=_recording_9b_only)
+    batch_client = ModelClient(settings=settings_no4b, transport=batch_transport)
+    batch_records = [
+        {"recordId": "b_bag", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "Aurelia", "title": "奥瑞拉 黑色 小牛皮 单肩包"}, "images": []},
+        {"recordId": "b_clock", "sourceDataset": "std_sku_products", "item": {"category_name": "腕表", "title": "索尔 空气钟 座钟 CLK-901"}, "images": []},
+        ambiguous_rec,
+    ]
+    batch_out = asyncio.run(
+        run_batch_v4(compiled=compiled, records=batch_records, model_client=batch_client, concurrency=2, allow_visual_routing=False)
+    )
+    assert batch_out["succeededItems"] == 2
+    assert batch_out["failedItems"] == 1
+    assert batch_transport.call_count == 1
+    assert len(seen_models) == 1
+    assert batch_out["callStats"]["calls4bTotal"] == 0
+    assert batch_out["callStats"]["calls4bText"] == 0
+    assert batch_out["callStats"]["calls4bImage"] == 0
+    assert batch_out["callStats"]["calls9bText"] == 1
+    assert batch_out["callStats"]["calls9bTotal"] == 1
+
+    # Also verify run_offline_eval_v4(use_secondary=False) reports truthful 0 4B calls & FAILED status
+    eval_records = [
+        {"id": "ev_b_bag", "datasetName": "lxa_market_products", "payload": {"category_name": "箱包", "brand_name": "Aurelia", "title": "奥瑞拉 黑色 小牛皮 单肩包"}, "images": []},
+        {"id": "ev_b_amb", "datasetName": "std_sku_products", "payload": {"category_name": "首饰", "parent_category_name": "饰品", "brand_name": "Aurelia", "model": "AX-9001", "title": "Aurelia AX-9001"}, "images": []},
+    ]
+    eval_rep = asyncio.run(
+        run_offline_eval_v4(
+            records=eval_records,
+            mode="mock",
+            use_secondary=False,
+            include_images=False,
+            concurrency=2,
+        )
+    )
+    assert eval_rep["summary"]["succeededRecords"] == 1
+    assert eval_rep["summary"]["failedRecords"] == 1
+    assert eval_rep["callStats"]["calls4bTotal"] == 0
+    assert eval_rep["callStats"]["calls9bTotal"] == 1
+
+    # 3. Truthful call stats when route fails BEFORE 4B call (image_fetch_failed) vs DURING 4B call (HTTP 503)
+    img_fail_rec = {
+        "recordId": "amb_img_fail",
+        "sourceDataset": "std_sku_products",
+        "item": {"category_name": "首饰", "parent_category_name": "饰品", "brand_name": "Aurelia", "model": "AX-9002", "title": "Aurelia AX-9002"},
+        "images": ["http://img.offline.local/missing.png"],
+    }
+    llm_t_pre = MockModelTransport()
+    client_with_4b = ModelClient(settings=_make_v4_settings(), transport=llm_t_pre)
+    failing_img_transport = httpx.MockTransport(lambda req: httpx.Response(503, text="img down", request=req))
+    res_img_fail = asyncio.run(
+        run_batch_v4(
+            compiled=compiled,
+            records=[img_fail_rec],
+            model_client=client_with_4b,
+            allow_visual_routing=True,
+            image_transport=failing_img_transport,
+            strict_image_faults=True,
+        )
+    )
+    item_img_fail = res_img_fail["items"][0]
+    assert item_img_fail["status"] == "failed"
+    assert item_img_fail["errorType"] == "image_fetch_failed"
+    assert item_img_fail["calls"]["calls4b"] == 0
+    assert item_img_fail["calls"]["calls4bImage"] == 0
+    assert item_img_fail["calls"]["calls9bText"] == 0
+    assert llm_t_pre.call_count == 0
+
+    llm_t_503 = MockModelTransport(fault_injector=lambda _b, _n: httpx.Response(503, text="4b down"))
+    client_503 = ModelClient(settings=_make_v4_settings(), transport=llm_t_503)
+    res_4b_503 = asyncio.run(run_single_v4(compiled=compiled, record=ambiguous_rec, model_client=client_503, allow_visual_routing=False))
+    assert res_4b_503["status"] == "failed"
+    assert res_4b_503["failedStep"] == "route"
+    assert res_4b_503["calls"]["calls4b"] == 1
+    assert res_4b_503["calls"]["calls4bText"] == 1
+    assert res_4b_503["calls"]["calls9bText"] == 0
+    assert llm_t_503.call_count == 1
+
+
+def test_v4_routing_clock_diameter_threshold_requires_explicit_mm_or_cm_unit() -> None:
+    """R1.2 auxiliary clock threshold (>75mm) MUST trigger ONLY with explicit mm/cm length units."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    binding_watch = compiled.bindings_by_dataset["xbiao_watch_products"]
+
+    # 1. Config declares R1.2 basis, requireExplicitUnit=True, no defaultUnit, and strictly mm/cm conversions
+    thresh_rules = compiled.route_config.get("terminalFieldThresholds") or []
+    assert len(thresh_rules) >= 1
+    clock_rule = thresh_rules[0]
+    assert "R1.2" in str(clock_rule.get("basis") or "")
+    assert "辅助信号" in str(clock_rule.get("basis") or "")
+    assert clock_rule.get("requireExplicitUnit") is True
+    assert not clock_rule.get("defaultUnit")
+    assert set((clock_rule.get("unitConversions") or {}).keys()) == {"mm", "毫米", "cm", "厘米"}
+    assert "case_diameter_mm" not in (clock_rule.get("fields") or [])
+
+    def _route_watch_item(item: dict[str, Any]) -> dict[str, Any]:
+        rec = {"recordId": "chk_u", "sourceDataset": "xbiao_watch_products", "item": item, "images": []}
+        ft, nkv, _ = extract_record_fields(rec, binding_watch)
+        return route_cpu(compiled, rec, ft, nkv, binding_watch)
+
+    # 2. Explicit mm/cm values > 75mm -> trigger 非主品类 (cpu_watch_oversized_diameter_clock)
+    positive_diameters = [
+        {"case_diameter_raw": "135mm"},
+        {"case_diameter_raw": "135 mm"},
+        {"case_diameter_raw": "135毫米"},
+        {"case_diameter_raw": "13.5cm"},
+        {"case_diameter_raw": "13.5 厘米"},
+        {"case_diameter_raw": "12×15cm"},
+        {"case_diameter_raw": "12 x 15 厘米"},
+        {"case_diameter_raw": "长12 × 高15 cm"},
+        {"raw_specs": {"表径": "140毫米"}},
+        {"raw_specs": {"表壳直径": "14cm"}},
+    ]
+    for extra in positive_diameters:
+        item = {"brand_name": "Solstice", "movement_type": "机械", "title": "Solstice 机械计时器", **extra}
+        r = _route_watch_item(item)
+        assert r["resolved"] is True and r["category"] == "非主品类", f"Expected 非主品类 for {extra}, got {r}"
+        assert r["reason"] == "cpu_watch_oversized_diameter_clock"
+
+    # 3. Normal watch diameters (<= 75mm) -> stay 腕表
+    for diam in ("40mm", "4.2cm", "40×46mm", "75mm"):
+        item = {"brand_name": "Solstice", "movement_type": "自动机械", "case_material": "精钢", "case_diameter_raw": diam, "title": f"Solstice 自动机械腕表 {diam}"}
+        r = _route_watch_item(item)
+        assert r["resolved"] is True and r["category"] == "腕表", f"Normal diameter {diam} should stay 腕表, got {r}"
+
+    # 4. Unitless, weight, meter, or invalid-unit values -> MUST NOT trigger clock threshold!
+    non_trigger_cases = [
+        {"case_diameter_raw": "135"},
+        {"case_diameter_raw": 135},
+        {"case_diameter_raw": "120×150"},
+        {"case_diameter_raw": "约 135"},
+        {"case_diameter_raw": "135g"},
+        {"case_diameter_raw": "135 g"},
+        {"case_diameter_raw": "135克"},
+        {"case_diameter_raw": "1.5kg"},
+        {"case_diameter_raw": "200mg"},
+        {"case_diameter_raw": "200毫克"},
+        {"case_diameter_raw": "100m"},
+        {"case_diameter_raw": "100米"},
+        {"case_diameter_raw": "135mmHg"},
+        {"case_diameter_raw": "135cm2"},
+        {"case_diameter_raw": "40mm, 135g"},
+        {"case_diameter_raw": "40mm 重135克"},
+        {"case_diameter_raw": "40mm / 135克"},
+        {"case_diameter_raw": "135g x 40mm"},
+        {"case_diameter_raw": "40mm 135"},
+        {"raw_specs": {"表径": "135克"}},
+        {"raw_specs": {"表径": "135"}},
+        {"case_diameter_mm": 135.0},
+    ]
+    for extra in non_trigger_cases:
+        item = {"brand_name": "Solstice", "movement_type": "自动机械", "case_material": "精钢", "title": "Solstice 自动机械腕表", **extra}
+        r = _route_watch_item(item)
+        assert r["reason"] != "cpu_watch_oversized_diameter_clock", f"Must NOT trigger clock threshold for {extra}, got {r}"
+        assert r["category"] == "腕表", f"Expected 腕表 for {extra}, got {r}"

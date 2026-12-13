@@ -467,12 +467,12 @@ async def test_full_pipeline_record_then_replay_exact_parity_with_fake_http_serv
         {
             "recordId": "r3",
             "sourceDataset": "std_sku_products",
-            "text": "Rolex 潜航者 126610LN 41mm 精钢/玫瑰金",
+            "text": "Vesper 深海 WT-9001 41mm 精钢/玫瑰金",
             "item": {
                 "category_name": "腕表",
-                "brand_name": "Rolex/劳力士",
-                "series_name": "潜航者",
-                "model": "126610LN",
+                "brand_name": "Vesper/维斯珀",
+                "series_name": "深海",
+                "model": "WT-9001",
                 "case_diameter_raw": "41mm",
                 "case_material": "精钢/玫瑰金",
                 "dial_color": "蓝色",
@@ -719,7 +719,7 @@ async def test_mock_model_determinism_unit_and_pipeline(tmp_path: Path) -> None:
                 },
                 {
                     "role": "user",
-                    "content": "Product listing:\n[brand_name] Cartier/卡地亚\n[model] WSSA0018\n[case_material] 18K玫瑰金/精钢",
+                    "content": "Product listing:\n[brand_name] Aurelia/奥瑞拉\n[model] AUR-1001\n[case_material] 18K玫瑰金/精钢",
                 },
             ],
             "response_format": {
@@ -749,7 +749,7 @@ async def test_mock_model_determinism_unit_and_pipeline(tmp_path: Path) -> None:
         },
         {
             "model": "WeMM-Ecom-9B-FP8",
-            "messages": [{"role": "system", "content": "entity"}, {"role": "user", "content": "Entity name: Cartier/卡地亚"}],
+            "messages": [{"role": "system", "content": "entity"}, {"role": "user", "content": "Entity name: Aurelia/奥瑞拉"}],
             "response_format": {"type": "json_schema", "json_schema": {"name": "independent_bilingual_recall", "schema": {"type": "object"}}},
         },
     ]
@@ -767,8 +767,8 @@ async def test_mock_model_determinism_unit_and_pipeline(tmp_path: Path) -> None:
             "text": f"Brand{i % 4} Series{i % 6} REF{1000 + i} {38 + (i % 5)}mm",
             "item": {
                 "category_name": "腕表",
-                "brand_name": ["Cartier/卡地亚", "卡地亚", "OMEGA/欧米茄", "Rolex/劳力士"][i % 4],
-                "series_name": ["蓝气球", "碟飞", "潜航者", "海马", "日志", "坦克"][i % 6],
+                "brand_name": ["Aurelia/奥瑞拉", "奥瑞拉", "Solstice/索尔", "Vesper/维斯珀"][i % 4],
+                "series_name": ["星环", "晨曦", "深海", "远航", "极光", "方舟"][i % 6],
                 "model": f"REF-{1000 + i}",
                 "case_diameter_raw": f"{38 + (i % 5)}mm",
                 "case_material": ["精钢", "18K玫瑰金/精钢", "钛合金", "陶瓷"][i % 4],
@@ -824,9 +824,9 @@ async def test_offline_eval_smoke_256_records_and_cli_replay(tmp_path: Path) -> 
     profile_json = tmp_path / "profile_snapshot.json"
     profile_json.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
 
-    # Generate 256 realistic watch records (8 full chunks of 32)
-    brands = ["OMEGA/欧米茄", "Rolex/劳力士", "Cartier/卡地亚", "Longines/浪琴", "IWC/万国", "Tudor/帝舵", "Tag Heuer/泰格豪雅", "Panerai/沛纳海"]
-    series_list = ["碟飞", "海马", "超霸", "潜航者", "日志", "蓝气球", "山度士", "名匠", "葡萄牙", "碧湾"]
+    # Generate 256 synthetic watch records (8 full chunks of 32)
+    brands = ["Solstice/索尔", "Vesper/维斯珀", "Aurelia/奥瑞拉", "Nordic/诺迪", "Caelum/凯伦", "Orbis/奥比斯", "Chronos/克罗诺", "Vela/维拉"]
+    series_list = ["晨曦", "远航", "极速", "深海", "极光", "星环", "天穹", "匠心", "航海", "海湾"]
     materials = ["精钢", "18K玫瑰金", "18K玫瑰金/精钢", "钛合金", "陶瓷", "18K白金", "精钢/黄金"]
     colors = ["黑色", "蓝色", "白色", "银色", "绿色", "灰色"]
 
@@ -918,8 +918,8 @@ def test_offline_eval_cli_record_ids_and_replay(tmp_path: Path) -> None:
                 "datasetName": "xbiao_watch_products",
                 "payload": {
                     "category_name": "腕表",
-                    "brand_name": ["OMEGA/欧米茄", "Rolex/劳力士", "Cartier/卡地亚"][i % 3],
-                    "series_name": ["碟飞", "潜航者", "蓝气球"][i % 3],
+                    "brand_name": ["Solstice/索尔", "Vesper/维斯珀", "Aurelia/奥瑞拉"][i % 3],
+                    "series_name": ["晨曦", "深海", "星环"][i % 3],
                     "model": f"CLI-{2000 + i}",
                     "case_diameter_raw": f"{38 + (i % 4)}mm",
                     "case_material": ["精钢", "18K玫瑰金/精钢", "钛合金"][i % 3],

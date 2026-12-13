@@ -340,7 +340,7 @@ def parse_decimal_measure(
     if not s:
         return {"status": "missing", "value": None, "parsedValue": None, "warning": "empty_measure"}
 
-    # R3.1: slash double-value numeric range (e.g. "28/34 x 18 cm") cannot be uniquely determined -> unverifiable
+    # R3.1: slash double-value numeric range (e.g. "10/12 x 20 u") cannot be uniquely determined -> unverifiable
     if bool(parse_cfg.get("rejectSlashRangeAsUnverifiable", True)) and _SLASH_RANGE_NUM_RE.search(s):
         return {
             "status": "unverifiable",
@@ -449,7 +449,7 @@ def parse_decimal_measure(
                         dv, u_str = labeled_hits[ak]
                         raw_axes.append((dv, u_str, ak))
 
-        # 2. Fallback: unlabeled separated axes (e.g. "41.00 u x 47.40 u", "10.5x22x7.5u", "40u")
+        # 2. Fallback: unlabeled separated axes (e.g. "30.00 u x 40.50 u", "10.5x22x7.5u", "40u")
         if not raw_axes:
             parsed_toks: list[tuple[Decimal, str]] = []
             for tok in sep_tokens:
@@ -923,7 +923,7 @@ def apply_text_cleaners(
         if not s:
             return {"status": "missing", "value": None, "warning": "empty_after_marker_strip"}
 
-    # 2. Optional slash-segment policy (e.g. "CategoryOrAlias/CoreName" -> "CoreName", preserving numeric ratios like "24/24")
+    # 2. Optional slash-segment policy (e.g. "CategoryOrAlias/CoreName" -> "CoreName", preserving numeric ratios like "12/12")
     slash_policy = str(parse_cfg.get("slashSegmentPolicy") or "").strip().lower()
     prot_set = protected_norms or frozenset()
     if slash_policy == "last_non_rejected" and ("/" in s or "／" in s) and normalize_alias_key(s) not in prot_set:
@@ -1001,7 +1001,7 @@ def apply_text_cleaners(
             rest = s[len(pfx):]
             if not rest:
                 continue
-            # Never split inside an ASCII word (e.g. prefix "Dior" must not split "Diorama")
+            # Never split inside an ASCII word (e.g. prefix "Acme" must not split "Acmeland")
             last_p = pfx[-1]
             first_r = rest[0]
             if last_p.isascii() and last_p.isalnum() and first_r.isascii() and first_r.isalnum():
@@ -1173,7 +1173,7 @@ def parse_multi_value_slot(
         s = nfkc_clean(entry)
         if not s:
             continue
-        # First check exact match on the unsplit entry (e.g. "飞返/逆跳" before splitting "/")
+        # First check exact match on the unsplit entry (e.g. "A/B" before splitting "/")
         nk_full = normalize_alias_key(s)
         if nk_full in val_map:
             _emit(val_map[nk_full])

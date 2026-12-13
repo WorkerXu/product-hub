@@ -960,7 +960,7 @@ class V4PublicLexicon:
                 resolved_blends.sort(key=lambda x: (x[0], x[1]), reverse=True)
                 return resolved_blends[0][2]
 
-        # 3. Multi-distinct mode (e.g. colors: "红/白" -> multicolor, "银色/银白色" -> silver!)
+        # 3. Multi-distinct mode (e.g. two distinct concepts "A/B" -> target, two synonyms -> single concept)
         multi_target = str(pol.get("multiDistinctTargetConceptId") or "").strip()
         if multi_target and multi_target in self.concepts:
             compact_map = pol.get("compactTwoTokenMap")
@@ -1110,7 +1110,7 @@ class V4PublicLexicon:
                 for _, _, scid, _ in self._scan_clause_concepts(attr_code, cl_clean or cl, category=category, policy=pol, max_hits=4):
                     clause_hits.append(scid)
 
-        # 5. Composite pair synthesis (e.g. steel + 18K gold -> two-tone steel/gold)
+        # 5. Composite pair synthesis (e.g. groupA + groupB -> composite target concept)
         if clause_hits:
             pair_cid = self._check_composite_pairs(
                 attr_code,
@@ -1137,7 +1137,7 @@ class V4PublicLexicon:
                     if other != base_cid and self.is_descendant(other, base_cid):
                         base_cid = other
 
-        # 6. Composite feature synthesis (e.g. base material + diamond setting / AR coating -> child concept)
+        # 6. Composite feature synthesis (e.g. base concept + modifier feature -> child concept)
         if pol.get("compositeFeatureRules"):
             synth_cid = self._apply_composite_features(
                 attr_code,
