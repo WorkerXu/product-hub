@@ -21,11 +21,18 @@
         "targetRegion": "main_body",
         "regionDescription": "primary jewelry body excluding background and shadows",
         "valueField": "primaryColor",
+        "abstainToken": "不确定",
         "visualSchema": {
-          "primaryColor": [
-            "黑色", "白色", "灰色", "银色", "金色", "玫瑰金色", "蓝色", "绿色",
-            "红色", "粉色", "紫色", "黄色", "橙色", "棕色", "米色", "拼色", "不确定"
-          ]
+          "type": "object",
+          "properties": {
+            "primaryColor": {
+              "type": "string",
+              "enum": [
+                "黑色", "白色", "灰色", "银色", "金色", "玫瑰金色", "蓝色", "绿色",
+                "红色", "粉色", "紫色", "黄色", "橙色", "棕色", "米色", "拼色", "不确定"
+              ]
+            }
+          }
         },
         "observationValueRules": [
           {"when": {"primaryColor": "不确定"}, "abstain": true}
@@ -36,8 +43,7 @@
       "sourceFieldHints": ["color", "main_color"],
       "groupingConfig": {
         "archetype": "taxonomic",
-        "granularity": "coarse",
-        "vocabFile": "colors.json"
+        "granularity": "coarse"
       },
       "parseConfig": {
         "structuredMode": "refinable",
@@ -47,7 +53,7 @@
         "stripSuffixes": ["系"],
         "deriveIfMissingFromAttr": "metal",
         "deriveIfMissingBlockPatterns": [
-          "黑玛瑙", "红玉髓", "孔雀石", "绿松石", "青金石", "虎眼石", "珍珠母贝", "贝母", "红宝石", "蓝宝石", "祖母绿", "玛瑙", "玉髓", "珊瑚", "珐琅", "陶瓷", "皮革", "织物", "树脂", "精钢", "不锈钢", "间金", "双色", "三色"
+          "黑玛瑙", "红玉髓", "孔雀石", "绿松石", "青金石", "虎眼石", "红宝石", "蓝宝石", "祖母绿", "珊瑚", "珐琅", "陶瓷", "皮革", "织物", "树脂"
         ],
         "deriveIfMissingRules": [
           {"category": "拼色", "patterns": ["三色金", "双色金", "间金"]},
@@ -55,8 +61,16 @@
           {"category": "金色", "patterns": ["黄金", "足金"]},
           {"category": "银色", "patterns": ["白金", "铂金", "Pt\\s*9", "钯金", "银"]}
         ],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "multiDistinctTargetConceptId": "color_multicolor",
+          "multiSplitRegex": "[/／、,，;；+＋&＆与和及配拼撞]+",
+          "stripParentheticals": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2
+        },
         "coarseCategoryRules": [
-          {"category": "拼色", "patterns": ["拼", "/", "撞色", "多色", "多彩", "三色金", "双色", "黑白", "黑棕", "红金拼", "multicolor"]},
+          {"category": "拼色", "patterns": ["拼", "撞色", "多色", "多彩", "三色金", "双色", "黑白", "黑棕", "红金拼", "multicolor"]},
           {"category": "玫瑰金色", "patterns": ["玫瑰金", "粉金", "红金", "rose\\s*gold"]},
           {"category": "金色", "patterns": ["香槟", "黄金", "足金", "金色", "^金$", "gold"]},
           {"category": "粉色", "patterns": ["玫红", "桃红", "粉", "pink"]},
@@ -72,7 +86,13 @@
           {"category": "橙色", "patterns": ["橙", "橘", "orange"]},
           {"category": "黄色", "patterns": ["黄", "yellow"]},
           {"category": "黑色", "patterns": ["黑", "black"]}
-        ]
+        ],
+        "fallbackScan": {
+          "fields": ["title", "sku_name", "properties_text", "arguments_text"],
+          "mode": "lexicon_scan",
+          "minScanSurfaceLen": 2,
+          "maskRegexes": ["黑玛瑙", "红玉髓", "绿松石", "青金石", "红宝石", "蓝宝石", "祖母绿", "白玉髓", "黄水晶", "紫水晶"]
+        }
       }
     },
     {
@@ -90,8 +110,15 @@
         "targetRegion": "whole_jewelry",
         "regionDescription": "entire jewelry piece",
         "valueField": "jewelryStyle",
+        "abstainToken": "不确定",
         "visualSchema": {
-          "jewelryStyle": ["项链", "吊坠", "耳环", "戒指", "手镯", "手链", "胸针", "不确定"]
+          "type": "object",
+          "properties": {
+            "jewelryStyle": {
+              "type": "string",
+              "enum": ["项链", "吊坠", "耳环", "戒指", "手镯", "手链", "胸针", "不确定"]
+            }
+          }
         },
         "observationValueRules": [
           {"when": {"jewelryStyle": "不确定"}, "abstain": true}
@@ -102,8 +129,7 @@
       "sourceFieldHints": [],
       "groupingConfig": {
         "archetype": "taxonomic",
-        "granularity": "coarse",
-        "vocabFile": "styles.json"
+        "granularity": "coarse"
       },
       "parseConfig": {
         "structuredMode": "refinable",
@@ -142,13 +168,39 @@
       "sourceFieldHints": ["material_name", "metal"],
       "groupingConfig": {
         "archetype": "composite",
-        "granularity": "specific",
-        "vocabFile": "materials.json"
+        "granularity": "specific"
       },
       "parseConfig": {
         "structuredMode": "refinable",
         "textOnly": true,
         "nestedKeyAliases": ["贵金属", "贵金属材质", "金属材质", "饰品材质", "材质"],
+        "cpuRefineFromFields": ["title", "sku_name", "properties_text", "arguments_text"],
+        "refineViaLexiconHierarchy": true,
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "stripParentheticals": true,
+          "requireAncestorConceptIds": ["mat_precious_metal"],
+          "rejectPatterns": [
+            "镀|包金|仿金|电镀|镀层|饰面|钛金|钛钢",
+            "(?:玫瑰|红|白|黄|香槟|浅|淡)?金色$",
+            "银色$"
+          ],
+          "negativePrefixPatterns": ["(?:镀|包|仿|电镀)$"],
+          "negativeSuffixPatterns": ["^色"],
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "preferMostSpecificAmongRelated": true
+        },
+        "fallbackScan": {
+          "fields": ["title", "sku_name", "properties_text", "arguments_text"],
+          "mode": "lexicon_scan",
+          "minScanSurfaceLen": 2,
+          "maskRegexes": [
+            "镀(?:18[kK])?(?:玫瑰金|黄金|白金|铂金|钯金|金|银)",
+            "(?:玫瑰|红|白|黄|香槟|浅|淡)?金色",
+            "银色", "钛金", "钛钢"
+          ]
+        },
         "coarseValues": ["金", "K金", "18K", "18K金", "银", "铂金", "白金", "黄金", "玫瑰金"],
         "refinementFamilies": {
           "金": ["18K金", "18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K三色金", "14K金", "24K金", "足金", "Au750", "黄金", "白金", "玫瑰金"],
@@ -203,14 +255,20 @@
       "sourceFieldHints": ["material_name", "material"],
       "groupingConfig": {
         "archetype": "taxonomic",
-        "granularity": "specific",
-        "vocabFile": "materials.json"
+        "granularity": "specific"
       },
       "parseConfig": {
         "structuredMode": "refinable",
         "nestedKeyAliases": ["饰品材质", "材质", "主材质"],
         "deriveFromAttr": "metal",
         "stripSuffixes": ["材质"],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "stripParentheticals": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "preferMostSpecificAmongRelated": true
+        },
         "excludePatterns": ["^(?:玫瑰|红|白|黄|香槟|浅|淡)?金色$", "^银色$"],
         "excludeSpanPatterns": ["^(?:玫瑰|红|白|黄|香槟|浅|淡)?金色$", "^银色$"],
         "excludeFromCoarsePatterns": [
@@ -269,10 +327,20 @@
         "regionDescription": "jewelry surface and gemstone setting area",
         "visualScope": "presence_only",
         "valueField": "gemPresence",
+        "abstainToken": "不确定",
+        "abstainTokens": ["不确定", "见石未明"],
         "visualSchema": {
-          "gemPresence": ["有镶嵌", "无", "不确定"]
+          "type": "object",
+          "properties": {
+            "gemPresence": {
+              "type": "string",
+              "enum": ["无", "见石未明", "不确定"]
+            }
+          }
         },
+        "visualPrompt": "R2.2看图只判有无宝石镶嵌：明确素金/光面无石选「无」；看到镶嵌宝石但文本未写明矿物种名称时必须选「见石未明」弃权（严禁看图猜钻石！）；遮挡看不清选「不确定」弃权。",
         "observationValueRules": [
+          {"when": {"gemPresence": "见石未明"}, "abstain": true},
           {"when": {"gemPresence": "不确定"}, "abstain": true}
         ]
       },
@@ -281,14 +349,26 @@
       "sourceFieldHints": [],
       "groupingConfig": {
         "archetype": "taxonomic",
-        "granularity": "specific",
-        "vocabFile": "materials.json"
+        "granularity": "specific"
       },
       "parseConfig": {
-        "structuredMode": "none",
+        "structuredMode": "refinable",
         "nestedKeyAliases": ["宝石", "宝石镶嵌", "镶嵌", "主石", "配石"],
         "allowNegativeValues": ["无"],
         "negativeEvidenceTokens": ["无镶嵌", "未镶嵌", "不镶嵌", "无钻", "不带钻", "无宝石", "素金", "素圈", "素面", "光面无钻"],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "stripParentheticals": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "preferMostSpecificAmongRelated": true
+        },
+        "fallbackScan": {
+          "fields": ["title", "sku_name", "properties_text", "arguments_text"],
+          "mode": "lexicon_scan",
+          "minScanSurfaceLen": 2,
+          "maskRegexes": ["蓝宝石水晶", "蓝宝石玻璃", "蓝宝石表镜", "珍珠白", "珍珠色", "黑玛瑙色"]
+        },
         "valueMap": {
           "镶钻": "钻石",
           "满钻": "钻石",

@@ -153,6 +153,48 @@ def format_listing_for_prompt(field_texts: dict[str, str], *, max_field_chars: i
     return "\n".join(lines) if lines else "(empty listing)"
 
 
+def _mask_modifier_terms(text: str, modifier_ignore_terms: list[str] | None) -> str:
+    """Replace declared compound modifier phrases with spaces so they never trigger part/escalation cues."""
+    clean = nfkc_clean(text)
+    if not clean or not modifier_ignore_terms:
+        return clean
+    low = clean.casefold()
+    chars = list(clean)
+    used = [False] * len(low)
+    ignore_cands = sorted(
+        {nfkc_clean(m).casefold() for m in modifier_ignore_terms if nfkc_clean(m)},
+        key=len,
+        reverse=True,
+    )
+    for m_low in ignore_cands:
+        mlen = len(m_low)
+        pos = 0
+        while True:
+            hit = low.find(m_low, pos)
+            if hit == -1:
+                break
+            end = hit + mlen
+            pos = hit + 1
+            if any(used[hit:end]):
+                continue
+            for i in range(hit, end):
+                used[i] = True
+                chars[i] = " "
+    return "".join(chars)
+
+
+def _fold_text(text: str, compiled: CompiledV4Profile) -> str:
+    s = nfkc_clean(text)
+    if not s:
+        return s
+    if compiled.lexicon is not None:
+        s = compiled.lexicon.fold_trad_to_simp(s)
+    extra_map = (compiled.global_config or {}).get("extraTradToSimpMap")
+    if isinstance(extra_map, dict) and extra_map:
+        s = s.translate(str.maketrans({str(k): str(v) for k, v in extra_map.items() if len(str(k)) == 1}))
+    return s
+
+
 def _find_non_overlapping_term_matches(
     text: str,
     terms_by_cat: dict[str, list[str]],
@@ -258,7 +300,7 @@ def _resolve_source_category_clue(
     raw_vals: list[str] = []
     if isinstance(raw_item, dict):
         for h in hints:
-            v = nfkc_clean(raw_item.get(h))
+            v = _fold_text(raw_item.get(h), compiled)
             if v:
                 raw_vals.append(v)
 
@@ -337,26 +379,28 @@ def route_cpu(
         desc_parts = [field_texts[f] for f in desc_fields if field_texts.get(f)]
     else:
         desc_parts = [v for k, v in field_texts.items() if k not in set(compiled.route_attr.get("sourceFieldHints") or [])]
-    desc_text = " ".join(desc_parts)
+    desc_text = _fold_text(" ".join(desc_parts), compiled)
+    modifier_ignores = [_fold_text(str(s), compiled) for s in (route_cfg.get("modifierIgnoreTerms") or [])]
+    desc_masked = _mask_modifier_terms(desc_text, modifier_ignores)
     desc_low = desc_text.casefold()
+    desc_masked_low = desc_masked.casefold()
 
     source_clue, raw_source_cat, source_is_mixed = _resolve_source_category_clue(compiled, raw_item, binding)
     field_hits_by_cat, cue_hits_by_cat = _evaluate_structural_signatures(compiled, raw_item, nested_kv, desc_text)
 
     always_escalate = [
-        nfkc_clean(x)
+        _fold_text(x, compiled)
         for x in (route_cfg.get("alwaysEscalateSubstrings") or [])
-        if nfkc_clean(x) and nfkc_clean(x).casefold() in desc_low
+        if _fold_text(x, compiled) and _fold_text(x, compiled).casefold() in desc_masked_low
     ]
     part_cues = [
-        nfkc_clean(x)
+        _fold_text(x, compiled)
         for x in (route_cfg.get("standalonePartCues") or [])
-        if nfkc_clean(x) and nfkc_clean(x).casefold() in desc_low
+        if _fold_text(x, compiled) and _fold_text(x, compiled).casefold() in desc_masked_low
     ]
 
     sale_terms = route_cfg.get("saleObjectTerms") or {}
-    series_suffixes = [str(s) for s in (route_cfg.get("seriesContextSuffixes") or [])]
-    modifier_ignores = [str(s) for s in (route_cfg.get("modifierIgnoreTerms") or [])]
+    series_suffixes = [_fold_text(str(s), compiled) for s in (route_cfg.get("seriesContextSuffixes") or [])]
     primary_hits, series_hits = _find_non_overlapping_term_matches(
         desc_text,
         sale_terms,
@@ -366,19 +410,27 @@ def route_cpu(
     )
 
     direct_terminal_set = {
-        normalize_alias_key(str(t))
+        normalize_alias_key(_fold_text(str(t), compiled))
         for t in (route_cfg.get("directTerminalTerms") or [])
         if str(t).strip()
     }
     gift_cues = [
-        nfkc_clean(x)
+        _fold_text(x, compiled)
         for x in (route_cfg.get("giftContextCues") or [])
-        if nfkc_clean(x) and nfkc_clean(x).casefold() in desc_low
+        if _fold_text(x, compiled) and _fold_text(x, compiled).casefold() in desc_low
     ]
     override_source_cats = {
         str(c).strip()
         for c in (route_cfg.get("overrideSourceCategories") or [])
         if str(c).strip()
+    }
+    override_source_terms: dict[str, set[str]] = {
+        str(cat).strip(): {
+            normalize_alias_key(_fold_text(str(t), compiled))
+            for t in (terms or [])
+            if str(t).strip()
+        }
+        for cat, terms in (route_cfg.get("overrideSourceTerms") or {}).items()
     }
 
     # Check which branches pass their structural signature threshold
@@ -525,12 +577,18 @@ def route_cpu(
                 "trace": trace,
             }
         # Explicit primary sale-object resolves on CPU when agreeing with source, source is missing/mixed,
-        # OR chosen category is configured to override platform source category misfiling.
+        # OR chosen category/term is configured to override platform source category misfiling.
+        chosen_override_terms = override_source_terms.get(chosen) or set()
+        has_override_term = bool(
+            chosen_override_terms
+            and any(normalize_alias_key(_fold_text(t, compiled)) in chosen_override_terms for t in (primary_hits.get(chosen) or []))
+        )
         if (
             source_clue is None
             or source_clue == chosen
             or source_is_mixed
             or chosen in override_source_cats
+            or has_override_term
         ):
             return {
                 "resolved": True,
@@ -784,6 +842,7 @@ async def route_record_v4(
     raw_cat = nfkc_clean(parsed.get("category"))
     relation = nfkc_clean(parsed.get("relation")).lower()
     conflict = bool(parsed.get("textImageConflict"))
+    sale_object = _fold_text(str(parsed.get("saleObject") or ""), compiled)
 
     if conflict:
         final_cat = "MISSING"
@@ -797,6 +856,67 @@ async def route_record_v4(
     else:
         final_cat = "MISSING"
         reason = "4b_missing"
+
+    # Deterministic CPU verification of 4B's saleObject against profile saleObjectTerms / directTerminalTerms
+    reconciled_from: str | None = None
+    if not conflict and sale_object:
+        route_cfg = compiled.route_config
+        terminal_cat = compiled.terminal_category
+        target_set = set(compiled.target_categories)
+        sale_terms = route_cfg.get("saleObjectTerms") or {}
+        series_suffixes = [_fold_text(str(s), compiled) for s in (route_cfg.get("seriesContextSuffixes") or [])]
+        modifier_ignores = [_fold_text(str(s), compiled) for s in (route_cfg.get("modifierIgnoreTerms") or [])]
+        direct_terminal_set = {
+            normalize_alias_key(_fold_text(str(t), compiled))
+            for t in (route_cfg.get("directTerminalTerms") or [])
+            if str(t).strip()
+        }
+        override_source_cats = {
+            str(c).strip()
+            for c in (route_cfg.get("overrideSourceCategories") or [])
+            if str(c).strip()
+        }
+        override_source_terms: dict[str, set[str]] = {
+            str(cat).strip(): {
+                normalize_alias_key(_fold_text(str(t), compiled))
+                for t in (terms or [])
+                if str(t).strip()
+            }
+            for cat, terms in (route_cfg.get("overrideSourceTerms") or {}).items()
+        }
+        so_primary, _ = _find_non_overlapping_term_matches(
+            sale_object,
+            sale_terms,
+            series_suffixes,
+            modifier_ignore_terms=modifier_ignores,
+            non_series_demotable_cats={terminal_cat},
+        )
+        so_targets = [c for c in so_primary.keys() if c in target_set]
+        so_term_hits = list(so_primary.get(terminal_cat) or [])
+        if (
+            so_term_hits
+            and not so_targets
+            and direct_terminal_set
+            and all(normalize_alias_key(_fold_text(t, compiled)) in direct_terminal_set for t in so_term_hits)
+            and final_cat != terminal_cat
+        ):
+            reconciled_from = final_cat
+            final_cat = terminal_cat
+            reason = "4b_sale_object_verified_terminal"
+        elif len(so_targets) == 1 and not so_term_hits:
+            so_cat = so_targets[0]
+            has_ov_term = any(
+                normalize_alias_key(_fold_text(t, compiled)) in (override_source_terms.get(so_cat) or set())
+                for t in (so_primary.get(so_cat) or [])
+            )
+            if so_cat != final_cat and (
+                final_cat in (terminal_cat, "MISSING")
+                or so_cat in override_source_cats
+                or has_ov_term
+            ):
+                reconciled_from = final_cat
+                final_cat = so_cat
+                reason = "4b_sale_object_reconciled"
 
     return {
         "status": "ok",
@@ -815,5 +935,6 @@ async def route_record_v4(
             "model": res.model,
             "latencyMs": res.latencyMs,
             "decision": parsed,
+            **({"reconciledFrom": reconciled_from} if reconciled_from else {}),
         },
     }

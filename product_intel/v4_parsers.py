@@ -29,6 +29,7 @@ _NUM_UNIT_RE = re.compile(
     r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<unit>[a-zA-Z\u4e00-\u9fff%°℃℉]*)"
 )
 _MIXED_FRAC_RE = re.compile(r"(?<!\d)(\d+)\s+(\d+)\s*/\s*(\d+)(?!\d)")
+_SLASH_RANGE_NUM_RE = re.compile(r"(?<!\d)\d+(?:\.\d+)?\s*[/／]\s*\d+(?:\.\d+)?(?!\d)")
 _STRICT_NUM_RE = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?$")
 _LEADING_CJK_CODE_PREFIX_RE = re.compile(r"^[\u4e00-\u9fff\s·•]+(?=[A-Za-z0-9])")
 _TEXT_CODE_SHORT_NUM_ALPHA_RE = re.compile(r"^\d{1,2}[A-Za-z][a-z]{2,}$")
@@ -109,12 +110,20 @@ def is_explicit_other(val: Any, explicit_other_tokens: frozenset[str]) -> bool:
     return normalize_alias_key(s) in explicit_other_tokens
 
 
-def _span_in_single_text(span: str, field_text: str) -> bool:
-    """Tolerant substring verification inside ONE field (whitespace/full-halfwidth/punct tolerant)."""
+def _span_in_single_text(
+    span: str,
+    field_text: str,
+    *,
+    fold_fn: Any = None,
+) -> bool:
+    """Tolerant substring verification inside ONE field (whitespace/full-halfwidth/punct/trad-simp tolerant)."""
     if not span or not field_text:
         return False
     clean_span = nfkc_clean(span)
     clean_field = nfkc_clean(field_text)
+    if fold_fn is not None:
+        clean_span = fold_fn(clean_span)
+        clean_field = fold_fn(clean_field)
     if clean_span in clean_field:
         return True
     if normalize_punct_space(clean_span) in normalize_punct_space(clean_field):
@@ -138,6 +147,7 @@ def verify_span_in_fields(
     field_texts: dict[str, str],
     *,
     allow_fallback: bool = True,
+    fold_fn: Any = None,
 ) -> tuple[bool, str | None, bool, str]:
     """Verify verbatim span with NFKC/whitespace/punctuation tolerance and single-field fallback.
 
@@ -151,25 +161,25 @@ def verify_span_in_fields(
     src_key = nfkc_clean(source_field).strip("[] ")
     # 1. Direct match on declared source_field
     if src_key and src_key in field_texts:
-        if _span_in_single_text(clean_span, field_texts[src_key]):
+        if _span_in_single_text(clean_span, field_texts[src_key], fold_fn=fold_fn):
             return True, src_key, False, "direct_field_match"
 
     # 2. Parent/prefix field match (e.g. model wrote "properties_map" while flattened key is "properties_map.X")
     if src_key:
         prefix = f"{src_key}."
         for fk, ftxt in field_texts.items():
-            if fk.startswith(prefix) and _span_in_single_text(clean_span, ftxt):
+            if fk.startswith(prefix) and _span_in_single_text(clean_span, ftxt, fold_fn=fold_fn):
                 return True, fk, False, "nested_field_match"
         # Also tolerate case/whitespace mismatch in field name
         norm_src = normalize_loose(src_key)
         for fk, ftxt in field_texts.items():
-            if normalize_loose(fk) == norm_src and _span_in_single_text(clean_span, ftxt):
+            if normalize_loose(fk) == norm_src and _span_in_single_text(clean_span, ftxt, fold_fn=fold_fn):
                 return True, fk, False, "normalized_field_name_match"
 
     # 3. Same-record whitelisted field fallback (strictly within ONE field)
     if allow_fallback:
         for fk, ftxt in field_texts.items():
-            if _span_in_single_text(clean_span, ftxt):
+            if _span_in_single_text(clean_span, ftxt, fold_fn=fold_fn):
                 return True, fk, True, "fallback_field_match"
 
     return False, None, False, "span_not_found_in_record"
@@ -312,6 +322,16 @@ def parse_decimal_measure(
     s = _normalize_mixed_fractions(nfkc_clean(raw_val))
     if not s:
         return {"status": "missing", "value": None, "parsedValue": None, "warning": "empty_measure"}
+
+    # R3.1: slash double-value numeric range (e.g. "28/34 x 18 cm") cannot be uniquely determined -> unverifiable
+    if bool(parse_cfg.get("rejectSlashRangeAsUnverifiable", True)) and _SLASH_RANGE_NUM_RE.search(s):
+        return {
+            "status": "unverifiable",
+            "unverifiableLabel": str(parse_cfg.get("unverifiableLabel") or "无法判定"),
+            "value": None,
+            "parsedValue": None,
+            "warning": "slash_range_unverifiable",
+        }
 
     raw_axes: list[tuple[Decimal, str, str]] = []  # (num, unit_str, axis_name)
 
@@ -622,6 +642,16 @@ def parse_pattern_value(
         return {"status": "missing", "value": None, "warning": "empty_pattern"}
     s = s.strip(_QUOTE_CHARS + " ")
 
+    # R3.1: declarative unverifiable patterns (e.g. slash dual-year "2021/2022" or dual-season "SS21/FW21")
+    for upat in parse_cfg.get("unverifiablePatterns") or []:
+        if upat and re.search(str(upat), s, flags=re.IGNORECASE):
+            return {
+                "status": "unverifiable",
+                "unverifiableLabel": str(parse_cfg.get("unverifiableLabel") or "无法判定"),
+                "value": None,
+                "warning": f"unverifiable_pattern({s})",
+            }
+
     # Optional: if raw_val is a bare number while `span` carries that same number with a declared unit suffix,
     # restore the unit from `span` so unitful sizes/measurements never drop their unit.
     if span and parse_cfg.get("preserveSpanUnit") and _STRICT_NUM_RE.fullmatch(s):
@@ -812,9 +842,14 @@ def apply_text_cleaners(
     span: str = "",
     source_field: str = "",
     unknown_sentinels: frozenset[str] | None = None,
+    protected_norms: frozenset[str] | None = None,
+    extra_strip_suffixes: list[str] | tuple[str, ...] | None = None,
+    fold_fn: Any = None,
 ) -> dict[str, Any]:
     """Apply declarative cleaners, markers, slash-segment policy, value maps, and suffix strippers."""
     s = nfkc_clean(raw_val)
+    if fold_fn is not None and s:
+        s = fold_fn(s)
     if not s:
         return {"status": "missing", "value": None, "warning": "empty_text"}
 
@@ -838,7 +873,8 @@ def apply_text_cleaners(
 
     # 2. Optional slash-segment policy (e.g. "CategoryOrAlias/CoreName" -> "CoreName", preserving numeric ratios like "24/24")
     slash_policy = str(parse_cfg.get("slashSegmentPolicy") or "").strip().lower()
-    if slash_policy == "last_non_rejected" and ("/" in s or "／" in s):
+    prot_set = protected_norms or frozenset()
+    if slash_policy == "last_non_rejected" and ("/" in s or "／" in s) and normalize_alias_key(s) not in prot_set:
         segs = [seg.strip() for seg in re.split(r"[/／]+", s) if seg.strip()]
         if len(segs) >= 2 and not all(seg.isdigit() for seg in segs):
             reject_set = {normalize_alias_key(str(x)) for x in (parse_cfg.get("rejectExactValues") or []) if str(x).strip()}
@@ -865,14 +901,18 @@ def apply_text_cleaners(
         if re.search(str(rpat), s, flags=re.IGNORECASE):
             return {"status": "missing", "value": None, "warning": f"rejected_pattern_pre({s})"}
 
-    # Strip configured suffixes iteratively (guarding against stripping >=2 CJK chars down to 1 char)
+    # Strip configured suffixes iteratively (unless s is already a protected exact concept)
     suffixes = [str(x).strip() for x in (parse_cfg.get("stripSuffixes") or []) if str(x).strip()]
-    if suffixes:
+    if extra_strip_suffixes:
+        suffixes.extend(str(x).strip() for x in extra_strip_suffixes if str(x).strip())
+    if suffixes and normalize_alias_key(s) not in prot_set:
         orig_cjk = cjk_len(s)
         changed = True
         while changed:
             changed = False
-            for sfx in sorted(suffixes, key=len, reverse=True):
+            if normalize_alias_key(s) in prot_set:
+                break
+            for sfx in sorted(set(suffixes), key=len, reverse=True):
                 if len(s) > len(sfx) and s.casefold().endswith(sfx.casefold()):
                     cand = s[: -len(sfx)].strip(" -_·/()（）" + _QUOTE_CHARS)
                     if not cand:
@@ -885,15 +925,56 @@ def apply_text_cleaners(
                     changed = True
                     break
 
-    if parse_cfg.get("stripParentAttrPrefix") and parent_values:
-        # Only strip CJK parent prefixes (e.g. CJK brand prepended to series) and never leave a leading connector (&, x, +)
-        cjk_parents = [nfkc_clean(p) for p in parent_values if nfkc_clean(p) and has_cjk(nfkc_clean(p))]
-        for pfx in sorted(set(cjk_parents), key=len, reverse=True):
-            if len(s) > len(pfx) and s.casefold().startswith(pfx.casefold()):
-                rem = s[len(pfx):].lstrip(" -_·/()（）" + _QUOTE_CHARS).strip()
-                if len(rem) >= 2 and not re.match(r"^(?:[&×+]|x\s)", rem, flags=re.IGNORECASE):
-                    s = rem
-                    break
+    # R6.3: Strip parent attribute prefix (both CJK and Latin) with strict word-boundary & protection guards
+    if parse_cfg.get("stripParentAttrPrefix") and parent_values and normalize_alias_key(s) not in prot_set:
+        parent_clean = [
+            fold_fn(nfkc_clean(p)) if fold_fn is not None else nfkc_clean(p)
+            for p in parent_values
+            if nfkc_clean(p)
+        ]
+        parent_norm_set = {normalize_alias_key(p) for p in parent_clean if p}
+        protected_rem = {
+            normalize_alias_key(str(x))
+            for x in (parse_cfg.get("parentStripProtectedRemainders") or [])
+            if str(x).strip()
+        }
+        allow_latin_strip = bool(parse_cfg.get("stripLatinParentPrefix", False))
+        candidates_p = [
+            p for p in parent_clean
+            if p and (has_cjk(p) or (allow_latin_strip and len(p) >= 2))
+        ]
+        for pfx in sorted(set(candidates_p), key=len, reverse=True):
+            if len(s) <= len(pfx) or not s.casefold().startswith(pfx.casefold()):
+                continue
+            rest = s[len(pfx):]
+            if not rest:
+                continue
+            # Never split inside an ASCII word (e.g. prefix "Dior" must not split "Diorama")
+            last_p = pfx[-1]
+            first_r = rest[0]
+            if last_p.isascii() and last_p.isalnum() and first_r.isascii() and first_r.isalnum():
+                continue
+            rem = rest.lstrip(" -_·/()（）:：" + _QUOTE_CHARS).strip()
+            if len(rem) < 2:
+                continue
+            if rem.isdigit():
+                continue
+            rem_nk = normalize_alias_key(rem)
+            if rem_nk in parent_norm_set or rem_nk in protected_rem:
+                continue
+            if re.match(r"^(?:[&×+]|(?:x|de|by|par|of|pour)\s)", rem, flags=re.IGNORECASE):
+                continue
+            s = rem
+            break
+        # Re-strip trailing suffixes if parent-prefix stripping exposed one
+        if suffixes and normalize_alias_key(s) not in prot_set:
+            orig_cjk2 = cjk_len(s)
+            for sfx in sorted(set(suffixes), key=len, reverse=True):
+                if len(s) > len(sfx) and s.casefold().endswith(sfx.casefold()):
+                    cand = s[: -len(sfx)].strip(" -_·/()（）" + _QUOTE_CHARS)
+                    if cand and not (orig_cjk2 >= 2 and not has_latin(cand) and cjk_len(cand) < 2):
+                        s = cand
+                        break
 
     # Re-strip trailing suffixes if parent-prefix stripping exposed one, then check unknown sentinels
     if unknown_sentinels and normalize_alias_key(s) in unknown_sentinels:
@@ -1157,4 +1238,51 @@ def derive_coarse_category(source_val: str, parse_cfg: dict[str, Any]) -> str | 
         for pat in rule.get("patterns") or []:
             if re.search(str(pat), s, flags=re.IGNORECASE):
                 return cat
+    return None
+
+
+def resolve_trailing_slot_override(
+    field_text: str,
+    rule_cfg: dict[str, Any],
+    lookup_fn: Any,
+    *,
+    fold_fn: Any = None,
+) -> tuple[str, str] | None:
+    """Resolve an explicit single-concept trailing slot token from a whitespace-tokenized title.
+
+    Walks tokens from right to left, skipping declared metadata suffixes (gender/season/code/size),
+    and inspects the first substantive slot token. Returns `(canonical_label, raw_token)` iff that
+    slot resolves to a single concept NOT in `triggerConceptIds`; returns None otherwise.
+    """
+    clean = nfkc_clean(field_text)
+    if fold_fn is not None and clean:
+        clean = fold_fn(clean)
+    if not clean:
+        return None
+    tokens = [tok.strip(" ,，;；:：()（）[]【】" + _QUOTE_CHARS) for tok in clean.split() if tok.strip()]
+    if len(tokens) < 2:
+        return None
+
+    ignore_exact = {normalize_alias_key(str(t)) for t in (rule_cfg.get("ignoreTrailingTokens") or []) if str(t).strip()}
+    ignore_res = [re.compile(str(p), re.IGNORECASE) for p in (rule_cfg.get("ignoreTrailingRegexes") or []) if str(p).strip()]
+    trigger_cids = {str(c).strip() for c in (rule_cfg.get("triggerConceptIds") or []) if str(c).strip()}
+    max_scan = int(rule_cfg.get("maxTrailingTokensScan") or 6)
+
+    scanned = 0
+    for tok in reversed(tokens[1:]):
+        if not tok:
+            continue
+        scanned += 1
+        if scanned > max_scan:
+            break
+        nk = normalize_alias_key(tok)
+        if nk in ignore_exact or any(rx.fullmatch(tok) for rx in ignore_res):
+            continue
+        hit = lookup_fn(tok)
+        if hit is not None and hit.matched and hit.concept_id:
+            if hit.concept_id in trigger_cids:
+                return None
+            return str(hit.canonical_label or tok), tok
+        # First non-ignored token from the right is not a valid slot value -> do not search deeper into description
+        return None
     return None

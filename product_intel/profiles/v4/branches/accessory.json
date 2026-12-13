@@ -9,8 +9,8 @@
     {
       "code": "accessory_style",
       "label": "配饰款式",
-      "description": "配饰款式类型（7 个标准大类之一：围巾/眼镜/腰带/帽子/领带/笔/包挂件）",
-      "extractionHint": "提取配饰款式并归入 7 个标准大类之一：围巾（含丝巾/方巾/披肩/围脖）、眼镜（含墨镜/太阳镜/太阳眼镜/光学镜）、腰带（含皮带）、帽子（含棒球帽/渔夫帽/贝雷帽/毛线帽等）、领带（含领结）、笔（含钢笔/圆珠笔/墨水笔/签字笔）、包挂件（含小马挂件/挂件/挂饰/钥匙扣/包肩带/替换肩带/手机挂绳等包饰配件）；须在 span 引用原文词；无文本依据留空。",
+      "description": "配饰款式类型（8 个标准大类之一：围巾/丝巾扣/眼镜/腰带/帽子/领带/笔/包挂件）",
+      "extractionHint": "提取配饰款式并归入 8 个标准大类之一：丝巾扣（含围巾环/围巾扣/丝巾环/披肩扣）、围巾（含丝巾/方巾/披肩/围脖/Twilly）、眼镜（含墨镜/太阳镜/太阳眼镜/光学镜）、腰带（含皮带）、帽子（含棒球帽/渔夫帽/贝雷帽/毛线帽等）、领带（含领结）、笔（含钢笔/圆珠笔/墨水笔/签字笔）、包挂件（含小马挂件/挂件/挂饰/钥匙扣/钥匙圈/包肩带/替换肩带/手机挂绳等）；须在 span 引用原文词；无文本依据留空。",
       "required": false,
       "multiValue": false,
       "enabled": true,
@@ -21,10 +21,17 @@
         "targetRegion": "whole_accessory",
         "regionDescription": "entire accessory item",
         "valueField": "accessoryStyle",
+        "abstainToken": "不确定",
         "visualSchema": {
-          "accessoryStyle": [
-            "围巾", "眼镜", "腰带", "帽子", "领带", "笔", "包挂件", "不确定"
-          ]
+          "type": "object",
+          "properties": {
+            "accessoryStyle": {
+              "type": "string",
+              "enum": [
+                "围巾", "丝巾扣", "眼镜", "腰带", "帽子", "领带", "笔", "包挂件", "不确定"
+              ]
+            }
+          }
         },
         "observationValueRules": [
           {"when": {"accessoryStyle": "不确定"}, "abstain": true}
@@ -35,22 +42,32 @@
       "sourceFieldHints": [],
       "groupingConfig": {
         "archetype": "taxonomic",
-        "granularity": "coarse",
-        "vocabFile": "styles.json"
+        "granularity": "coarse"
       },
       "parseConfig": {
         "structuredMode": "refinable",
         "canonicalizeToCoarse": true,
         "nestedKeyAliases": ["款式", "配饰款式", "品类", "类别"],
         "rejectDigits": true,
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "priorityConceptIds": [
+            "accessory_style_scarf_ring", "accessory_style_eyewear", "accessory_style_belt",
+            "accessory_style_hat", "accessory_style_tie", "accessory_style_pen",
+            "accessory_style_bag_charm", "accessory_style_scarf"
+          ]
+        },
         "coarseCategoryRules": [
-          {"category": "围巾", "patterns": ["围巾", "丝巾", "方巾", "披肩", "围脖", "领巾", "丝带"]},
+          {"category": "丝巾扣", "patterns": ["丝巾扣", "围巾环", "围巾扣", "丝巾环", "披肩扣"]},
+          {"category": "围巾", "patterns": ["围巾", "丝巾", "方巾", "披肩", "围脖", "领巾", "丝带", "Twilly"]},
           {"category": "眼镜", "patterns": ["眼镜", "墨镜", "太阳镜", "平光镜", "光学镜"]},
           {"category": "腰带", "patterns": ["腰带", "皮带", "裤带"]},
           {"category": "帽子", "patterns": ["帽"]},
           {"category": "领带", "patterns": ["领带", "领结"]},
           {"category": "笔", "patterns": ["钢笔", "圆珠笔", "墨水\\s*笔", "签字笔", "宝珠笔", "中性笔", "走珠笔", "^笔$"]},
-          {"category": "包挂件", "patterns": ["包挂件", "挂件", "挂饰", "吊饰", "包饰", "钥匙扣", "钥匙链", "钥匙环", "肩带", "包带", "挂绳", "手机绳", "手机链"]}
+          {"category": "包挂件", "patterns": ["包挂件", "挂件", "挂饰", "吊饰", "包饰", "钥匙扣", "钥匙圈", "钥匙链", "钥匙环", "肩带", "包带", "挂绳", "手机绳", "手机链"]}
         ],
         "fallbackScan": {
           "fields": ["title", "sku_name"],

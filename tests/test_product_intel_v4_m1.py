@@ -189,6 +189,7 @@ def test_v4_engine_modules_zero_hardcoded_domain_terms() -> None:
     engine_dir = Path(__file__).resolve().parents[1] / "product_intel"
     v4_files = [
         "v4_profile.py",
+        "v4_lexicon.py",
         "v4_parsers.py",
         "v4_router.py",
         "v4_extractor.py",
@@ -1060,7 +1061,7 @@ def test_v4_rework_class2_class3_class4_class5_class6_class7_class8() -> None:
         default_negative_sentinels=compiled.default_negative_sentinels,
         explicit_other_tokens=compiled.explicit_other_tokens,
     )
-    assert set(fns) >= {"日期显示", "电量不足提示", "停秒", "夜光"}
+    assert set(fns) >= {"日期显示", "低电量提示", "停秒", "夜光"}
 
     # --- Class 3: jewelry electroplating/color disambiguation vs real precious metal ---
     jwl_br = compiled.branches_by_category["首饰/饰品"]
@@ -1223,3 +1224,822 @@ def test_v4_rework_class2_class3_class4_class5_class6_class7_class8() -> None:
     assert r_bag["attributes"]["dimensions_cm"]["status"] == "missing"
     assert r_bag["attributes"]["size_class"]["status"] == "missing"
     assert r_bag["attributes"]["bag_style"]["value"] == "手提包"
+
+
+# =============================================================================
+# M1 Second Rework Synthetic Tests — 6 Generalized Failure Causes (v3.0.4)
+# =============================================================================
+
+
+def _mock_branch_9b(body: dict[str, Any], overrides: dict[str, Any]) -> httpx.Response:
+    rf = body.get("response_format") or {}
+    props = ((rf.get("json_schema") or {}).get("schema") or {}).get("properties") or {}
+    payload: dict[str, Any] = {}
+    for code, spec in props.items():
+        if code in overrides:
+            payload[code] = overrides[code]
+        else:
+            s_props = (spec.get("properties") or {}) if isinstance(spec, dict) else {}
+            if "values" in s_props:
+                payload[code] = {"source_field": "", "span": "", "values": []}
+            else:
+                payload[code] = {"source_field": "", "span": "", "value": None}
+    return _json_completion_response(payload)
+
+
+def test_v4_cause1_public_lexicon_v304_normalization_r4_r64_open_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cause 1: Single-source v3.0.4 public lexicon normalization, R9.1, R4.2/R4.3, R6.4 brand scope, open values, OOV abstain."""
+    from product_intel.v4_lexicon import load_v4_public_lexicon
+
+    lex_dir = Path(__file__).resolve().parents[1] / "docs" / "attr-vocab" / "v3"
+    bundle = load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR, lexicon_dir=lex_dir)
+    assert bundle["digests"].get("lexiconVersion") == "3.0.4"
+    assert bundle["digests"].get("lexiconManifestSha256")
+    compiled = compile_v4_bundle(bundle)
+    assert compiled.lexicon is not None
+    assert compiled.lexicon.version == "3.0.4"
+
+    # Configurable via env var PRODUCT_INTEL_V4_LEXICON_DIR
+    monkeypatch.setenv("PRODUCT_INTEL_V4_LEXICON_DIR", str(lex_dir))
+    env_lex = load_v4_public_lexicon()
+    assert env_lex is not None and env_lex.version == "3.0.4"
+
+    # R9.1 normalization + trad->simp + TM sentinel + placeholders
+    assert compiled.lexicon.normalize("１８Ｋ　白金，鑲鑽！") == compiled.lexicon.normalize("18K白金,镶钻!")
+    assert compiled.lexicon.is_placeholder("未知系列")
+    assert compiled.lexicon.is_placeholder("字段待删")
+    assert compiled.lexicon.is_placeholder("0.00")
+
+    # R4.2 descriptive watch phrases -> exact official concepts (never raw descriptive strings!)
+    w_br = compiled.branches_by_category["腕表"]
+    case_pol = w_br.effective_attrs_by_code["case_material"]["parseConfig"]["lexiconResolvePolicy"]
+    crys_pol = w_br.effective_attrs_by_code["crystal_material"]["parseConfig"]["lexiconResolvePolicy"]
+    bkl_pol = w_br.effective_attrs_by_code["buckle_type"]["parseConfig"]["lexiconResolvePolicy"]
+
+    h_case_dia = compiled.lexicon.resolve_phrase("case_material", "18k玫瑰金表壳，镶嵌36颗钻石约0.45克拉", category="腕表", policy=case_pol)
+    assert h_case_dia.matched and h_case_dia.canonical_label == "18K玫瑰金镶钻"
+    h_case_pvd = compiled.lexicon.resolve_phrase("case_material", "精钢镀金，黄色PVD涂层", category="腕表", policy=case_pol)
+    assert h_case_pvd.matched and h_case_pvd.canonical_label == "精钢镀金"
+    h_crys = compiled.lexicon.resolve_phrase("crystal_material", "防反光凸透式蓝宝石水晶玻璃，小窗凸透镜放大日历", category="腕表", policy=crys_pol)
+    assert h_crys.matched and h_crys.canonical_label == "防眩蓝宝石水晶玻璃"
+    h_bkl = compiled.lexicon.resolve_phrase("buckle_type", "折叠扣，蚝式摺扣配5毫米易调链节伸展系统", category="腕表", policy=bkl_pol)
+    assert h_bkl.matched and h_bkl.canonical_label == "蚝式折扣"
+
+    # R4.2 multi-material: unordered takes first-listed, part-labeled takes primary/outer, percent-blend takes max share
+    mat_pol = compiled.branches_by_category["箱包"].effective_attrs_by_code["material"]["parseConfig"]["lexiconResolvePolicy"]
+    app_mat_pol = compiled.branches_by_category["服装"].effective_attrs_by_code["material"]["parseConfig"]["lexiconResolvePolicy"]
+    assert compiled.lexicon.resolve_phrase("material", "涂层帆布拼小牛皮", category="箱包", policy=mat_pol).canonical_label == "涂层帆布"
+    assert compiled.lexicon.resolve_phrase("material", "外层：小牛皮；内衬：织物", category="箱包", policy=mat_pol).canonical_label == "小牛皮"
+    assert compiled.lexicon.resolve_phrase("material", "小羊皮鞋面 / 橡胶鞋底", category="鞋靴", policy=mat_pol).canonical_label == "小羊皮"
+    assert compiled.lexicon.resolve_phrase("material", "65%棉 35%涤纶", category="服装", policy=app_mat_pol).canonical_label == "棉"
+    assert compiled.lexicon.resolve_phrase("material", "30%尼龙 70%羊毛", category="服装", policy=app_mat_pol).canonical_label == "羊毛"
+    assert compiled.lexicon.resolve_phrase("material", "羊毛/羊绒混纺", category="服装", policy=app_mat_pol).canonical_label == "羊毛"
+
+    # R6.4 brand-scoped restricted series ("Rose" requires Piaget, rejected without or for unrelated brand)
+    h_rose_no_brand = compiled.lexicon.lookup("series", "Rose", category="首饰/饰品", brand_concept_id=None)
+    assert not h_rose_no_brand.matched
+    h_rose_wrong = compiled.lexicon.lookup("series", "Rose", category="首饰/饰品", brand_concept_id="brand_cartier")
+    assert not h_rose_wrong.matched
+    h_rose_piaget = compiled.lexicon.lookup("series", "Rose", category="首饰/饰品", brand_concept_id="brand_piaget")
+    assert h_rose_piaget.matched and h_rose_piaget.canonical_label == "ROSE"
+
+    # End-to-end: traditional Chinese watch + OOV abstention + jewelry R4.3 metal vs material + open values
+    def _mock_c1(body: dict[str, Any], _n: int) -> httpx.Response:
+        txt = str((body.get("messages") or [{}])[-1].get("content") or "")
+        if "江詩丹頓" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "series": {"source_field": "title", "span": "縱橫四海", "value": "縱橫四海"},
+                    "model_code": {"source_field": "model", "span": "4500V/110A-B128", "value": "4500V/110A-B128"},
+                    "case_material": {"source_field": "case_material", "span": "精鋼錶殼", "value": "完全不存在的外星材质XYZ"},
+                    "buckle_type": {"source_field": "buckle_type", "span": "摺叠扣", "value": "摺叠扣"},
+                    "dial_color": {"source_field": "title", "span": "藍盤", "value": "蓝色"},
+                    "movement_model": {"source_field": "title", "span": "41毫米", "value": "41毫米"},
+                },
+            )
+        if "镀玫瑰金" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "color": {"source_field": "title", "span": "玫瑰金", "value": "玫瑰金色"},
+                    "material": {"source_field": "title", "span": "镀玫瑰金黄铜", "value": "镀玫瑰金"},
+                    "metal": {"source_field": "title", "span": "镀玫瑰金", "value": "镀玫瑰金"},
+                    "jewelry_style": {"source_field": "title", "span": "手镯", "value": "手镯"},
+                },
+            )
+        return _mock_branch_9b(
+            body,
+            {
+                "model_code": {"source_field": "title", "span": "25.5x15.5x6.5cm", "value": "25.5x15.5x6.5cm"},
+                "color": {"source_field": "title", "span": "黑色", "value": "黑色"},
+                "material": {"source_field": "title", "span": "神秘合成物ZZZ", "value": "神秘合成物ZZZ"},
+                "bag_style": {"source_field": "title", "span": "手提包", "value": "手提包"},
+            },
+        )
+
+    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport(fault_injector=_mock_c1))
+
+    # Traditional Chinese watch: brand folded to Vacheron Constantin, OOV case_material reverts to valid structured 精钢, 41mm rejected as movement_model
+    r_trad = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "c1_trad",
+                "sourceDataset": "xbiao_watch_products",
+                "item": {
+                    "brand_name": "江詩丹頓",
+                    "series_name": "縱橫四海",
+                    "model": "4500V/110A-B128",
+                    "case_material": "精鋼",
+                    "buckle_type": "摺叠扣",
+                    "movement_model": "Cal.5",
+                    "title": "江詩丹頓 縱橫四海 藍盤 精鋼錶殼 摺叠扣 41毫米",
+                },
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_trad["attributes"]["brand"]["conceptId"] == "brand_vacheron_constantin"
+    assert r_trad["attributes"]["series"]["value"] == "纵横四海"
+    assert r_trad["attributes"]["case_material"]["value"] == "精钢"
+    assert r_trad["attributes"]["buckle_type"]["value"] == "折叠扣"
+    assert r_trad["attributes"]["movement_model"]["value"] == "5"
+
+    # R4.3 plating must NOT enter jewelry.metal
+    r_jwl_pl = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "c1_jwl_pl",
+                "sourceDataset": "lxa_market_products",
+                "item": {"category_name": "首饰", "brand_name": "HERMES", "title": "HERMES 镀玫瑰金黄铜 手镯 女款"},
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_jwl_pl["attributes"]["metal"]["status"] == "missing"
+    assert r_jwl_pl["attributes"]["material"]["value"] == "镀玫瑰金"
+
+    # Dimension string rejected as model_code; OOV material abstains as MISSING (never leaks raw string)
+    r_oov = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "c1_oov",
+                "sourceDataset": "ahs_unmapped_sku_products",
+                "item": {"category_name": "箱包", "brand_name": "GUCCI", "title": "GUCCI 黑色 手提包 25.5x15.5x6.5cm 神秘合成物ZZZ"},
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_oov["attributes"]["model_code"]["status"] == "missing"
+    assert r_oov["attributes"]["material"]["status"] == "missing"
+
+
+def test_v4_cause2_r12_category_routing_and_4b_saleobject_postcheck() -> None:
+    """Cause 2: R1.2 physical sale-object routing across all 6 target categories + 非主品类 + 4B saleObject post-check."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+
+    cpu_cases = [
+        # 非主品类 even under misclassified source categories
+        ("腕表", "积家 Atmos 空气钟 镀金座钟", "非主品类"),
+        ("腕表", "劳力士 原装空表盒 绿盒", "非主品类"),
+        ("首饰", "卡地亚 独立出售 空首饰盒 戒指盒", "非主品类"),
+        ("箱包", "香奈儿 原装防尘袋 棉布保护袋", "非主品类"),
+        ("箱包", "路易威登 老花 眼镜盒 墨镜盒", "非主品类"),
+        ("箱包", "爱马仕 小牛皮 眼镜包", "非主品类"),
+        ("箱包", "万宝龙 小牛皮 笔袋 文具袋", "非主品类"),
+        ("箱包", "爱马仕 记事本封套 笔记本套", "非主品类"),
+        ("箱包", "路易威登 旅行香水盒 100ml", "非主品类"),
+        ("其他", "瓷器 茶杯 茶具套装", "非主品类"),
+        # 配饰 overriding 首饰/箱包/服装
+        ("首饰", "爱马仕 Regate 丝巾扣 围巾环 金色", "配饰"),
+        ("服装", "爱马仕 90cm 真丝丝巾 方巾", "配饰"),
+        ("服装", "路易威登 羊绒围巾 披肩", "配饰"),
+        ("首饰", "迪奥 太阳镜 墨镜 黑色", "配饰"),
+        ("箱包", "爱马仕 H扣 真皮腰带 皮带", "配饰"),
+        ("服装", "普拉达 尼龙 渔夫帽 帽子", "配饰"),
+        ("服装", "爱马仕 真丝领带 男款", "配饰"),
+        ("服装", "香奈儿 羊绒手套 女款", "配饰"),
+        ("首饰", "万宝龙 大班 钢笔 墨水笔", "配饰"),
+        ("箱包", "爱马仕 Rodeo 小马 包挂件", "配饰"),
+        ("首饰", "路易威登 金属 钥匙扣 钥匙圈", "配饰"),
+        ("箱包", "迪奥 Oblique 刺绣 包肩带 宽肩带", "配饰"),
+        ("箱包", "普拉达 尼龙 手机挂绳", "配饰"),
+        # 腕表: pocket watch + whole watch ending in 帆布表带
+        ("首饰", "百达翡丽 18K黄金 猎壳怀表 手动机械", "腕表"),
+        ("腕表", "宝珀 五十噚深潜器 5000-1110-B52A 精钢陨石灰盘帆布表带", "腕表"),
+        # 服装: socks, tights, camisole, apparel suit
+        ("配饰", "古驰 GG提花 中筒袜 袜子", "服装"),
+        ("配饰", "芬迪 满印花 连裤袜 女款", "服装"),
+        ("配饰", "普拉达 针织 吊带背心 女款", "服装"),
+        ("配饰", "古驰 双G提花 运动服套装 男款", "服装"),
+        # 箱包: suitcase & hard trunk
+        ("配饰", "日默瓦 Classic 银色 铝镁合金 拉杆箱 28寸", "箱包"),
+        ("配饰", "高雅德 硬质收纳箱 旅行箱", "箱包"),
+        # 首饰/饰品: brooch filed under apparel
+        ("服装", "香奈儿 双C水钻 西装胸针 金色", "首饰/饰品"),
+    ]
+    binding_lxa = compiled.bindings_by_dataset["lxa_market_products"]
+    for src_cat, title, expected_cat in cpu_cases:
+        rec = {"recordId": f"r12_{title[:8]}", "sourceDataset": "lxa_market_products", "item": {"category_name": src_cat, "title": title}, "images": []}
+        ft, kv, _ = extract_record_fields(rec, binding_lxa)
+        out = route_cpu(compiled, rec, ft, kv, binding_lxa)
+        assert out["resolved"], f"Expected CPU resolution for {src_cat} / {title}, got {out}"
+        assert out["category"] == expected_cat, f"For {src_cat}/{title}: expected {expected_cat}, got {out['category']}"
+
+    # 4B deterministic CPU post-verification corrects misclassified 4B category using 4B's own saleObject
+    def _faulty_4b(body: dict[str, Any], _n: int) -> httpx.Response:
+        txt = str((body.get("messages") or [{}])[-1].get("content") or "")
+        if "眼镜盒" in txt:
+            return _json_completion_response(
+                {
+                    "category": "箱包",
+                    "saleObject": "眼镜盒",
+                    "evidence": "便携收纳盒 眼镜盒",
+                    "relation": "standalone_part_or_container",
+                    "confidence": "high",
+                    "textImageConflict": False,
+                }
+            )
+        if "丝巾扣" in txt:
+            return _json_completion_response(
+                {
+                    "category": "首饰/饰品",
+                    "saleObject": "丝巾扣",
+                    "evidence": "丝巾扣",
+                    "relation": "whole_product",
+                    "confidence": "high",
+                    "textImageConflict": False,
+                }
+            )
+        return _json_completion_response(
+            {
+                "category": "非主品类",
+                "saleObject": "摇表器",
+                "evidence": "摇表器",
+                "relation": "out_of_scope",
+                "confidence": "high",
+                "textImageConflict": False,
+            }
+        )
+
+    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport(fault_injector=_faulty_4b))
+    # Force escalation using a listing that hits alwaysEscalateSubstrings ("收纳盒") with saleObject="眼镜盒"
+    r_post = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "r12_4b_fix", "sourceDataset": "ahs_unmapped_sku_products", "item": {"category_name": "箱包", "title": "某品牌 便携收纳盒 眼镜盒"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_post["category"] == "非主品类"
+
+
+def test_v4_cause3_part_isolation_and_r22_visual_whitelist() -> None:
+    """Cause 3: R2.1 watch/bag part isolation + R2.2 visual whitelist & coarse-granularity schema validation."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+
+    # 1. Validator rejects non-R2.2 imagePolicy and forbidden visual enum values
+    base_bundle = load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR)
+
+    # Non-R2.2 attr with imagePolicy=on_missing -> rejected
+    bad_wl = deepcopy(base_bundle)
+    w_br = next(b for b in bad_wl["branches"] if b["routeCanonicalName"] == "腕表")
+    bezel_a = next(a for a in w_br["attributes"] if a["code"] == "bezel_material")
+    bezel_a["imagePolicy"] = "on_missing"
+    with pytest.raises(V4ProfileValidationError, match="R2.2"):
+        validate_v4_bundle(bad_wl)
+
+    # dial_color visual enum containing 贝母 -> rejected
+    bad_dial = deepcopy(base_bundle)
+    w_br2 = next(b for b in bad_dial["branches"] if b["routeCanonicalName"] == "腕表")
+    dial_a = next(a for a in w_br2["attributes"] if a["code"] == "dial_color")
+    dial_a["imageConfig"]["visualSchema"]["properties"]["primaryHue"]["enum"].append("贝母")
+    with pytest.raises(V4ProfileValidationError, match="not in public lexicon"):
+        validate_v4_bundle(bad_dial)
+
+    # gemstone visual enum containing 有镶嵌 (OOV) -> rejected
+    bad_gem = deepcopy(base_bundle)
+    j_br = next(b for b in bad_gem["branches"] if b["routeCanonicalName"] == "首饰/饰品")
+    gem_a = next(a for a in j_br["attributes"] if a["code"] == "gemstone")
+    gem_vf = str(gem_a["imageConfig"]["valueField"])
+    gem_a["imageConfig"]["visualSchema"]["properties"][gem_vf]["enum"].append("有镶嵌")
+    with pytest.raises(V4ProfileValidationError, match="not in public lexicon"):
+        validate_v4_bundle(bad_gem)
+
+    # 2. End-to-end R2.1 part isolation: 9B attempts to copy case_material to bezel/strap & bag color to hardware_color -> BLOCKED!
+    def _leaky_9b(body: dict[str, Any], _n: int) -> httpx.Response:
+        txt = str((body.get("messages") or [{}])[-1].get("content") or "")
+        if "怀表" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "case_material": {"source_field": "title", "span": "18K黄金", "value": "18K黄金"},
+                    "bezel_material": {"source_field": "title", "span": "18K黄金", "value": "18K黄金"},
+                    "strap_material": {"source_field": "title", "span": "18K黄金", "value": "18K黄金"},
+                },
+            )
+        if "腕表" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "case_material": {"source_field": "title", "span": "精钢表壳", "value": "精钢"},
+                    "bezel_material": {"source_field": "title", "span": "精钢表壳", "value": "精钢"},
+                    "strap_material": {"source_field": "title", "span": "精钢表壳", "value": "精钢"},
+                },
+            )
+        return _mock_branch_9b(
+            body,
+            {
+                "color": {"source_field": "title", "span": "黑色", "value": "黑色"},
+                "material": {"source_field": "title", "span": "小牛皮", "value": "小牛皮"},
+                "bag_style": {"source_field": "title", "span": "斜挎包", "value": "斜挎包"},
+                "hardware_color": {"source_field": "title", "span": "黑色", "value": "黑色"},
+            },
+        )
+
+    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport(fault_injector=_leaky_9b))
+
+    r_watch = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "c3_watch_iso",
+                "sourceDataset": "xbiao_watch_products",
+                "item": {"brand_name": "欧米茄", "title": "欧米茄 海马300 精钢表壳 42mm 自动机械腕表"},
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_watch["attributes"]["case_material"]["value"] == "精钢"
+    assert r_watch["attributes"]["bezel_material"]["status"] == "missing"
+    assert r_watch["attributes"]["strap_material"]["status"] == "missing"
+
+    r_pocket = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "c3_pocket",
+                "sourceDataset": "std_sku_products",
+                "item": {"category_name": "腕表", "brand_name": "百达翡丽", "title": "百达翡丽 18K黄金 猎壳怀表 手动机械"},
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_pocket["attributes"]["case_material"]["value"] == "18K黄金"
+    assert r_pocket["attributes"]["strap_material"]["status"] == "missing"
+
+    r_bag_hw = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "c3_bag_hw",
+                "sourceDataset": "lxa_market_products",
+                "item": {"category_name": "箱包", "brand_name": "CELINE", "title": "CELINE 黑色 小牛皮 斜挎包"},
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_bag_hw["attributes"]["color"]["value"] == "黑色"
+    assert r_bag_hw["attributes"]["hardware_color"]["status"] == "missing"
+
+
+def test_v4_cause4_series_rules_prefix_strip_guards_and_conflict() -> None:
+    """Cause 4: R6.1-R6.4 series noise rejection, brand prefix strip + protection guards, longer match, and conflict -> 无法判定."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport())
+
+    cases = [
+        # (dataset, item, expected_status, expected_value)
+        ("lxa_market_products", {"category_name": "首饰", "brand_name": "Tiffany & Co./蒂芙尼", "series_name": "TIFFANY SOLESTE", "title": "Tiffany & Co. TIFFANY SOLESTE 18K白金 戒指"}, "ok", "Soleste"),
+        ("lxa_market_products", {"category_name": "首饰", "brand_name": "Tiffany & Co./蒂芙尼", "series_name": "Tiffany T", "title": "Tiffany & Co. Tiffany T 18K玫瑰金 手镯"}, "ok", "TIFFANY T"),
+        ("lxa_market_products", {"category_name": "鞋靴", "brand_name": "LOUIS VUITTON/路易威登", "series_name": "LV Trainer", "title": "LOUIS VUITTON LV Trainer 白色 小牛皮 板鞋"}, "ok", "Trainer"),
+        ("lxa_market_products", {"category_name": "箱包", "brand_name": "GUCCI/古驰", "series_name": "Marmont", "title": "GUCCI GG Marmont 黑色 小牛皮 斜挎包"}, "ok", "GG Marmont"),
+        ("lxa_market_products", {"category_name": "首饰", "brand_name": "BVLGARI/宝格丽", "series_name": "BVLGARI BVLGARI", "title": "BVLGARI BVLGARI 18K黄金 项链"}, "ok", "BVLGARI BVLGARI"),
+        # Pure category word / placeholder / brand-only / long description -> MISSING
+        ("lxa_market_products", {"category_name": "箱包", "brand_name": "GUCCI/古驰", "series_name": "手提包", "title": "GUCCI 黑色 小牛皮 手提包"}, "missing", None),
+        ("lxa_market_products", {"category_name": "箱包", "brand_name": "CHANEL/香奈儿", "series_name": "香奈儿", "title": "CHANEL 黑色 羊皮 单肩包"}, "missing", None),
+        ("lxa_market_products", {"category_name": "服装", "brand_name": "DIOR/迪奥", "series_name": "纯色修身长袖连衣裙", "title": "DIOR 黑色 真丝 连衣裙"}, "missing", None),
+        # Title vs structured two distinct series -> unverifiable (无法判定)
+        ("xbiao_watch_products", {"brand_name": "浪琴", "series_name": "名匠", "title": "浪琴 康卡斯系列 自动机械 男表"}, "unverifiable", None),
+    ]
+    for idx, (ds, item, exp_status, exp_val) in enumerate(cases):
+        res = asyncio.run(
+            run_single_v4(
+                compiled=compiled,
+                record={"recordId": f"c4_{idx}", "sourceDataset": ds, "item": item, "images": []},
+                model_client=client,
+                allow_visual_routing=False,
+            )
+        )
+        ser = res["attributes"]["series"]
+        assert ser["status"] == exp_status, f"Case {idx} ({item.get('series_name')}): expected {exp_status}, got {ser}"
+        if exp_status == "ok":
+            assert ser["value"] == exp_val
+        elif exp_status == "unverifiable":
+            assert ser.get("unverifiableLabel") == "无法判定"
+            pred_default = result_to_prediction_record(res)
+            assert pred_default["attributes"]["series"] == "MISSING"
+            pred_lit = result_to_prediction_record(res, export_unverifiable_as="无法判定")
+            assert pred_lit["attributes"]["series"] == "无法判定"
+
+
+def test_v4_cause5_missing_vs_unverifiable_bare_numbers_and_r82_functions() -> None:
+    """Cause 5: R3.1 slash-range -> unverifiable, R7.3 bare numbers rejected, R8.2 full-field watch functions."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    bag_br = compiled.branches_by_category["箱包"]
+    dim_cfg = bag_br.effective_attrs_by_code["dimensions_cm"]["parseConfig"]
+    sy_cfg = bag_br.effective_attrs_by_code["season_year"]["parseConfig"]
+
+    # R3.1 slash double-value ranges -> unverifiable (never truncated!)
+    r_dim_slash = parse_decimal_measure("28/34 x 18 cm", dim_cfg)
+    assert r_dim_slash["status"] == "unverifiable"
+    assert r_dim_slash.get("unverifiableLabel") == "无法判定"
+
+    r_sy_slash = parse_pattern_value("2021/2022", sy_cfg, span="2021/2022")
+    assert r_sy_slash["status"] == "unverifiable"
+    assert r_sy_slash.get("unverifiableLabel") == "无法判定"
+
+    # R7.3 unitless bare numbers -> MISSING for both dimensions_cm and size_class
+    assert parse_decimal_measure("19", dim_cfg)["status"] == "missing"
+    assert parse_decimal_measure("30*23", dim_cfg)["status"] == "missing"
+    assert parse_decimal_measure("底长20", dim_cfg)["status"] == "missing"
+
+    # End-to-end R8.2 full-field functions (raw_specs 表底/技术认证/时标类型 + 飞返/逆跳 split)
+    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport())
+    r_fn = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={
+                "recordId": "c5_r82_fn",
+                "sourceDataset": "xbiao_watch_products",
+                "item": {
+                    "brand_name": "欧米茄",
+                    "series_name": "超霸",
+                    "title": "欧米茄 超霸 计时 腕表",
+                    "functions": "日期显示、飞返/逆跳",
+                    "raw_specs": {"表底": "背透", "技术认证": "瑞士天文台认证", "时标类型": "夜光"},
+                },
+                "images": [],
+            },
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    fn_vals = set(r_fn["attributes"]["functions"]["values"])
+    assert {"日期显示", "飞返计时", "逆跳", "计时", "透底", "天文台认证", "夜光"} <= fn_vals
+
+
+def test_v4_cause6_style_color_boundaries_and_2026_12_13_apparel_ruling() -> None:
+    """Cause 6: R5.4 bag/shoe styles, R5.1 colors, component-color isolation, jewelry text-first color, 2026-12-13 apparel ruling."""
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+
+    def _mock_c6(body: dict[str, Any], _n: int) -> httpx.Response:
+        txt = str((body.get("messages") or [{}])[-1].get("content") or "")
+        if "卡通拼色" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "color": {"source_field": "title", "span": "拼色", "value": "拼色"},
+                    "material": {"source_field": "title", "span": "羊绒", "value": "羊绒"},
+                    "apparel_style": {"source_field": "title", "span": "羊绒衫", "value": "针织衫"},
+                    "sex": {"source_field": "title", "span": "女", "value": "女"},
+                },
+            )
+        if "经典格纹衬衫" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "color": {"source_field": "title", "span": "格纹", "value": "拼色"},
+                    "apparel_style": {"source_field": "title", "span": "衬衫", "value": "衬衫"},
+                },
+            )
+        if "休闲鞋" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "color": {"source_field": "title", "span": "白色", "value": "白色"},
+                    "shoe_style": {"source_field": "title", "span": "休闲鞋", "value": "休闲鞋"},
+                },
+            )
+        if "绿底运动鞋" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "color": {"source_field": "title", "span": "绿底", "value": "绿色"},
+                    "shoe_style": {"source_field": "title", "span": "运动鞋", "value": "运动鞋"},
+                },
+            )
+        if "白色配绿色鞋底" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "color": {"source_field": "title", "span": "白色", "value": "白色"},
+                    "shoe_style": {"source_field": "title", "span": "运动板鞋", "value": "板鞋"},
+                },
+            )
+        if "WOC" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "color": {"source_field": "title", "span": "银色/银白色", "value": "银色"},
+                    "bag_style": {"source_field": "title", "span": "WOC", "value": "手拿包"},
+                },
+            )
+        if "斜挎" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "color": {"source_field": "title", "span": "黑色", "value": "黑色"},
+                    "bag_style": {"source_field": "title", "span": "手提单肩斜挎包", "value": "手提包"},
+                },
+            )
+        if "红宝石" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "metal": {"source_field": "title", "span": "18K金", "value": "18K金"},
+                    "gemstone": {"source_field": "title", "span": "红宝石", "value": "红宝石"},
+                    "jewelry_style": {"source_field": "title", "span": "戒指", "value": "戒指"},
+                },
+            )
+        if "18K白金" in txt:
+            return _mock_branch_9b(
+                body,
+                {
+                    "metal": {"source_field": "title", "span": "18K白金", "value": "18K白金"},
+                    "jewelry_style": {"source_field": "title", "span": "戒指", "value": "戒指"},
+                },
+            )
+        return _mock_branch_9b(
+            body,
+            {
+                "metal": {"source_field": "title", "span": "18K玫瑰金", "value": "18K玫瑰金"},
+                "jewelry_style": {"source_field": "title", "span": "吊坠", "value": "吊坠"},
+            },
+        )
+
+    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport(fault_injector=_mock_c6))
+
+    # 1. 2026-12-13 ruling: apparel description says 拼色 + trailing color slot says single color 蓝色 -> 蓝色!
+    r_app_trail = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "c6_app_trail", "sourceDataset": "lxa_market_products", "item": {"category_name": "服装", "brand_name": "GUCCI", "title": "GUCCI 卡通拼色提花羊绒衫 女 蓝色"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_app_trail["attributes"]["color"]["value"] == "蓝色"
+
+    # 2. Apparel true multicolor/plaid without trailing single color -> stays 拼色
+    r_app_multi = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "c6_app_multi", "sourceDataset": "lxa_market_products", "item": {"category_name": "服装", "brand_name": "BURBERRY", "title": "BURBERRY 经典格纹衬衫 男款 格纹 春夏"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_app_multi["attributes"]["color"]["value"] == "拼色"
+
+    # 3. Shoe: 休闲鞋 forbidden as shoe_style (-> MISSING)
+    r_shoe_cas = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "c6_shoe_cas", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "GUCCI", "title": "GUCCI 白色 牛皮 休闲鞋 男款"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_shoe_cas["attributes"]["shoe_style"]["status"] == "missing"
+
+    # 4. Shoe component color: sole-only -> color=MISSING; white upper + green sole -> color=白色
+    r_shoe_sole = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "c6_shoe_sole", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "GUCCI", "title": "GUCCI 绿底运动鞋 女款"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_shoe_sole["attributes"]["color"]["status"] == "missing"
+
+    r_shoe_w = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "c6_shoe_w", "sourceDataset": "lxa_market_products", "item": {"category_name": "鞋靴", "brand_name": "LOUIS VUITTON", "title": "LOUIS VUITTON 运动板鞋 白色配绿色鞋底 小牛皮"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_shoe_w["attributes"]["color"]["value"] == "白色"
+    assert r_shoe_w["attributes"]["shoe_style"]["value"] == "板鞋"
+
+    # 5. Bag: 斜挎 overrides 手提 -> 斜挎包; WOC -> 手拿包; 银色/银白色 -> 银色
+    r_bag_cb = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "c6_bag_cb", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "CHANEL", "title": "CHANEL 黑色 金扣 手提单肩斜挎包"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_bag_cb["attributes"]["bag_style"]["value"] == "斜挎包"
+    assert r_bag_cb["attributes"]["color"]["value"] == "黑色"
+
+    r_bag_woc = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "c6_bag_woc", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "brand_name": "CHANEL", "title": "CHANEL 银色/银白色 WOC 链条发财包"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_bag_woc["attributes"]["bag_style"]["value"] == "手拿包"
+    assert r_bag_woc["attributes"]["color"]["value"] == "银色"
+
+    # 6. Jewelry text-first color from 玫瑰金/白金; metal derivation blocked when colored stone (红宝石) is present
+    r_jwl_rg = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "c6_jwl_rg", "sourceDataset": "lxa_market_products", "item": {"category_name": "首饰", "brand_name": "CARTIER", "title": "CARTIER 18K玫瑰金 心形吊坠"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_jwl_rg["attributes"]["color"]["value"] == "玫瑰金色"
+    assert r_jwl_rg["attributes"]["material"]["value"] == "贵金属"
+
+    r_jwl_wg = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "c6_jwl_wg", "sourceDataset": "lxa_market_products", "item": {"category_name": "首饰", "brand_name": "CARTIER", "title": "CARTIER 18K白金 戒指"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_jwl_wg["attributes"]["color"]["value"] == "银色"
+    assert r_jwl_wg["attributes"]["metal"]["value"] == "18K白金"
+
+    r_jwl_ruby = asyncio.run(
+        run_single_v4(
+            compiled=compiled,
+            record={"recordId": "c6_jwl_ruby", "sourceDataset": "lxa_market_products", "item": {"category_name": "首饰", "brand_name": "CARTIER", "title": "CARTIER 18K金 镶嵌红宝石 戒指"}, "images": []},
+            model_client=client,
+            allow_visual_routing=False,
+        )
+    )
+    assert r_jwl_ruby["attributes"]["color"]["status"] == "missing"
+    assert r_jwl_ruby["attributes"]["gemstone"]["value"] == "红宝石"
+
+
+def test_v4_end_to_end_attr_eval_scorer_a1_a5_zero_oov() -> None:
+    """End-to-end verification through tools/attr_eval/score.py: A1/A2/A4 pass, 0 pending_review, 0 A5 leakage."""
+    from tools.attr_eval.lexicon import load_lexicon
+    from tools.attr_eval.schema import GoldRecord, GoldSlot, validate_prediction_record
+    from tools.attr_eval.score import evaluate_suite
+
+    lex_dir = Path(__file__).resolve().parents[1] / "docs" / "attr-vocab" / "v3"
+    lex = load_lexicon(lex_dir)
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR, lexicon_dir=lex_dir))
+    client = ModelClient(settings=_make_v4_settings(), transport=MockModelTransport())
+
+    def _slot(attr: str, val: Any, cat: str, brand_cid: str | None = None, ev: str = "text") -> GoldSlot:
+        if isinstance(val, list):
+            cids = tuple(lex.lookup(attr, x, category=cat).concept_id for x in val)
+            assert all(cids)
+            return GoldSlot(status="value", concept_ids=cids, evidence_type=ev)
+        lr = lex.lookup(attr, val, category=cat, brand_concept_id=brand_cid)
+        assert lr.matched and lr.concept_id, f"Gold lookup failed: {cat}.{attr}={val!r}"
+        return GoldSlot(status="value", concept_id=lr.concept_id, evidence_type=ev, canonical_value=str(val) if lr.is_open_value else None)
+
+    suite_defs = [
+        (
+            {"recordId": "e2e_hn_1", "sourceDataset": "lxa_market_products", "item": {"category_name": "箱包", "title": "路易威登 原装防尘袋 眼镜盒"}, "images": []},
+            GoldRecord(record_id="e2e_hn_1", role="hard_negative", stratum="dev_hn", category_concept_id="cat_non_target", is_hard_negative=True, attributes={}),
+        ),
+        (
+            {"recordId": "e2e_acc_1", "sourceDataset": "lxa_market_products", "item": {"category_name": "首饰", "brand_name": "HERMES/爱马仕", "title": "HERMES/爱马仕 Regate 丝巾扣 围巾环 金色 镀金"}, "images": []},
+            GoldRecord(
+                record_id="e2e_acc_1",
+                role="positive",
+                stratum="配饰",
+                category_concept_id="cat_accessory",
+                attributes={
+                    "brand": _slot("brand", "爱马仕", "配饰"),
+                    "series": _slot("series", "Regate", "配饰", "brand_hermes"),
+                    "color": _slot("color", "金色", "配饰"),
+                    "material": _slot("material", "镀金", "配饰"),
+                    "accessory_style": _slot("accessory_style", "丝巾扣", "配饰"),
+                },
+            ),
+        ),
+        (
+            {
+                "recordId": "e2e_watch_1",
+                "sourceDataset": "xbiao_watch_products",
+                "item": {
+                    "brand_name": "ROLEX/劳力士",
+                    "series_name": "潜航者型",
+                    "model": "M126610LN-0001",
+                    "sex": "男士",
+                    "movement_type": "自动机械",
+                    "movement_model": "Cal.3235",
+                    "case_diameter_raw": "41mm",
+                    "case_material": "蚝式钢",
+                    "bezel_material": "Cerachrom陶质字圈",
+                    "crystal_material": "抗刮损蓝水晶，小窗凸透镜放大日历",
+                    "dial_color": "黑色",
+                    "dial_shape": "圆形",
+                    "bracelet_material": "蚝式钢",
+                    "buckle_type": "蚝式摺扣配5毫米易调链节伸展系统",
+                    "water_resistance": "300米",
+                    "power_reserve": "70小时",
+                    "functions": "日期显示",
+                    "title": "劳力士 潜航者型 M126610LN-0001 自动机械 男表",
+                },
+                "images": [],
+            },
+            GoldRecord(
+                record_id="e2e_watch_1",
+                role="positive",
+                stratum="腕表",
+                category_concept_id="cat_watch",
+                attributes={
+                    "brand": _slot("brand", "劳力士", "腕表"),
+                    "series": _slot("series", "潜航者型", "腕表", "brand_rolex"),
+                    "model_code": _slot("model_code", "M126610LN-0001", "腕表"),
+                    "sex": _slot("sex", "男", "腕表"),
+                    "movement_type": _slot("movement_type", "自动机械", "腕表"),
+                    "movement_model": _slot("movement_model", "3235", "腕表"),
+                    "case_diameter_mm": _slot("case_diameter_mm", "41mm", "腕表"),
+                    "case_material": _slot("case_material", "蚝式钢", "腕表"),
+                    "bezel_material": _slot("bezel_material", "陶瓷", "腕表"),
+                    "crystal_material": _slot("crystal_material", "抗刮损蓝宝石水晶玻璃", "腕表"),
+                    "dial_color": _slot("dial_color", "黑色", "腕表"),
+                    "dial_shape": _slot("dial_shape", "圆形", "腕表"),
+                    "strap_material": _slot("strap_material", "蚝式钢", "腕表"),
+                    "buckle_type": _slot("buckle_type", "蚝式折扣", "腕表"),
+                    "water_resistance": _slot("water_resistance", "300m", "腕表"),
+                    "power_reserve": _slot("power_reserve", "70h", "腕表"),
+                    "functions": _slot("functions", ["日期显示"], "腕表"),
+                },
+            ),
+        ),
+        (
+            {
+                "recordId": "e2e_jwl_1",
+                "sourceDataset": "lxa_market_products",
+                "item": {"category_name": "首饰", "brand_name": "PIAGET/伯爵", "series_name": "PIAGET ROSE", "title": "PIAGET 伯爵 PIAGET ROSE 18K玫瑰金 钻石 戒指"},
+                "images": [],
+            },
+            GoldRecord(
+                record_id="e2e_jwl_1",
+                role="positive",
+                stratum="首饰/饰品",
+                category_concept_id="cat_jewelry",
+                attributes={
+                    "brand": _slot("brand", "伯爵", "首饰/饰品"),
+                    "series": _slot("series", "ROSE", "首饰/饰品", "brand_piaget"),
+                    "color": _slot("color", "玫瑰金色", "首饰/饰品"),
+                    "material": _slot("material", "贵金属", "首饰/饰品"),
+                    "metal": _slot("metal", "18K玫瑰金", "首饰/饰品"),
+                    "jewelry_style": _slot("jewelry_style", "戒指", "首饰/饰品"),
+                    "gemstone": _slot("gemstone", "钻石", "首饰/饰品"),
+                },
+            ),
+        ),
+    ]
+
+    pred_map = {}
+    golds = []
+    for rec, gold in suite_defs:
+        res = asyncio.run(run_single_v4(compiled=compiled, record=rec, model_client=client, allow_visual_routing=False))
+        pr = result_to_prediction_record(res)
+        pred_map[rec["recordId"]] = validate_prediction_record(pr)
+        golds.append(gold)
+
+    report = evaluate_suite(lexicon=lex, gold_records=golds, predictions=pred_map, min_support=1)
+    assert report["metrics"]["A1"]["status"] == "pass"
+    assert report["metrics"]["A2"]["failed_cells"] == []
+    assert report["metrics"]["A2"]["status"] in ("pass", "unverifiable")
+    assert all(c["oov_errors"] == 0 for c in report["metrics"]["A2"]["cells"].values())
+    assert report["metrics"]["A4"]["status"] == "pass"
+    assert len(report.get("pending_review") or []) == 0
+    assert sum(c["answered"] for c in report["metrics"]["A5"]["cells"].values()) == 0
