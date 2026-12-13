@@ -239,7 +239,7 @@ def _resolve_unit(
     if not u_key:
         return None, None, ""
     # Preserve-units check (exact or longest prefix)
-    for pu in sorted(preserve_units, key=len, reverse=True):
+    for pu in sorted(preserve_units, key=lambda s: (-len(s), s)):
         if u_key == pu.casefold() or u_key.startswith(pu.casefold()):
             return pu, Decimal("1"), pu
     if u_key in unit_conversions:
@@ -247,7 +247,7 @@ def _resolve_unit(
     if target_unit and u_key == target_unit.casefold():
         return target_unit, Decimal("1"), u_clean
     # Prefix match for trailing non-unit qualifier words (longest unit first)
-    for cand in sorted(unit_conversions.keys(), key=len, reverse=True):
+    for cand in sorted(unit_conversions.keys(), key=lambda s: (-len(s), s)):
         if cand and u_key.startswith(cand):
             return target_unit or cand, unit_conversions[cand], cand
     return None, None, u_clean
@@ -286,8 +286,7 @@ def _collect_declared_units(parse_cfg: dict[str, Any]) -> tuple[dict[str, Decima
             *preserve_units,
             *([unicodedata.normalize("NFKC", target_unit).strip()] if target_unit else []),
         },
-        key=len,
-        reverse=True,
+        key=lambda s: (-len(s), s),
     )
     return unit_conversions, preserve_units, target_unit, all_units
 
@@ -964,7 +963,7 @@ def apply_text_cleaners(
             changed = False
             if normalize_alias_key(s) in prot_set:
                 break
-            for sfx in sorted(set(suffixes), key=len, reverse=True):
+            for sfx in sorted(dict.fromkeys(suffixes), key=len, reverse=True):
                 if len(s) > len(sfx) and s.casefold().endswith(sfx.casefold()):
                     cand = s[: -len(sfx)].strip(" -_·/()（）" + _QUOTE_CHARS)
                     if not cand:
@@ -995,7 +994,7 @@ def apply_text_cleaners(
             p for p in parent_clean
             if p and (has_cjk(p) or (allow_latin_strip and len(p) >= 2))
         ]
-        for pfx in sorted(set(candidates_p), key=len, reverse=True):
+        for pfx in sorted(dict.fromkeys(candidates_p), key=len, reverse=True):
             if len(s) <= len(pfx) or not s.casefold().startswith(pfx.casefold()):
                 continue
             rest = s[len(pfx):]
@@ -1021,7 +1020,7 @@ def apply_text_cleaners(
         # Re-strip trailing suffixes if parent-prefix stripping exposed one
         if suffixes and normalize_alias_key(s) not in prot_set:
             orig_cjk2 = cjk_len(s)
-            for sfx in sorted(set(suffixes), key=len, reverse=True):
+            for sfx in sorted(dict.fromkeys(suffixes), key=len, reverse=True):
                 if len(s) > len(sfx) and s.casefold().endswith(sfx.casefold()):
                     cand = s[: -len(sfx)].strip(" -_·/()（）" + _QUOTE_CHARS)
                     if cand and not (orig_cjk2 >= 2 and not has_latin(cand) and cjk_len(cand) < 2):

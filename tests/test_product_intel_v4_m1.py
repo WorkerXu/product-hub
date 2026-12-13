@@ -3461,3 +3461,285 @@ def test_v4_routing_clock_diameter_threshold_requires_explicit_mm_or_cm_unit() -
         r = _route_watch_item(item)
         assert r["reason"] != "cpu_watch_oversized_diameter_clock", f"Must NOT trigger clock threshold for {extra}, got {r}"
         assert r["category"] == "腕表", f"Expected 腕表 for {extra}, got {r}"
+
+
+def test_v4_cpu_extraction_deterministic_across_pythonhashseed() -> None:
+    """V4 CPU normalization & extraction must be byte-for-byte invariant across PYTHONHASHSEED values."""
+    import os
+    import subprocess
+    import sys
+
+    worker_code = """
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from product_intel.v4_engine import _compact_v4_semantic_result
+from product_intel.v4_export import result_to_prediction_record
+from product_intel.v4_extractor import extract_branch_attributes_v4
+from product_intel.v4_profile import DEFAULT_V4_PROFILE_DIR, compile_v4_bundle, load_v4_bundle_from_dir
+from product_intel.v4_router import extract_record_fields, route_cpu
+
+
+class _NullCpuModelClient:
+    async def chat_completion(self, **kwargs):
+        return SimpleNamespace(parsedJson={}, model="cpu-null", latencyMs=0.0, usage={})
+
+
+compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+binding = compiled.bindings_by_dataset["std_sku_products"]
+null_client = _NullCpuModelClient()
+
+cases = [
+    # 1. Multiple precious metals (coexisting metals & same-concept aliases)
+    ("首饰/饰品", "metal_pt_gold", {"title": "奥瑞拉 手镯 铂金950 18K黄金 XX0001"}),
+    ("首饰/饰品", "metal_gold_pt", {"title": "奥瑞拉 手镯 18K黄金 铂金950 XX0001"}),
+    ("首饰/饰品", "metal_18k_wg_yg", {"title": "奥瑞拉 18K白金 手镯 18K黄金 XX0002", "material_name": "18K金"}),
+    ("首饰/饰品", "metal_18k_yg_wg", {"title": "奥瑞拉 18K黄金 手镯 18K白金 XX0002", "material_name": "18K金"}),
+    ("首饰/饰品", "metal_18k_red_wg", {"title": "奥瑞拉 手镯 18K红金/18K白金 XX0003", "material_name": "18K金"}),
+    ("首饰/饰品", "metal_pt_syn", {"title": "奥瑞拉 手镯 Pt950 铂金950 XX0004", "material_name": "铂金"}),
+    ("首饰/饰品", "metal_gold_case", {"title": "奥瑞拉 手镯 铂金950 18K黄金 XX0005", "material_name": "黄金"}),
+    ("腕表", "watch_metal_pt_gold", {"title": "维斯珀 腕表 铂金950 18K黄金 XX0006", "case_material": "金属"}),
+    ("腕表", "watch_metal_gold_pt", {"title": "维斯珀 腕表 18K黄金 铂金950 XX0006", "case_material": "金属"}),
+    # 2. Multiple gemstones
+    ("首饰/饰品", "gem_ruby_sapphire", {"title": "奥瑞拉 项链 红宝石 蓝宝石 XX0007"}),
+    ("首饰/饰品", "gem_sapphire_ruby", {"title": "奥瑞拉 项链 蓝宝石 红宝石 XX0007"}),
+    ("首饰/饰品", "gem_struct_delim", {"title": "奥瑞拉 项链 吊坠 XX0008", "properties_map": {"宝石": "祖母绿/蓝宝石"}, "properties_text": "宝石:祖母绿/蓝宝石"}),
+    # 3. Multiple materials
+    ("箱包", "bag_mat_calf_goat", {"title": "索尔 托特包 小牛皮 山羊皮 XX0009", "material_name": "皮革"}),
+    ("箱包", "bag_mat_goat_calf", {"title": "索尔 托特包 山羊皮 小牛皮 XX0009", "material_name": "皮革"}),
+    ("腕表", "watch_steel_316_904", {"title": "维斯珀 腕表 316L精钢 904L精钢 XX0010", "case_material": "精钢"}),
+    ("腕表", "watch_steel_904_316", {"title": "维斯珀 腕表 904L精钢 316L精钢 XX0010", "case_material": "精钢"}),
+    ("服装", "apparel_mat_silk_velvet", {"title": "维斯珀 衬衫 桑蚕丝 天鹅绒 XX0011", "material_name": "织物"}),
+    ("服装", "apparel_mat_velvet_silk", {"title": "维斯珀 衬衫 天鹅绒 桑蚕丝 XX0011", "material_name": "织物"}),
+    # 4. Multiple colors
+    ("箱包", "bag_color_black_blue", {"title": "索尔 托特包 黑色 帆布 蓝色 XX0012"}),
+    ("箱包", "bag_color_blue_black", {"title": "索尔 托特包 蓝色 帆布 黑色 XX0012"}),
+    ("箱包", "bag_color_slash_multi", {"title": "索尔 托特包 黑色/白色 XX0013"}),
+]
+
+
+async def _run_all():
+    out = {}
+    for cat, case_id, item in cases:
+        rec = {"recordId": case_id, "sourceDataset": "std_sku_products", "item": item, "images": []}
+        ft, nkv, _ = extract_record_fields(rec, binding)
+        route_res = route_cpu(compiled, rec, ft, nkv, binding)
+        branch = compiled.branches_by_category[cat]
+        ext_res = await extract_branch_attributes_v4(
+            compiled=compiled,
+            branch=branch,
+            record=rec,
+            field_texts=ft,
+            nested_kv=nkv,
+            binding=binding,
+            model_client=null_client,
+        )
+        item_res = {
+            "recordId": case_id,
+            "status": "ok",
+            "category": cat,
+            "attributes": ext_res["attributes"],
+            "groups": {},
+            "calls": {"calls9bText": 0, "calls9bVisual": 0, "calls4b": 0, "calls4bText": 0, "calls4bImage": 0},
+            "trace": {"route": route_res},
+        }
+        out[case_id] = {
+            "semantic": _compact_v4_semantic_result(item_res),
+            "prediction": result_to_prediction_record(item_res),
+        }
+    print(json.dumps(out, ensure_ascii=False, sort_keys=True))
+
+
+asyncio.run(_run_all())
+"""
+
+    seeds = ("1", "42", "999", "20261213")
+    outputs: dict[str, str] = {}
+    repo_root = Path(__file__).resolve().parents[1]
+    for seed in seeds:
+        env = dict(os.environ, PYTHONHASHSEED=seed)
+        proc = subprocess.run(
+            [sys.executable, "-c", worker_code],
+            cwd=str(repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        outputs[seed] = proc.stdout.strip()
+
+    baseline_raw = outputs[seeds[0]]
+    for seed in seeds[1:]:
+        assert outputs[seed] == baseline_raw, f"PYTHONHASHSEED={seed} diverged from seed={seeds[0]}"
+
+    data = json.loads(baseline_raw)
+
+    def _slot(case_id: str, attr_code: str) -> dict[str, Any]:
+        return data[case_id]["semantic"]["attributes"][attr_code]
+
+    # Verify earliest-in-text selection AND conceptId / value / parsedValue / rawValue consistency
+    assert _slot("metal_pt_gold", "metal")["value"] == "950铂金"
+    assert _slot("metal_pt_gold", "metal")["conceptId"] == "mat_pt950"
+    assert _slot("metal_pt_gold", "metal")["parsedValue"] == "950铂金"
+    assert _slot("metal_pt_gold", "metal")["rawValue"] == "950铂金"
+
+    assert _slot("metal_gold_pt", "metal")["value"] == "18K黄金"
+    assert _slot("metal_gold_pt", "metal")["conceptId"] == "mat_18k_yellow_gold"
+    assert _slot("metal_gold_pt", "metal")["parsedValue"] == "18K黄金"
+    assert _slot("metal_gold_pt", "metal")["rawValue"] == "18K黄金"
+
+    assert _slot("metal_18k_wg_yg", "metal")["value"] == "18K白金"
+    assert _slot("metal_18k_wg_yg", "metal")["conceptId"] == "mat_18k_white_gold"
+    assert _slot("metal_18k_wg_yg", "metal")["rawValue"] == "18K白金"
+    assert _slot("metal_18k_wg_yg", "metal")["parsedValue"] == "18K白金"
+
+    assert _slot("metal_18k_yg_wg", "metal")["value"] == "18K黄金"
+    assert _slot("metal_18k_yg_wg", "metal")["conceptId"] == "mat_18k_yellow_gold"
+    assert _slot("metal_18k_yg_wg", "metal")["rawValue"] == "18K黄金"
+    assert _slot("metal_18k_yg_wg", "metal")["parsedValue"] == "18K黄金"
+
+    assert _slot("metal_18k_red_wg", "metal")["value"] == "18K玫瑰金"
+    assert _slot("metal_18k_red_wg", "metal")["conceptId"] == "mat_18k_rose_gold"
+    assert _slot("metal_18k_red_wg", "metal")["rawValue"] == "18K红金"
+    assert _slot("metal_18k_red_wg", "metal")["parsedValue"] == "18K玫瑰金"
+
+    assert _slot("metal_pt_syn", "metal")["value"] == "950铂金"
+    assert _slot("metal_pt_syn", "metal")["conceptId"] == "mat_pt950"
+    assert _slot("metal_pt_syn", "metal")["rawValue"] == "Pt950"
+    assert _slot("metal_pt_syn", "metal")["parsedValue"] == "950铂金"
+
+    assert _slot("metal_gold_case", "metal")["value"] == "18K黄金"
+    assert _slot("metal_gold_case", "metal")["conceptId"] == "mat_18k_yellow_gold"
+    assert _slot("metal_gold_case", "metal")["rawValue"] == "18K黄金"
+    assert _slot("metal_gold_case", "metal")["parsedValue"] == "18K黄金"
+
+    assert _slot("watch_metal_pt_gold", "case_material")["value"] == "950铂金"
+    assert _slot("watch_metal_pt_gold", "case_material")["conceptId"] == "mat_pt950"
+    assert _slot("watch_metal_pt_gold", "case_material")["rawValue"] == "铂金950"
+
+    assert _slot("watch_metal_gold_pt", "case_material")["value"] == "18K黄金"
+    assert _slot("watch_metal_gold_pt", "case_material")["conceptId"] == "mat_18k_yellow_gold"
+    assert _slot("watch_metal_gold_pt", "case_material")["rawValue"] == "18K黄金"
+
+    # Gemstones
+    assert _slot("gem_ruby_sapphire", "gemstone")["value"] == "红宝石"
+    assert _slot("gem_ruby_sapphire", "gemstone")["conceptId"] == "gem_ruby"
+    assert _slot("gem_sapphire_ruby", "gemstone")["value"] == "蓝宝石"
+    assert _slot("gem_sapphire_ruby", "gemstone")["conceptId"] == "gem_sapphire"
+    assert _slot("gem_struct_delim", "gemstone")["value"] == "祖母绿"
+    assert _slot("gem_struct_delim", "gemstone")["conceptId"] == "gem_emerald"
+    assert _slot("gem_struct_delim", "gemstone")["parsedValue"] == "祖母绿"
+
+    # Materials
+    assert _slot("bag_mat_calf_goat", "material")["value"] == "小牛皮"
+    assert _slot("bag_mat_calf_goat", "material")["conceptId"] == "mat_calfskin"
+    assert _slot("bag_mat_goat_calf", "material")["value"] == "山羊皮"
+    assert _slot("bag_mat_goat_calf", "material")["conceptId"] == "mat_goatskin"
+    assert _slot("watch_steel_316_904", "case_material")["value"] == "316L精钢"
+    assert _slot("watch_steel_316_904", "case_material")["conceptId"] == "mat_316l_steel"
+    assert _slot("watch_steel_904_316", "case_material")["value"] == "904L精钢"
+    assert _slot("watch_steel_904_316", "case_material")["conceptId"] == "mat_904l_steel"
+    assert _slot("apparel_mat_silk_velvet", "material")["value"] == "桑蚕丝"
+    assert _slot("apparel_mat_silk_velvet", "material")["conceptId"] == "mat_mulberry_silk"
+    assert _slot("apparel_mat_velvet_silk", "material")["value"] == "丝绒"
+    assert _slot("apparel_mat_velvet_silk", "material")["conceptId"] == "mat_velvet"
+    assert _slot("apparel_mat_velvet_silk", "material")["rawValue"] == "天鹅绒"
+    assert _slot("apparel_mat_velvet_silk", "material")["parsedValue"] == "丝绒"
+
+    # Colors
+    assert _slot("bag_color_black_blue", "color")["value"] == "黑色"
+    assert _slot("bag_color_black_blue", "color")["conceptId"] == "color_black"
+    assert _slot("bag_color_blue_black", "color")["value"] == "蓝色"
+    assert _slot("bag_color_blue_black", "color")["conceptId"] == "color_blue"
+    assert _slot("bag_color_slash_multi", "color")["value"] == "拼色"
+    assert _slot("bag_color_slash_multi", "color")["conceptId"] == "color_multicolor"
+
+    # Cross-check: exported prediction value, slot conceptId, parsedValue, and rawValue agree for every case
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    lex = compiled.lexicon
+    assert lex is not None
+    for case_id, payload in data.items():
+        cat = payload["semantic"]["category"]
+        branch = compiled.branches_by_category[cat]
+        pred_attrs = payload["prediction"]["attributes"]
+        for attr_code, slot in payload["semantic"]["attributes"].items():
+            if slot.get("status") != "ok":
+                continue
+            assert pred_attrs[attr_code] == slot["value"], f"{case_id}.{attr_code} prediction mismatch"
+            if slot.get("source") == "derived" or not slot.get("conceptId"):
+                continue
+            pv = slot.get("parsedValue")
+            if isinstance(pv, dict) and "category" in pv:
+                assert pv["category"] == slot["value"], f"{case_id}.{attr_code} parsedValue category mismatch"
+            elif isinstance(pv, str):
+                assert pv == slot["value"], f"{case_id}.{attr_code} parsedValue mismatch"
+            attr_def = branch.effective_attrs_by_code.get(attr_code) or {}
+            lex_pol = dict((attr_def.get("parseConfig") or {}).get("lexiconResolvePolicy") or {})
+            if isinstance(slot.get("rawValue"), str) and slot["rawValue"].strip():
+                raw_hit = lex.resolve_phrase(attr_code, slot["rawValue"], category=cat, policy=lex_pol)
+                if raw_hit.matched:
+                    assert raw_hit.concept_id == slot["conceptId"], (
+                        f"{case_id}.{attr_code}: rawValue {slot['rawValue']!r} resolved to {raw_hit.concept_id}, "
+                        f"expected {slot['conceptId']}"
+                    )
+
+
+def test_v4_cpu_candidate_consistency_and_same_position_tiebreak() -> None:
+    """Span-override normalization & helper ordering must keep conceptId, rawValue, and parsedValue from one candidate."""
+    from product_intel.v4_extractor import _normalize_slot_with_lexicon
+
+    compiled = compile_v4_bundle(load_v4_bundle_from_dir(DEFAULT_V4_PROFILE_DIR))
+    lex = compiled.lexicon
+    assert lex is not None
+
+    j_branch = compiled.branches_by_category["首饰/饰品"]
+
+    # 1. preferSpanFirstListedOnComposite override: rawValue & parsedValue must switch to the winning candidate
+    mat_attr = j_branch.effective_attrs_by_code["material"]
+    slot_comp = {
+        "code": "material",
+        "status": "ok",
+        "rawValue": "小牛皮",
+        "value": "小牛皮",
+        "values": ["小牛皮"],
+        "parsedValue": "小牛皮",
+        "source": "text",
+        "sourceField": "title",
+        "span": "陶瓷 小牛皮",
+    }
+    norm_comp = _normalize_slot_with_lexicon(compiled, "首饰/饰品", mat_attr, slot_comp)
+    assert norm_comp["status"] == "ok"
+    assert norm_comp["conceptId"] == "mat_ceramic"
+    assert norm_comp["value"] == "陶瓷"
+    assert norm_comp["parsedValue"] == "陶瓷"
+    assert norm_comp["rawValue"] == "陶瓷"
+    assert lex.resolve_phrase("material", norm_comp["rawValue"], category="首饰/饰品").concept_id == norm_comp["conceptId"]
+
+    # 2. Descendant span override: coarse value refined via composite span must align rawValue & parsedValue
+    metal_attr = j_branch.effective_attrs_by_code["metal"]
+    slot_desc = {
+        "code": "metal",
+        "status": "ok",
+        "rawValue": "铂金",
+        "value": "铂金",
+        "values": ["铂金"],
+        "parsedValue": "铂金",
+        "source": "text",
+        "sourceField": "title",
+        "span": "铂金950 18K黄金",
+    }
+    norm_desc = _normalize_slot_with_lexicon(compiled, "首饰/饰品", metal_attr, slot_desc)
+    assert norm_desc["status"] == "ok"
+    assert norm_desc["conceptId"] == "mat_pt950"
+    assert norm_desc["value"] == "950铂金"
+    assert norm_desc["parsedValue"] == "950铂金"
+    assert norm_desc["rawValue"] == "950铂金"
+    assert lex.resolve_phrase("metal", norm_desc["rawValue"], category="首饰/饰品").concept_id == norm_desc["conceptId"]
+
+    # 3. Deterministic helper outputs (no set-order dependence)
+    raw_surfs_a = lex.attr_raw_surfaces(["metal", "gemstone"])
+    raw_surfs_b = lex.attr_raw_surfaces(["metal", "gemstone"])
+    assert raw_surfs_a == raw_surfs_b
+    assert list(raw_surfs_a) == sorted(raw_surfs_a, key=lambda s: (-len(s), s))

@@ -272,7 +272,7 @@ def _mask_modifier_terms(text: str, modifier_ignore_terms: list[str] | None) -> 
     chars = list(clean)
     used = [False] * len(low)
     ignore_cands = sorted(
-        {nfkc_clean(m).casefold() for m in modifier_ignore_terms if nfkc_clean(m)},
+        dict.fromkeys(nfkc_clean(m).casefold() for m in modifier_ignore_terms if nfkc_clean(m)),
         key=len,
         reverse=True,
     )
@@ -328,7 +328,7 @@ def _find_non_overlapping_term_matches(
 
     # Mask compound modifier phrases longest-first before scanning primary sale-object terms
     ignore_cands = sorted(
-        {nfkc_clean(m).casefold() for m in (modifier_ignore_terms or []) if nfkc_clean(m)},
+        dict.fromkeys(nfkc_clean(m).casefold() for m in (modifier_ignore_terms or []) if nfkc_clean(m)),
         key=len,
         reverse=True,
     )
