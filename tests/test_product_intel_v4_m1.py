@@ -4465,10 +4465,10 @@ def test_v4_defect5_appearance_descriptions_excluded_from_material() -> None:
                 transport=_make_override_9b_transport({"material": {"source_field": "title", "span": "仿麂皮效果连帽衫", "value": "麂皮"}}, route_category="服装"),
             ),
         ),
-        # Bag titles with ……感 / ……质感 / 仿皮效果
+        # Bag titles with ……感 / ……质感 / 仿鳄纹效果
         ("d5_bag_feel", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 皮革感 单肩包 XS0012"}, empty_client),
         ("d5_bag_texture", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿鳄鱼皮质感 托特包 XS0012"}, empty_client),
-        ("d5_bag_faux_effect", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿皮效果 单肩包 XS0012"}, empty_client),
+        ("d5_bag_faux_effect", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "title": "SOLENNE VARIS 仿鳄纹效果 单肩包 XS0012"}, empty_client),
         # Structured appearance description & composite with appearance first
         ("d5_struct_effect", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "仿麂皮效果", "title": "SOLENNE VARIS 单肩包 XS0012"}, empty_client),
         ("d5_comp_effect_first", {"category_name": "箱包", "brand_name": "SOLENNE VARIS/索伦", "material_name": "仿麂皮效果, 小牛皮", "title": "SOLENNE VARIS 单肩包 XS0012"}, empty_client),
