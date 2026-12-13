@@ -1,9 +1,9 @@
 # 全品类属性抽取与分组标注口径（公开规格附录 v3）
 
-本附录为全品类属性抽取的公开单一真相源口径（版本 `3.0.1`），依据 `product-hub/docs/attr-spec.md`、`product-hub/docs/attr-spec-conventions.md`、`product-hub/docs/design/attr-m0-redesign.md`、`product-hub/docs/design/attr-m0-redesign-review.md` 与评测标注规范整理。所有规则采用统一规则编号（`R1.1`–`R9.6`），与标注规范 GUIDE 及机器校验文件严格一一对应；本目录及本文档**不含任何具体评测样本 id、原文证据、图片或频次**（[R9.5]）。以下示例均采用**完全虚构**的商品名、数值与型号。
+本附录为全品类属性抽取的公开单一真相源口径（版本 `3.0.2`），依据 `product-hub/docs/attr-spec.md`、`product-hub/docs/attr-spec-conventions.md`、`product-hub/docs/design/attr-m0-redesign.md`、`product-hub/docs/design/attr-m0-redesign-review.md` 与评测标注规范整理。所有规则采用统一规则编号（`R1.1`–`R9.6`），与标注规范 GUIDE 及机器校验文件严格一一对应；本目录及本文档**不含任何具体评测样本 id、原文证据、图片或频次**（[R9.5]）。以下示例均采用**完全虚构**的商品名、数值与型号。
 
 ## 引用公开文件清单（`/root/attr-public/v3/`）
-- `concepts.json`：全品类公开概念词表 v3.0.1（含概念 id、标准写法、同义写法、所属大类、适用属性/品类、品牌作用域 `brand_scope`/`export_global_key`、规格上下位父子边 `parent_concept_id` 及旧到新 `id_mappings`；[R9.5]）。
+- `concepts.json`：全品类公开概念词表 v3.0.2（含概念 id、标准写法、同义写法、所属大类、适用属性/品类、品牌作用域 `brand_scope`/`export_global_key`、规格上下位父子边 `parent_concept_id` 及旧到新 `id_mappings`；[R9.5]）。
 - `open_value_rules.json`：开放取值属性（`model_code`、`movement_model` 与 8 项 A4 硬参数）的确定性解析、合法性校验与比对归一规则（[R4.4]、[R4.5]、[R7.1]）。
 - `normalization_and_rules.json`：格式归一参数、`R1.1`–`R9.6` 规则结构化注册表及合成测试向量（[R9.1]）。
 - `truth_schema_v3.json`：封存真值 JSON Schema（Draft 2020-12；含 `missing_slot` 定义，支持省略区分键的 `MISSING`/`无法判定` 槽通过 `oneOf` 校验；[R9.5]、[R9.6]）。
@@ -208,7 +208,7 @@
 
 ## 九、格式归一与通用同义写法规则
 
-1. **[R9.1] 纯格式归一算法（含 NFKC 前置保护 `™`）**：比对前依次执行：去除零宽字符 -> **NFKC 之前**将 `\s*™\s*` 替换为私有哨兵 -> NFKC 转换、去除 `®`、ASCII 小写、中英文标点统一 -> 将独立词边界 `tm`（`(?<![a-z0-9])\s*tm\s*(?![a-z0-9])`）同步映射至哨兵并折叠为 `tm`（确保 `Orbit™Line` == `OrbitTMLine` == `Orbit ＴＭ Line`，同时保持 `3ATM` 与 `New Wave` != `NewWave`）-> 消除标点两侧、中英文间与中文间多余空白，保留纯英文词间单空格。
+1. **[R9.1] 纯格式归一算法（含 NFKC 前置保护 `™` 与繁简折叠）**：比对前依次执行：去除零宽字符 -> **NFKC 之前**将 `\s*™\s*` 替换为私有哨兵 -> NFKC 转换、去除 `®`、ASCII 小写、中英文标点统一与繁体到简体常用字折叠（依 `normalization_and_rules.json` 的 `trad_to_simp_map`，覆盖颜色、材质、款式、尺寸档等常见繁体字如 `綠->绿`、`藍->蓝`、`紅->红`、`黃->黄`、`銀->银`、`號->号`、`錶->表`、`鍊->链`、`裝->装`）-> 将独立词边界 `tm`（`(?<![a-z0-9])\s*tm\s*(?![a-z0-9])`）同步映射至哨兵并折叠为 `tm`（确保 `Orbit™Line` == `OrbitTMLine` == `Orbit ＴＭ Line`，同时保持 `3ATM` 与 `New Wave` != `NewWave`）-> 消除标点两侧、中英文间与中文间多余空白，保留纯英文词间单空格。
 2. **[R9.2] 通用同义与纯部件/类别后缀等价**：`sex` 写法及品类别名；`crystal_material`/`case_material`/`bezel_material`/`strap_material`/`movement_type`/`buckle_type`/`dial_color`（含完整 `盘`/`表盘` 后缀）/`dial_shape`/`hardware_color`/`color`/`series`/`size_class`/`bag_style`/`gemstone`/`movement_model` 的纯部件与类别后缀等价（详见 `concepts.json` 与 `normalization_and_rules.json`）。
 3. **[R9.3] 无歧义规格词内同义替换（严禁上位塌缩）**：`精钢` <-> `不锈钢`（保留全部限定）；同色贵金属成色 `18K` <-> `18Kt` <-> `750` <-> `Au750`、`950铂金` <-> `铂金950` <-> `Pt950`、`925银` <-> `S925` <-> `S925银`；具体动物皮种后缀 `+革`；`钛`/`钛合金`/`钛金属`；`聚酰胺纤维`/`尼龙`/`锦纶`；`聚酯纤维`/`涤纶`；`聚氨酯`/`PU`；`聚氯乙烯`/`PVC`；`聚碳酸酯`/`PC`。
 4. **[R9.4] 品牌中英文简称与子品牌区分**：同品牌官方英文、中文名与通用简称等价；子品牌与主品牌（如 `Giorgio Armani` vs `Emporio Armani`、`Chloé` vs `See by Chloé`、`Marc Jacobs` vs `Marc by Marc Jacobs`、`Michael Kors` vs `MICHAEL MICHAEL KORS`、`adidas` vs `adidas originals`）维持独立概念。

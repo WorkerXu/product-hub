@@ -32,12 +32,14 @@ _BETWEEN_ZH_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 _STANDALONE_TM_RE = re.compile(r"(?<![a-z0-9])\s*tm\s*(?![a-z0-9])")
 
 
-def normalize_key(text: str) -> str:
+def normalize_key(text: str, trad_table: dict[int, str] | None = None) -> str:
     if not text:
         return ""
     s = _ZERO_WIDTH_RE.sub("", text).strip()
     s = re.sub(r"\s*™\s*", f" {_TM_SENTINEL} ", s)
     s = unicodedata.normalize("NFKC", s).replace("®", "").lower().translate(_PUNCT_MAP)
+    if trad_table:
+        s = s.translate(trad_table)
     s = _STANDALONE_TM_RE.sub(f" {_TM_SENTINEL} ", s)
     s = re.sub(rf"\s*{_TM_SENTINEL}\s*", "tm", s)
     s = _AROUND_PUNCT_RE.sub(r"\1", s)
@@ -75,6 +77,8 @@ def main() -> int:
     concepts_doc = json.loads((pub / "concepts.json").read_text(encoding="utf-8"))
     open_doc = json.loads((pub / "open_value_rules.json").read_text(encoding="utf-8"))
     rules_doc = json.loads((pub / "normalization_and_rules.json").read_text(encoding="utf-8"))
+    trad_map = rules_doc.get("normalization_algorithm", {}).get("trad_to_simp_map") or {}
+    trad_table = str.maketrans({str(k): str(v) for k, v in trad_map.items()})
     conv_md = (pub / "conventions_v3.md").read_text(encoding="utf-8")
 
     errors: list[str] = []
@@ -253,7 +257,7 @@ def main() -> int:
     all_series_by_key: dict[str, list[dict]] = defaultdict(list)
     for c in concepts:
         if c["applicable_attrs"] == ["series"]:
-            nk_can = normalize_key(c["canonical_name"])
+            nk_can = normalize_key(c["canonical_name"], trad_table=trad_table)
             for se in c.get("synonym_entries", []):
                 nk = se["normalized_key"]
                 all_series_by_key[nk].append(c)
@@ -328,7 +332,7 @@ def main() -> int:
 
     # 11. R9.1 synthetic test vectors
     for tv in rules_doc["normalization_algorithm"]["test_vectors"]:
-        eq = normalize_key(tv["a"]) == normalize_key(tv["b"])
+        eq = normalize_key(tv["a"], trad_table=trad_table) == normalize_key(tv["b"], trad_table=trad_table)
         if eq != tv["expected_equal"]:
             errors.append(f"R9.1 vector failed: {tv} got {eq}")
     checks.append(f"r9_1_vectors({len(rules_doc['normalization_algorithm']['test_vectors'])} cases)")

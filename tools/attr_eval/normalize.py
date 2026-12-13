@@ -76,6 +76,88 @@ DEFAULT_PUNCT_MAP: dict[str, str] = {
     "×": "*",
 }
 
+# Exact R9.1 trad_to_simp_map (v3.0.2) from docs/attr-vocab/v3/normalization_and_rules.json
+DEFAULT_TRAD_TO_SIMP_MAP: dict[str, str] = {
+    "紅": "红", "綠": "绿", "藍": "蓝", "黃": "黄", "銀": "银",
+    "淺": "浅", "軍": "军", "櫻": "樱", "檸": "柠", "靑": "青",
+    "蒼": "苍", "緋": "绯", "絳": "绛", "瑪": "玛", "寶": "宝",
+    "蘭": "兰", "烏": "乌", "蝦": "虾", "檳": "槟", "鏽": "锈",
+    "銹": "锈", "亞": "亚", "霧": "雾", "煙": "烟", "漸": "渐",
+    "變": "变", "雙": "双", "純": "纯", "螢": "荧", "艶": "艳",
+    "豔": "艳", "鮮": "鲜", "濁": "浊", "潔": "洁", "淨": "净",
+    "濃": "浓", "麗": "丽", "鬱": "郁", "蓮": "莲", "薔": "蔷",
+    "鹽": "盐", "楓": "枫", "樺": "桦", "紺": "绀", "縹": "缥",
+    "鋼": "钢", "鐵": "铁", "鐡": "铁", "銅": "铜", "鋁": "铝",
+    "鈦": "钛", "釱": "钛", "銠": "铑", "鉑": "铂", "鉻": "铬",
+    "鎳": "镍", "鎢": "钨", "鈀": "钯", "鋅": "锌", "錫": "锡",
+    "錳": "锰", "鎂": "镁", "鑽": "钻", "鉆": "钻", "琺": "珐",
+    "瑯": "琅", "琿": "珲", "貓": "猫", "貝": "贝", "樹": "树",
+    "膠": "胶", "矽": "硅", "纖": "纤", "維": "维", "絲": "丝",
+    "絨": "绒", "綢": "绸", "緞": "缎", "錦": "锦", "綸": "纶",
+    "滌": "涤", "龍": "龙", "萊": "莱", "紡": "纺", "紗": "纱",
+    "織": "织", "編": "编", "針": "针", "繡": "绣", "網": "网",
+    "苧": "苎", "綿": "绵", "豬": "猪", "馬": "马", "駝": "驼",
+    "鴕": "鸵", "鳥": "鸟", "鵝": "鹅", "鴨": "鸭", "鱷": "鳄",
+    "魚": "鱼", "鮫": "鲛", "鯊": "鲨", "犢": "犊", "軟": "软",
+    "啞": "哑", "拋": "抛", "顆": "颗", "壓": "压", "紋": "纹",
+    "條": "条", "塗": "涂", "層": "层", "鍍": "镀", "鑲": "镶",
+    "鏤": "镂", "絎": "绗", "縫": "缝", "碸": "砜", "納": "纳",
+    "緹": "缇", "質": "质", "屬": "属", "礦": "矿", "閃": "闪",
+    "澤": "泽", "蠟": "蜡", "氈": "毡", "紙": "纸", "蠎": "蟒",
+    "錶": "表", "鍊": "链", "鏈": "链", "裝": "装", "襪": "袜",
+    "褲": "裤", "襯": "衬", "領": "领", "夾": "夹", "風": "风",
+    "衛": "卫", "連": "连", "單": "单", "郵": "邮", "機": "机",
+    "錢": "钱", "長": "长", "摺": "折", "疊": "叠", "開": "开",
+    "關": "关", "閉": "闭", "鎖": "锁", "帶": "带", "飾": "饰",
+    "掛": "挂", "墜": "坠", "環": "环", "釘": "钉", "圏": "圈",
+    "鐲": "镯", "頸": "颈", "頭": "头", "腳": "脚", "細": "细",
+    "寬": "宽", "寛": "宽", "圓": "圆", "橢": "椭", "鏡": "镜",
+    "陽": "阳", "學": "学", "漁": "渔", "禮": "礼", "圍": "围",
+    "結": "结", "筆": "笔", "盤": "盘", "殼": "壳", "蓋": "盖",
+    "邊": "边", "動": "动", "時": "时", "計": "计", "碼": "码",
+    "問": "问", "飛": "飞", "輪": "轮", "萬": "万", "曆": "历",
+    "歷": "历", "顯": "显", "區": "区", "兩": "两", "間": "间",
+    "潛": "潜", "劃": "划", "頻": "频", "電": "电", "儲": "储",
+    "標": "标", "誌": "志", "羅": "罗", "數": "数", "無": "无",
+    "點": "点", "侶": "侣", "對": "对", "簡": "简", "約": "约",
+    "復": "复", "複": "复", "經": "经", "運": "运", "閒": "闲",
+    "閑": "闲", "務": "务", "華": "华", "輕": "轻", "強": "强",
+    "調": "调", "節": "节", "轉": "转", "溫": "温", "濕": "湿",
+    "測": "测", "漲": "涨", "範": "范", "攝": "摄", "視": "视",
+    "體": "体", "鈕": "钮", "補": "补", "償": "偿", "氣": "气",
+    "燈": "灯", "齡": "龄", "彎": "弯", "實": "实", "內": "内",
+    "裡": "里", "裏": "里", "頂": "顶", "側": "侧", "鐘": "钟",
+    "雲": "云", "葉": "叶", "熱": "热", "涼": "凉", "東": "东",
+    "鬆": "松", "後": "后", "製": "制", "發": "发", "髮": "发",
+    "麵": "面", "臺": "台", "隻": "只", "適": "适", "係": "系",
+    "繫": "系", "書": "书", "畫": "画", "寫": "写", "讀": "读",
+    "樂": "乐", "聲": "声", "響": "响", "韻": "韵", "創": "创",
+    "藝": "艺", "術": "术", "傳": "传", "襲": "袭", "統": "统",
+    "極": "极", "緻": "致", "優": "优", "貴": "贵", "現": "现",
+    "恆": "恒", "員": "员", "陸": "陆", "門": "门", "個": "个",
+    "樣": "样", "類": "类", "錯": "错", "雜": "杂", "總": "总",
+    "與": "与", "為": "为", "於": "于", "從": "从", "應": "应",
+    "該": "该", "當": "当", "過": "过", "還": "还", "進": "进",
+    "戀": "恋", "愛": "爱", "纈": "缬", "級": "级", "傑": "杰",
+    "師": "师", "奧": "奥", "別": "别", "圖": "图", "灣": "湾",
+    "峽": "峡", "鰭": "鳍", "國": "国", "際": "际", "聯": "联",
+    "紀": "纪", "專": "专", "獨": "独", "億": "亿", "鳳": "凤",
+    "龜": "龟", "獅": "狮", "鷹": "鹰", "獵": "猎", "鯨": "鲸",
+    "楊": "杨", "蘇": "苏", "蘆": "芦", "葦": "苇", "蘋": "苹",
+    "薑": "姜", "蔥": "葱", "麥": "麦", "穀": "谷", "藥": "药",
+    "醬": "酱", "餅": "饼", "湯": "汤", "飯": "饭", "餃": "饺",
+    "鎧": "铠", "劍": "剑", "槍": "枪", "彈": "弹", "幟": "帜",
+    "鈴": "铃", "燭": "烛", "詩": "诗", "詞": "词", "賦": "赋",
+    "劇": "剧", "夢": "梦", "歡": "欢", "悅": "悦", "壽": "寿",
+    "慶": "庆", "賀": "贺", "緣": "缘", "親": "亲", "眾": "众",
+    "會": "会", "離": "离", "歸": "归", "迴": "回", "繞": "绕",
+    "證": "证", "據": "据", "驗": "验", "試": "试", "較": "较",
+    "選": "选", "擇": "择", "絕": "绝", "縱": "纵", "橫": "横",
+    "豎": "竖", "皺": "皱", "線": "线", "繩": "绳", "繪": "绘",
+    "鰩": "鳐", "號": "号", "規": "规", "準": "准", "徑": "径",
+    "釐": "厘",
+}
+
 DEFAULT_TM_SENTINEL = "\uE000"
 
 DEFAULT_R91_TEST_VECTORS: tuple[dict[str, Any], ...] = (
@@ -84,6 +166,10 @@ DEFAULT_R91_TEST_VECTORS: tuple[dict[str, Any], ...] = (
     {"a": "3ATM", "b": "3A", "expected_equal": False},
     {"a": "New Wave", "b": "NewWave", "expected_equal": False},
     {"a": "１８Ｋ玫瑰金", "b": "18k玫瑰金", "expected_equal": True},
+    {"a": "綠色手錶錶鍊", "b": "绿色手表表链", "expected_equal": True},
+    {"a": "男裝大號長褲", "b": "男装大号长裤", "expected_equal": True},
+    {"a": "藍寶石紅寶石黃金銀色", "b": "蓝宝石红宝石黄金银色", "expected_equal": True},
+    {"a": "摺叠蚝式帶扣", "b": "折叠蚝式带扣", "expected_equal": True},
 )
 
 DEFAULT_RAW_PLACEHOLDERS: tuple[str, ...] = (
@@ -157,6 +243,8 @@ class NormalizationConfig:
     rule_id: str
     punct_map: dict[str, str]
     punct_table: dict[int, str]
+    trad_to_simp_map: dict[str, str]
+    trad_to_simp_table: dict[int, str]
     tm_sentinel: str
     test_vectors: tuple[dict[str, Any], ...]
     placeholders: frozenset[str]
@@ -166,6 +254,7 @@ def _build_normalization_config(
     *,
     rule_id: str,
     punct_map: Mapping[str, str],
+    trad_to_simp_map: Mapping[str, str] | None = None,
     tm_sentinel: str,
     test_vectors: Iterable[Mapping[str, Any]],
     raw_placeholders: Iterable[str],
@@ -173,6 +262,8 @@ def _build_normalization_config(
 ) -> NormalizationConfig:
     pm = {str(k): str(v) for k, v in punct_map.items()}
     pt = str.maketrans(pm)
+    t2s = {str(k): str(v) for k, v in (trad_to_simp_map or {}).items()}
+    t2s_tbl = str.maketrans(t2s)
     sentinel_char = parse_unicode_codepoint(tm_sentinel)
     vectors = tuple(dict(tv) for tv in test_vectors)
 
@@ -181,6 +272,8 @@ def _build_normalization_config(
         rule_id=str(rule_id),
         punct_map=pm,
         punct_table=pt,
+        trad_to_simp_map=t2s,
+        trad_to_simp_table=t2s_tbl,
         tm_sentinel=sentinel_char,
         test_vectors=vectors,
         placeholders=frozenset(),
@@ -192,6 +285,8 @@ def _build_normalization_config(
         rule_id=tmp_cfg.rule_id,
         punct_map=pm,
         punct_table=pt,
+        trad_to_simp_map=t2s,
+        trad_to_simp_table=t2s_tbl,
         tm_sentinel=sentinel_char,
         test_vectors=vectors,
         placeholders=norm_placeholders,
@@ -231,6 +326,9 @@ def load_normalization_config(rules_doc: Mapping[str, Any]) -> NormalizationConf
     punct_map = algo.get("punct_map")
     if not isinstance(punct_map, Mapping) or not punct_map:
         raise ValueError("normalization_algorithm missing non-empty 'punct_map'.")
+    trad_to_simp_map = algo.get("trad_to_simp_map") or {}
+    if not isinstance(trad_to_simp_map, Mapping):
+        raise ValueError("normalization_algorithm 'trad_to_simp_map' must be a mapping.")
     tm_sentinel = str(algo.get("tm_sentinel") or "").strip()
     if not tm_sentinel:
         raise ValueError("normalization_algorithm missing 'tm_sentinel'.")
@@ -252,6 +350,7 @@ def load_normalization_config(rules_doc: Mapping[str, Any]) -> NormalizationConf
     return _build_normalization_config(
         rule_id=rule_id,
         punct_map=punct_map,
+        trad_to_simp_map=trad_to_simp_map,
         tm_sentinel=tm_sentinel,
         test_vectors=vectors,
         raw_placeholders=raw_placeholders,
@@ -445,6 +544,8 @@ def normalize_format(
     s = _EXPLICIT_TM_RE.sub(f" {sentinel} ", s)
 
     s = unicodedata.normalize("NFKC", s).replace("®", "").lower().translate(cfg.punct_table)
+    if cfg.trad_to_simp_table:
+        s = s.translate(cfg.trad_to_simp_table)
 
     keep_tm_spaces = (
         (attr_code == "model_code")
@@ -466,6 +567,7 @@ def normalize_format(
 DEFAULT_NORMALIZATION_CONFIG: NormalizationConfig = _build_normalization_config(
     rule_id=NORMALIZATION_VERSION,
     punct_map=DEFAULT_PUNCT_MAP,
+    trad_to_simp_map=DEFAULT_TRAD_TO_SIMP_MAP,
     tm_sentinel=DEFAULT_TM_SENTINEL,
     test_vectors=DEFAULT_R91_TEST_VECTORS,
     raw_placeholders=DEFAULT_RAW_PLACEHOLDERS,
