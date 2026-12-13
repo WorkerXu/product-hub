@@ -19,8 +19,18 @@ import re
 from typing import Any, Iterable, Mapping
 import unicodedata
 
+from product_intel.v4_compiled_rules import CompiledLexiconPolicy, compile_lexicon_policy
+
+_EMPTY_COMPILED_POLICY = compile_lexicon_policy({})
+_LATIN_CJK_TAIL_RE = re.compile(r"^([a-z\u00c0-\u024f][a-z\u00c0-\u024f\s\-\.&]+?)([\u4e00-\u9fff]{3,})$")
+_DIGIT_RE = re.compile(r"\d")
+_TOKEN_SPLIT_TAIL_RE = re.compile(r"[\s,，;；/／、()（）\[\]【】+＋:：]+")
+_PAREN_STRIP_RE = re.compile(r"[（(][^()（）]{0,40}[)）]")
+_WS_SPLIT_RE = re.compile(r"\s+")
+
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u200e\u200f\ufeff\u00ad\u2060]")
+_ZERO_WIDTH_TABLE = str.maketrans("", "", "\u200b\u200c\u200d\u200e\u200f\ufeff\u00ad\u2060")
 _EXPLICIT_TM_RE = re.compile(r"\s*™\s*")
 _STANDALONE_TM_RE = re.compile(r"(?<![a-z0-9])\s*tm\s*(?![a-z0-9])")
 _AROUND_PUNCT_RE = re.compile(r"\s*([,;:.()\[\]\"'\-·/+*])\s*")
@@ -266,7 +276,25 @@ class V4PublicLexicon:
             str(k): str(v) for k, v in (algo.get("trad_to_simp_map") or {}).items()
         }
         self._trad_to_simp_table: dict[int, str] = str.maketrans(self.trad_to_simp_map)
+        # Precompose single translation table for normalize(): strip '®', punct_map, then trad_to_simp_map
+        merged_norm: dict[str, str] = {"®": ""}
+        for k, v in self.punct_map.items():
+            if k == "®":
+                continue
+            merged_norm[k] = v.translate(self._trad_to_simp_table) if self._trad_to_simp_table else v
+        for k, v in self.trad_to_simp_map.items():
+            if k not in merged_norm:
+                merged_norm[k] = v
+        self._norm_trans_table: dict[int, str] = str.maketrans(merged_norm)
+        self._ascii_norm_stays_ascii: bool = all(
+            (v.isascii() if isinstance(v, str) else True)
+            for k, v in self._norm_trans_table.items()
+            if k < 128
+        )
         self.tm_sentinel: str = _parse_codepoint_spec(str(algo.get("tm_sentinel") or "U+E000"))
+        self._tm_sentinel_re: re.Pattern[str] = re.compile(rf"\s*{re.escape(self.tm_sentinel)}\s*")
+        self._norm_cache: dict[tuple[str, bool], str] = {}
+        self._brand_surfaces_norm_cache: dict[str, tuple[str, ...]] = {}
 
         # Verify R9.1 test vectors from normalization_and_rules.json
         for idx, tv in enumerate(algo.get("test_vectors") or []):
@@ -334,10 +362,21 @@ class V4PublicLexicon:
         self._concepts_by_attr_cat: dict[tuple[str, str], list[str]] = defaultdict(list)
         self._brand_series_surfaces: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
         self._surface_scan_cache: dict[tuple[str, str], tuple[tuple[str, str, str], ...]] = {}
+        self._surface_scan_fc_cache: dict[tuple[str, str, bool], tuple[tuple[tuple[str, str, str], ...], dict[str, tuple[tuple[int, str, str, str, int], ...]], frozenset[tuple[str, str]]]] = {}
         self._unique_child_tail_cache: dict[tuple[str, str], tuple[tuple[str, str, str], ...]] = {}
+        self._unique_child_tail_lookup_cache: dict[tuple[str, str], dict[str, tuple[tuple[str, str, str, str, str], ...]]] = {}
         self._ancestor_norm_keys_cache: dict[tuple[str, str], frozenset[str]] = {}
         self._descendants_cache: dict[str, tuple[str, ...]] = {}
         self._ancestors_cache: dict[str, tuple[str, ...]] = {}
+        self._brand_surfaces_cache: dict[str, tuple[str, ...]] = {}
+        self._brand_series_cache: dict[tuple[str, str], tuple[tuple[str, str, str], ...]] = {}
+        self._brand_series_fc_cache: dict[tuple[str, str], dict[str, tuple[tuple[int, str, str, str], ...]]] = {}
+        self._brand_series_fw_cache: dict[tuple[str, str], dict[str, tuple[tuple[int, str, str, str], ...]]] = {}
+        self._brand_series_nks_cache: dict[tuple[str, str], frozenset[str]] = {}
+        self._attr_norm_keys_cache: dict[tuple[str, ...], frozenset[str]] = {}
+        self._attr_raw_surfaces_cache: dict[tuple[str, ...], tuple[str, ...]] = {}
+        self._cat_allowed_cids_cache: dict[tuple[str, str], frozenset[str]] = {}
+        self._brand_keys_by_fc: dict[str, tuple[str, ...]] = {}
 
         brand_scoped_map: dict[tuple[str, str, str], dict[str, tuple[str, ...]]] = {}
         brand_scoped_by_attr_nk: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -462,6 +501,15 @@ class V4PublicLexicon:
             uniq.sort(key=lambda x: (len(x[0]), len(x[1])), reverse=True)
             self._brand_series_surfaces[bkey] = uniq
 
+        # Pre-index brand norm keys by first char for fast unique child tail derivation
+        bk_by_fc: dict[str, list[str]] = defaultdict(list)
+        for bk in sorted(
+            (k for k in self._attr_norm_keys.get("brand", ()) if len(k) >= 2 and not _DIGIT_RE.search(k)),
+            key=lambda s: (-len(s), s),
+        ):
+            bk_by_fc[bk[0]].append(bk)
+        self._brand_keys_by_fc = {ch: tuple(vals) for ch, vals in bk_by_fc.items()}
+
     # ------------------------------------------------------------------
     # Normalization (R9.1) & Placeholders (R3.2)
     # ------------------------------------------------------------------
@@ -476,33 +524,77 @@ class V4PublicLexicon:
         """Exact R9.1 format normalization using tables loaded from normalization_and_rules.json."""
         if text is None:
             return ""
-        s = str(text)
-        if not s:
+        s_in = text if type(text) is str else str(text)
+        if not s_in:
             return ""
-        s = _ZERO_WIDTH_RE.sub("", s).strip()
-        if not s:
-            return ""
-
-        sentinel = _pick_sentinel(s, self.tm_sentinel)
-        s = _EXPLICIT_TM_RE.sub(f" {sentinel} ", s)
-        s = unicodedata.normalize("NFKC", s).replace("®", "").lower().translate(self._punct_table)
-        if self._trad_to_simp_table:
-            s = s.translate(self._trad_to_simp_table)
-
         keep_tm_spaces = (
             (attr_code == "model_code")
             if preserve_standalone_tm_spaces is None
             else bool(preserve_standalone_tm_spaces)
         )
-        if not keep_tm_spaces:
-            s = _STANDALONE_TM_RE.sub(f" {sentinel} ", s)
+        cacheable = len(s_in) <= 64
+        if cacheable:
+            ck = (s_in, keep_tm_spaces)
+            cached = self._norm_cache.get(ck)
+            if cached is not None:
+                return cached
 
-        s = re.sub(rf"\s*{re.escape(sentinel)}\s*", "tm", s)
-        s = _AROUND_PUNCT_RE.sub(r"\1", s)
-        s = _WHITESPACE_RE.sub(" ", s).strip()
-        s = _BETWEEN_ZH_EN_RE.sub("", s)
-        s = _BETWEEN_ZH_RE.sub("", s)
-        return s
+        if s_in.isascii() and self._ascii_norm_stays_ascii:
+            s = s_in.strip()
+            if not s:
+                res = ""
+            else:
+                s = s.lower().translate(self._norm_trans_table)
+                if not keep_tm_spaces and "tm" in s:
+                    sentinel = self.tm_sentinel if self.tm_sentinel not in s else _pick_sentinel(s, self.tm_sentinel)
+                    s = _STANDALONE_TM_RE.sub(f" {sentinel} ", s)
+                    if sentinel == self.tm_sentinel:
+                        s = self._tm_sentinel_re.sub("tm", s)
+                    else:
+                        s = re.sub(rf"\s*{re.escape(sentinel)}\s*", "tm", s)
+                if not s.isalnum():
+                    s = _AROUND_PUNCT_RE.sub(r"\1", s)
+                    s = " ".join(s.split())
+                res = s
+        else:
+            s = s_in.translate(_ZERO_WIDTH_TABLE).strip()
+            if not s:
+                res = ""
+            else:
+                used_sentinel = False
+                sentinel = self.tm_sentinel
+                if "™" in s:
+                    sentinel = self.tm_sentinel if self.tm_sentinel not in s else _pick_sentinel(s, self.tm_sentinel)
+                    s = _EXPLICIT_TM_RE.sub(f" {sentinel} ", s)
+                    used_sentinel = True
+
+                s = unicodedata.normalize("NFKC", s).lower().translate(self._norm_trans_table)
+
+                if not keep_tm_spaces and "tm" in s:
+                    if not used_sentinel:
+                        sentinel = self.tm_sentinel if self.tm_sentinel not in s else _pick_sentinel(s, self.tm_sentinel)
+                        used_sentinel = True
+                    s = _STANDALONE_TM_RE.sub(f" {sentinel} ", s)
+
+                if used_sentinel:
+                    if sentinel == self.tm_sentinel:
+                        s = self._tm_sentinel_re.sub("tm", s)
+                    else:
+                        s = re.sub(rf"\s*{re.escape(sentinel)}\s*", "tm", s)
+
+                if not s.isalnum():
+                    s = _AROUND_PUNCT_RE.sub(r"\1", s)
+                    s = " ".join(s.split())
+                    if not s.isascii():
+                        s = _BETWEEN_ZH_EN_RE.sub("", s)
+                        s = _BETWEEN_ZH_RE.sub("", s)
+                res = s
+
+        if cacheable:
+            if len(self._norm_cache) >= 32768:
+                self._norm_cache.clear()
+            self._norm_cache[ck] = res
+        return res
 
     def normalize_with_spans(
         self,
@@ -518,49 +610,86 @@ class V4PublicLexicon:
         if not raw:
             return "", []
         spans: list[tuple[int, int]] = [(i, i + 1) for i in range(len(raw))]
-        s, spans = _sub_tracked(_ZERO_WIDTH_RE, "", raw, spans)
+        is_ascii_raw = raw.isascii()
+        if is_ascii_raw:
+            s = raw
+        else:
+            s, spans = _sub_tracked(_ZERO_WIDTH_RE, "", raw, spans)
         s, spans = _strip_tracked(s, spans)
         if not s:
             return "", []
 
-        sentinel = _pick_sentinel(s, self.tm_sentinel)
-        s, spans = _sub_tracked(_EXPLICIT_TM_RE, f" {sentinel} ", s, spans)
+        used_sentinel = False
+        sentinel = self.tm_sentinel
+        if not is_ascii_raw and "™" in s:
+            sentinel = self.tm_sentinel if self.tm_sentinel not in s else _pick_sentinel(s, self.tm_sentinel)
+            s, spans = _sub_tracked(_EXPLICIT_TM_RE, f" {sentinel} ", s, spans)
+            used_sentinel = True
 
         # Group combining marks with base character so NFKC matches whole-string NFKC exactly
-        nfkc_chars: list[str] = []
-        nfkc_spans: list[tuple[int, int]] = []
-        idx = 0
-        n_len = len(s)
-        while idx < n_len:
-            end_i = idx + 1
-            while end_i < n_len and unicodedata.combining(s[end_i]) != 0:
-                end_i += 1
-            cluster = s[idx:end_i]
-            c_span = (spans[idx][0], spans[end_i - 1][1])
-            conv = unicodedata.normalize("NFKC", cluster).replace("®", "").lower().translate(self._punct_table)
-            if self._trad_to_simp_table:
-                conv = conv.translate(self._trad_to_simp_table)
-            if conv:
-                nfkc_chars.append(conv)
-                nfkc_spans.extend([c_span] * len(conv))
-            idx = end_i
-        s = "".join(nfkc_chars)
-        spans = nfkc_spans
+        if is_ascii_raw and self._ascii_norm_stays_ascii:
+            low_s = s.lower()
+            nfkc_chars: list[str] = []
+            nfkc_spans: list[tuple[int, int]] = []
+            trans = self._norm_trans_table
+            for idx, ch in enumerate(low_s):
+                conv = ch.translate(trans)
+                if conv:
+                    nfkc_chars.append(conv)
+                    if len(conv) == 1:
+                        nfkc_spans.append(spans[idx])
+                    else:
+                        nfkc_spans.extend([spans[idx]] * len(conv))
+            s = "".join(nfkc_chars)
+            spans = nfkc_spans
+        else:
+            nfkc_chars = []
+            nfkc_spans = []
+            idx = 0
+            n_len = len(s)
+            trans = self._norm_trans_table
+            while idx < n_len:
+                end_i = idx + 1
+                while end_i < n_len and unicodedata.combining(s[end_i]) != 0:
+                    end_i += 1
+                cluster = s[idx:end_i]
+                c_span = (spans[idx][0], spans[end_i - 1][1])
+                conv = (
+                    cluster.lower().translate(trans)
+                    if cluster.isascii()
+                    else unicodedata.normalize("NFKC", cluster).lower().translate(trans)
+                )
+                if conv:
+                    nfkc_chars.append(conv)
+                    if len(conv) == 1:
+                        nfkc_spans.append(c_span)
+                    else:
+                        nfkc_spans.extend([c_span] * len(conv))
+                idx = end_i
+            s = "".join(nfkc_chars)
+            spans = nfkc_spans
 
         keep_tm_spaces = (
             (attr_code == "model_code")
             if preserve_standalone_tm_spaces is None
             else bool(preserve_standalone_tm_spaces)
         )
-        if not keep_tm_spaces:
+        if not keep_tm_spaces and "tm" in s:
+            if not used_sentinel:
+                sentinel = self.tm_sentinel if self.tm_sentinel not in s else _pick_sentinel(s, self.tm_sentinel)
+                used_sentinel = True
             s, spans = _sub_tracked(_STANDALONE_TM_RE, f" {sentinel} ", s, spans)
 
-        s, spans = _sub_tracked(re.compile(rf"\s*{re.escape(sentinel)}\s*"), "tm", s, spans)
-        s, spans = _sub_tracked(_AROUND_PUNCT_RE, "", s, spans, copy_group1=True)
-        s, spans = _sub_tracked(_WHITESPACE_RE, " ", s, spans)
-        s, spans = _strip_tracked(s, spans)
-        s, spans = _sub_tracked(_BETWEEN_ZH_EN_RE, "", s, spans)
-        s, spans = _sub_tracked(_BETWEEN_ZH_RE, "", s, spans)
+        if used_sentinel:
+            s_re = self._tm_sentinel_re if sentinel == self.tm_sentinel else re.compile(rf"\s*{re.escape(sentinel)}\s*")
+            s, spans = _sub_tracked(s_re, "tm", s, spans)
+        if not s.isalnum():
+            s, spans = _sub_tracked(_AROUND_PUNCT_RE, "", s, spans, copy_group1=True)
+            s, spans = _sub_tracked(_WHITESPACE_RE, " ", s, spans)
+            s, spans = _strip_tracked(s, spans)
+            if not s.isascii():
+                s, spans = _sub_tracked(_BETWEEN_ZH_EN_RE, "", s, spans)
+                s, spans = _sub_tracked(_BETWEEN_ZH_RE, "", s, spans)
         return s, spans
 
     def fold_trad_to_simp(self, text: Any) -> str:
@@ -643,22 +772,75 @@ class V4PublicLexicon:
     def brand_surfaces_for(self, brand_concept_id: str | None) -> tuple[str, ...]:
         if not brand_concept_id:
             return ()
+        cached = self._brand_surfaces_cache.get(brand_concept_id)
+        if cached is not None:
+            return cached
         entry = self.concepts.get(brand_concept_id)
         if entry is None:
             return ()
-        return tuple(sorted(dict.fromkeys(entry.surfaces), key=len, reverse=True))
+        res = tuple(sorted(dict.fromkeys(entry.surfaces), key=len, reverse=True))
+        self._brand_surfaces_cache[brand_concept_id] = res
+        return res
+
+    def brand_surfaces_norm_for(self, brand_concept_id: str | None) -> tuple[str, ...]:
+        """Cached R9.1-normalized brand surfaces (incl. hyphen/middle-dot variants), sorted longest-first."""
+        if not brand_concept_id:
+            return ()
+        cached = self._brand_surfaces_norm_cache.get(brand_concept_id)
+        if cached is not None:
+            return cached
+        seen: set[str] = set()
+        out: list[str] = []
+        for s in self.brand_surfaces_for(brand_concept_id):
+            nk = self.normalize(s)
+            if len(nk) >= 2 and nk not in seen:
+                seen.add(nk)
+                out.append(nk)
+            if " " in nk:
+                for sep in ("-", "·"):
+                    alt = nk.replace(" ", sep)
+                    if alt not in seen:
+                        seen.add(alt)
+                        out.append(alt)
+        out.sort(key=lambda x: (-len(x), x))
+        res = tuple(out)
+        self._brand_surfaces_norm_cache[brand_concept_id] = res
+        return res
 
     def attr_norm_keys(self, attr_codes: Iterable[str]) -> frozenset[str]:
+        key = tuple(str(ac) for ac in attr_codes)
+        cached = self._attr_norm_keys_cache.get(key)
+        if cached is not None:
+            return cached
         out: set[str] = set()
-        for ac in attr_codes:
-            out.update(self._attr_norm_keys.get(str(ac), ()))
-        return frozenset(out)
+        for ac in key:
+            out.update(self._attr_norm_keys.get(ac, ()))
+        res = frozenset(out)
+        self._attr_norm_keys_cache[key] = res
+        return res
 
     def attr_raw_surfaces(self, attr_codes: Iterable[str]) -> tuple[str, ...]:
+        key = tuple(str(ac) for ac in attr_codes)
+        cached = self._attr_raw_surfaces_cache.get(key)
+        if cached is not None:
+            return cached
         out: set[str] = set()
-        for ac in attr_codes:
-            out.update(self._attr_raw_surfaces.get(str(ac), ()))
-        return tuple(sorted(out, key=lambda s: (-len(s), s)))
+        for ac in key:
+            out.update(self._attr_raw_surfaces.get(ac, ()))
+        res = tuple(sorted(out, key=lambda s: (-len(s), s)))
+        self._attr_raw_surfaces_cache[key] = res
+        return res
+
+    def _cat_allowed_cids_for(self, attr_code: str, category: str) -> frozenset[str]:
+        ck = (attr_code, category)
+        cached = self._cat_allowed_cids_cache.get(ck)
+        if cached is not None:
+            return cached
+        res = frozenset(self._concepts_by_attr_cat.get((attr_code, category), ())) | frozenset(
+            self._concepts_by_attr_cat.get((attr_code, "*"), ())
+        )
+        self._cat_allowed_cids_cache[ck] = res
+        return res
 
     def brand_scoped_series_surfaces(
         self,
@@ -666,6 +848,10 @@ class V4PublicLexicon:
         *,
         category: str | None = None,
     ) -> tuple[tuple[str, str, str], ...]:
+        ck = (brand_concept_id, category or "*")
+        cached = self._brand_series_cache.get(ck)
+        if cached is not None:
+            return cached
         rows: list[tuple[str, str, str]] = []
         if category:
             rows.extend(self._brand_series_surfaces.get((brand_concept_id, category), ()))
@@ -681,7 +867,64 @@ class V4PublicLexicon:
                         seen.add((nk, cid))
                         rows.append((nk, surf, cid))
             rows.sort(key=lambda x: (len(x[0]), len(x[1])), reverse=True)
-        return tuple(rows)
+        res = tuple(rows)
+        self._brand_series_cache[ck] = res
+        return res
+
+    def brand_scoped_series_first_char_index(
+        self,
+        brand_concept_id: str,
+        *,
+        category: str | None = None,
+    ) -> dict[str, tuple[tuple[int, str, str, str], ...]]:
+        """First-char index over brand_scoped_series_surfaces preserving exact rank order."""
+        ck = (brand_concept_id, category or "*")
+        cached = self._brand_series_fc_cache.get(ck)
+        if cached is not None:
+            return cached
+        rows = self.brand_scoped_series_surfaces(brand_concept_id, category=category)
+        by_fc: dict[str, list[tuple[int, str, str, str]]] = defaultdict(list)
+        for rank, (nk, surf, cid) in enumerate(rows):
+            if nk:
+                by_fc[nk[0]].append((rank, nk, surf, cid))
+        res = {ch: tuple(items) for ch, items in by_fc.items()}
+        self._brand_series_fc_cache[ck] = res
+        return res
+
+    def brand_scoped_series_first_word_index(
+        self,
+        brand_concept_id: str,
+        *,
+        category: str | None = None,
+    ) -> dict[str, tuple[tuple[int, str, str, str], ...]]:
+        """First-space-token index over multi-word brand_scoped_series_surfaces preserving exact rank order."""
+        ck = (brand_concept_id, category or "*")
+        cached = self._brand_series_fw_cache.get(ck)
+        if cached is not None:
+            return cached
+        rows = self.brand_scoped_series_surfaces(brand_concept_id, category=category)
+        by_fw: dict[str, list[tuple[int, str, str, str]]] = defaultdict(list)
+        for rank, (nk, surf, cid) in enumerate(rows):
+            sp = nk.find(" ")
+            if sp > 0:
+                by_fw[nk[:sp]].append((rank, nk, surf, cid))
+        res = {fw: tuple(items) for fw, items in by_fw.items()}
+        self._brand_series_fw_cache[ck] = res
+        return res
+
+    def brand_scoped_series_nks_set(
+        self,
+        brand_concept_id: str,
+        *,
+        category: str | None = None,
+    ) -> frozenset[str]:
+        ck = (brand_concept_id, category or "*")
+        cached = self._brand_series_nks_cache.get(ck)
+        if cached is not None:
+            return cached
+        res = frozenset(r[0] for r in self.brand_scoped_series_surfaces(brand_concept_id, category=category))
+        self._brand_series_nks_cache[ck] = res
+        return res
 
     def surface_candidates_for(
         self,
@@ -738,52 +981,91 @@ class V4PublicLexicon:
         anc_keys = self._ancestor_norm_keys_for(attr_code, concept_id)
         return any(len(norm_tail) > len(ank) and ank in norm_tail for ank in anc_keys)
 
+    def _as_compiled_policy(
+        self,
+        policy: Mapping[str, Any] | CompiledLexiconPolicy | None,
+        attr_code: str = "",
+    ) -> CompiledLexiconPolicy:
+        if isinstance(policy, CompiledLexiconPolicy):
+            return policy
+        if not policy:
+            return _EMPTY_COMPILED_POLICY
+        return compile_lexicon_policy(policy, lexicon=self, attr_code=attr_code)
+
+    def _unique_child_tail_lookup_index_for(
+        self,
+        attr_code: str,
+        *,
+        category: str | None = None,
+    ) -> dict[str, tuple[tuple[str, str, str, str, str], ...]]:
+        """Precompute O(1) tail -> tuple[(cid, res_cid, label, surf, prefix)] index for _lookup_unique_child_tail."""
+        ck = (attr_code, category or "*")
+        cached = self._unique_child_tail_lookup_cache.get(ck)
+        if cached is not None:
+            return cached
+        exact_keys = self._attr_norm_keys.get(attr_code, ())
+        candidates = self.surface_candidates_for(attr_code, category=category)
+        tail_map: dict[str, list[tuple[str, str, str, str, str]]] = defaultdict(list)
+        for nk, surf, cid in candidates:
+            entry = self.concepts.get(cid)
+            if entry is None or not entry.parent_concept_id:
+                continue
+            nk_len = len(nk)
+            if nk_len < 5:
+                continue
+            anc_keys = self._ancestor_norm_keys_for(attr_code, cid)
+            if not anc_keys:
+                continue
+            res_cid, label = self._canonical_output_for(attr_code, cid)
+            for split in range(2, nk_len - 2):
+                tail = nk[split:]
+                if tail[0] == " " or tail in exact_keys:
+                    continue
+                if not _script_boundary_ok(nk, split):
+                    continue
+                prefix = nk[:split].strip()
+                if len(prefix) < 2 or _DIGIT_RE.search(prefix):
+                    continue
+                if any(len(tail) > len(ank) and ank in tail for ank in anc_keys):
+                    tail_map[tail].append((cid, res_cid, label, surf, prefix))
+        res = {t: tuple(items) for t, items in tail_map.items()}
+        self._unique_child_tail_lookup_cache[ck] = res
+        return res
+
     def _lookup_unique_child_tail(
         self,
         attr_code: str,
         raw_text: str,
         *,
         category: str | None = None,
-        policy: Mapping[str, Any] | None = None,
+        policy: Mapping[str, Any] | CompiledLexiconPolicy | None = None,
     ) -> V4LexiconHit | None:
         """Resolve an OOV phrase if it is the unique prefix-stripped complete tail of a child concept surface."""
-        pol = policy or {}
+        cpol = self._as_compiled_policy(policy, attr_code)
         norm_p = self.normalize(raw_text, attr_code=attr_code)
-        min_tail_len = int(pol.get("uniqueChildTailMinLen", 3))
-        min_ascii_tail_len = int(pol.get("uniqueChildTailMinAsciiLen", 4))
-        if not norm_p or len(norm_p) < min_tail_len:
+        if not norm_p or len(norm_p) < cpol.unique_child_tail_min_len:
             return None
-        if norm_p.isascii() and len(norm_p) < min_ascii_tail_len:
+        if norm_p.isascii() and len(norm_p) < cpol.unique_child_tail_min_ascii_len:
             return None
         # Rule strictly applies ONLY when the phrase is NOT an exact surface of any concept
         if norm_p in self._attr_norm_keys.get(attr_code, ()):
             return None
+        tail_index = self._unique_child_tail_lookup_index_for(attr_code, category=category)
+        entries = tail_index.get(norm_p)
+        if not entries:
+            return None
         if self.lookup(attr_code, raw_text, category=category).matched:
             return None
 
-        rej_prefix_res = [re.compile(str(p), re.IGNORECASE) for p in (pol.get("uniqueChildTailRejectPrefixPatterns") or ()) if str(p).strip()]
-        candidates = self.surface_candidates_for(attr_code, category=category)
+        rej_prefix_res = cpol.unique_child_tail_reject_prefix_res
         matched_by_res_cid: dict[str, tuple[str, str, str]] = {}
+        raw_stripped = str(raw_text).strip()
 
-        for nk, surf, cid in candidates:
-            entry = self.concepts.get(cid)
-            if entry is None or not entry.parent_concept_id:
-                continue
-            if len(nk) <= len(norm_p) or not nk.endswith(norm_p):
-                continue
-            split = len(nk) - len(norm_p)
-            if not _script_boundary_ok(nk, split):
-                continue
-            prefix = nk[:split].strip()
-            if len(prefix) < 2 or re.search(r"\d", prefix):
-                continue
+        for cid, res_cid, label, surf, prefix in entries:
             if rej_prefix_res and any(rx.search(prefix) for rx in rej_prefix_res):
                 continue
-            if not self._tail_contains_shorter_ancestor(attr_code, cid, norm_p):
-                continue
-            res_cid, label = self._canonical_output_for(attr_code, cid)
-            probe = V4LexiconHit(True, res_cid, label, norm_p, "unique_child_tail", raw_concept_id=cid, matched_surface=raw_text.strip())
-            if not self._hit_allowed_by_policy(probe, pol):
+            probe = V4LexiconHit(True, res_cid, label, norm_p, "unique_child_tail", raw_concept_id=cid, matched_surface=raw_stripped)
+            if not self._hit_allowed_by_policy(probe, cpol):
                 continue
             if res_cid not in matched_by_res_cid:
                 matched_by_res_cid[res_cid] = (cid, label, surf)
@@ -800,7 +1082,7 @@ class V4PublicLexicon:
             norm_p,
             "unique_child_tail",
             raw_concept_id=raw_cid,
-            matched_surface=str(raw_text).strip() or label,
+            matched_surface=raw_stripped or label,
         )
 
     def derived_unique_child_tails_for(
@@ -816,36 +1098,33 @@ class V4PublicLexicon:
             return cached
 
         exact_keys = self._attr_norm_keys.get(attr_code, set())
-        brand_keys = sorted(
-            (k for k in self._attr_norm_keys.get("brand", ()) if len(k) >= 2 and not re.search(r"\d", k)),
-            key=lambda s: (-len(s), s),
-        )
-        latin_cjk_re = re.compile(r"^([a-z\u00c0-\u024f][a-z\u00c0-\u024f\s\-\.&]+?)([\u4e00-\u9fff]{3,})$")
+        bk_by_fc = self._brand_keys_by_fc
         tail_to_cids: dict[str, set[str]] = defaultdict(set)
 
         for nk, _surf, cid in self.surface_candidates_for(attr_code, category=category):
             entry = self.concepts.get(cid)
             if entry is None or not entry.parent_concept_id:
                 continue
-            m = latin_cjk_re.match(nk)
+            m = _LATIN_CJK_TAIL_RE.match(nk)
             if m:
                 pref, tail = m.group(1).strip(), m.group(2).strip()
                 if (
                     len(pref) >= 2
-                    and not re.search(r"\d", pref)
+                    and not _DIGIT_RE.search(pref)
                     and tail not in exact_keys
                     and self._tail_contains_shorter_ancestor(attr_code, cid, tail)
                 ):
                     tail_to_cids[tail].add(cid)
-            for bk in brand_keys:
-                if len(nk) > len(bk) + 2 and nk.startswith(bk) and _script_boundary_ok(nk, len(bk)):
-                    tail = nk[len(bk):].strip()
-                    if (
-                        len(tail) >= 3
-                        and tail not in exact_keys
-                        and self._tail_contains_shorter_ancestor(attr_code, cid, tail)
-                    ):
-                        tail_to_cids[tail].add(cid)
+            if nk:
+                for bk in bk_by_fc.get(nk[0], ()):
+                    if len(nk) > len(bk) + 2 and nk.startswith(bk) and _script_boundary_ok(nk, len(bk)):
+                        tail = nk[len(bk):].strip()
+                        if (
+                            len(tail) >= 3
+                            and tail not in exact_keys
+                            and self._tail_contains_shorter_ancestor(attr_code, cid, tail)
+                        ):
+                            tail_to_cids[tail].add(cid)
 
         rows: list[tuple[str, str, str]] = []
         for tail, cids in sorted(tail_to_cids.items()):
@@ -855,6 +1134,50 @@ class V4PublicLexicon:
         rows.sort(key=lambda x: (-len(x[0]), -len(self.ancestors_of(x[2])), x[2], x[0]))
         res = tuple(rows)
         self._unique_child_tail_cache[ck] = res
+        return res
+
+    def _surface_scan_first_char_for(
+        self,
+        attr_code: str,
+        *,
+        category: str | None = None,
+        include_derived_tails: bool = False,
+    ) -> tuple[
+        tuple[tuple[str, str, str], ...],
+        dict[str, tuple[tuple[int, str, str, str, int], ...]],
+        frozenset[tuple[str, str]],
+    ]:
+        """Precompute `(ordered_candidates, by_first_char, seen_nk_cid)` for fast scan matching."""
+        ck = (attr_code, category or "*", include_derived_tails)
+        cached = self._surface_scan_fc_cache.get(ck)
+        if cached is not None:
+            return cached
+        base = self.surface_candidates_for(attr_code, category=category)
+        if not include_derived_tails:
+            ordered = base
+            seen_pairs = frozenset((nk, cid) for nk, _surf, cid in base)
+        else:
+            seen_mut: set[tuple[str, str]] = {(nk, cid) for nk, _surf, cid in base}
+            extra: list[tuple[str, str, str]] = []
+            for tnk, tsurf, tcid in self.derived_unique_child_tails_for(attr_code, category=category):
+                if (tnk, tcid) not in seen_mut:
+                    seen_mut.add((tnk, tcid))
+                    extra.append((tnk, tsurf, tcid))
+            if extra:
+                merged = list(base) + extra
+                merged.sort(key=lambda x: (-len(x[0]), -len(self.ancestors_of(x[2])), -len(x[1]), x[2], x[0]))
+                ordered = tuple(merged)
+            else:
+                ordered = base
+            seen_pairs = frozenset(seen_mut)
+
+        by_fc: dict[str, list[tuple[int, str, str, str, int]]] = defaultdict(list)
+        for rank, (nk, surf, cid) in enumerate(ordered):
+            if nk:
+                by_fc[nk[0]].append((rank, nk, surf, cid, len(nk)))
+        by_fc_frozen = {ch: tuple(items) for ch, items in by_fc.items()}
+        res = (ordered, by_fc_frozen, seen_pairs)
+        self._surface_scan_fc_cache[ck] = res
         return res
 
     # ------------------------------------------------------------------
@@ -945,6 +1268,8 @@ class V4PublicLexicon:
         *,
         strip_prefix_regex: str | None = None,
         strip_trailing_token_regex: str | None = None,
+        strip_prefix_re: re.Pattern[str] | None = None,
+        strip_trailing_token_re: re.Pattern[str] | None = None,
     ) -> tuple[bool, str | None, str]:
         """Validate an open-value attribute against open_value_rules.json validation_regex."""
         rule = self.open_value_rules.get(attr_code)
@@ -955,9 +1280,13 @@ class V4PublicLexicon:
             return False, None, "placeholder_or_empty"
 
         cand = norm
-        if strip_prefix_regex:
+        if strip_prefix_re is not None:
+            cand = strip_prefix_re.sub("", cand).strip()
+        elif strip_prefix_regex:
             cand = re.sub(strip_prefix_regex, "", cand, flags=re.IGNORECASE).strip()
-        if strip_trailing_token_regex:
+        if strip_trailing_token_re is not None:
+            cand = strip_trailing_token_re.sub("", cand).strip()
+        elif strip_trailing_token_regex:
             cand = re.sub(strip_trailing_token_regex, "", cand, flags=re.IGNORECASE).strip()
         if not cand or cand in self.placeholders:
             return False, None, "empty_after_strip"
@@ -979,38 +1308,31 @@ class V4PublicLexicon:
     def _hit_allowed_by_policy(
         self,
         hit: V4LexiconHit,
-        policy: Mapping[str, Any],
+        policy: Mapping[str, Any] | CompiledLexiconPolicy,
     ) -> bool:
         if not hit.matched or not hit.concept_id:
             return False
-        reject_cids = set(policy.get("rejectConceptIds") or ())
-        if hit.concept_id in reject_cids or (hit.raw_concept_id and hit.raw_concept_id in reject_cids):
-            return False
-        reject_anc = set(policy.get("rejectAncestorConceptIds") or ())
-        if reject_anc:
-            anc = set(self.ancestors_of(hit.concept_id)) | {hit.concept_id}
-            if anc & reject_anc:
+        cpol = self._as_compiled_policy(policy)
+        if cpol.reject_concept_ids:
+            if hit.concept_id in cpol.reject_concept_ids or (hit.raw_concept_id and hit.raw_concept_id in cpol.reject_concept_ids):
                 return False
-        require_anc = set(policy.get("requireAncestorConceptIds") or ())
-        if require_anc:
-            anc = set(self.ancestors_of(hit.concept_id)) | {hit.concept_id}
-            if not (anc & require_anc):
+        if cpol.reject_ancestor_concept_ids:
+            ancs = self.ancestors_of(hit.concept_id)
+            if hit.concept_id in cpol.reject_ancestor_concept_ids or any(a in cpol.reject_ancestor_concept_ids for a in ancs):
+                return False
+        if cpol.require_ancestor_concept_ids:
+            ancs = self.ancestors_of(hit.concept_id)
+            if hit.concept_id not in cpol.require_ancestor_concept_ids and not any(a in cpol.require_ancestor_concept_ids for a in ancs):
                 return False
         return True
 
-    def _apply_policy_pre_normalize(self, text: str, policy: Mapping[str, Any]) -> str:
-        rules = policy.get("preNormalizePatterns") or ()
-        if not text or not rules:
+    def _apply_policy_pre_normalize(self, text: str, policy: Mapping[str, Any] | CompiledLexiconPolicy) -> str:
+        cpol = self._as_compiled_policy(policy)
+        if not text or not cpol.pre_normalize_patterns:
             return text
         out = text
-        for rule in rules:
-            if not isinstance(rule, Mapping):
-                continue
-            pat = str(rule.get("pattern") or "")
-            if not pat:
-                continue
-            repl = str(rule.get("replacement") if rule.get("replacement") is not None else "")
-            out = re.sub(pat, repl, out, flags=re.IGNORECASE)
+        for rx, repl in cpol.pre_normalize_patterns:
+            out = rx.sub(repl, out)
         return out
 
     def _collect_scan_candidates(
@@ -1019,33 +1341,81 @@ class V4PublicLexicon:
         pre_clause: str,
         *,
         category: str | None,
-        policy: Mapping[str, Any],
+        policy: Mapping[str, Any] | CompiledLexiconPolicy,
     ) -> list[tuple[str, str, str]]:
         """Collect longest-first scan candidates, optionally including unique prefix-stripped child tails."""
-        base_cands = list(self.surface_candidates_for(attr_code, category=category))
-        if not policy.get("enableUniqueChildTailMatch", False):
-            return base_cands
-        seen: set[tuple[str, str]] = {(nk, cid) for nk, _surf, cid in base_cands}
+        cpol = self._as_compiled_policy(policy, attr_code)
+        ordered, _by_fc, seen_static = self._surface_scan_first_char_for(
+            attr_code, category=category, include_derived_tails=cpol.enable_unique_child_tail_match
+        )
+        if not cpol.enable_unique_child_tail_match:
+            return list(ordered)
         extra: list[tuple[str, str, str]] = []
-        for tnk, tsurf, tcid in self.derived_unique_child_tails_for(attr_code, category=category):
-            if (tnk, tcid) not in seen:
-                seen.add((tnk, tcid))
-                extra.append((tnk, tsurf, tcid))
-        # Also inspect whitespace/punctuation-delimited tokens in clause for non-brand pattern-prefix child tails
-        for tok in re.split(r"[\s,，;；/／、()（）\[\]【】+＋:：]+", pre_clause):
+        seen_extra: set[tuple[str, str]] = set()
+        for tok in _TOKEN_SPLIT_TAIL_RE.split(pre_clause):
             tok_clean = tok.strip()
             if len(tok_clean) < 3:
                 continue
-            thit = self._lookup_unique_child_tail(attr_code, tok_clean, category=category, policy=policy)
+            thit = self._lookup_unique_child_tail(attr_code, tok_clean, category=category, policy=cpol)
             if thit is not None and thit.matched and (thit.raw_concept_id or thit.concept_id):
                 tcid = thit.raw_concept_id or str(thit.concept_id)
                 tnk = thit.normalized_key
-                if (tnk, tcid) not in seen:
-                    seen.add((tnk, tcid))
+                pair = (tnk, tcid)
+                if pair not in seen_static and pair not in seen_extra:
+                    seen_extra.add(pair)
                     extra.append((tnk, tok_clean, tcid))
         if not extra:
-            return base_cands
-        merged = base_cands + extra
+            return list(ordered)
+        merged = list(ordered) + extra
+        merged.sort(key=lambda x: (-len(x[0]), -len(self.ancestors_of(x[2])), -len(x[1]), x[2], x[0]))
+        return merged
+
+    def _gather_matching_scan_candidates(
+        self,
+        attr_code: str,
+        pre_clause: str,
+        norm_clause: str,
+        *,
+        category: str | None,
+        cpol: CompiledLexiconPolicy,
+        min_len: int,
+    ) -> list[tuple[str, str, str]]:
+        """Use first-char index to gather ONLY candidates present in `norm_clause`, in exact priority order."""
+        _ordered, by_fc, seen_static = self._surface_scan_first_char_for(
+            attr_code, category=category, include_derived_tails=cpol.enable_unique_child_tail_match
+        )
+        hits_ranked: list[tuple[int, str, str, str]] = []
+        for ch in set(norm_clause):
+            bucket = by_fc.get(ch)
+            if not bucket:
+                continue
+            for rank, nk, surf, cid, nk_len in bucket:
+                if nk_len < min_len and nk != norm_clause:
+                    continue
+                if nk in norm_clause:
+                    hits_ranked.append((rank, nk, surf, cid))
+
+        extra: list[tuple[str, str, str]] = []
+        if cpol.enable_unique_child_tail_match:
+            seen_extra: set[tuple[str, str]] = set()
+            for tok in _TOKEN_SPLIT_TAIL_RE.split(pre_clause):
+                tok_clean = tok.strip()
+                if len(tok_clean) < 3:
+                    continue
+                thit = self._lookup_unique_child_tail(attr_code, tok_clean, category=category, policy=cpol)
+                if thit is not None and thit.matched and (thit.raw_concept_id or thit.concept_id):
+                    tcid = thit.raw_concept_id or str(thit.concept_id)
+                    tnk = thit.normalized_key
+                    pair = (tnk, tcid)
+                    if pair not in seen_static and pair not in seen_extra:
+                        seen_extra.add(pair)
+                        if (len(tnk) >= min_len or tnk == norm_clause) and tnk in norm_clause:
+                            extra.append((tnk, tok_clean, tcid))
+
+        if not extra:
+            hits_ranked.sort(key=lambda x: x[0])
+            return [(nk, surf, cid) for _r, nk, surf, cid in hits_ranked]
+        merged = [(nk, surf, cid) for _r, nk, surf, cid in hits_ranked] + extra
         merged.sort(key=lambda x: (-len(x[0]), -len(self.ancestors_of(x[2])), -len(x[1]), x[2], x[0]))
         return merged
 
@@ -1055,45 +1425,53 @@ class V4PublicLexicon:
         clause: str,
         *,
         category: str | None,
-        policy: Mapping[str, Any],
+        policy: Mapping[str, Any] | CompiledLexiconPolicy,
         max_hits: int = 8,
+        min_len_override: int | None = None,
     ) -> list[tuple[int, int, str, str]]:
         """Scan a normalized clause for known concept surfaces, returning [(start, end, cid, surface), ...]."""
-        pre_clause = self._apply_policy_pre_normalize(clause, policy)
+        cpol = self._as_compiled_policy(policy, attr_code)
+        pre_clause = self._apply_policy_pre_normalize(clause, cpol)
         norm_clause = self.normalize(pre_clause, attr_code=attr_code)
         if not norm_clause:
             return []
-        min_len = int(policy.get("minScanSurfaceLen", 2))
-        neg_prefix_res = [re.compile(p, re.IGNORECASE) for p in (policy.get("negativePrefixPatterns") or ())]
-        neg_suffix_res = [re.compile(p, re.IGNORECASE) for p in (policy.get("negativeSuffixPatterns") or ())]
-        candidates = self._collect_scan_candidates(attr_code, pre_clause, category=category, policy=policy)
+        min_len = cpol.min_scan_surface_len if min_len_override is None else min_len_override
+        neg_prefix_res = cpol.negative_prefix_res
+        neg_suffix_res = cpol.negative_suffix_res
+        candidates = self._gather_matching_scan_candidates(
+            attr_code, pre_clause, norm_clause, category=category, cpol=cpol, min_len=min_len
+        )
+        if not candidates:
+            return []
 
         occupied = [False] * len(norm_clause)
         found: list[tuple[int, int, str, str]] = []
+        n_len = len(norm_clause)
         for nk, surf, cid in candidates:
-            if len(nk) < min_len and nk != norm_clause:
-                continue
+            nk_len = len(nk)
             search_from = 0
-            while search_from < len(norm_clause):
+            while search_from < n_len:
                 idx = norm_clause.find(nk, search_from)
                 if idx < 0:
                     break
-                end = idx + len(nk)
+                end = idx + nk_len
                 search_from = idx + 1
                 if any(occupied[idx:end]):
                     continue
                 if not _ascii_boundary_ok(norm_clause, idx, end):
                     continue
                 # Check negative local context (prefix / suffix)
-                before = norm_clause[max(0, idx - 8) : idx]
-                after = norm_clause[end : min(len(norm_clause), end + 8)]
-                if any(rx.search(before) for rx in neg_prefix_res):
-                    continue
-                if any(rx.search(after) for rx in neg_suffix_res):
-                    continue
+                if neg_prefix_res:
+                    before = norm_clause[max(0, idx - 8) : idx]
+                    if any(rx.search(before) for rx in neg_prefix_res):
+                        continue
+                if neg_suffix_res:
+                    after = norm_clause[end : min(n_len, end + 8)]
+                    if any(rx.search(after) for rx in neg_suffix_res):
+                        continue
                 res_cid, label = self._canonical_output_for(attr_code, cid)
                 probe = V4LexiconHit(True, res_cid, label, nk, "scan", raw_concept_id=cid, matched_surface=surf)
-                if not self._hit_allowed_by_policy(probe, policy):
+                if not self._hit_allowed_by_policy(probe, cpol):
                     continue
                 for pos in range(idx, end):
                     occupied[pos] = True
@@ -1112,41 +1490,47 @@ class V4PublicLexicon:
         target_surface: str,
         *,
         category: str | None = None,
-        policy: Mapping[str, Any] | None = None,
+        policy: Mapping[str, Any] | CompiledLexiconPolicy | None = None,
     ) -> tuple[str, str, str, str] | None:
         """Return `(concept_id, canonical_label, verbatim_span, matched_surface)` if a strictly longer
         concept surface encloses `target_surface` in `text` after R9.1 whitespace normalization."""
-        pol = dict(policy or {})
-        pre_text = self._apply_policy_pre_normalize(text, pol)
-        norm_text, orig_spans = self.normalize_with_spans(pre_text, attr_code=attr_code)
-        norm_target = self.normalize(self._apply_policy_pre_normalize(target_surface, pol), attr_code=attr_code)
+        cpol = self._as_compiled_policy(policy, attr_code)
+        pre_text = self._apply_policy_pre_normalize(text, cpol)
+        norm_text = self.normalize(pre_text, attr_code=attr_code)
+        norm_target = self.normalize(self._apply_policy_pre_normalize(target_surface, cpol), attr_code=attr_code)
         if not norm_text or not norm_target:
             return None
 
         target_spans: list[tuple[int, int]] = []
         t_pos = 0
-        while t_pos < len(norm_text):
+        nt_len = len(norm_text)
+        tg_len = len(norm_target)
+        while t_pos < nt_len:
             t_idx = norm_text.find(norm_target, t_pos)
             if t_idx < 0:
                 break
-            t_end = t_idx + len(norm_target)
+            t_end = t_idx + tg_len
             t_pos = t_idx + 1
             if _ascii_boundary_ok(norm_text, t_idx, t_end):
                 target_spans.append((t_idx, t_end))
         if not target_spans:
             return None
 
-        neg_prefix_res = [re.compile(p, re.IGNORECASE) for p in (pol.get("negativePrefixPatterns") or ())]
-        neg_suffix_res = [re.compile(p, re.IGNORECASE) for p in (pol.get("negativeSuffixPatterns") or ())]
-        candidates = self._collect_scan_candidates(attr_code, pre_text, category=category, policy=pol)
+        neg_prefix_res = cpol.negative_prefix_res
+        neg_suffix_res = cpol.negative_suffix_res
+        candidates = self._gather_matching_scan_candidates(
+            attr_code, pre_text, norm_text, category=category, cpol=cpol, min_len=tg_len + 1
+        )
+        if not candidates:
+            return None
 
         for nk, surf, cid in candidates:
-            if len(nk) <= len(norm_target):
+            if len(nk) <= tg_len:
                 break
             if norm_target not in nk:
                 continue
             search_from = 0
-            while search_from < len(norm_text):
+            while search_from < nt_len:
                 idx = norm_text.find(nk, search_from)
                 if idx < 0:
                     break
@@ -1156,19 +1540,29 @@ class V4PublicLexicon:
                     continue
                 if not any(idx <= t_st and t_en <= end for t_st, t_en in target_spans):
                     continue
-                before = norm_text[max(0, idx - 8) : idx]
-                after = norm_text[end : min(len(norm_text), end + 8)]
-                if any(rx.search(before) for rx in neg_prefix_res):
-                    continue
-                if any(rx.search(after) for rx in neg_suffix_res):
-                    continue
+                if neg_prefix_res:
+                    before = norm_text[max(0, idx - 8) : idx]
+                    if any(rx.search(before) for rx in neg_prefix_res):
+                        continue
+                if neg_suffix_res:
+                    after = norm_text[end : min(nt_len, end + 8)]
+                    if any(rx.search(after) for rx in neg_suffix_res):
+                        continue
                 res_cid, label = self._canonical_output_for(attr_code, cid)
                 probe = V4LexiconHit(True, res_cid, label, nk, "enclosing_surface", raw_concept_id=cid, matched_surface=surf)
-                if not self._hit_allowed_by_policy(probe, pol):
+                if not self._hit_allowed_by_policy(probe, cpol):
                     continue
-                orig_st = orig_spans[idx][0]
-                orig_en = orig_spans[end - 1][1]
-                verbatim = pre_text[orig_st:orig_en].strip() or surf
+                norm_s, orig_spans = self.normalize_with_spans(pre_text, attr_code=attr_code)
+                if norm_s == norm_text and end <= len(orig_spans):
+                    orig_st = orig_spans[idx][0]
+                    orig_en = orig_spans[end - 1][1]
+                    verbatim = pre_text[orig_st:orig_en].strip() or surf
+                else:
+                    s_idx = norm_s.find(nk)
+                    if s_idx >= 0 and s_idx + len(nk) <= len(orig_spans):
+                        verbatim = pre_text[orig_spans[s_idx][0] : orig_spans[s_idx + len(nk) - 1][1]].strip() or surf
+                    else:
+                        verbatim = surf
                 return (res_cid, label, verbatim, surf)
         return None
 
@@ -1179,30 +1573,24 @@ class V4PublicLexicon:
         full_text: str,
         *,
         category: str | None,
-        policy: Mapping[str, Any],
+        policy: Mapping[str, Any] | CompiledLexiconPolicy,
     ) -> str | None:
         """Synthesize child concept via hierarchy_edges when text contains composite feature cues."""
+        cpol = self._as_compiled_policy(policy, attr_code)
+        if not cpol.composite_feature_rules:
+            return base_cid
         norm_full = self.normalize(full_text, attr_code=attr_code)
-        cat_allowed_cids: set[str] | None = None
-        if category:
-            cat_allowed_cids = set(self._concepts_by_attr_cat.get((attr_code, category), ())) | set(
-                self._concepts_by_attr_cat.get((attr_code, "*"), ())
-            )
+        cat_allowed_cids = self._cat_allowed_cids_for(attr_code, category) if category else None
 
-        for rule in policy.get("compositeFeatureRules") or ():
-            if not isinstance(rule, Mapping):
+        for rule in cpol.composite_feature_rules:
+            if not (rule.pattern.search(full_text) or rule.pattern.search(norm_full)):
                 continue
-            pat = str(rule.get("pattern") or "").strip()
-            if not pat:
-                continue
-            if not (re.search(pat, full_text, re.IGNORECASE) or re.search(pat, norm_full, re.IGNORECASE)):
-                continue
-            excl = str(rule.get("excludePattern") or "").strip()
-            if excl and (re.search(excl, full_text, re.IGNORECASE) or re.search(excl, norm_full, re.IGNORECASE)):
+            if rule.exclude_pattern is not None and (
+                rule.exclude_pattern.search(full_text) or rule.exclude_pattern.search(norm_full)
+            ):
                 continue
             if base_cid is not None:
-                child_pats = [re.compile(str(p), re.IGNORECASE) for p in (rule.get("childLabelPatterns") or ())]
-                descendants = [base_cid, *self.descendants_of(base_cid)]
+                descendants = (base_cid, *self.descendants_of(base_cid))
                 matched_desc: list[str] = []
                 for dcid in descendants:
                     if cat_allowed_cids is not None and dcid not in cat_allowed_cids:
@@ -1210,14 +1598,14 @@ class V4PublicLexicon:
                     ent = self.concepts.get(dcid)
                     if ent is None or attr_code not in ent.attributes:
                         continue
-                    if any(rx.search(ent.canonical_label) for rx in child_pats):
+                    if any(rx.search(ent.canonical_label) for rx in rule.child_label_patterns):
                         matched_desc.append(dcid)
                 if matched_desc:
                     # Prefer shallowest matching descendant closest to base_cid (avoid overshooting)
                     matched_desc.sort(key=lambda x: len(self.ancestors_of(x)))
                     return matched_desc[0]
-            elif rule.get("fallbackConceptId"):
-                fb_cid = str(rule["fallbackConceptId"]).strip()
+            elif rule.fallback_concept_id:
+                fb_cid = rule.fallback_concept_id
                 if fb_cid in self.concepts and attr_code in self.concepts[fb_cid].attributes:
                     if cat_allowed_cids is None or fb_cid in cat_allowed_cids:
                         return fb_cid
@@ -1230,34 +1618,25 @@ class V4PublicLexicon:
         found_cids: list[str],
         *,
         category: str | None,
-        policy: Mapping[str, Any],
+        policy: Mapping[str, Any] | CompiledLexiconPolicy,
     ) -> str | None:
-        pair_rules = policy.get("compositePairRules") or ()
-        if not pair_rules:
+        cpol = self._as_compiled_policy(policy, attr_code)
+        if not cpol.composite_pair_rules:
             return None
         norm_full = self.normalize(full_text, attr_code=attr_code)
-        cat_allowed_cids: set[str] | None = None
-        if category:
-            cat_allowed_cids = set(self._concepts_by_attr_cat.get((attr_code, category), ())) | set(
-                self._concepts_by_attr_cat.get((attr_code, "*"), ())
-            )
+        cat_allowed_cids = self._cat_allowed_cids_for(attr_code, category) if category else None
         all_anc_sets = [set(self.ancestors_of(c)) | {c} for c in found_cids]
-        for rule in pair_rules:
-            if not isinstance(rule, Mapping):
-                continue
-            target_cid = str(rule.get("targetConceptId") or "").strip()
-            if not target_cid or target_cid not in self.concepts:
+        for rule in cpol.composite_pair_rules:
+            target_cid = rule.target_concept_id
+            if target_cid not in self.concepts:
                 continue
             if cat_allowed_cids is not None and target_cid not in cat_allowed_cids:
                 continue
-            group_a = set(rule.get("groupAConceptIds") or ())
-            group_b = set(rule.get("groupBConceptIds") or ())
-            req_pat = str(rule.get("requirePattern") or "").strip()
-            has_a = any(bool(s & group_a) for s in all_anc_sets) if group_a else True
-            has_b = any(bool(s & group_b) for s in all_anc_sets) if group_b else True
+            has_a = any(bool(s & rule.group_a) for s in all_anc_sets) if rule.group_a else True
+            has_b = any(bool(s & rule.group_b) for s in all_anc_sets) if rule.group_b else True
             has_pat = (
-                bool(re.search(req_pat, full_text, re.IGNORECASE) or re.search(req_pat, norm_full, re.IGNORECASE))
-                if req_pat
+                bool(rule.require_pattern.search(full_text) or rule.require_pattern.search(norm_full))
+                if rule.require_pattern is not None
                 else True
             )
             if has_a and has_b and has_pat:
@@ -1271,21 +1650,22 @@ class V4PublicLexicon:
         *,
         category: str | None = None,
         brand_concept_id: str | None = None,
-        policy: Mapping[str, Any] | None = None,
+        policy: Mapping[str, Any] | CompiledLexiconPolicy | None = None,
+        _disable_percent_blend: bool = False,
     ) -> V4LexiconHit:
         """Resolve a raw or descriptive phrase into an official concept using declarative policy."""
-        pol = dict(policy or {})
+        cpol = self._as_compiled_policy(policy, attr_code)
         text = str(raw_text or "").strip()
         norm = self.normalize(text, attr_code=attr_code)
         if not norm or norm in self.placeholders:
             return V4LexiconHit(False, None, None, norm, "placeholder_or_empty")
 
-        for rej in pol.get("rejectPatterns") or ():
-            if re.search(str(rej), text, re.IGNORECASE) or re.search(str(rej), norm, re.IGNORECASE):
+        for rej in cpol.reject_patterns:
+            if rej.search(text) or rej.search(norm):
                 return V4LexiconHit(False, None, None, norm, "rejected_by_policy")
 
-        if pol.get("preNormalizePatterns"):
-            pre_text = self._apply_policy_pre_normalize(text, pol).strip()
+        if cpol.pre_normalize_patterns:
+            pre_text = self._apply_policy_pre_normalize(text, cpol).strip()
             if pre_text and pre_text != text:
                 text = pre_text
                 norm = self.normalize(text, attr_code=attr_code)
@@ -1294,41 +1674,41 @@ class V4PublicLexicon:
 
         # 1. Exact lookup on full string
         direct = self.lookup(attr_code, text, category=category, brand_concept_id=brand_concept_id)
-        if direct.matched and self._hit_allowed_by_policy(direct, pol):
+        if direct.matched and self._hit_allowed_by_policy(direct, cpol):
             return direct
-        if direct.reason in ("scope_mismatch", "ambiguous_brand_required") and not pol.get("allowFallbackOnScopeMismatch", False):
+        if direct.reason in ("scope_mismatch", "ambiguous_brand_required") and not cpol.allow_fallback_on_scope_mismatch:
             return direct
 
         # Clean noise prefixes/suffixes/parentheticals for a second exact check
         cleaned = text
-        if pol.get("stripParentheticals"):
-            cleaned = re.sub(r"[（(][^()（）]{0,40}[)）]", " ", cleaned).strip()
-        for pat in pol.get("stripNoisePatterns") or ():
-            cleaned = re.sub(str(pat), " ", cleaned, flags=re.IGNORECASE).strip()
-        cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,，;；:：。·/-+、")
+        if cpol.strip_parentheticals:
+            cleaned = _PAREN_STRIP_RE.sub(" ", cleaned).strip()
+        for pat in cpol.strip_noise_patterns:
+            cleaned = pat.sub(" ", cleaned).strip()
+        cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip(" ,，;；:：。·/-+、")
         if cleaned and cleaned != text:
             direct2 = self.lookup(attr_code, cleaned, category=category, brand_concept_id=brand_concept_id)
-            if direct2.matched and self._hit_allowed_by_policy(direct2, pol):
+            if direct2.matched and self._hit_allowed_by_policy(direct2, cpol):
                 return direct2
 
-        if not pol.get("enablePhraseResolution", True):
+        if not cpol.enable_phrase_resolution:
             return direct
 
         # 1b. Unique prefix-stripped child tail match (prevents hypernym collapse when phrase is not exact)
-        use_unique_tail = bool(pol.get("enableUniqueChildTailMatch", False))
+        use_unique_tail = cpol.enable_unique_child_tail_match
         if use_unique_tail:
-            tail_hit = self._lookup_unique_child_tail(attr_code, text, category=category, policy=pol)
+            tail_hit = self._lookup_unique_child_tail(attr_code, text, category=category, policy=cpol)
             if tail_hit is not None and tail_hit.matched:
                 return tail_hit
             if cleaned and cleaned != text:
-                tail_hit2 = self._lookup_unique_child_tail(attr_code, cleaned, category=category, policy=pol)
+                tail_hit2 = self._lookup_unique_child_tail(attr_code, cleaned, category=category, policy=cpol)
                 if tail_hit2 is not None and tail_hit2.matched:
                     return tail_hit2
 
-        strict_first = bool(pol.get("strictFirstItemOnComposite", False))
+        strict_first = cpol.strict_first_item_on_composite
 
         # 2. Percent-blend rule (R4.2 #3: pick strictly highest percentage, tie -> first-listed)
-        if pol.get("percentBlendRule") and "%" in text:
+        if cpol.percent_blend_rule and not _disable_percent_blend and "%" in text:
             blend_items: list[tuple[int, float, str]] = []
             for m in _PERCENT_PREFIX_RE.finditer(text):
                 blend_items.append((m.start(), float(m.group(1)), m.group(2).strip()))
@@ -1341,11 +1721,14 @@ class V4PublicLexicon:
                     key=lambda x: (x[0], x[1]),
                     reverse=True,
                 )
-                sub_pol = dict(pol)
-                sub_pol["percentBlendRule"] = False
                 for idx_b, (_pct, _neg_ord, seg) in enumerate(ordered_blends):
                     sub_hit = self.resolve_phrase(
-                        attr_code, seg, category=category, brand_concept_id=brand_concept_id, policy=sub_pol
+                        attr_code,
+                        seg,
+                        category=category,
+                        brand_concept_id=brand_concept_id,
+                        policy=cpol,
+                        _disable_percent_blend=True,
                     )
                     if sub_hit.matched:
                         return sub_hit
@@ -1353,32 +1736,27 @@ class V4PublicLexicon:
                         return V4LexiconHit(False, None, None, norm, "composite_first_item_oov")
 
         # 3. Multi-distinct mode (e.g. two distinct concepts "A/B" -> target, two synonyms -> single concept)
-        multi_target = str(pol.get("multiDistinctTargetConceptId") or "").strip()
+        multi_target = cpol.multi_distinct_target_concept_id
         if multi_target and multi_target in self.concepts:
-            compact_map = pol.get("compactTwoTokenMap")
-            compact_excl = (
-                {self.normalize(str(x), attr_code=attr_code) for x in (pol.get("compactTwoTokenExclude") or ())}
-                if isinstance(compact_map, Mapping)
-                else set()
-            )
-            split_pat = str(pol.get("multiSplitRegex") or r"[/／、,，;；+＋&＆与和及配拼撞]+")
-            parts = [p.strip() for p in re.split(split_pat, cleaned or text) if p.strip()]
+            compact_map = cpol.compact_two_token_map
+            compact_excl = cpol.compact_two_token_exclude
+            parts = [p.strip() for p in cpol.multi_split_re.split(cleaned or text) if p.strip()]
             if len(parts) >= 2:
                 distinct_cids: list[str] = []
                 for part in parts:
                     h = self.lookup(attr_code, part, category=category, brand_concept_id=brand_concept_id)
-                    if h.matched and h.concept_id and self._hit_allowed_by_policy(h, pol):
+                    if h.matched and h.concept_id and self._hit_allowed_by_policy(h, cpol):
                         if h.concept_id not in distinct_cids:
                             distinct_cids.append(h.concept_id)
                         continue
                     p_norm = self.normalize(part, attr_code=attr_code)
-                    if isinstance(compact_map, Mapping) and p_norm in compact_map:
+                    if compact_map is not None and p_norm in compact_map:
                         ccid = str(compact_map[p_norm]).strip()
                         if ccid in self.concepts and ccid not in distinct_cids:
                             distinct_cids.append(ccid)
                         continue
-                    if pol.get("allowSubstringScan", False):
-                        scanned = self._scan_clause_concepts(attr_code, part, category=category, policy=pol, max_hits=3)
+                    if cpol.raw.get("allowSubstringScan", False):
+                        scanned = self._scan_clause_concepts(attr_code, part, category=category, policy=cpol, max_hits=3)
                         for _, _, scid, _ in scanned:
                             if scid not in distinct_cids:
                                 distinct_cids.append(scid)
@@ -1389,15 +1767,10 @@ class V4PublicLexicon:
                     only_cid = distinct_cids[0]
                     res_cid, label = self._canonical_output_for(attr_code, only_cid)
                     return V4LexiconHit(True, res_cid, label, norm, "multi_same_concept", raw_concept_id=only_cid)
-            elif isinstance(compact_map, Mapping):
-                strip_sfxs = [
-                    self.normalize(str(x), attr_code=attr_code)
-                    for x in (pol.get("compactTwoTokenStripSuffixes") or ())
-                    if str(x).strip()
-                ]
+            elif compact_map is not None:
                 cand_compact = norm
-                if len(cand_compact) == 3 and strip_sfxs:
-                    for sfx in strip_sfxs:
+                if len(cand_compact) == 3 and cpol.compact_two_token_strip_suffixes:
+                    for sfx in cpol.compact_two_token_strip_suffixes:
                         if sfx and cand_compact.endswith(sfx) and len(cand_compact) - len(sfx) == 2:
                             cand_compact = cand_compact[: -len(sfx)]
                             break
@@ -1407,17 +1780,17 @@ class V4PublicLexicon:
                     if c0 and c1 and c0 != c1:
                         res_cid, label = self._canonical_output_for(attr_code, multi_target)
                         return V4LexiconHit(True, res_cid, label, norm, "compact_two_token_multi", raw_concept_id=multi_target)
-            if pol.get("detectConcatenatedMultiDistinct"):
+            if cpol.detect_concatenated_multi_distinct:
                 target_src = cleaned or text
-                ws_parts = [p.strip() for p in re.split(r"\s+", target_src) if p.strip()]
+                ws_parts = [p.strip() for p in _WS_SPLIT_RE.split(target_src) if p.strip()]
                 if len(ws_parts) >= 2:
                     ws_cids: list[str] = []
                     for wp in ws_parts:
                         wh = self.lookup(attr_code, wp, category=category, brand_concept_id=brand_concept_id)
-                        if wh.matched and wh.concept_id and self._hit_allowed_by_policy(wh, pol):
+                        if wh.matched and wh.concept_id and self._hit_allowed_by_policy(wh, cpol):
                             if wh.concept_id not in ws_cids:
                                 ws_cids.append(wh.concept_id)
-                        elif isinstance(compact_map, Mapping):
+                        elif compact_map is not None:
                             wpn = self.normalize(wp, attr_code=attr_code)
                             ccid = str(compact_map.get(wpn) or "").strip()
                             if ccid in self.concepts and ccid not in ws_cids:
@@ -1425,8 +1798,14 @@ class V4PublicLexicon:
                     if len(ws_cids) >= 2:
                         res_cid, label = self._canonical_output_for(attr_code, multi_target)
                         return V4LexiconHit(True, res_cid, label, norm, "multi_whitespace_distinct", raw_concept_id=multi_target)
-                scan_pol = {**pol, "minScanSurfaceLen": max(2, int(pol.get("minScanSurfaceLen", 2)))}
-                scanned_concat = self._scan_clause_concepts(attr_code, target_src, category=category, policy=scan_pol, max_hits=6)
+                scanned_concat = self._scan_clause_concepts(
+                    attr_code,
+                    target_src,
+                    category=category,
+                    policy=cpol,
+                    max_hits=6,
+                    min_len_override=max(2, cpol.min_scan_surface_len),
+                )
                 distinct_scan_cids: list[str] = []
                 covered = 0
                 for s_st, s_en, scid, _ in scanned_concat:
@@ -1439,13 +1818,12 @@ class V4PublicLexicon:
                     return V4LexiconHit(True, res_cid, label, norm, "multi_concatenated_distinct", raw_concept_id=multi_target)
 
         # 4. Clause splitting & primary/secondary part selection (R4.2 #2)
-        clause_split = str(pol.get("clauseSplitRegex") or r"[,，;；。\n]+")
-        raw_clauses = [c.strip() for c in re.split(clause_split, text) if c.strip()]
+        raw_clauses = [c.strip() for c in cpol.clause_split_re.split(text) if c.strip()]
         if not raw_clauses:
             raw_clauses = [text]
 
-        primary_pats = [re.compile(str(p), re.IGNORECASE) for p in (pol.get("primaryPartPatterns") or ())]
-        secondary_pats = [re.compile(str(p), re.IGNORECASE) for p in (pol.get("secondaryPartPatterns") or ())]
+        primary_pats = cpol.primary_part_res
+        secondary_pats = cpol.secondary_part_res
 
         primary_clauses: list[str] = []
         neutral_clauses: list[str] = []
@@ -1470,26 +1848,21 @@ class V4PublicLexicon:
             elif secondary_clauses:
                 ordered_clauses = secondary_clauses[:1]
 
-        primary_label_strip_re: re.Pattern[str] | None = None
-        if primary_pats:
-            p_raws = [str(p).strip() for p in (pol.get("primaryPartPatterns") or ()) if str(p).strip()]
-            if p_raws:
-                primary_label_strip_re = re.compile(r"^(?:" + "|".join(p_raws) + r")(?:\s*[:：]\s*|\s+)", re.IGNORECASE)
+        primary_label_strip_re = cpol.primary_label_strip_re
 
         # Collect concepts from ordered non-secondary clauses
-        sub_split_pat = str(pol.get("subSplitRegex") or r"[/／、+＋及与和配-]+")
-        prefer_desc = bool(pol.get("preferMostSpecificAmongRelated", True))
-        allow_scan = bool(pol.get("allowSubstringScan", True))
+        prefer_desc = cpol.prefer_most_specific_among_related
+        allow_scan = cpol.allow_substring_scan
 
         clause_hits: list[tuple[str, str | None]] = []
         first_item_oov = False
         for cl in ordered_clauses:
             cl_clean = cl
-            if pol.get("stripParentheticals"):
-                cl_clean = re.sub(r"[（(][^()（）]{0,40}[)）]", " ", cl_clean).strip()
-            for pat in pol.get("stripNoisePatterns") or ():
-                cl_clean = re.sub(str(pat), " ", cl_clean, flags=re.IGNORECASE).strip()
-            cl_clean = re.sub(r"\s+", " ", cl_clean).strip(" ,，;；:：。·/-+、")
+            if cpol.strip_parentheticals:
+                cl_clean = _PAREN_STRIP_RE.sub(" ", cl_clean).strip()
+            for pat in cpol.strip_noise_patterns:
+                cl_clean = pat.sub(" ", cl_clean).strip()
+            cl_clean = _WHITESPACE_RE.sub(" ", cl_clean).strip(" ,，;；:：。·/-+、")
             if primary_label_strip_re is not None and cl_clean:
                 stripped_lbl = primary_label_strip_re.sub("", cl_clean).strip()
                 if stripped_lbl:
@@ -1497,18 +1870,18 @@ class V4PublicLexicon:
 
             # Try exact match on clause
             h_cl = self.lookup(attr_code, cl_clean or cl, category=category, brand_concept_id=brand_concept_id)
-            if h_cl.matched and h_cl.concept_id and self._hit_allowed_by_policy(h_cl, pol):
+            if h_cl.matched and h_cl.concept_id and self._hit_allowed_by_policy(h_cl, cpol):
                 clause_hits.append((h_cl.concept_id, h_cl.matched_surface or (cl_clean or cl)))
                 continue
 
             if use_unique_tail:
-                t_cl = self._lookup_unique_child_tail(attr_code, cl_clean or cl, category=category, policy=pol)
+                t_cl = self._lookup_unique_child_tail(attr_code, cl_clean or cl, category=category, policy=cpol)
                 if t_cl is not None and t_cl.matched and t_cl.concept_id:
                     clause_hits.append((t_cl.concept_id, t_cl.matched_surface or (cl_clean or cl)))
                     continue
 
             # Try sub-segments split by secondary delimiters
-            segs = [s.strip() for s in re.split(sub_split_pat, cl_clean or cl) if s.strip()]
+            segs = [s.strip() for s in cpol.sub_split_re.split(cl_clean or cl) if s.strip()]
             seg_hits: list[tuple[str, str | None]] = []
             if len(segs) >= 2:
                 if strict_first:
@@ -1529,17 +1902,17 @@ class V4PublicLexicon:
                     seg_clean = primary_label_strip_re.sub("", seg).strip() if primary_label_strip_re is not None else seg
                     seg_eff = seg_clean or seg
                     hs = self.lookup(attr_code, seg_eff, category=category, brand_concept_id=brand_concept_id)
-                    if hs.matched and hs.concept_id and self._hit_allowed_by_policy(hs, pol):
+                    if hs.matched and hs.concept_id and self._hit_allowed_by_policy(hs, cpol):
                         seg_hits.append((hs.concept_id, hs.matched_surface or seg_eff))
                     elif use_unique_tail:
-                        ts = self._lookup_unique_child_tail(attr_code, seg_eff, category=category, policy=pol)
+                        ts = self._lookup_unique_child_tail(attr_code, seg_eff, category=category, policy=cpol)
                         if ts is not None and ts.matched and ts.concept_id:
                             seg_hits.append((ts.concept_id, ts.matched_surface or seg_eff))
                         elif allow_scan:
-                            for _, _, scid, ssurf in self._scan_clause_concepts(attr_code, seg_eff, category=category, policy=pol, max_hits=3):
+                            for _, _, scid, ssurf in self._scan_clause_concepts(attr_code, seg_eff, category=category, policy=cpol, max_hits=3):
                                 seg_hits.append((scid, ssurf))
                     elif allow_scan:
-                        for _, _, scid, ssurf in self._scan_clause_concepts(attr_code, seg_eff, category=category, policy=pol, max_hits=3):
+                        for _, _, scid, ssurf in self._scan_clause_concepts(attr_code, seg_eff, category=category, policy=cpol, max_hits=3):
                             seg_hits.append((scid, ssurf))
                 if seg_hits:
                     clause_hits.extend(seg_hits)
@@ -1551,7 +1924,7 @@ class V4PublicLexicon:
 
             # Longest-first surface scan within clause
             if allow_scan:
-                for _, _, scid, ssurf in self._scan_clause_concepts(attr_code, cl_clean or cl, category=category, policy=pol, max_hits=4):
+                for _, _, scid, ssurf in self._scan_clause_concepts(attr_code, cl_clean or cl, category=category, policy=cpol, max_hits=4):
                     clause_hits.append((scid, ssurf))
             if strict_first and not clause_hits and is_multi_clause:
                 first_item_oov = True
@@ -1561,13 +1934,13 @@ class V4PublicLexicon:
             return V4LexiconHit(False, None, None, norm, "composite_first_item_oov")
 
         # 5. Composite pair synthesis (e.g. groupA + groupB -> composite target concept)
-        if clause_hits:
+        if clause_hits and cpol.composite_pair_rules:
             pair_cid = self._check_composite_pairs(
                 attr_code,
                 " ".join(ordered_clauses),
                 [cid for cid, _ in clause_hits],
                 category=category,
-                policy=pol,
+                policy=cpol,
             )
             if pair_cid is not None:
                 res_cid, label = self._canonical_output_for(attr_code, pair_cid)
@@ -1579,10 +1952,9 @@ class V4PublicLexicon:
         base_cid: str | None = None
         base_surf: str | None = None
         if clause_hits:
-            prio_list = [str(c).strip() for c in (pol.get("priorityConceptIds") or ()) if str(c).strip()]
-            if prio_list:
-                prio_rank = {cid: idx for idx, cid in enumerate(prio_list)}
-                base_cid, base_surf = min(clause_hits, key=lambda item: prio_rank.get(item[0], len(prio_list)))
+            if cpol.priority_rank:
+                prio_len = len(cpol.priority_rank)
+                base_cid, base_surf = min(clause_hits, key=lambda item: cpol.priority_rank.get(item[0], prio_len))
             else:
                 base_cid, base_surf = clause_hits[0]
             if prefer_desc:
@@ -1591,13 +1963,13 @@ class V4PublicLexicon:
                         base_cid, base_surf = other_cid, other_surf
 
         # 6. Composite feature synthesis (e.g. base concept + modifier feature -> child concept)
-        if pol.get("compositeFeatureRules"):
+        if cpol.composite_feature_rules:
             synth_cid = self._apply_composite_features(
                 attr_code,
                 base_cid,
                 " ".join(ordered_clauses) if primary_clauses else text,
                 category=category,
-                policy=pol,
+                policy=cpol,
             )
             if synth_cid is not None and synth_cid != base_cid:
                 base_cid = synth_cid
@@ -1614,7 +1986,7 @@ class V4PublicLexicon:
                 raw_concept_id=base_cid,
                 matched_surface=base_surf or label,
             )
-            if self._hit_allowed_by_policy(final_hit, pol):
+            if self._hit_allowed_by_policy(final_hit, cpol):
                 return final_hit
 
         return V4LexiconHit(False, None, None, norm, direct.reason or "oov")
@@ -1626,13 +1998,13 @@ class V4PublicLexicon:
         *,
         category: str | None = None,
         brand_concept_id: str | None = None,
-        policy: Mapping[str, Any] | None = None,
+        policy: Mapping[str, Any] | CompiledLexiconPolicy | None = None,
     ) -> V4LexiconHit | None:
         """Resolve `<LatinOfficial><TrailingCjkGloss>` strings via declarative policy without hardcoded terms."""
-        pol = dict(policy or {})
-        mode = str(pol.get("preferLatinOverCjkGlossMode") or "").strip().lower()
-        always_cats = {str(c).strip() for c in (pol.get("preferLatinOverCjkGlossAlwaysCategories") or ()) if str(c).strip()}
-        strip_on_oov = bool(pol.get("stripTrailingCjkGlossOnOov", False))
+        cpol = self._as_compiled_policy(policy, attr_code)
+        mode = cpol.prefer_latin_over_cjk_gloss_mode
+        always_cats = cpol.prefer_latin_over_cjk_gloss_always_cats
+        strip_on_oov = cpol.strip_trailing_cjk_gloss_on_oov
         if not mode and not always_cats and not strip_on_oov:
             return None
 
@@ -1641,18 +2013,14 @@ class V4PublicLexicon:
             return None
 
         # Strip declared trailing generic suffixes (e.g. collection/series markers) before script split
-        strip_sfxs = sorted(
-            dict.fromkeys(str(x).strip() for x in (pol.get("glossStripSuffixes") or ()) if str(x).strip()),
-            key=len,
-            reverse=True,
-        )
         cleaned = text
-        if strip_sfxs:
+        if cpol.gloss_strip_suffixes:
             changed = True
             while changed:
                 changed = False
-                for sfx in strip_sfxs:
-                    if len(cleaned) > len(sfx) and cleaned.casefold().endswith(sfx.casefold()):
+                c_low = cleaned.casefold()
+                for sfx, sfx_low in cpol.gloss_strip_suffixes:
+                    if len(cleaned) > len(sfx) and c_low.endswith(sfx_low):
                         rem = cleaned[: -len(sfx)].strip(" -_·/()（）")
                         if rem:
                             cleaned = rem
@@ -1705,12 +2073,8 @@ class V4PublicLexicon:
         # When the stripped Latin phrase itself is OOV (e.g. a modifier + official name), find longest scoped Latin concept
         if brand_concept_id:
             norm_lat = self.normalize(lat_part, attr_code=attr_code)
-            min_ascii = int(pol.get("glossSubMatchMinAsciiLen") or 3)
-            excl_keys = {
-                self.normalize(str(x), attr_code=attr_code)
-                for x in (pol.get("glossSubMatchExclude") or ())
-                if str(x).strip()
-            }
+            min_ascii = cpol.gloss_sub_match_min_ascii_len
+            excl_keys = cpol.gloss_sub_match_exclude
             if norm_lat:
                 suffix_cand: V4LexiconHit | None = None
                 sub_cand: V4LexiconHit | None = None
@@ -1741,16 +2105,16 @@ class V4PublicLexicon:
         text: str,
         *,
         category: str | None = None,
-        policy: Mapping[str, Any] | None = None,
+        policy: Mapping[str, Any] | CompiledLexiconPolicy | None = None,
     ) -> list[V4LexiconHit]:
         """Scan free/structured text for all non-overlapping concepts of a multi-value attribute."""
-        pol = dict(policy or {})
+        cpol = self._as_compiled_policy(policy, attr_code)
         hits_raw = self._scan_clause_concepts(
             attr_code,
             text,
             category=category,
-            policy=pol,
-            max_hits=int(pol.get("maxScanHits", 32)),
+            policy=cpol,
+            max_hits=cpol.max_scan_hits,
         )
         out: list[V4LexiconHit] = []
         seen_cids: set[str] = set()

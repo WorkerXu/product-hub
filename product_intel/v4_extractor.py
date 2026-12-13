@@ -13,6 +13,13 @@ from typing import Any
 
 from product_intel.model_client import ModelClient
 from product_intel.parsers import normalize_alias_key
+from product_intel.v4_compiled_rules import (
+    CompiledAttrParse,
+    CompiledDelimitedListConfig,
+    CompiledFallbackScan,
+    CompiledMaskConfig,
+    compile_lexicon_policy,
+)
 from product_intel.v4_lexicon import _LATIN_THEN_CJK_RE, _ascii_boundary_ok
 from product_intel.v4_parsers import (
     apply_pre_normalize_patterns,
@@ -37,6 +44,102 @@ from product_intel.v4_parsers import (
 )
 from product_intel.v4_profile import CompiledBranch, CompiledV4Profile
 from product_intel.v4_router import format_listing_for_prompt
+
+
+_BRAND_RESOLVE_POLICY = compile_lexicon_policy(
+    {"enablePhraseResolution": True, "subSplitRegex": r"[/／|｜]+", "allowSubstringScan": False}
+)
+_SCOPE_PART_SPLIT_RE = re.compile(r"[/／|｜()（）【】\[\]]+")
+_SCOPE_TOK_SPLIT_RE = re.compile(r"[\s/\-·&|]+")
+_LEAD_TAG_RE = re.compile(r"^[\[\(][^\]\)]{1,16}[\]\)]\s*")
+_EXPLAINED_SPLIT_RE = re.compile(r"[\s/|｜,，、;；]+")
+_SPAN_DIGITS_RE = re.compile(r"\d+(?:\.\d+)?")
+_NEXT_SPACE_TOK_RE = re.compile(r"^\s+([A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*)(?=$|\s|[^A-Za-z0-9\-_./])")
+_PREV_SPACE_TOK_RE = re.compile(r"(?:^|[^A-Za-z0-9\-_./])([A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*)\s+$")
+_STANDALONE_TOK_SPLIT_RE = re.compile(r"[\s,，;；()（）\[\]【】]+")
+_TAIL_TOK_SPLIT_RE = re.compile(r"[\s,，;；/／、()（）\[\]【】+＋:：]+")
+_DIGIT_RE = re.compile(r"\d")
+_ALPHA_RE = re.compile(r"[A-Za-z]")
+_CODE_EXT_CONT_RE = re.compile(r"^((?:[-_./][A-Za-z0-9]+)+)(?![A-Za-z0-9])")
+
+
+def _mask_literal_ci(
+    masked: str,
+    needle: str,
+    *,
+    ascii_word: bool = False,
+    skip_pre_res: tuple[re.Pattern[str], ...] = (),
+) -> str:
+    """Case-insensitive literal masking with spaces (zero dynamic regex compilation)."""
+    if not masked or not needle:
+        return masked
+    m_low = masked.lower()
+    n_low = needle.lower()
+    if len(m_low) != len(masked) or len(n_low) != len(needle):
+        pat = (
+            rf"(?<![A-Za-z0-9]){re.escape(needle)}(?![A-Za-z0-9])"
+            if ascii_word
+            else re.escape(needle)
+        )
+        if skip_pre_res:
+            def _cond_fb(m_obj: re.Match[str]) -> str:
+                pre = masked[max(0, m_obj.start() - 10) : m_obj.start()]
+                if any(rx.search(pre) for rx in skip_pre_res):
+                    return m_obj.group(0)
+                return " " * len(m_obj.group(0))
+            return re.sub(pat, _cond_fb, masked, flags=re.IGNORECASE)
+        return re.sub(pat, lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
+
+    first = m_low.find(n_low)
+    if first < 0:
+        return masked
+    n_len = len(n_low)
+    m_len = len(masked)
+    out: list[str] = []
+    last = 0
+    pos = first
+    while pos >= 0:
+        end = pos + n_len
+        ok = True
+        if ascii_word:
+            if pos > 0 and masked[pos - 1].isascii() and masked[pos - 1].isalnum():
+                ok = False
+            elif end < m_len and masked[end].isascii() and masked[end].isalnum():
+                ok = False
+        if ok and skip_pre_res:
+            pre = masked[max(0, pos - 10) : pos]
+            if any(rx.search(pre) for rx in skip_pre_res):
+                ok = False
+        if ok:
+            if pos > last:
+                out.append(masked[last:pos])
+            out.append(" " * n_len)
+            last = end
+            pos = m_low.find(n_low, end)
+        else:
+            pos = m_low.find(n_low, pos + 1)
+    if last == 0:
+        return masked
+    if last < m_len:
+        out.append(masked[last:])
+    return "".join(out)
+
+
+def _matches_prefix_or_suffix_short_num(val_norm: str, other_norm: str) -> bool:
+    """Fast equivalent of `re.fullmatch(rf'{re.escape(on)}\\d{{1,2}}', val) or ...`."""
+    olen = len(other_norm)
+    diff = len(val_norm) - olen
+    if diff != 1 and diff != 2:
+        return False
+    if val_norm.startswith(other_norm):
+        tail = val_norm[olen:]
+        if tail.isascii() and tail.isdigit():
+            return True
+    if val_norm.endswith(other_norm):
+        head = val_norm[:diff]
+        if head.isascii() and head.isdigit():
+            return True
+    return False
 
 
 def _make_missing_slot(code: str, *, reason: str | None = None) -> dict[str, Any]:
@@ -85,6 +188,8 @@ def _make_unverifiable_slot(
 
 
 def _fold_fn_for(compiled: CompiledV4Profile) -> Any:
+    if compiled.compiled_route is not None:
+        return compiled.compiled_route.fold_fn
     lex = compiled.lexicon
     extra_map = (compiled.global_config or {}).get("extraTradToSimpMap")
     extra_tbl = (
@@ -134,7 +239,7 @@ def _resolve_brand_concept_id(
                 "brand",
                 v_txt,
                 category=branch_cat,
-                policy={"enablePhraseResolution": True, "subSplitRegex": r"[/／|｜]+", "allowSubstringScan": False},
+                policy=_BRAND_RESOLVE_POLICY,
             )
             if hit.matched and hit.concept_id:
                 return hit.concept_id
@@ -147,19 +252,33 @@ def _check_part_and_local_context(
     attr: dict[str, Any],
     field_texts: dict[str, str],
     all_listing_text: str,
-    desc_fields: set[str],
+    desc_fields: set[str] | frozenset[str],
     fold_fn: Any = None,
+    *,
+    compiled_parse: CompiledAttrParse | None = None,
+    folded_all_listing: str | None = None,
 ) -> tuple[bool, str | None]:
     """Enforce declarative record-level, part-context, and local-context exclusion guards (R2.1/R2.2/R5.1)."""
     if slot.get("status") != "ok":
         return True, None
+    if compiled_parse is not None and not compiled_parse.has_part_or_local_checks:
+        return True, None
     pcfg = attr.get("parseConfig") or {}
-    folded_all = fold_fn(all_listing_text) if fold_fn is not None else all_listing_text
 
     # 1. Record-level exclusion (e.g. a record type lacking this physical part)
-    for ep in pcfg.get("excludeRecordPatterns") or []:
-        if ep and re.search(str(ep), folded_all, flags=re.IGNORECASE):
-            return False, "excluded_by_record_pattern"
+    if compiled_parse is not None:
+        if compiled_parse.exclude_record_patterns:
+            folded_all = folded_all_listing if folded_all_listing is not None else (fold_fn(all_listing_text) if fold_fn is not None else all_listing_text)
+            for erx in compiled_parse.exclude_record_patterns:
+                if erx.search(folded_all):
+                    return False, "excluded_by_record_pattern"
+    else:
+        excl_rec = pcfg.get("excludeRecordPatterns") or []
+        if excl_rec:
+            folded_all = folded_all_listing if folded_all_listing is not None else (fold_fn(all_listing_text) if fold_fn is not None else all_listing_text)
+            for ep in excl_rec:
+                if ep and re.search(str(ep), folded_all, flags=re.IGNORECASE):
+                    return False, "excluded_by_record_pattern"
 
     source = str(slot.get("source") or "")
     src_field = str(slot.get("sourceField") or "")
@@ -168,17 +287,33 @@ def _check_part_and_local_context(
     folded_field_name = fold_fn(src_field) if fold_fn is not None else src_field
 
     # 1b. Source-field exclusion (prevent declared source field names from leaking into unrelated slots)
-    excl_src_pats = [str(p) for p in (pcfg.get("excludeSourceFieldPatterns") or []) if str(p).strip()]
-    if excl_src_pats and folded_field_name:
-        if any(re.search(ep, folded_field_name, flags=re.IGNORECASE) for ep in excl_src_pats):
-            return False, "excluded_source_field"
+    if compiled_parse is not None:
+        if compiled_parse.exclude_source_field_patterns and folded_field_name:
+            if any(rx.search(folded_field_name) for rx in compiled_parse.exclude_source_field_patterns):
+                return False, "excluded_source_field"
+    else:
+        excl_src_pats = [str(p) for p in (pcfg.get("excludeSourceFieldPatterns") or []) if str(p).strip()]
+        if excl_src_pats and folded_field_name:
+            if any(re.search(ep, folded_field_name, flags=re.IGNORECASE) for ep in excl_src_pats):
+                return False, "excluded_source_field"
 
     # 2. Part-isolation guard (e.g. part-specific material/color must have part-specific field or local text cue)
-    req_part_pats = [str(p) for p in (pcfg.get("requirePartContextPatterns") or []) if str(p).strip()]
-    if req_part_pats:
-        part_field_pats = [str(p) for p in (pcfg.get("requirePartFieldPatterns") or []) if str(p).strip()]
-        hint_fields = {str(h).strip() for h in (pcfg.get("preferFieldOrder") or attr.get("sourceFieldHints") or []) if str(h).strip()}
-        nested_aliases = {normalize_alias_key(str(a)) for a in (pcfg.get("nestedKeyAliases") or []) if str(a).strip()}
+    req_part_res = (
+        compiled_parse.require_part_context_patterns
+        if compiled_parse is not None
+        else tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("requirePartContextPatterns") or []) if str(p).strip())
+    )
+    if req_part_res:
+        if compiled_parse is not None:
+            part_field_res = compiled_parse.require_part_field_patterns or req_part_res
+            hint_fields: Any = compiled_parse.hint_fields_set
+            nested_aliases: Any = compiled_parse.nested_key_aliases_norm
+            win_p = compiled_parse.part_context_win
+        else:
+            part_field_res = tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("requirePartFieldPatterns") or []) if str(p).strip()) or req_part_res
+            hint_fields = {str(h).strip() for h in (pcfg.get("preferFieldOrder") or attr.get("sourceFieldHints") or []) if str(h).strip()}
+            nested_aliases = {normalize_alias_key(str(a)) for a in (pcfg.get("nestedKeyAliases") or []) if str(a).strip()}
+            win_p = int(pcfg.get("partContextWindowChars") or 16)
 
         field_ok = False
         if src_field:
@@ -186,12 +321,11 @@ def _check_part_and_local_context(
                 field_ok = True
             elif "." in src_field and normalize_alias_key(src_field.rsplit(".", 1)[-1]) in nested_aliases:
                 field_ok = True
-            elif any(re.search(fp, folded_field_name, flags=re.IGNORECASE) for fp in (part_field_pats or req_part_pats)):
+            elif any(rx.search(folded_field_name) for rx in part_field_res):
                 field_ok = True
         if not field_ok:
             # Must have part context in span or within window around span in matched field
-            win = int(pcfg.get("partContextWindowChars") or 16)
-            span_ok = any(re.search(pp, folded_span, flags=re.IGNORECASE) for pp in req_part_pats)
+            span_ok = any(rx.search(folded_span) for rx in req_part_res)
             if not span_ok and src_field and src_field in field_texts and folded_span:
                 ftxt = fold_fn(nfkc_clean(field_texts[src_field])) if fold_fn is not None else nfkc_clean(field_texts[src_field])
                 f_low = ftxt.casefold()
@@ -202,54 +336,77 @@ def _check_part_and_local_context(
                     if idx < 0:
                         break
                     pos = idx + 1
-                    w_txt = ftxt[max(0, idx - win) : min(len(ftxt), idx + len(s_low) + win)]
-                    if any(re.search(pp, w_txt, flags=re.IGNORECASE) for pp in req_part_pats):
+                    w_txt = ftxt[max(0, idx - win_p) : min(len(ftxt), idx + len(s_low) + win_p)]
+                    if any(rx.search(w_txt) for rx in req_part_res):
                         span_ok = True
                         break
             if not span_ok:
                 return False, "missing_part_context"
 
     # 3. Local-context exclusion (e.g. secondary-part or adjacent qualifier must not leak into target slot)
-    excl_local_pats = [str(p) for p in (pcfg.get("excludeLocalContextPatterns") or []) if str(p).strip()]
-    excl_prefix_pats = [str(p) for p in (pcfg.get("excludeLocalPrefixPatterns") or []) if str(p).strip()]
-    excl_suffix_pats = [str(p) for p in (pcfg.get("excludeLocalSuffixPatterns") or []) if str(p).strip()]
-    excl_span_pats = [str(p) for p in (pcfg.get("excludeSpanPatterns") or []) if str(p).strip()]
-    bypass_span_pats = [str(p) for p in (pcfg.get("bypassLocalExcludeIfSpanPatterns") or []) if str(p).strip()]
-    cond_local_specs = [c for c in (pcfg.get("conditionalLocalExcludes") or []) if isinstance(c, dict)]
-    check_all_src = bool(pcfg.get("checkLocalExcludeAllSources", False))
-    if (excl_local_pats or excl_prefix_pats or excl_suffix_pats or excl_span_pats or cond_local_specs) and (
+    if compiled_parse is not None:
+        has_local = compiled_parse.has_local_exclude_rules
+        check_all_src = compiled_parse.check_local_exclude_all_sources
+    else:
+        has_local = bool(
+            (pcfg.get("excludeLocalContextPatterns") or [])
+            or (pcfg.get("excludeLocalPrefixPatterns") or [])
+            or (pcfg.get("excludeLocalSuffixPatterns") or [])
+            or (pcfg.get("excludeSpanPatterns") or [])
+            or (pcfg.get("conditionalLocalExcludes") or [])
+        )
+        check_all_src = bool(pcfg.get("checkLocalExcludeAllSources", False))
+
+    if has_local and (
         check_all_src
         or (source == "text" and (not src_field or src_field in desc_fields or src_field == "text"))
     ):
-        win = int(pcfg.get("localContextWindowChars") or 8)
-        pre_win = int(pcfg.get("localPrefixWindowChars") or 6)
-        suf_win = int(pcfg.get("localSuffixWindowChars") or 8)
-        excl_res = [re.compile(p, re.IGNORECASE) for p in excl_local_pats]
-        pre_res = [re.compile(p, re.IGNORECASE) for p in excl_prefix_pats]
-        suf_res = [re.compile(p, re.IGNORECASE) for p in excl_suffix_pats]
-        span_res = [re.compile(p, re.IGNORECASE) for p in excl_span_pats]
+        if compiled_parse is not None:
+            win = compiled_parse.local_context_win
+            pre_win = compiled_parse.local_prefix_win
+            suf_win = compiled_parse.local_suffix_win
+            excl_res = compiled_parse.exclude_local_context_patterns
+            pre_res = compiled_parse.exclude_local_prefix_patterns
+            suf_res = compiled_parse.exclude_local_suffix_patterns
+            span_res = compiled_parse.exclude_span_patterns
+            bypass_res = compiled_parse.bypass_local_exclude_if_span_patterns
+            active_cond_rules = [
+                (cr.prefix_res, cr.suffix_res, cr.prefix_win, cr.suffix_win)
+                for cr in compiled_parse.conditional_local_excludes
+                if not cr.span_res or any(rx.search(folded_span) for rx in cr.span_res)
+            ]
+        else:
+            win = int(pcfg.get("localContextWindowChars") or 8)
+            pre_win = int(pcfg.get("localPrefixWindowChars") or 6)
+            suf_win = int(pcfg.get("localSuffixWindowChars") or 8)
+            excl_res = tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("excludeLocalContextPatterns") or []) if str(p).strip())
+            pre_res = tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("excludeLocalPrefixPatterns") or []) if str(p).strip())
+            suf_res = tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("excludeLocalSuffixPatterns") or []) if str(p).strip())
+            span_res = tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("excludeSpanPatterns") or []) if str(p).strip())
+            bypass_res = tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("bypassLocalExcludeIfSpanPatterns") or []) if str(p).strip())
+            active_cond_rules = []
+            for cond in pcfg.get("conditionalLocalExcludes") or []:
+                if not isinstance(cond, dict):
+                    continue
+                sp_pats = [str(p) for p in (cond.get("spanPatterns") or []) if str(p).strip()]
+                if sp_pats and not any(re.search(sp, folded_span, flags=re.IGNORECASE) for sp in sp_pats):
+                    continue
+                c_pre = tuple(re.compile(str(p), re.IGNORECASE) for p in (cond.get("prefixPatterns") or []) if str(p).strip())
+                c_suf = tuple(re.compile(str(p), re.IGNORECASE) for p in (cond.get("suffixPatterns") or []) if str(p).strip())
+                if c_pre or c_suf:
+                    active_cond_rules.append(
+                        (
+                            c_pre,
+                            c_suf,
+                            int(cond.get("prefixWindowChars") or pre_win),
+                            int(cond.get("suffixWindowChars") or suf_win),
+                        )
+                    )
 
         if any(rx.search(folded_span) for rx in span_res):
             return False, "excluded_local_context"
 
-        active_cond_rules: list[tuple[list[re.Pattern[str]], list[re.Pattern[str]], int, int]] = []
-        for cond in cond_local_specs:
-            sp_pats = [str(p) for p in (cond.get("spanPatterns") or []) if str(p).strip()]
-            if sp_pats and not any(re.search(sp, folded_span, flags=re.IGNORECASE) for sp in sp_pats):
-                continue
-            c_pre = [re.compile(str(p), re.IGNORECASE) for p in (cond.get("prefixPatterns") or []) if str(p).strip()]
-            c_suf = [re.compile(str(p), re.IGNORECASE) for p in (cond.get("suffixPatterns") or []) if str(p).strip()]
-            if c_pre or c_suf:
-                active_cond_rules.append(
-                    (
-                        c_pre,
-                        c_suf,
-                        int(cond.get("prefixWindowChars") or pre_win),
-                        int(cond.get("suffixWindowChars") or suf_win),
-                    )
-                )
-
-        span_bypasses_local = bool(bypass_span_pats and any(re.search(bp, folded_span, flags=re.IGNORECASE) for bp in bypass_span_pats))
+        span_bypasses_local = bool(bypass_res and any(rx.search(folded_span) for rx in bypass_res))
         if not span_bypasses_local:
             span_self_excluded = any(rx.search(folded_span) for rx in excl_res)
 
@@ -267,15 +424,18 @@ def _check_part_and_local_context(
                     occ_spans.append((idx, idx + len(s_low)))
                 if occ_spans:
                     def _occ_excluded(st_i: int, en_i: int) -> bool:
-                        fw = ftxt[max(0, st_i - win) : min(len(ftxt), en_i + win)]
-                        bw = ftxt[max(0, st_i - pre_win) : st_i]
-                        aw = ftxt[en_i : min(len(ftxt), en_i + suf_win)]
-                        if excl_res and any(rx.search(fw) for rx in excl_res):
-                            return True
-                        if pre_res and any(rx.search(bw) for rx in pre_res):
-                            return True
-                        if suf_res and any(rx.search(aw) for rx in suf_res):
-                            return True
+                        if excl_res:
+                            fw = ftxt[max(0, st_i - win) : min(len(ftxt), en_i + win)]
+                            if any(rx.search(fw) for rx in excl_res):
+                                return True
+                        if pre_res:
+                            bw = ftxt[max(0, st_i - pre_win) : st_i]
+                            if any(rx.search(bw) for rx in pre_res):
+                                return True
+                        if suf_res:
+                            aw = ftxt[en_i : min(len(ftxt), en_i + suf_win)]
+                            if any(rx.search(aw) for rx in suf_res):
+                                return True
                         for c_pre, c_suf, c_pw, c_sw in active_cond_rules:
                             if c_pre:
                                 cbw = ftxt[max(0, st_i - c_pw) : st_i]
@@ -341,7 +501,7 @@ def _collect_scope_attr_surfaces(
         if not clean:
             return
         raw_items.append(clean)
-        for part in re.split(r"[/／|｜()（）【】\[\]]+", clean):
+        for part in _SCOPE_PART_SPLIT_RE.split(clean):
             p = part.strip(" -_·")
             if p and p != clean:
                 raw_items.append(p)
@@ -368,11 +528,17 @@ def _collect_scope_attr_surfaces(
                 _add_with_parts(v)
         # 3. Lexicon surfaces for resolved brand concept
         if sc_code == "brand" and brand_cid and lex is not None:
-            for bs in lex.brand_surfaces_for(brand_cid):
-                _add_with_parts(bs)
+            for bs_norm in lex.brand_surfaces_norm_for(brand_cid):
+                # Already R9.1-normalized (+ hyphen/middle-dot variants); add directly below
+                pass
 
     normed: list[str] = []
     seen: set[str] = set()
+    if brand_cid and lex is not None and "brand" in scope_codes:
+        for bn in lex.brand_surfaces_norm_for(brand_cid):
+            if bn not in seen:
+                seen.add(bn)
+                normed.append(bn)
     for item in raw_items:
         nk = lex.normalize(item) if lex is not None else nfkc_clean(item).casefold()
         if len(nk) < 2:
@@ -421,7 +587,7 @@ def _find_scope_attr_spans_in_norm_text(
     pos = 0
     while pos < n_len and norm_text[pos] in " \t/|·-:,":
         pos += 1
-    m_lead_tag = re.match(r"^[\[\(][^\]\)]{1,16}[\]\)]\s*", norm_text[pos:])
+    m_lead_tag = _LEAD_TAG_RE.match(norm_text[pos:])
     if m_lead_tag:
         inner_tag = norm_text[pos + 1 : pos + m_lead_tag.end()].strip("[]() ")
         if inner_tag not in scope_surfaces_norm:
@@ -632,7 +798,7 @@ def _check_scope_attr_span_guard(
     # Only reject when the slot actually touches/lives inside a scope-attr span (avoid rejecting valid synonyms not literally in field)
     scope_tokens: set[str] = set(scope_surfaces)
     for bs in scope_surfaces:
-        for tok in re.split(r"[\s/\-·&|]+", bs):
+        for tok in _SCOPE_TOK_SPLIT_RE.split(bs):
             if len(tok) >= 2:
                 scope_tokens.add(tok)
     touches_scope = any(nd in scope_tokens or any(nd in bs for bs in scope_surfaces) for nd in needles)
@@ -647,21 +813,33 @@ def _check_cross_attr_span_exclusion(
     final_attrs: dict[str, dict[str, Any]],
     field_texts: dict[str, str],
     fold_fn: Any = None,
+    *,
+    compiled_parse: CompiledAttrParse | None = None,
 ) -> tuple[bool, str | None]:
     """Declarative cross-attribute span containment guard (prevents compound slot spans leaking into sibling slots)."""
     if slot.get("status") != "ok":
         return True, None
-    pcfg = attr.get("parseConfig") or {}
-    cfg = pcfg.get("excludeIfContainedInAttrSpan")
-    if not isinstance(cfg, dict):
-        return True, None
-    target_code = str(cfg.get("attr") or "").strip()
-    if not target_code:
-        return True, None
+    if compiled_parse is not None:
+        ccfg = compiled_parse.cross_attr_exclusion
+        if ccfg is None:
+            return True, None
+        target_code = ccfg.target_code
+        only_non_derived = ccfg.only_when_target_non_derived
+    else:
+        pcfg = attr.get("parseConfig") or {}
+        cfg = pcfg.get("excludeIfContainedInAttrSpan")
+        if not isinstance(cfg, dict):
+            return True, None
+        target_code = str(cfg.get("attr") or "").strip()
+        if not target_code:
+            return True, None
+        only_non_derived = bool(cfg.get("onlyWhenTargetIsNonDerived", True))
+        ccfg = None
+
     target_slot = final_attrs.get(target_code)
     if not target_slot or target_slot.get("status") != "ok":
         return True, None
-    if cfg.get("onlyWhenTargetIsNonDerived", True) and target_slot.get("source") == "derived":
+    if only_non_derived and target_slot.get("source") == "derived":
         return True, None
 
     s_span_raw = str(slot.get("span") or slot.get("value") or "").strip()
@@ -671,12 +849,19 @@ def _check_cross_attr_span_exclusion(
     s_span = fold_fn(nfkc_clean(s_span_raw)) if fold_fn is not None else nfkc_clean(s_span_raw)
     t_span = fold_fn(nfkc_clean(t_span_raw)) if fold_fn is not None else nfkc_clean(t_span_raw)
 
-    skip_pats = [str(p) for p in (cfg.get("skipIfSpanMatchesPatterns") or []) if str(p).strip()]
-    if skip_pats and any(re.search(sp, s_span, flags=re.IGNORECASE) for sp in skip_pats):
-        return True, None
-    excl_t_pats = [str(p) for p in (cfg.get("excludeTargetSpanPatterns") or []) if str(p).strip()]
-    if excl_t_pats and any(re.search(ep, t_span, flags=re.IGNORECASE) for ep in excl_t_pats):
-        return True, None
+    if ccfg is not None:
+        if ccfg.skip_span_res and any(rx.search(s_span) for rx in ccfg.skip_span_res):
+            return True, None
+        if ccfg.excl_target_span_res and any(rx.search(t_span) for rx in ccfg.excl_target_span_res):
+            return True, None
+    else:
+        cfg = (attr.get("parseConfig") or {}).get("excludeIfContainedInAttrSpan") or {}
+        skip_pats = [str(p) for p in (cfg.get("skipIfSpanMatchesPatterns") or []) if str(p).strip()]
+        if skip_pats and any(re.search(sp, s_span, flags=re.IGNORECASE) for sp in skip_pats):
+            return True, None
+        excl_t_pats = [str(p) for p in (cfg.get("excludeTargetSpanPatterns") or []) if str(p).strip()]
+        if excl_t_pats and any(re.search(ep, t_span, flags=re.IGNORECASE) for ep in excl_t_pats):
+            return True, None
 
     s_loose = normalize_loose(s_span)
     t_loose = normalize_loose(t_span)
@@ -684,13 +869,19 @@ def _check_cross_attr_span_exclusion(
         return True, None
 
     strict_super = len(t_loose) > len(s_loose)
-    req_t_pats = [str(p) for p in (cfg.get("requireTargetSpanPatterns") or []) if str(p).strip()]
-    t_pat_hit = bool(req_t_pats and any(re.search(tp, t_span, flags=re.IGNORECASE) for tp in req_t_pats))
-    t_cids = {str(c).strip() for c in (cfg.get("orTargetConceptIds") or []) if str(c).strip()}
-    t_cid_hit = bool(t_cids and str(target_slot.get("conceptId") or "") in t_cids)
-    t_field_pats = [str(p) for p in (cfg.get("orTargetFieldPatterns") or []) if str(p).strip()]
     t_src_field = str(target_slot.get("sourceField") or "")
-    t_field_hit = bool(t_field_pats and t_src_field and any(re.search(fp, t_src_field, flags=re.IGNORECASE) for fp in t_field_pats))
+    if ccfg is not None:
+        t_pat_hit = bool(ccfg.req_target_span_res and any(rx.search(t_span) for rx in ccfg.req_target_span_res))
+        t_cid_hit = bool(ccfg.or_target_cids and str(target_slot.get("conceptId") or "") in ccfg.or_target_cids)
+        t_field_hit = bool(ccfg.or_target_field_res and t_src_field and any(rx.search(t_src_field) for rx in ccfg.or_target_field_res))
+    else:
+        cfg = (attr.get("parseConfig") or {}).get("excludeIfContainedInAttrSpan") or {}
+        req_t_pats = [str(p) for p in (cfg.get("requireTargetSpanPatterns") or []) if str(p).strip()]
+        t_pat_hit = bool(req_t_pats and any(re.search(tp, t_span, flags=re.IGNORECASE) for tp in req_t_pats))
+        t_cids = {str(c).strip() for c in (cfg.get("orTargetConceptIds") or []) if str(c).strip()}
+        t_cid_hit = bool(t_cids and str(target_slot.get("conceptId") or "") in t_cids)
+        t_field_pats = [str(p) for p in (cfg.get("orTargetFieldPatterns") or []) if str(p).strip()]
+        t_field_hit = bool(t_field_pats and t_src_field and any(re.search(fp, t_src_field, flags=re.IGNORECASE) for fp in t_field_pats))
 
     if not (strict_super or t_pat_hit or t_cid_hit or t_field_hit):
         return True, None
@@ -698,12 +889,47 @@ def _check_cross_attr_span_exclusion(
     s_src_field = str(slot.get("sourceField") or "")
     if s_src_field and s_src_field in field_texts:
         ftxt = fold_fn(nfkc_clean(field_texts[s_src_field])) if fold_fn is not None else nfkc_clean(field_texts[s_src_field])
-        rem_ftxt = re.sub(re.escape(t_span), " ", ftxt, flags=re.IGNORECASE)
+        rem_ftxt = _mask_literal_ci(ftxt, t_span)
         if s_loose in normalize_loose(rem_ftxt):
             return True, None
         return False, "contained_in_other_attr_span"
 
     return False, "contained_in_other_attr_span"
+
+
+def _recover_verbatim_span_in_field(
+    needle: str,
+    source_field: str,
+    field_texts: dict[str, str],
+    lex: Any,
+    *,
+    attr_code: str,
+) -> tuple[str, list[int] | None]:
+    """Recover exact original unfolded verbatim substring & codepoint span `[start, end]` from `field_texts[source_field]`."""
+    raw_ft = field_texts.get(source_field, "") if source_field else ""
+    clean_needle = str(needle or "").strip()
+    if not clean_needle or not raw_ft:
+        return clean_needle, None
+    pos = raw_ft.find(clean_needle)
+    if pos >= 0:
+        return raw_ft[pos : pos + len(clean_needle)], [pos, pos + len(clean_needle)]
+    low_ft = raw_ft.lower()
+    low_nd = clean_needle.lower()
+    if len(low_ft) == len(raw_ft) and len(low_nd) == len(clean_needle):
+        pos_ci = low_ft.find(low_nd)
+        if pos_ci >= 0:
+            return raw_ft[pos_ci : pos_ci + len(clean_needle)], [pos_ci, pos_ci + len(clean_needle)]
+    if lex is not None:
+        norm_nd = lex.normalize(clean_needle, attr_code=attr_code)
+        if norm_nd:
+            norm_ft, span_map = lex.normalize_with_spans(raw_ft, attr_code=attr_code)
+            if norm_ft and span_map:
+                npos = norm_ft.find(norm_nd)
+                if npos >= 0 and (npos + len(norm_nd)) <= len(span_map):
+                    o_start = span_map[npos][0]
+                    o_end = span_map[npos + len(norm_nd) - 1][1]
+                    return raw_ft[o_start:o_end], [o_start, o_end]
+    return clean_needle, None
 
 
 def _normalize_slot_with_lexicon(
@@ -713,6 +939,8 @@ def _normalize_slot_with_lexicon(
     slot: dict[str, Any],
     *,
     brand_cid: str | None = None,
+    compiled_parse: CompiledAttrParse | None = None,
+    oov_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Normalize and gate an extracted slot strictly against the configured public lexicon."""
     lex = compiled.lexicon
@@ -720,7 +948,7 @@ def _normalize_slot_with_lexicon(
         return slot
     code = str(attr["code"])
     pcfg = attr.get("parseConfig") or {}
-    lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
+    lex_pol: Any = compiled_parse.lexicon_policy if compiled_parse is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
     multi = bool(attr.get("multiValue"))
 
     # 1. Open-value attributes validated against open_value_rules.json
@@ -728,18 +956,28 @@ def _normalize_slot_with_lexicon(
         raw_v = slot.get("value")
         if raw_v is None or not isinstance(raw_v, str):
             return _make_missing_slot(code, reason="invalid_open_type")
-        ok, _cleaned, reason = lex.validate_open_value(
-            code,
-            raw_v,
-            strip_prefix_regex=pcfg.get("openStripPrefixRegex"),
-            strip_trailing_token_regex=pcfg.get("openStripTrailingTokenRegex"),
-        )
+        if compiled_parse is not None:
+            ok, _cleaned, reason = lex.validate_open_value(
+                code,
+                raw_v,
+                strip_prefix_re=compiled_parse.open_strip_prefix_re,
+                strip_trailing_token_re=compiled_parse.open_strip_trailing_token_re,
+            )
+            rej_keys = compiled_parse.reject_lexicon_concept_attrs_keys
+        else:
+            ok, _cleaned, reason = lex.validate_open_value(
+                code,
+                raw_v,
+                strip_prefix_regex=pcfg.get("openStripPrefixRegex"),
+                strip_trailing_token_regex=pcfg.get("openStripTrailingTokenRegex"),
+            )
+            rej_attrs = pcfg.get("rejectLexiconConceptAttrs") or []
+            rej_keys = lex.attr_norm_keys(rej_attrs) if rej_attrs else frozenset()
         if not ok:
             return _make_missing_slot(code, reason=f"invalid_open_value:{reason}")
-        rej_attrs = pcfg.get("rejectLexiconConceptAttrs") or []
-        if rej_attrs:
+        if rej_keys:
             nk = lex.normalize(raw_v, attr_code=code)
-            if nk in lex.attr_norm_keys(rej_attrs):
+            if nk in rej_keys:
                 return _make_missing_slot(code, reason="open_value_matches_concept_word")
         return slot
 
@@ -749,6 +987,7 @@ def _normalize_slot_with_lexicon(
         canon_vals: list[str] = []
         cid_list: list[str] = []
         seen_cids: set[str] = set()
+        seen_oov_atoms: set[str] = set()
         for item in vals_in:
             h = lex.resolve_phrase(code, item, category=branch_cat, policy=lex_pol)
             if h.matched and h.concept_id and h.canonical_label:
@@ -757,11 +996,55 @@ def _normalize_slot_with_lexicon(
                     cid_list.append(h.concept_id)
                     canon_vals.append(h.canonical_label)
                 continue
-            for sh in lex.scan_multi_concepts(code, str(item), category=branch_cat, policy=lex_pol):
-                if sh.concept_id and sh.canonical_label and sh.concept_id not in seen_cids:
-                    seen_cids.add(sh.concept_id)
-                    cid_list.append(sh.concept_id)
-                    canon_vals.append(sh.canonical_label)
+            scan_hits = lex.scan_multi_concepts(code, str(item), category=branch_cat, policy=lex_pol)
+            if scan_hits:
+                for sh in scan_hits:
+                    if sh.concept_id and sh.canonical_label and sh.concept_id not in seen_cids:
+                        seen_cids.add(sh.concept_id)
+                        cid_list.append(sh.concept_id)
+                        canon_vals.append(sh.canonical_label)
+            elif oov_out is not None:
+                raw_atom = str(item or "").strip()
+                if raw_atom and raw_atom not in seen_oov_atoms:
+                    seen_oov_atoms.add(raw_atom)
+                    oov_out.append(
+                        {
+                            "attrCode": code,
+                            "rawValue": raw_atom,
+                            "spanHint": raw_atom,
+                            "missReason": f"lexicon_{h.reason}",
+                            "isMultiAtom": True,
+                        }
+                    )
+        # Also inspect slot["rawValue"] for OOV atoms already filtered out during _parse_slot_value
+        if oov_out is not None and isinstance(slot.get("rawValue"), list):
+            for raw_it in slot["rawValue"]:
+                raw_atom = str(raw_it or "").strip()
+                if not raw_atom or raw_atom in seen_oov_atoms:
+                    continue
+                if is_unknown_value(
+                    raw_atom,
+                    unknown_sentinels=compiled.unknown_sentinels,
+                    default_negative_sentinels=compiled.default_negative_sentinels,
+                    attr_parse_cfg=pcfg,
+                    compiled_parse=compiled_parse,
+                ) or is_explicit_other(raw_atom, compiled.explicit_other_tokens):
+                    continue
+                rh = lex.resolve_phrase(code, raw_atom, category=branch_cat, policy=lex_pol)
+                if rh.matched and rh.concept_id:
+                    continue
+                if lex.scan_multi_concepts(code, raw_atom, category=branch_cat, policy=lex_pol):
+                    continue
+                seen_oov_atoms.add(raw_atom)
+                oov_out.append(
+                    {
+                        "attrCode": code,
+                        "rawValue": raw_atom,
+                        "spanHint": raw_atom,
+                        "missReason": f"lexicon_{rh.reason}",
+                        "isMultiAtom": True,
+                    }
+                )
         if not canon_vals:
             return _make_missing_slot(code, reason="oov_multi_dropped")
         slot["value"] = canon_vals
@@ -775,16 +1058,37 @@ def _normalize_slot_with_lexicon(
     if not val_str:
         return _make_missing_slot(code, reason="empty_value")
 
-    rej_lex_attrs = pcfg.get("rejectLexiconAttrs") or []
-    if rej_lex_attrs:
+    rej_lex_keys = (
+        compiled_parse.reject_lexicon_attrs_keys
+        if compiled_parse is not None
+        else (lex.attr_norm_keys(pcfg.get("rejectLexiconAttrs") or []) if pcfg.get("rejectLexiconAttrs") else frozenset())
+    )
+    if rej_lex_keys:
         # Reject pure category/style/brand words ONLY if they are not an exact valid concept for THIS attr+brand
         direct_self = lex.lookup(code, val_str, category=branch_cat, brand_concept_id=brand_cid)
         if not direct_self.matched:
             nk_val = lex.normalize(val_str, attr_code=code)
-            if nk_val in lex.attr_norm_keys(rej_lex_attrs):
+            if nk_val in rej_lex_keys:
                 return _make_missing_slot(code, reason="rejected_lexicon_attr_word")
 
-    preserve_surface = bool(lex_pol.get("preserveMatchedSurface", False))
+    if compiled_parse is not None:
+        cpol = compiled_parse.lexicon_policy
+        preserve_surface = cpol.preserve_matched_surface
+        prefer_brand_stripped = cpol.prefer_brand_stripped_lexicon_hit
+        try_raw_fb = cpol.try_raw_value_fallback
+        try_span_fb = cpol.try_span_fallback
+        strict_first_comp = cpol.strict_first_item_on_composite
+        prefer_longer_enc = cpol.prefer_longer_enclosing_surface
+        prefer_span_first_comp = cpol.prefer_span_first_listed_on_composite
+    else:
+        preserve_surface = bool(lex_pol.get("preserveMatchedSurface", False))
+        prefer_brand_stripped = bool(lex_pol.get("preferBrandStrippedLexiconHit", True))
+        try_raw_fb = bool(lex_pol.get("tryRawValueFallback", True))
+        try_span_fb = bool(lex_pol.get("trySpanFallback", True))
+        strict_first_comp = bool(lex_pol.get("strictFirstItemOnComposite", False))
+        prefer_longer_enc = bool(lex_pol.get("preferLongerEnclosingSurface", False))
+        prefer_span_first_comp = bool(lex_pol.get("preferSpanFirstListedOnComposite", False))
+
     fold_fn = _fold_fn_for(compiled)
     hit = lex.resolve_phrase(code, val_str, category=branch_cat, brand_concept_id=brand_cid, policy=lex_pol)
     if not hit.matched and fold_fn is not None:
@@ -810,10 +1114,12 @@ def _normalize_slot_with_lexicon(
         if b_surfaces:
             stripped_res = apply_text_cleaners(
                 val_str,
-                {**pcfg, "stripLatinParentPrefix": True},
+                pcfg,
                 parent_values=b_surfaces,
                 unknown_sentinels=compiled.unknown_sentinels,
                 fold_fn=lex.fold_trad_to_simp,
+                compiled_parse=compiled_parse,
+                strip_latin_parent_prefix_override=True,
             )
             if stripped_res["status"] == "ok" and stripped_res.get("value") and stripped_res["value"] != val_str:
                 stripped_hit = lex.resolve_phrase(
@@ -832,12 +1138,12 @@ def _normalize_slot_with_lexicon(
                 )
                 if stripped_gloss is not None and stripped_gloss.matched:
                     stripped_hit = stripped_gloss
-                if stripped_hit.matched and (not hit.matched or lex_pol.get("preferBrandStrippedLexiconHit", True)):
+                if stripped_hit.matched and (not hit.matched or prefer_brand_stripped):
                     hit = stripped_hit
 
     hit_overridden_from_span = False
     # Also try rawValue / span if primary value failed (e.g. bilingual brand typo or stripped descriptive phrase)
-    if not hit.matched and lex_pol.get("tryRawValueFallback", True):
+    if not hit.matched and try_raw_fb:
         raw_v = slot.get("rawValue")
         if isinstance(raw_v, str) and raw_v.strip() and raw_v.strip() != val_str:
             hit = lex.resolve_phrase(code, raw_v.strip(), category=branch_cat, brand_concept_id=brand_cid, policy=lex_pol)
@@ -850,7 +1156,7 @@ def _normalize_slot_with_lexicon(
             )
             if raw_gloss is not None and raw_gloss.matched:
                 hit = raw_gloss
-    if not hit.matched and lex_pol.get("trySpanFallback", True):
+    if not hit.matched and try_span_fb:
         sp_v = str(slot.get("span") or "").strip()
         if sp_v and sp_v != val_str:
             hit = lex.resolve_phrase(code, sp_v, category=branch_cat, brand_concept_id=brand_cid, policy=lex_pol)
@@ -873,16 +1179,26 @@ def _normalize_slot_with_lexicon(
             sp_hit = lex.resolve_phrase(code, sp_folded, category=branch_cat, brand_concept_id=brand_cid, policy=lex_pol)
             if (
                 not sp_hit.matched
-                and lex_pol.get("strictFirstItemOnComposite")
+                and strict_first_comp
                 and sp_hit.reason == "composite_first_item_oov"
             ):
+                if oov_out is not None:
+                    oov_out.append(
+                        {
+                            "attrCode": code,
+                            "rawValue": sp_v,
+                            "spanHint": sp_v,
+                            "missReason": "lexicon_composite_first_item_oov",
+                            "isMultiAtom": False,
+                        }
+                    )
                 return _make_missing_slot(code, reason="lexicon_composite_first_item_oov")
             if sp_hit.matched and sp_hit.concept_id and sp_hit.canonical_label:
                 if lex.is_descendant(sp_hit.concept_id, hit.concept_id):
                     hit = sp_hit
                     hit_overridden_from_span = True
                 elif (
-                    lex_pol.get("preferLongerEnclosingSurface")
+                    prefer_longer_enc
                     and sp_hit.concept_id != hit.concept_id
                 ):
                     val_nk = lex.normalize(hit.matched_surface or val_str, attr_code=code)
@@ -892,7 +1208,7 @@ def _normalize_slot_with_lexicon(
                         hit_overridden_from_span = True
                 if (
                     not hit_overridden_from_span
-                    and lex_pol.get("preferSpanFirstListedOnComposite")
+                    and prefer_span_first_comp
                     and sp_hit.concept_id != hit.concept_id
                     and not lex.are_hierarchically_related(sp_hit.concept_id, hit.concept_id)
                 ):
@@ -921,6 +1237,19 @@ def _normalize_slot_with_lexicon(
                 slot["parsedValue"] = out_label
         return slot
 
+    if oov_out is not None:
+        raw_orig = slot.get("rawValue")
+        raw_str = str(raw_orig).strip() if isinstance(raw_orig, str) and raw_orig.strip() else val_str
+        sp_hint = str(slot.get("span") or "").strip() or raw_str
+        oov_out.append(
+            {
+                "attrCode": code,
+                "rawValue": raw_str,
+                "spanHint": sp_hint,
+                "missReason": f"lexicon_{hit.reason}",
+                "isMultiAtom": False,
+            }
+        )
     return _make_missing_slot(code, reason=f"lexicon_{hit.reason}")
 
 
@@ -933,14 +1262,20 @@ def _check_refinement_with_lexicon(
     parse_cfg: dict[str, Any],
     *,
     brand_cid: str | None = None,
+    compiled_parse: CompiledAttrParse | None = None,
 ) -> str:
     """Hierarchy-aware refinement check using public lexicon DAG when available, falling back to config rules."""
     lex = compiled.lexicon
     if lex is not None and not lex.is_open_value_attr(attr_code):
-        lex_pol = dict(parse_cfg.get("lexiconResolvePolicy") or {})
+        lex_pol: Any = compiled_parse.lexicon_policy if compiled_parse is not None else dict(parse_cfg.get("lexiconResolvePolicy") or {})
+        has_gloss = (
+            bool(compiled_parse.lexicon_policy.prefer_latin_over_cjk_gloss_mode or compiled_parse.lexicon_policy.strip_trailing_cjk_gloss_on_oov)
+            if compiled_parse is not None
+            else bool(lex_pol.get("preferLatinOverCjkGlossMode") or lex_pol.get("stripTrailingCjkGlossOnOov"))
+        )
 
         def _resolve_one(raw_v: str) -> Any:
-            if lex_pol.get("preferLatinOverCjkGlossMode") or lex_pol.get("stripTrailingCjkGlossOnOov"):
+            if has_gloss:
                 gh = lex.resolve_latin_cjk_gloss(
                     attr_code, raw_v, category=branch_cat, brand_concept_id=brand_cid, policy=lex_pol
                 )
@@ -990,13 +1325,13 @@ def _check_refinement_with_lexicon(
                         if len(tn) >= 2
                     ):
                         return "same"
-            if check_refinement_relation(structured_val, text_val, parse_cfg) == "refines":
+            if check_refinement_relation(structured_val, text_val, parse_cfg, compiled_parse=compiled_parse) == "refines":
                 return "refines"
             return "conflict"
         if hs.matched and hs.concept_id and not ht.matched and parse_cfg.get("conflictMarksUnverifiable"):
             # An OOV text fragment does not prove conflict with a verified lexicon concept
             return "same"
-    return check_refinement_relation(structured_val, text_val, parse_cfg)
+    return check_refinement_relation(structured_val, text_val, parse_cfg, compiled_parse=compiled_parse)
 
 
 def _parse_slot_value(
@@ -1011,6 +1346,7 @@ def _parse_slot_value(
     implied_unit: str = "",
     parent_values: list[str] | None = None,
     from_structured: bool = False,
+    compiled_parse: CompiledAttrParse | None = None,
 ) -> dict[str, Any]:
     """Dispatch deterministic CPU parsing strictly from attr valueType & parseConfig."""
     code = str(attr.get("code") or "")
@@ -1026,10 +1362,11 @@ def _parse_slot_value(
             unknown_sentinels=compiled.unknown_sentinels,
             default_negative_sentinels=compiled.default_negative_sentinels,
             explicit_other_tokens=compiled.explicit_other_tokens,
+            compiled_parse=compiled_parse,
         )
         if compiled.lexicon is not None and raw_val is not None:
             # Also scan narrative/joined multi-value text via public lexicon so no standard concepts are dropped
-            lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
+            lex_pol: Any = compiled_parse.lexicon_policy if compiled_parse is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
             items_in = raw_val if isinstance(raw_val, list) else [raw_val]
             lex_vals: list[str] = []
             seen_cids: set[str] = set()
@@ -1054,6 +1391,7 @@ def _parse_slot_value(
         unknown_sentinels=compiled.unknown_sentinels,
         default_negative_sentinels=compiled.default_negative_sentinels,
         attr_parse_cfg=pcfg,
+        compiled_parse=compiled_parse,
     ):
         return {"status": "missing", "value": None, "values": [], "parsedValue": None, "warning": "unknown_sentinel"}
 
@@ -1062,7 +1400,7 @@ def _parse_slot_value(
 
     measure_kind = str(pcfg.get("measureKind") or "").strip().lower()
     if measure_kind in ("scalar", "multi_axis") or vtype == "numeric":
-        res = parse_decimal_measure(raw_val, pcfg, implied_unit=implied_unit)
+        res = parse_decimal_measure(raw_val, pcfg, implied_unit=implied_unit, compiled_parse=compiled_parse)
         if res["status"] == "ok":
             return {
                 "status": "ok",
@@ -1089,6 +1427,7 @@ def _parse_slot_value(
             span=span,
             source_field=source_field,
             from_structured=from_structured,
+            compiled_parse=compiled_parse,
         )
         if res["status"] == "ok":
             return {
@@ -1110,7 +1449,7 @@ def _parse_slot_value(
         return {"status": "missing", "value": None, "values": [], "parsedValue": None, "warning": res.get("warning")}
 
     if vtype == "identifier":
-        res = parse_identifier_value(raw_val, pcfg, from_structured=from_structured)
+        res = parse_identifier_value(raw_val, pcfg, from_structured=from_structured, compiled_parse=compiled_parse)
         if res["status"] == "ok":
             return {
                 "status": "ok",
@@ -1124,15 +1463,19 @@ def _parse_slot_value(
     # Compute protected norms & optional extra category/style suffixes from public lexicon (R6.2/R6.3)
     protected_norms: frozenset[str] = frozenset()
     extra_suffixes: tuple[str, ...] | None = None
+    use_lex_sfxs = False
     if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code):
         raw_clean = nfkc_clean(raw_val)
         folded_raw = fold_fn(raw_clean) if fold_fn is not None else raw_clean
         direct_hit = compiled.lexicon.lookup(code, folded_raw, category=branch_cat or None, brand_concept_id=brand_cid)
         if direct_hit.matched:
             protected_norms = frozenset({normalize_alias_key(folded_raw), normalize_alias_key(raw_clean)})
-        sfx_attrs = pcfg.get("stripLexiconSuffixAttrs") or []
-        if sfx_attrs:
-            extra_suffixes = compiled.lexicon.attr_raw_surfaces(sfx_attrs)
+        if compiled_parse is not None:
+            use_lex_sfxs = True
+        else:
+            sfx_attrs = pcfg.get("stripLexiconSuffixAttrs") or []
+            if sfx_attrs:
+                extra_suffixes = compiled.lexicon.attr_raw_surfaces(sfx_attrs)
 
     res = apply_text_cleaners(
         raw_val,
@@ -1144,6 +1487,8 @@ def _parse_slot_value(
         protected_norms=protected_norms,
         extra_strip_suffixes=extra_suffixes,
         fold_fn=fold_fn,
+        compiled_parse=compiled_parse,
+        use_lexicon_suffixes=use_lex_sfxs,
     )
     if res["status"] != "ok" or not res.get("value"):
         return {"status": "missing", "value": None, "values": [], "parsedValue": None, "warning": res.get("warning")}
@@ -1152,6 +1497,7 @@ def _parse_slot_value(
         unknown_sentinels=compiled.unknown_sentinels,
         default_negative_sentinels=compiled.default_negative_sentinels,
         attr_parse_cfg=pcfg,
+        compiled_parse=compiled_parse,
     ):
         return {"status": "missing", "value": None, "values": [], "parsedValue": None, "warning": "unknown_after_clean"}
     return {
@@ -1195,9 +1541,11 @@ def _extract_structured_candidates(
             nested_lookup[nk] = (nk_raw, nv)
 
     branch_cat = branch.route_canonical_name
+    compiled_ap = branch.compiled_attr_parse
     for attr in branch.effective_attrs:
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
+        cp = compiled_ap.get(code)
         struct_mode = str(pcfg.get("structuredMode") or "lock").strip().lower()
         if struct_mode == "none":
             continue
@@ -1207,7 +1555,7 @@ def _extract_structured_candidates(
             acontract = comp_axis_contracts[code]
             allowed_branches = acontract.get("branchCategories") or []
             if not allowed_branches or branch_cat in allowed_branches:
-                axis_res = parse_composite_axis_columns(raw_item, acontract, pcfg)
+                axis_res = parse_composite_axis_columns(raw_item, acontract, pcfg, compiled_parse=cp)
                 if axis_res is not None and axis_res.get("status") == "ok":
                     src_fields = axis_res.get("sourceFields") or []
                     consumed_fields.update(src_fields)
@@ -1225,14 +1573,14 @@ def _extract_structured_candidates(
                     continue
 
         # 2. Check direct top-level sourceFieldHints / preferFieldOrder
-        hint_fields = list(pcfg.get("preferFieldOrder") or attr.get("sourceFieldHints") or [])
+        hint_fields: Any = cp.hint_fields if cp is not None else list(pcfg.get("preferFieldOrder") or attr.get("sourceFieldHints") or [])
         found_raw: Any = None
         found_field: str = ""
         found_parsed: dict[str, Any] | None = None
 
         if isinstance(raw_item, dict):
             for hf in hint_fields:
-                fk = str(hf).strip()
+                fk = hf if cp is not None else str(hf).strip()
                 if not fk or fk not in raw_item:
                     continue
                 val = raw_item.get(fk)
@@ -1241,6 +1589,7 @@ def _extract_structured_candidates(
                     unknown_sentinels=compiled.unknown_sentinels,
                     default_negative_sentinels=compiled.default_negative_sentinels,
                     attr_parse_cfg=pcfg,
+                    compiled_parse=cp,
                 ):
                     continue
                 if is_explicit_other(val, compiled.explicit_other_tokens):
@@ -1253,6 +1602,7 @@ def _extract_structured_candidates(
                     span=nfkc_clean(val),
                     source_field=fk,
                     from_structured=True,
+                    compiled_parse=cp,
                 )
                 if parsed["status"] in ("ok", "unverifiable"):
                     found_raw = val
@@ -1262,8 +1612,12 @@ def _extract_structured_candidates(
 
         # 3. Check nestedKeyAliases in flattened nested maps / labeled text fields
         if found_raw is None:
-            for alias in pcfg.get("nestedKeyAliases") or []:
-                hit = nested_lookup.get(normalize_alias_key(str(alias)))
+            if cp is not None:
+                alias_norms: Any = cp.nested_key_aliases_norm
+            else:
+                alias_norms = [normalize_alias_key(str(a)) for a in (pcfg.get("nestedKeyAliases") or []) if str(a).strip()]
+            for alias_nk in alias_norms:
+                hit = nested_lookup.get(alias_nk)
                 if hit is None:
                     continue
                 fk, fv = hit
@@ -1272,6 +1626,7 @@ def _extract_structured_candidates(
                     unknown_sentinels=compiled.unknown_sentinels,
                     default_negative_sentinels=compiled.default_negative_sentinels,
                     attr_parse_cfg=pcfg,
+                    compiled_parse=cp,
                 ):
                     continue
                 if is_explicit_other(fv, compiled.explicit_other_tokens):
@@ -1284,6 +1639,7 @@ def _extract_structured_candidates(
                     span=fv,
                     source_field=fk,
                     from_structured=True,
+                    compiled_parse=cp,
                 )
                 if parsed["status"] in ("ok", "unverifiable"):
                     found_raw = fv
@@ -1315,22 +1671,26 @@ def _extract_structured_candidates(
         val_out = found_parsed["value"]
         # Determine lock vs refinable/merge/conflict-check purely from config & public lexicon hierarchy
         is_scalar_str = isinstance(val_out, str)
-        coarse_flag = is_scalar_str and is_coarse_value(val_out, pcfg)
-        secondary_struct_set = {
-            normalize_alias_key(str(x))
-            for x in (pcfg.get("secondaryStructuredValues") or [])
-            if str(x).strip()
-        }
+        coarse_flag = is_scalar_str and is_coarse_value(val_out, pcfg, compiled_parse=cp)
+        secondary_struct_set: Any = (
+            cp.secondary_structured_values
+            if cp is not None
+            else {
+                normalize_alias_key(str(x))
+                for x in (pcfg.get("secondaryStructuredValues") or [])
+                if str(x).strip()
+            }
+        )
         is_secondary_struct = False
         if is_scalar_str and secondary_struct_set:
             if normalize_alias_key(val_out) in secondary_struct_set:
                 is_secondary_struct = True
         if is_scalar_str and compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code):
-            lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
+            lex_pol: Any = cp.lexicon_policy if cp is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
             lhit = compiled.lexicon.resolve_phrase(code, val_out, category=branch_cat, policy=lex_pol)
             if lhit.matched and lhit.concept_id:
                 if lhit.canonical_label:
-                    if not coarse_flag and is_coarse_value(lhit.canonical_label, pcfg):
+                    if not coarse_flag and is_coarse_value(lhit.canonical_label, pcfg, compiled_parse=cp):
                         coarse_flag = True
                     if secondary_struct_set and normalize_alias_key(lhit.canonical_label) in secondary_struct_set:
                         is_secondary_struct = True
@@ -1362,6 +1722,7 @@ def _extract_structured_candidates(
         pcfg = attr.get("parseConfig") or {}
         if not pcfg.get("stripParentAttrPrefix") or code not in candidates:
             continue
+        cp = compiled_ap.get(code)
         cand = candidates[code]
         if cand.get("status") != "ok" or not isinstance(cand.get("value"), str):
             continue
@@ -1386,6 +1747,7 @@ def _extract_structured_candidates(
                 source_field=str(cand.get("sourceField") or ""),
                 parent_values=parent_vals,
                 from_structured=True,
+                compiled_parse=cp,
             )
             if re_parsed["status"] == "ok" and re_parsed.get("value"):
                 cand["value"] = re_parsed["value"]
@@ -1405,9 +1767,10 @@ def _extract_structured_candidates(
         for attr in branch.effective_attrs:
             code = str(attr["code"])
             pcfg = attr.get("parseConfig") or {}
-            hint_fields = list(pcfg.get("preferFieldOrder") or attr.get("sourceFieldHints") or [])
-            for hf in hint_fields:
-                fk = str(hf).strip()
+            cp = compiled_ap.get(code)
+            hint_fields_r: Any = cp.hint_fields if cp is not None else list(pcfg.get("preferFieldOrder") or attr.get("sourceFieldHints") or [])
+            for hf in hint_fields_r:
+                fk = hf if cp is not None else str(hf).strip()
                 if not fk or fk not in raw_item or fk in desc_field_set:
                     continue
                 field_ref_counts[fk] = field_ref_counts.get(fk, 0) + 1
@@ -1421,10 +1784,13 @@ def _extract_structured_candidates(
                     unknown_sentinels=compiled.unknown_sentinels,
                     default_negative_sentinels=compiled.default_negative_sentinels,
                     attr_parse_cfg=pcfg,
+                    compiled_parse=cp,
                 ) or is_explicit_other(rv, compiled.explicit_other_tokens):
                     field_reject_counts[fk] = field_reject_counts.get(fk, 0) + 1
                     continue
-                chk = _parse_slot_value(attr, rv, compiled, span=nfkc_clean(rv), source_field=fk, from_structured=True)
+                chk = _parse_slot_value(
+                    attr, rv, compiled, span=nfkc_clean(rv), source_field=fk, from_structured=True, compiled_parse=cp
+                )
                 if chk["status"] != "ok":
                     field_reject_counts[fk] = field_reject_counts.get(fk, 0) + 1
         for fk, rcnt in field_reject_counts.items():
@@ -1464,7 +1830,7 @@ def _has_unconsumed_text(
             or (val_str and normalize_loose(val_str) == normalize_loose(span_str))
         ):
             explained_tokens.append(span_str)
-            for part in re.split(r"[\s/|｜,，、;；]+", span_str):
+            for part in _EXPLAINED_SPLIT_RE.split(span_str):
                 if len(normalize_loose(part)) >= 2:
                     explained_tokens.append(part)
         if attr and pcfg.get("preferBilingualChinese"):
@@ -1606,6 +1972,7 @@ def _value_consistent_with_span(
     is_numeric_or_pattern: bool = False,
     branch_cat: str = "",
     brand_cid: str | None = None,
+    compiled_parse: CompiledAttrParse | None = None,
 ) -> bool:
     """Verify `value` is faithfully derived from `span` via direct match, declared rules, or public lexicon."""
     pcfg = attr.get("parseConfig") or {}
@@ -1619,10 +1986,10 @@ def _value_consistent_with_span(
     if is_numeric_or_pattern:
         # Strict numeric unit provenance: never allow 9B to fabricate units for unitless bare numbers!
         if measure_kind in ("scalar", "multi_axis") or vtype == "numeric":
-            if pcfg.get("requireUnit", True) and not text_has_declared_unit(span_f, pcfg):
+            if pcfg.get("requireUnit", True) and not text_has_declared_unit(span_f, pcfg, compiled_parse=compiled_parse):
                 return False
             # Ensure the numbers parsed from span exist (prevents citing an unrelated span)
-            span_digits = re.findall(r"\d+(?:\.\d+)?", nfkc_clean(span_f))
+            span_digits = _SPAN_DIGITS_RE.findall(nfkc_clean(span_f))
             if not span_digits:
                 return False
             return True
@@ -1660,7 +2027,7 @@ def _value_consistent_with_span(
 
     # Check public lexicon concept equivalence (allows canonical label backed by synonym/descriptive span)
     if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code):
-        lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
+        lex_pol: Any = compiled_parse.lexicon_policy if compiled_parse is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
         hv = compiled.lexicon.resolve_phrase(code, val_f, category=branch_cat or None, brand_concept_id=brand_cid, policy=lex_pol)
         hs = compiled.lexicon.resolve_phrase(code, span_f, category=branch_cat or None, brand_concept_id=brand_cid, policy=lex_pol)
         if hv.matched and hs.matched and hv.concept_id and hs.concept_id:
@@ -1679,24 +2046,39 @@ def _value_consistent_with_span(
                         return True
     # Check declared valueMap
     val_map = pcfg.get("valueMap") or {}
-    if isinstance(val_map, dict):
+    if isinstance(val_map, dict) and val_map:
         norm_val_k = normalize_alias_key(val)
         for mk, mv in val_map.items():
             if normalize_alias_key(str(mv)) == norm_val_k and normalize_loose(str(mk)) in loose_span:
                 return True
     # Check negative evidence tokens
-    allowed_neg = {normalize_alias_key(str(x)) for x in (pcfg.get("allowNegativeValues") or []) if str(x).strip()}
+    allowed_neg = (
+        compiled_parse.allow_negative_values
+        if compiled_parse is not None
+        else {normalize_alias_key(str(x)) for x in (pcfg.get("allowNegativeValues") or []) if str(x).strip()}
+    )
     if normalize_alias_key(val) in allowed_neg:
-        for nt in pcfg.get("negativeEvidenceTokens") or []:
-            if normalize_loose(str(nt)) in loose_span:
+        if compiled_parse is not None:
+            if any(nt in loose_span for nt in compiled_parse.negative_evidence_tokens_loose):
                 return True
+        else:
+            for nt in pcfg.get("negativeEvidenceTokens") or []:
+                if normalize_loose(str(nt)) in loose_span:
+                    return True
     # Check narrativeTermRules / titleCueRules (allows cleaned canonical atomic terms backed by narrative span)
-    for rkey in ("narrativeTermRules", "titleCueRules"):
-        nrules = pcfg.get(rkey) or []
-        if nrules:
-            extracted_from_span = extract_narrative_terms_from_text(span, nrules)
-            if any(normalize_alias_key(x) == normalize_alias_key(val) for x in extracted_from_span):
-                return True
+    if compiled_parse is not None:
+        for crules in (compiled_parse.narrative_term_rules, compiled_parse.title_cue_rules):
+            if crules:
+                extracted_from_span = extract_narrative_terms_from_text(span, crules)
+                if any(normalize_alias_key(x) == normalize_alias_key(val) for x in extracted_from_span):
+                    return True
+    else:
+        for rkey in ("narrativeTermRules", "titleCueRules"):
+            nrules = pcfg.get(rkey) or []
+            if nrules:
+                extracted_from_span = extract_narrative_terms_from_text(span, nrules)
+                if any(normalize_alias_key(x) == normalize_alias_key(val) for x in extracted_from_span):
+                    return True
     # Check approved vocabulary equivalence for this attribute
     vocab_bucket = compiled.vocab_by_attr_scope.get((str(attr["code"]), "")) or {}
     if vocab_bucket:
@@ -1709,11 +2091,16 @@ def _value_consistent_with_span(
             return True
         # Also allow when any alias belonging to v_ent's group appears inside span
         if v_ent is not None:
-            for norm_a, ent in vocab_bucket.items():
-                if ent.group_code == v_ent.group_code and normalize_loose(ent.raw_alias) in loose_span:
+            g_looses = compiled.vocab_loose_by_group.get((str(attr["code"]), "", v_ent.group_code))
+            if g_looses is not None:
+                if any(gl in loose_span for gl in g_looses):
                     return True
+            else:
+                for norm_a, ent in vocab_bucket.items():
+                    if ent.group_code == v_ent.group_code and normalize_loose(ent.raw_alias) in loose_span:
+                        return True
     # Check coarseCategoryRules mapping (e.g. purity span -> coarse category value, or subtype -> standard class)
-    derived = derive_coarse_category(span, pcfg)
+    derived = derive_coarse_category(span, pcfg, compiled_parse=compiled_parse)
     if derived:
         if normalize_alias_key(derived) == normalize_alias_key(val):
             return True
@@ -1738,39 +2125,67 @@ def _extend_unbroken_identifier_in_field(
     *,
     compiled: CompiledV4Profile | None = None,
     branch_cat: str = "",
+    compiled_parse: CompiledAttrParse | None = None,
 ) -> str:
     """Restore truncated mid-token segments (and optional space-separated trailing code segments) from `field_text`."""
     if not code_val or not field_text:
         return code_val
     clean_ft = nfkc_clean(field_text)
     out = code_val
+    ft_low = clean_ft.lower()
+    ft_len = len(clean_ft)
+    same_len_ft = len(ft_low) == ft_len
+
+    def _find_token_ci(needle: str) -> tuple[int, int] | None:
+        n_low = needle.lower()
+        if same_len_ft and len(n_low) == len(needle):
+            n_len = len(n_low)
+            pos = ft_low.find(n_low)
+            while pos >= 0:
+                end = pos + n_len
+                if _ascii_boundary_ok(clean_ft, pos, end):
+                    return pos, end
+                pos = ft_low.find(n_low, pos + 1)
+            return None
+        m = re.search(rf"(?<![A-Za-z0-9]){re.escape(needle)}(?![A-Za-z0-9])", clean_ft, flags=re.IGNORECASE)
+        return (m.start(), m.end()) if m else None
+
     if " " not in out:
-        m = re.search(rf"(?<![A-Za-z0-9]){re.escape(out)}((?:[-_./][A-Za-z0-9]+)+)(?![A-Za-z0-9])", clean_ft, flags=re.IGNORECASE)
-        if m:
-            out = f"{out}{m.group(1)}"
+        hit_pos = _find_token_ci(out)
+        if hit_pos is not None:
+            m_ext = _CODE_EXT_CONT_RE.match(clean_ft[hit_pos[1]:])
+            if m_ext:
+                out = f"{out}{m_ext.group(1)}"
 
     pcfg = parse_cfg or {}
     if pcfg.get("extendSpaceCodeSegments"):
-        seg_pat = str(pcfg.get("spaceSegmentPattern") or r"^[A-Z0-9]{2,6}$")
         req_digit = bool(pcfg.get("spaceSegmentRequireDigit", True))
         req_upper = bool(pcfg.get("spaceSegmentRequireUppercase", False))
         max_extra = int(pcfg.get("spaceSegmentMaxExtra") or 2)
-        reject_pats = [str(p) for p in (pcfg.get("spaceSegmentRejectPatterns") or []) if str(p).strip()]
-        reject_words = {str(w).strip().casefold() for w in (pcfg.get("spaceSegmentRejectWords") or []) if str(w).strip()}
-        trailing_toks = {str(t).strip().casefold() for t in (pcfg.get("stripTrailingTokens") or []) if str(t).strip()}
-        rej_lex_keys: frozenset[str] = frozenset()
-        rej_lex_attrs = pcfg.get("spaceSegmentRejectLexiconAttrs") or []
-        if rej_lex_attrs and compiled is not None and compiled.lexicon is not None:
-            rej_lex_keys = compiled.lexicon.attr_norm_keys(rej_lex_attrs)
+        if compiled_parse is not None:
+            seg_re = compiled_parse.space_segment_re or re.compile(r"^[A-Z0-9]{2,6}$")
+            reject_res = compiled_parse.space_segment_reject_res
+            reject_words: Any = compiled_parse.space_segment_reject_words
+            trailing_toks: Any = compiled_parse.strip_trailing_tokens
+            rej_lex_keys: frozenset[str] = compiled_parse.space_segment_reject_lex_keys
+        else:
+            seg_re = re.compile(str(pcfg.get("spaceSegmentPattern") or r"^[A-Z0-9]{2,6}$"))
+            reject_res = tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("spaceSegmentRejectPatterns") or []) if str(p).strip())
+            reject_words = {str(w).strip().casefold() for w in (pcfg.get("spaceSegmentRejectWords") or []) if str(w).strip()}
+            trailing_toks = {str(t).strip().casefold() for t in (pcfg.get("stripTrailingTokens") or []) if str(t).strip()}
+            rej_lex_keys = frozenset()
+            rej_lex_attrs = pcfg.get("spaceSegmentRejectLexiconAttrs") or []
+            if rej_lex_attrs and compiled is not None and compiled.lexicon is not None:
+                rej_lex_keys = compiled.lexicon.attr_norm_keys(rej_lex_attrs)
 
         # Locate `out` in `clean_ft` and inspect immediately following space-separated tokens
-        m_pos = re.search(rf"(?<![A-Za-z0-9]){re.escape(out)}(?![A-Za-z0-9])", clean_ft, flags=re.IGNORECASE)
-        if m_pos:
-            tail = clean_ft[m_pos.end():]
+        m_pos = _find_token_ci(out)
+        if m_pos is not None:
+            tail = clean_ft[m_pos[1]:]
             added = 0
             cur_tail = tail
             while added < max_extra:
-                m_next = re.match(r"^\s+([A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*)(?=$|\s|[^A-Za-z0-9\-_./])", cur_tail)
+                m_next = _NEXT_SPACE_TOK_RE.match(cur_tail)
                 if not m_next:
                     break
                 tok = m_next.group(1)
@@ -1778,15 +2193,16 @@ def _extend_unbroken_identifier_in_field(
                 # Skip if followed immediately by decimal/dimension/unit punctuation or lowercase alpha
                 if after_tok and after_tok[0] in ".*×x/":
                     break
-                if tok.casefold() in trailing_toks or tok.casefold() in reject_words:
+                tok_low = tok.casefold()
+                if tok_low in trailing_toks or tok_low in reject_words:
                     break
                 if req_upper and any(ch.islower() for ch in tok):
                     break
-                if not re.fullmatch(seg_pat, tok):
+                if not seg_re.fullmatch(tok):
                     break
-                if req_digit and not re.search(r"\d", tok):
+                if req_digit and not _DIGIT_RE.search(tok):
                     break
-                if any(re.search(rp, tok, flags=re.IGNORECASE) for rp in reject_pats):
+                if reject_res and any(rx.search(tok) for rx in reject_res):
                     break
                 if rej_lex_keys and compiled is not None and compiled.lexicon is not None:
                     if compiled.lexicon.normalize(tok) in rej_lex_keys:
@@ -1802,30 +2218,48 @@ def _extend_attached_modifier_in_field(
     span_str: str,
     field_text: str,
     parse_cfg: dict[str, Any],
+    *,
+    compiled_parse: CompiledAttrParse | None = None,
 ) -> tuple[str, str]:
     """If a text-extracted spec value is immediately followed in `field_text` by a declared attached modifier, include it."""
-    mods = [str(m).strip() for m in (parse_cfg.get("extendAttachedModifiers") or []) if str(m).strip()]
-    if not mods or not val_str or not span_str or not field_text:
+    if compiled_parse is not None:
+        mod_pairs = compiled_parse.extend_attached_modifiers
+        stop_follows: Any = compiled_parse.extend_stop_follows
+    else:
+        mods = sorted([str(m).strip() for m in (parse_cfg.get("extendAttachedModifiers") or []) if str(m).strip()], key=len, reverse=True)
+        mod_pairs = tuple((m, m.casefold()) for m in mods)
+        stop_follows = [str(sf).strip() for sf in (parse_cfg.get("extendStopFollows") or []) if str(sf).strip()]
+    if not mod_pairs or not val_str or not span_str or not field_text:
         return val_str, span_str
     clean_ft = nfkc_clean(field_text)
-    stop_follows = [str(sf).strip() for sf in (parse_cfg.get("extendStopFollows") or []) if str(sf).strip()]
+    clean_ft_low = clean_ft.lower()
+    same_len_ft = len(clean_ft_low) == len(clean_ft)
     cur_val = val_str
     cur_span = span_str
-    for mod in sorted(mods, key=len, reverse=True):
-        if mod.casefold() in cur_val.casefold():
+    cur_val_low = cur_val.casefold()
+    cur_span_low = cur_span.lower()
+    if cur_span_low not in clean_ft_low:
+        return cur_val, cur_span
+    for mod, mod_low in mod_pairs:
+        if mod_low in cur_val_low:
             continue
-        pat = re.escape(cur_span) + re.escape(mod)
-        m = re.search(pat, clean_ft, flags=re.IGNORECASE)
-        if not m:
-            continue
-        after = clean_ft[m.end():].lstrip()
+        needle_low = cur_span_low + mod.lower()
+        if same_len_ft and len(needle_low) == len(cur_span) + len(mod):
+            idx = clean_ft_low.find(needle_low)
+            if idx < 0:
+                continue
+            m_start, m_end = idx, idx + len(needle_low)
+        else:
+            pat = re.escape(cur_span) + re.escape(mod)
+            m = re.search(pat, clean_ft, flags=re.IGNORECASE)
+            if not m:
+                continue
+            m_start, m_end = m.start(), m.end()
+        after = clean_ft[m_end:].lstrip()
         if stop_follows and any(after.startswith(sf) for sf in stop_follows):
             continue
-        cur_span = clean_ft[m.start():m.end()]
-        if cur_val.casefold() == span_str.casefold():
-            cur_val = f"{cur_val}{mod}"
-        else:
-            cur_val = f"{cur_val}{mod}"
+        cur_span = clean_ft[m_start:m_end]
+        cur_val = f"{cur_val}{mod}"
         break
     return cur_val, cur_span
 
@@ -1846,6 +2280,7 @@ async def extract_branch_attributes_v4(
     if branch.terminal or not branch.effective_attrs:
         return {
             "attributes": {},
+            "oovEvidences": [],
             "calls9bText": 0,
             "textSkipped": True,
             "spanStats": {"checked": 0, "directHit": 0, "fallbackHit": 0, "rejected": 0, "byAttr": {}},
@@ -1926,23 +2361,38 @@ async def extract_branch_attributes_v4(
 
     # Audit & merge structured candidates + 9B extracted slots
     branch_cat = branch.route_canonical_name
+    compiled_ap = branch.compiled_attr_parse
     fold_fn = _fold_fn_for(compiled)
+    cr = compiled.compiled_route
+    b_ds = str((binding or {}).get("datasetName") or "")
+    bmeta = cr.bindings_meta.get(b_ds) if (cr is not None and b_ds) else None
     contracts = (binding or {}).get("fieldContracts") or {}
-    desc_fields_ordered = list(
-        dict.fromkeys(str(f) for f in (contracts.get("descriptiveTextFields") or []) if str(f))
-    )
-    desc_fields = set(desc_fields_ordered)
-    labeled_fields = {str(f) for f in (contracts.get("labeledTextFields") or []) if str(f)}
-    text_ctx_fields = desc_fields | labeled_fields
+    if bmeta is not None:
+        desc_fields_ordered = list(bmeta.desc_fields)
+        desc_fields: Any = bmeta.desc_fields_set
+        labeled_fields: Any = bmeta.labeled_text_fields
+        text_ctx_fields: Any = bmeta.text_ctx_fields
+    else:
+        desc_fields_ordered = list(
+            dict.fromkeys(str(f) for f in (contracts.get("descriptiveTextFields") or []) if str(f))
+        )
+        desc_fields = set(desc_fields_ordered)
+        labeled_fields = {str(f) for f in (contracts.get("labeledTextFields") or []) if str(f)}
+        text_ctx_fields = desc_fields | labeled_fields
     all_listing_text = " ".join(field_texts.values())
+    folded_all_listing = fold_fn(all_listing_text) if fold_fn is not None else all_listing_text
     brand_cid_prelim = _resolve_brand_concept_id(compiled, branch_cat, candidates)
 
     final_attrs: dict[str, dict[str, Any]] = {}
     audit_warnings: list[dict[str, Any]] = []
+    oov_evidences: list[dict[str, Any]] = []
+    oov_seen_keys: set[tuple[str, str, str]] = set()
+    staged_early_oovs: list[tuple[str, dict[str, Any], dict[str, Any], list[dict[str, Any]]]] = []
 
     for attr in branch.effective_attrs:
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
+        cp = compiled_ap.get(code)
         multi = bool(attr.get("multiValue"))
         vtype = str(attr.get("valueType") or "text").strip().lower()
         measure_kind = str(pcfg.get("measureKind") or "").strip().lower()
@@ -1989,6 +2439,7 @@ async def extract_branch_attributes_v4(
                     brand_cid=brand_cid_prelim,
                     span=span,
                     source_field=src_field,
+                    compiled_parse=cp,
                 )
                 if parsed_multi["status"] == "ok" and parsed_multi["values"]:
                     grounded, matched_field, fb_used, g_reason = verify_span_in_fields(
@@ -2003,7 +2454,7 @@ async def extract_branch_attributes_v4(
                                 item_v, matched_field or "", {matched_field or "": field_body}, allow_fallback=False, fold_fn=fold_fn
                             )
                             if ok_item or _value_consistent_with_span(
-                                item_v, span, attr, compiled, branch_cat=branch_cat, brand_cid=brand_cid_prelim
+                                item_v, span, attr, compiled, branch_cat=branch_cat, brand_cid=brand_cid_prelim, compiled_parse=cp
                             ):
                                 grounded_vals.append(item_v)
                         if grounded_vals:
@@ -2032,6 +2483,7 @@ async def extract_branch_attributes_v4(
                     brand_cid=brand_cid_prelim,
                     span=span,
                     source_field=src_field,
+                    compiled_parse=cp,
                 )
                 if parsed_single["status"] == "unverifiable":
                     grounded_u, matched_u, _, _ = verify_span_in_fields(
@@ -2060,6 +2512,7 @@ async def extract_branch_attributes_v4(
                         is_numeric_or_pattern=is_num_or_pat,
                         branch_cat=branch_cat,
                         brand_cid=brand_cid_prelim,
+                        compiled_parse=cp,
                     ):
                         _bump_span(code, "rejected")
                         audit_warnings.append({"attr": code, "reason": "value_inconsistent_with_span", "span": span, "value": parsed_single["value"]})
@@ -2067,7 +2520,7 @@ async def extract_branch_attributes_v4(
                         # If span itself contains an unverifiable slash range/pattern, mark unverifiable instead of truncating!
                         if is_num_or_pat and span:
                             span_chk = _parse_slot_value(
-                                attr, span, compiled, branch_cat=branch_cat, span=span, source_field=matched_field or src_field
+                                attr, span, compiled, branch_cat=branch_cat, span=span, source_field=matched_field or src_field, compiled_parse=cp
                             )
                             if span_chk["status"] == "unverifiable":
                                 text_unverifiable = _make_unverifiable_slot(
@@ -2089,9 +2542,10 @@ async def extract_branch_attributes_v4(
                                     pcfg,
                                     compiled=compiled,
                                     branch_cat=branch_cat,
+                                    compiled_parse=cp,
                                 )
                                 if extended != final_single_val:
-                                    re_ext = parse_identifier_value(extended, pcfg, from_structured=False)
+                                    re_ext = parse_identifier_value(extended, pcfg, from_structured=False, compiled_parse=cp)
                                     if re_ext["status"] == "ok" and re_ext.get("value"):
                                         final_single_val = re_ext["value"]
                                         final_single_vals = [re_ext["value"]]
@@ -2103,6 +2557,7 @@ async def extract_branch_attributes_v4(
                                     final_span,
                                     field_texts.get(matched_field or src_field, ""),
                                     pcfg,
+                                    compiled_parse=cp,
                                 )
                                 if ext_v != final_single_val:
                                     final_single_val = ext_v
@@ -2128,7 +2583,7 @@ async def extract_branch_attributes_v4(
                         )
                         if grounded:
                             re_span = _parse_slot_value(
-                                attr, span, compiled, branch_cat=branch_cat, span=span, source_field=matched_field or src_field
+                                attr, span, compiled, branch_cat=branch_cat, span=span, source_field=matched_field or src_field, compiled_parse=cp
                             )
                             if re_span["status"] == "unverifiable":
                                 text_unverifiable = _make_unverifiable_slot(
@@ -2192,11 +2647,15 @@ async def extract_branch_attributes_v4(
                     and normalize_loose(str(text_accepted.get("span") or "")) == normalize_loose(s_val)
                     and normalize_loose(t_val) != normalize_loose(s_val)
                 )
-                sec_struct_set = {
-                    normalize_alias_key(str(x))
-                    for x in (pcfg.get("secondaryStructuredValues") or [])
-                    if str(x).strip()
-                }
+                sec_struct_set: Any = (
+                    cp.secondary_structured_values
+                    if cp is not None
+                    else {
+                        normalize_alias_key(str(x))
+                        for x in (pcfg.get("secondaryStructuredValues") or [])
+                        if str(x).strip()
+                    }
+                )
                 t_is_secondary = bool(sec_struct_set and normalize_alias_key(t_val) in sec_struct_set)
                 if (
                     cand.get("isSecondaryStructured")
@@ -2210,7 +2669,7 @@ async def extract_branch_attributes_v4(
                         "conflict"
                         if same_unrefined_span
                         else _check_refinement_with_lexicon(
-                            compiled, branch_cat, code, s_val, t_val, pcfg, brand_cid=brand_cid_prelim
+                            compiled, branch_cat, code, s_val, t_val, pcfg, brand_cid=brand_cid_prelim, compiled_parse=cp
                         )
                     )
                 if rel == "refines":
@@ -2295,12 +2754,13 @@ async def extract_branch_attributes_v4(
             extra_span = ""
 
             if pcfg.get("titleCueRules") and pcfg.get("cueExtractFromFields"):
+                cue_rules_eff: Any = cp.title_cue_rules if cp is not None else pcfg["titleCueRules"]
                 for cf in pcfg.get("cueExtractFromFields") or []:
                     ftxt = field_texts.get(str(cf), "")
                     if not ftxt:
                         continue
                     folded_ft = fold_fn(ftxt) if fold_fn is not None else ftxt
-                    found_cues = extract_narrative_terms_from_text(folded_ft, pcfg["titleCueRules"])
+                    found_cues = extract_narrative_terms_from_text(folded_ft, cue_rules_eff)
                     if found_cues:
                         if not extra_field:
                             extra_field = str(cf)
@@ -2311,10 +2771,18 @@ async def extract_branch_attributes_v4(
 
             # Full-field public lexicon scan (supports wildcard field prefixes like "raw_specs.*")
             if compiled.lexicon is not None and pcfg.get("lexiconScanFields"):
-                lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
-                excl_key_res = [re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("lexiconScanExcludeKeyPatterns") or []) if str(p).strip()]
-                scan_mask_res = [re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("lexiconScanMaskRegexes") or []) if str(p).strip()]
-                labeled_set = set(contracts.get("labeledTextFields") or [])
+                lex_pol: Any = cp.lexicon_policy if cp is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
+                excl_key_res = (
+                    cp.lexicon_scan_exclude_key_res
+                    if cp is not None
+                    else tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("lexiconScanExcludeKeyPatterns") or []) if str(p).strip())
+                )
+                scan_mask_res = (
+                    cp.lexicon_scan_mask_res
+                    if cp is not None
+                    else tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("lexiconScanMaskRegexes") or []) if str(p).strip())
+                )
+                labeled_set = labeled_fields
                 has_nested_children = any("." in k for k in field_texts.keys())
                 matched_fks: list[str] = []
                 for spec in pcfg.get("lexiconScanFields") or []:
@@ -2353,8 +2821,7 @@ async def extract_branch_attributes_v4(
                             extra_hits.append(lhit.canonical_label)
 
             # Declarative KV trigger rules (e.g. specific spec key + value -> multi-value concept)
-            kv_rules = pcfg.get("fieldKvTriggerRules") or []
-            if kv_rules:
+            if (cp is not None and cp.field_kv_trigger_rules) or (cp is None and pcfg.get("fieldKvTriggerRules")):
                 kv_pairs: list[tuple[str, str, str]] = []
                 for fk, fv in field_texts.items():
                     if "." in fk and fv:
@@ -2365,25 +2832,38 @@ async def extract_branch_attributes_v4(
                 for fk, leaf_k, fv in kv_pairs:
                     folded_k = fold_fn(leaf_k) if fold_fn is not None else leaf_k
                     folded_v = fold_fn(fv) if fold_fn is not None else fv
-                    for rule in kv_rules:
-                        if not isinstance(rule, dict):
-                            continue
-                        kpat = str(rule.get("keyPattern") or "").strip()
-                        vpat = str(rule.get("valuePattern") or "").strip()
-                        canon = str(rule.get("canonical") or "").strip()
-                        if not canon or not vpat:
-                            continue
-                        if kpat and not re.search(kpat, folded_k, flags=re.IGNORECASE):
-                            continue
-                        if re.search(vpat, folded_v, flags=re.IGNORECASE):
-                            excl_v = str(rule.get("excludeValuePattern") or "").strip()
-                            if excl_v and re.search(excl_v, folded_v, flags=re.IGNORECASE):
+                    if cp is not None:
+                        for kv_rule in cp.field_kv_trigger_rules:
+                            if kv_rule.key_re is not None and not kv_rule.key_re.search(folded_k):
                                 continue
-                            if canon not in extra_hits:
-                                if not extra_field:
-                                    extra_field = fk
-                                    extra_span = fv
-                                extra_hits.append(canon)
+                            if kv_rule.value_re.search(folded_v):
+                                if kv_rule.exclude_value_re is not None and kv_rule.exclude_value_re.search(folded_v):
+                                    continue
+                                if kv_rule.canonical not in extra_hits:
+                                    if not extra_field:
+                                        extra_field = fk
+                                        extra_span = fv
+                                    extra_hits.append(kv_rule.canonical)
+                    else:
+                        for rule in pcfg.get("fieldKvTriggerRules") or []:
+                            if not isinstance(rule, dict):
+                                continue
+                            kpat = str(rule.get("keyPattern") or "").strip()
+                            vpat = str(rule.get("valuePattern") or "").strip()
+                            canon = str(rule.get("canonical") or "").strip()
+                            if not canon or not vpat:
+                                continue
+                            if kpat and not re.search(kpat, folded_k, flags=re.IGNORECASE):
+                                continue
+                            if re.search(vpat, folded_v, flags=re.IGNORECASE):
+                                excl_v = str(rule.get("excludeValuePattern") or "").strip()
+                                if excl_v and re.search(excl_v, folded_v, flags=re.IGNORECASE):
+                                    continue
+                                if canon not in extra_hits:
+                                    if not extra_field:
+                                        extra_field = fk
+                                        extra_span = fv
+                                    extra_hits.append(canon)
 
             if extra_hits:
                 cur = final_attrs[code]
@@ -2416,7 +2896,11 @@ async def extract_branch_attributes_v4(
     # Resolve brand against public lexicon FIRST so downstream series R6.3/R6.4 scoping has exact brand_concept_id
     if "brand" in final_attrs and "brand" in branch.effective_attrs_by_code:
         final_attrs["brand"] = _normalize_slot_with_lexicon(
-            compiled, branch_cat, branch.effective_attrs_by_code["brand"], final_attrs["brand"]
+            compiled,
+            branch_cat,
+            branch.effective_attrs_by_code["brand"],
+            final_attrs["brand"],
+            compiled_parse=compiled_ap.get("brand"),
         )
     brand_cid = _resolve_brand_concept_id(compiled, branch_cat, final_attrs)
 
@@ -2426,6 +2910,7 @@ async def extract_branch_attributes_v4(
         pcfg = attr.get("parseConfig") or {}
         if not pcfg.get("stripParentAttrPrefix"):
             continue
+        cp = compiled_ap.get(code)
         slot = final_attrs.get(code)
         if not slot or slot.get("status") != "ok" or not isinstance(slot.get("value"), str):
             continue
@@ -2440,22 +2925,30 @@ async def extract_branch_attributes_v4(
                 p_vocab = compiled.vocab_by_attr_scope.get((sc_code, "")) or {}
                 p_ent = p_vocab.get(normalize_alias_key(ps["value"]))
                 if p_ent is not None:
-                    for ent in p_vocab.values():
-                        if ent.group_code == p_ent.group_code and ent.raw_alias:
-                            parent_vals.append(ent.raw_alias)
+                    g_aliases = compiled.vocab_aliases_by_group.get((sc_code, "", p_ent.group_code))
+                    if g_aliases is not None:
+                        parent_vals.extend(g_aliases)
+                    else:
+                        for ent in p_vocab.values():
+                            if ent.group_code == p_ent.group_code and ent.raw_alias:
+                                parent_vals.append(ent.raw_alias)
             if sc_code == "brand" and brand_cid and compiled.lexicon is not None:
                 parent_vals.extend(compiled.lexicon.brand_surfaces_for(brand_cid))
         if parent_vals:
             protected_norms: frozenset[str] = frozenset()
             extra_suffixes: tuple[str, ...] | None = None
+            use_lex_sfxs = False
             if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code):
                 cur_val = slot["value"]
                 folded_v = fold_fn(cur_val) if fold_fn is not None else cur_val
                 if compiled.lexicon.lookup(code, folded_v, category=branch_cat, brand_concept_id=brand_cid).matched:
                     protected_norms = frozenset({normalize_alias_key(folded_v), normalize_alias_key(cur_val)})
-                sfx_attrs = pcfg.get("stripLexiconSuffixAttrs") or []
-                if sfx_attrs:
-                    extra_suffixes = compiled.lexicon.attr_raw_surfaces(sfx_attrs)
+                if cp is not None:
+                    use_lex_sfxs = True
+                else:
+                    sfx_attrs = pcfg.get("stripLexiconSuffixAttrs") or []
+                    if sfx_attrs:
+                        extra_suffixes = compiled.lexicon.attr_raw_surfaces(sfx_attrs)
             re_clean = apply_text_cleaners(
                 slot["value"],
                 pcfg,
@@ -2466,12 +2959,15 @@ async def extract_branch_attributes_v4(
                 protected_norms=protected_norms,
                 extra_strip_suffixes=extra_suffixes,
                 fold_fn=fold_fn,
+                compiled_parse=cp,
+                use_lexicon_suffixes=use_lex_sfxs,
             )
             if re_clean["status"] == "ok" and re_clean.get("value") and not is_unknown_value(
                 re_clean["value"],
                 unknown_sentinels=compiled.unknown_sentinels,
                 default_negative_sentinels=compiled.default_negative_sentinels,
                 attr_parse_cfg=pcfg,
+                compiled_parse=cp,
             ):
                 slot["value"] = re_clean["value"]
                 slot["values"] = [re_clean["value"]]
@@ -2524,10 +3020,7 @@ async def extract_branch_attributes_v4(
                 if not other or other.get("status") != "ok" or not isinstance(other.get("value"), str):
                     continue
                 on = normalize_loose(other["value"])
-                if len(on) >= 2 and (
-                    re.fullmatch(rf"{re.escape(on)}\d{{1,2}}", val_norm)
-                    or re.fullmatch(rf"\d{{1,2}}{re.escape(on)}", val_norm)
-                ):
+                if len(on) >= 2 and _matches_prefix_or_suffix_short_num(val_norm, on):
                     dropped = True
                     break
         if dropped:
@@ -2541,8 +3034,17 @@ async def extract_branch_attributes_v4(
         slot = final_attrs.get(code)
         if not slot or slot.get("status") != "ok":
             continue
+        cp = compiled_ap.get(code)
         ok_ctx, ctx_reason = _check_part_and_local_context(
-            code, slot, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn
+            code,
+            slot,
+            attr,
+            field_texts,
+            all_listing_text,
+            text_ctx_fields,
+            fold_fn=fold_fn,
+            compiled_parse=cp,
+            folded_all_listing=folded_all_listing,
         )
         if not ok_ctx:
             audit_warnings.append({"attr": code, "reason": ctx_reason, "value": slot.get("value"), "span": slot.get("span")})
@@ -2552,7 +3054,10 @@ async def extract_branch_attributes_v4(
         slot = final_attrs.get(code)
         if not slot or slot.get("status") != "ok":
             continue
-        ok_xspan, xspan_reason = _check_cross_attr_span_exclusion(slot, attr, final_attrs, field_texts, fold_fn=fold_fn)
+        cp = compiled_ap.get(code)
+        ok_xspan, xspan_reason = _check_cross_attr_span_exclusion(
+            slot, attr, final_attrs, field_texts, fold_fn=fold_fn, compiled_parse=cp
+        )
         if not ok_xspan:
             audit_warnings.append({"attr": code, "reason": xspan_reason, "value": slot.get("value"), "span": slot.get("span")})
             final_attrs[code] = _make_missing_slot(code, reason=xspan_reason)
@@ -2565,10 +3070,11 @@ async def extract_branch_attributes_v4(
             final_attrs[code] = _make_missing_slot(code, reason=scope_reason)
 
     def _run_derivations_and_coarse_canon() -> None:
-        folded_all_txt = fold_fn(all_listing_text) if fold_fn is not None else all_listing_text
+        folded_all_txt = folded_all_listing
         for attr in branch.effective_attrs:
             code = str(attr["code"])
             pcfg = attr.get("parseConfig") or {}
+            cp = compiled_ap.get(code)
             deriv_src = str(pcfg.get("deriveFromAttr") or "").strip()
             deriv_if_missing_src = str(pcfg.get("deriveIfMissingFromAttr") or "").strip()
             coarse_rules = pcfg.get("coarseCategoryRules") or []
@@ -2580,7 +3086,7 @@ async def extract_branch_attributes_v4(
             if deriv_src:
                 src_slot = final_attrs.get(deriv_src)
                 if src_slot and src_slot.get("status") == "ok" and isinstance(src_slot.get("value"), str):
-                    derived_cat = derive_coarse_category(src_slot["value"], pcfg)
+                    derived_cat = derive_coarse_category(src_slot["value"], pcfg, compiled_parse=cp)
                     if derived_cat:
                         final_attrs[code] = {
                             "code": code,
@@ -2601,24 +3107,34 @@ async def extract_branch_attributes_v4(
             if deriv_if_missing_src and (not cur_slot or cur_slot.get("status") != "ok"):
                 src_slot = final_attrs.get(deriv_if_missing_src)
                 if src_slot and src_slot.get("status") == "ok" and isinstance(src_slot.get("value"), str):
-                    block_pats = pcfg.get("deriveIfMissingBlockPatterns") or []
-                    blocked = any(re.search(str(bp), folded_all_txt, flags=re.IGNORECASE) for bp in block_pats if bp)
-                    if not blocked:
-                        d_rules = pcfg.get("deriveIfMissingRules") or []
-                        derived_fb = derive_coarse_category(src_slot["value"], {"coarseCategoryRules": d_rules})
-                        if derived_fb:
-                            final_attrs[code] = {
-                                "code": code,
-                                "status": "ok",
-                                "rawValue": src_slot["value"],
-                                "value": derived_fb,
-                                "values": [derived_fb],
-                                "parsedValue": {"derivedFrom": deriv_if_missing_src, "sourceValue": src_slot["value"], "category": derived_fb},
-                                "source": "derived",
-                                "sourceField": src_slot.get("sourceField") or "",
-                                "span": src_slot.get("span") or "",
-                            }
-                            continue
+                    if cp is not None:
+                        blocked = any(rx.search(folded_all_txt) for rx in cp.derive_if_missing_block_patterns)
+                        derived_fb = (
+                            derive_coarse_category(src_slot["value"], {}, compiled_rules=cp.derive_if_missing_rules)
+                            if not blocked
+                            else None
+                        )
+                    else:
+                        block_pats = pcfg.get("deriveIfMissingBlockPatterns") or []
+                        blocked = any(re.search(str(bp), folded_all_txt, flags=re.IGNORECASE) for bp in block_pats if bp)
+                        if not blocked:
+                            d_rules = pcfg.get("deriveIfMissingRules") or []
+                            derived_fb = derive_coarse_category(src_slot["value"], {"coarseCategoryRules": d_rules})
+                        else:
+                            derived_fb = None
+                    if not blocked and derived_fb:
+                        final_attrs[code] = {
+                            "code": code,
+                            "status": "ok",
+                            "rawValue": src_slot["value"],
+                            "value": derived_fb,
+                            "values": [derived_fb],
+                            "parsedValue": {"derivedFrom": deriv_if_missing_src, "sourceValue": src_slot["value"], "category": derived_fb},
+                            "source": "derived",
+                            "sourceField": src_slot.get("sourceField") or "",
+                            "span": src_slot.get("span") or "",
+                        }
+                        continue
 
             if cur_slot and cur_slot.get("status") == "ok" and isinstance(cur_slot.get("value"), str):
                 mapped_cat: str | None = None
@@ -2627,7 +3143,7 @@ async def extract_branch_attributes_v4(
                     # Resolve via public lexicon FIRST for BOTH structured and text slots so multi-distinct rules
                     # (e.g. "A/B" -> multicolor) take precedence over first-match coarseCategoryRules!
                     if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code):
-                        lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
+                        lex_pol: Any = cp.lexicon_policy if cp is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
                         if span_str and cur_slot.get("source") == "text":
                             span_lex_hit = compiled.lexicon.resolve_phrase(
                                 code,
@@ -2656,25 +3172,37 @@ async def extract_branch_attributes_v4(
                         else:
                             span_supports_val = False
                             if val_canon:
-                                for rule in coarse_rules:
-                                    if str(rule.get("category") or "").strip() == val_canon:
-                                        if any(re.search(str(pat), span_str, flags=re.IGNORECASE) for pat in (rule.get("patterns") or []) if pat):
-                                            span_supports_val = True
-                                            break
+                                if cp is not None:
+                                    for crule in cp.coarse_category_rules:
+                                        if crule.category == val_canon:
+                                            if any(rx.search(span_str) for rx in crule.patterns):
+                                                span_supports_val = True
+                                                break
+                                else:
+                                    for rule in coarse_rules:
+                                        if str(rule.get("category") or "").strip() == val_canon:
+                                            if any(re.search(str(pat), span_str, flags=re.IGNORECASE) for pat in (rule.get("patterns") or []) if pat):
+                                                span_supports_val = True
+                                                break
                                 if not span_supports_val and v_ent is not None:
                                     loose_sp = normalize_loose(span_str)
-                                    for ent in vocab_bucket.values():
-                                        if ent.group_code == v_ent.group_code and normalize_loose(ent.raw_alias) in loose_sp:
+                                    g_looses = compiled.vocab_loose_by_group.get((code, "", v_ent.group_code))
+                                    if g_looses is not None:
+                                        if any(gl in loose_sp for gl in g_looses):
                                             span_supports_val = True
-                                            break
+                                    else:
+                                        for ent in vocab_bucket.values():
+                                            if ent.group_code == v_ent.group_code and normalize_loose(ent.raw_alias) in loose_sp:
+                                                span_supports_val = True
+                                                break
                             if span_supports_val and val_canon:
                                 mapped_cat = val_canon
                             elif coarse_rules:
-                                mapped_cat = derive_coarse_category(span_str, pcfg)
+                                mapped_cat = derive_coarse_category(span_str, pcfg, compiled_parse=cp)
                     if mapped_cat is None and val_canon is not None:
                         mapped_cat = val_canon
                 if mapped_cat is None and coarse_rules:
-                    mapped_cat = derive_coarse_category(cur_slot["value"], pcfg)
+                    mapped_cat = derive_coarse_category(cur_slot["value"], pcfg, compiled_parse=cp)
                 if mapped_cat:
                     prev_val = cur_slot.get("value")
                     cur_slot["rawValue"] = cur_slot.get("rawValue") or cur_slot["value"]
@@ -2687,16 +3215,28 @@ async def extract_branch_attributes_v4(
     # Post-pass 2: deterministic attribute derivation & coarse-category canonicalization
     _run_derivations_and_coarse_canon()
 
-    def _mask_text_for_scan(txt: str, fb_cfg: dict[str, Any]) -> str:
+    def _mask_text_for_scan(
+        txt: str,
+        fb_cfg: dict[str, Any],
+        *,
+        compiled_mask: CompiledMaskConfig | None = None,
+    ) -> str:
         masked = fold_fn(nfkc_clean(txt)) if fold_fn is not None else nfkc_clean(txt)
-        for p in fb_cfg.get("maskRegexes") or []:
-            ps = str(p).strip()
-            if ps:
-                masked = re.sub(ps, lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
-        for mt in sorted([str(m).strip() for m in (fb_cfg.get("maskTerms") or []) if str(m).strip()], key=len, reverse=True):
-            mt_f = fold_fn(mt) if fold_fn is not None else mt
-            masked = re.sub(re.escape(mt_f), lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
-        mask_attrs = [str(a).strip() for a in (fb_cfg.get("maskExtractedAttrs") or []) if str(a).strip()]
+        if compiled_mask is not None:
+            for rx in compiled_mask.mask_regexes:
+                masked = rx.sub(lambda m: " " * len(m.group(0)), masked)
+            for rx in compiled_mask.mask_terms_res:
+                masked = rx.sub(lambda m: " " * len(m.group(0)), masked)
+            mask_attrs: Any = compiled_mask.mask_extracted_attrs
+        else:
+            for p in fb_cfg.get("maskRegexes") or []:
+                ps = str(p).strip()
+                if ps:
+                    masked = re.sub(ps, lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
+            for mt in sorted([str(m).strip() for m in (fb_cfg.get("maskTerms") or []) if str(m).strip()], key=len, reverse=True):
+                mt_f = fold_fn(mt) if fold_fn is not None else mt
+                masked = re.sub(re.escape(mt_f), lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
+            mask_attrs = [str(a).strip() for a in (fb_cfg.get("maskExtractedAttrs") or []) if str(a).strip()]
         if mask_attrs:
             to_mask: list[str] = []
             for ma in mask_attrs:
@@ -2707,77 +3247,101 @@ async def extract_branch_attributes_v4(
                     if isinstance(mv, str) and len(mv.strip()) >= 2:
                         to_mask.append(fold_fn(nfkc_clean(mv)) if fold_fn is not None else nfkc_clean(mv))
             for tok in sorted(dict.fromkeys(to_mask), key=len, reverse=True):
-                if tok.isascii() and tok.replace(" ", "").isalnum():
-                    masked = re.sub(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
-                else:
-                    masked = re.sub(re.escape(tok), lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
-        for mrule in fb_cfg.get("maskAttrSpansWhen") or []:
-            if not isinstance(mrule, dict):
-                continue
-            ma = str(mrule.get("attr") or "").strip()
-            mslot = final_attrs.get(ma) if ma else None
-            if not mslot or mslot.get("status") != "ok":
-                continue
-            if mrule.get("onlyWhenNonDerived", True) and mslot.get("source") == "derived":
-                continue
-            sp_raw = str(mslot.get("span") or "").strip()
-            if len(sp_raw) < 2:
-                continue
-            sp_f = fold_fn(nfkc_clean(sp_raw)) if fold_fn is not None else nfkc_clean(sp_raw)
-            excl_sp_pats = [str(p) for p in (mrule.get("excludeSpanPatterns") or []) if str(p).strip()]
-            if excl_sp_pats and any(re.search(ep, sp_f, flags=re.IGNORECASE) for ep in excl_sp_pats):
-                continue
-            req_pats = [str(p) for p in (mrule.get("spanPatterns") or []) if str(p).strip()]
-            req_cids = {str(c).strip() for c in (mrule.get("orConceptIds") or []) if str(c).strip()}
-            req_vals = {str(v).strip() for v in (mrule.get("orValues") or []) if str(v).strip()}
-            pat_ok = bool(req_pats and any(re.search(rp, sp_f, flags=re.IGNORECASE) for rp in req_pats))
-            cid_ok = bool(req_cids and str(mslot.get("conceptId") or "") in req_cids)
-            val_ok = bool(req_vals and str(mslot.get("value") or "") in req_vals)
-            if pat_ok or cid_ok or val_ok or (not req_pats and not req_cids and not req_vals):
-                skip_pre_pats = [str(p) for p in (mrule.get("skipPrecededByPatterns") or []) if str(p).strip()]
-                if skip_pre_pats:
-                    def _cond_mask(m_obj: re.Match[str], _pats: list[str] = skip_pre_pats) -> str:
-                        pre = masked[max(0, m_obj.start() - 10) : m_obj.start()]
-                        if any(re.search(sp_p, pre, flags=re.IGNORECASE) for sp_p in _pats):
-                            return m_obj.group(0)
-                        return " " * len(m_obj.group(0))
-                    masked = re.sub(re.escape(sp_f), _cond_mask, masked, flags=re.IGNORECASE)
-                else:
-                    masked = re.sub(re.escape(sp_f), lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
+                is_aw = bool(tok.isascii() and tok.replace(" ", "").isalnum())
+                masked = _mask_literal_ci(masked, tok, ascii_word=is_aw)
+        if compiled_mask is not None:
+            for mrule in compiled_mask.mask_attr_spans_when:
+                mslot = final_attrs.get(mrule.attr)
+                if not mslot or mslot.get("status") != "ok":
+                    continue
+                if mrule.only_when_non_derived and mslot.get("source") == "derived":
+                    continue
+                sp_raw = str(mslot.get("span") or "").strip()
+                if len(sp_raw) < 2:
+                    continue
+                sp_f = fold_fn(nfkc_clean(sp_raw)) if fold_fn is not None else nfkc_clean(sp_raw)
+                if mrule.excl_span_res and any(rx.search(sp_f) for rx in mrule.excl_span_res):
+                    continue
+                pat_ok = bool(mrule.req_span_res and any(rx.search(sp_f) for rx in mrule.req_span_res))
+                cid_ok = bool(mrule.req_cids and str(mslot.get("conceptId") or "") in mrule.req_cids)
+                val_ok = bool(mrule.req_vals and str(mslot.get("value") or "") in mrule.req_vals)
+                if pat_ok or cid_ok or val_ok or (not mrule.req_span_res and not mrule.req_cids and not mrule.req_vals):
+                    masked = _mask_literal_ci(masked, sp_f, skip_pre_res=mrule.skip_pre_res)
+        else:
+            for mrule in fb_cfg.get("maskAttrSpansWhen") or []:
+                if not isinstance(mrule, dict):
+                    continue
+                ma = str(mrule.get("attr") or "").strip()
+                mslot = final_attrs.get(ma) if ma else None
+                if not mslot or mslot.get("status") != "ok":
+                    continue
+                if mrule.get("onlyWhenNonDerived", True) and mslot.get("source") == "derived":
+                    continue
+                sp_raw = str(mslot.get("span") or "").strip()
+                if len(sp_raw) < 2:
+                    continue
+                sp_f = fold_fn(nfkc_clean(sp_raw)) if fold_fn is not None else nfkc_clean(sp_raw)
+                excl_sp_pats = [str(p) for p in (mrule.get("excludeSpanPatterns") or []) if str(p).strip()]
+                if excl_sp_pats and any(re.search(ep, sp_f, flags=re.IGNORECASE) for ep in excl_sp_pats):
+                    continue
+                req_pats = [str(p) for p in (mrule.get("spanPatterns") or []) if str(p).strip()]
+                req_cids = {str(c).strip() for c in (mrule.get("orConceptIds") or []) if str(c).strip()}
+                req_vals = {str(v).strip() for v in (mrule.get("orValues") or []) if str(v).strip()}
+                pat_ok = bool(req_pats and any(re.search(rp, sp_f, flags=re.IGNORECASE) for rp in req_pats))
+                cid_ok = bool(req_cids and str(mslot.get("conceptId") or "") in req_cids)
+                val_ok = bool(req_vals and str(mslot.get("value") or "") in req_vals)
+                if pat_ok or cid_ok or val_ok or (not req_pats and not req_cids and not req_vals):
+                    skip_pre_res_fb = tuple(re.compile(str(p), re.IGNORECASE) for p in (mrule.get("skipPrecededByPatterns") or []) if str(p).strip())
+                    masked = _mask_literal_ci(masked, sp_f, skip_pre_res=skip_pre_res_fb)
         return masked
 
     def _find_delimited_list_first(
         attr: dict[str, Any],
         dl_cfg: dict[str, Any],
+        *,
+        compiled_parse: CompiledAttrParse | None = None,
     ) -> tuple[str, str, str, str] | None:
         """Scan configured text fields for an explicit delimiter-separated concept list and return its first item."""
         if compiled.lexicon is None:
             return None
         code = str(attr["code"])
-        pcfg = attr.get("parseConfig") or {}
-        dl_fields = [str(f) for f in (dl_cfg.get("fields") or ["title", "sku_name"]) if str(f)]
-        delim_pat = str(dl_cfg.get("delimiterRegex") or r"[/／,，、+＋]+")
-        min_valid = int(dl_cfg.get("minValidItems") or 2)
-        dl_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
-        if dl_cfg.get("rejectConceptIds"):
-            dl_pol["rejectConceptIds"] = sorted(set(dl_pol.get("rejectConceptIds") or ()) | set(dl_cfg["rejectConceptIds"]))
-        if dl_cfg.get("rejectAncestorConceptIds"):
-            dl_pol["rejectAncestorConceptIds"] = sorted(
-                set(dl_pol.get("rejectAncestorConceptIds") or ()) | set(dl_cfg["rejectAncestorConceptIds"])
+        cdl: CompiledDelimitedListConfig | None = compiled_parse.delimited_list_override if compiled_parse is not None else None
+        if cdl is not None:
+            dl_fields: Any = cdl.fields
+            min_valid = cdl.min_valid
+            dl_pol: Any = cdl.dl_policy
+            sec_item_attrs: Any = cdl.secondary_item_attrs
+            allow_sec_phrase = cdl.allow_sec_phrase
+            sec_phrase_pol: Any = cdl.sec_phrase_policy
+            run_re = cdl.run_re
+            split_re = cdl.split_re
+            dl_mask = cdl.mask_cfg
+        else:
+            pcfg = attr.get("parseConfig") or {}
+            dl_fields = [str(f) for f in (dl_cfg.get("fields") or ["title", "sku_name"]) if str(f)]
+            delim_pat = str(dl_cfg.get("delimiterRegex") or r"[/／,，、+＋]+")
+            min_valid = int(dl_cfg.get("minValidItems") or 2)
+            dl_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
+            if dl_cfg.get("rejectConceptIds"):
+                dl_pol["rejectConceptIds"] = sorted(set(dl_pol.get("rejectConceptIds") or ()) | set(dl_cfg["rejectConceptIds"]))
+            if dl_cfg.get("rejectAncestorConceptIds"):
+                dl_pol["rejectAncestorConceptIds"] = sorted(
+                    set(dl_pol.get("rejectAncestorConceptIds") or ()) | set(dl_cfg["rejectAncestorConceptIds"])
+                )
+            sec_item_attrs = [str(a).strip() for a in (dl_cfg.get("secondaryItemAttrs") or []) if str(a).strip()]
+            allow_sec_phrase = bool(dl_cfg.get("allowSecondaryItemPhraseMatch", False))
+            sec_phrase_pol = {"allowSubstringScan": True, "minScanSurfaceLen": 2}
+            run_re = re.compile(
+                rf"[^\s;；。:：|()（）\[\]【】/／,，、+＋]+(?:\s*(?:{delim_pat})\s*[^\s;；。:：|()（）\[\]【】/／,，、+＋]+)+"
             )
-        sec_item_attrs = [str(a).strip() for a in (dl_cfg.get("secondaryItemAttrs") or []) if str(a).strip()]
-        allow_sec_phrase = bool(dl_cfg.get("allowSecondaryItemPhraseMatch", False))
-        sec_phrase_pol = {"allowSubstringScan": True, "minScanSurfaceLen": 2}
-        run_re = re.compile(
-            rf"[^\s;；。:：|()（）\[\]【】/／,，、+＋]+(?:\s*(?:{delim_pat})\s*[^\s;；。:：|()（）\[\]【】/／,，、+＋]+)+"
-        )
-        split_re = re.compile(delim_pat)
+            split_re = re.compile(delim_pat)
+            dl_mask = None
 
         for fk in dl_fields:
             ftxt = field_texts.get(fk, "")
             if not ftxt:
                 continue
-            masked = _mask_text_for_scan(ftxt, dl_cfg)
+            masked = _mask_text_for_scan(ftxt, dl_cfg, compiled_mask=dl_mask)
             for m in run_re.finditer(masked):
                 raw_run = m.group(0).strip()
                 if not raw_run:
@@ -2841,80 +3405,150 @@ async def extract_branch_attributes_v4(
                         "value": chosen_hit.canonical_label,
                     }
                     ok_ctx, _ = _check_part_and_local_context(
-                        code, probe, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn
+                        code,
+                        probe,
+                        attr,
+                        field_texts,
+                        all_listing_text,
+                        text_ctx_fields,
+                        fold_fn=fold_fn,
+                        compiled_parse=compiled_parse,
+                        folded_all_listing=folded_all_listing,
                     )
                     if ok_ctx:
                         return (chosen_hit.canonical_label, chosen_hit.concept_id, chosen_span, fk)
         return None
 
-    def _run_fallback_scan_for_attr(attr: dict[str, Any], fb_cfg: dict[str, Any], *, exclude_secondary_set: set[str] | None = None) -> tuple[str, str, str] | None:
-        if isinstance(fb_cfg.get("passes"), list) and fb_cfg["passes"]:
+    def _run_fallback_scan_for_attr(
+        attr: dict[str, Any],
+        fb_cfg: dict[str, Any],
+        *,
+        exclude_secondary_set: set[str] | frozenset[str] | None = None,
+        compiled_parse: CompiledAttrParse | None = None,
+        compiled_fb: CompiledFallbackScan | None = None,
+    ) -> tuple[str, str, str] | None:
+        cp = compiled_parse if compiled_parse is not None else compiled_ap.get(str(attr["code"]))
+        cfb = compiled_fb if compiled_fb is not None else (cp.fallback_scan if cp is not None else None)
+        if cfb is not None and cfb.passes:
+            for pass_cfb in cfb.passes:
+                res_p = _run_fallback_scan_for_attr(
+                    attr,
+                    dict(pass_cfb.raw),
+                    exclude_secondary_set=exclude_secondary_set,
+                    compiled_parse=cp,
+                    compiled_fb=pass_cfb,
+                )
+                if res_p is not None:
+                    return res_p
+            return None
+        if cfb is None and isinstance(fb_cfg.get("passes"), list) and fb_cfg["passes"]:
             base_cfg = {k: v for k, v in fb_cfg.items() if k != "passes"}
             for pass_cfg in fb_cfg["passes"]:
                 if not isinstance(pass_cfg, dict):
                     continue
                 merged_pass = {**base_cfg, **pass_cfg}
-                res_p = _run_fallback_scan_for_attr(attr, merged_pass, exclude_secondary_set=exclude_secondary_set)
+                res_p = _run_fallback_scan_for_attr(attr, merged_pass, exclude_secondary_set=exclude_secondary_set, compiled_parse=cp)
                 if res_p is not None:
                     return res_p
             return None
 
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
-        fb_fields = [str(f) for f in (fb_cfg.get("fields") or []) if str(f)]
-        fb_mode = str(fb_cfg.get("mode") or "coarse_rules").strip().lower()
-        fb_excludes = [str(p) for p in (fb_cfg.get("excludePatterns") or []) if str(p).strip()]
-        fb_req_match = [str(p) for p in (fb_cfg.get("requireMatchPatterns") or []) if str(p).strip()]
+        if cfb is not None:
+            fb_fields: Any = cfb.fields
+            fb_mode = cfb.mode
+            fb_exclude_res = cfb.exclude_res
+            fb_req_match_res = cfb.require_match_res
+            fb_mask = cfb.mask_cfg
+        else:
+            fb_fields = [str(f) for f in (fb_cfg.get("fields") or []) if str(f)]
+            fb_mode = str(fb_cfg.get("mode") or "coarse_rules").strip().lower()
+            fb_exclude_res = tuple(re.compile(str(p), re.IGNORECASE) for p in (fb_cfg.get("excludePatterns") or []) if str(p).strip())
+            fb_req_match_res = tuple(re.compile(str(p), re.IGNORECASE) for p in (fb_cfg.get("requireMatchPatterns") or []) if str(p).strip())
+            fb_mask = None
         found_fb: tuple[str, str, str] | None = None
 
         for fk in fb_fields:
             ftxt = field_texts.get(fk, "")
             if not ftxt:
                 continue
-            masked = _mask_text_for_scan(ftxt, fb_cfg)
+            masked = _mask_text_for_scan(ftxt, fb_cfg, compiled_mask=fb_mask)
             if fb_mode == "coarse_rules":
-                rules = pcfg.get("coarseCategoryRules") or []
-                for rule in rules:
-                    cat = str(rule.get("category") or "").strip()
-                    if not cat:
-                        continue
-                    pats = sorted([str(p) for p in (rule.get("patterns") or []) if str(p).strip()], key=len, reverse=True)
-                    for pat in pats:
-                        m = re.search(pat, masked, flags=re.IGNORECASE)
-                        if not m:
+                if cp is not None:
+                    for crule in cp.coarse_category_rules:
+                        for prx in crule.patterns_longest_first:
+                            m = prx.search(masked)
+                            if not m:
+                                continue
+                            sp = m.group(0).strip()
+                            if not sp:
+                                continue
+                            if fb_exclude_res and any(rx.search(sp) for rx in fb_exclude_res):
+                                continue
+                            chk = _parse_slot_value(attr, crule.category, compiled, branch_cat=branch_cat, span=sp, source_field=fk, compiled_parse=cp)
+                            if chk["status"] == "ok" and chk.get("value"):
+                                probe = {"status": "ok", "source": "text", "sourceField": fk, "span": sp, "value": str(chk["value"])}
+                                ok_ctx, _ = _check_part_and_local_context(
+                                    code, probe, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
+                                )
+                                if ok_ctx:
+                                    found_fb = (str(chk["value"]), sp, fk)
+                                    break
+                        if found_fb:
+                            break
+                else:
+                    rules = pcfg.get("coarseCategoryRules") or []
+                    for rule in rules:
+                        cat = str(rule.get("category") or "").strip()
+                        if not cat:
                             continue
-                        sp = m.group(0).strip()
-                        if not sp:
-                            continue
-                        if fb_excludes and any(re.search(ep, sp, flags=re.IGNORECASE) for ep in fb_excludes):
-                            continue
-                        chk = _parse_slot_value(attr, cat, compiled, branch_cat=branch_cat, span=sp, source_field=fk)
-                        if chk["status"] == "ok" and chk.get("value"):
-                            probe = {"status": "ok", "source": "text", "sourceField": fk, "span": sp, "value": str(chk["value"])}
-                            ok_ctx, _ = _check_part_and_local_context(
-                                code, probe, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
-                            )
-                            if ok_ctx:
-                                found_fb = (str(chk["value"]), sp, fk)
-                                break
-                    if found_fb:
-                        break
+                        pats = sorted([str(p) for p in (rule.get("patterns") or []) if str(p).strip()], key=len, reverse=True)
+                        for pat in pats:
+                            m = re.search(pat, masked, flags=re.IGNORECASE)
+                            if not m:
+                                continue
+                            sp = m.group(0).strip()
+                            if not sp:
+                                continue
+                            if fb_exclude_res and any(rx.search(sp) for rx in fb_exclude_res):
+                                continue
+                            chk = _parse_slot_value(attr, cat, compiled, branch_cat=branch_cat, span=sp, source_field=fk, compiled_parse=cp)
+                            if chk["status"] == "ok" and chk.get("value"):
+                                probe = {"status": "ok", "source": "text", "sourceField": fk, "span": sp, "value": str(chk["value"])}
+                                ok_ctx, _ = _check_part_and_local_context(
+                                    code, probe, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
+                                )
+                                if ok_ctx:
+                                    found_fb = (str(chk["value"]), sp, fk)
+                                    break
+                        if found_fb:
+                            break
             elif fb_mode == "terms":
-                terms = sorted([str(t).strip() for t in (fb_cfg.get("terms") or []) if str(t).strip()], key=len, reverse=True)
-                term_map = fb_cfg.get("termMap") or {}
-                for term in terms:
-                    term_f = fold_fn(term) if fold_fn is not None else term
-                    m = re.search(re.escape(term_f), masked, flags=re.IGNORECASE)
+                if cfb is not None:
+                    terms_iter = cfb.terms_compiled
+                else:
+                    terms_raw = sorted([str(t).strip() for t in (fb_cfg.get("terms") or []) if str(t).strip()], key=len, reverse=True)
+                    term_map = fb_cfg.get("termMap") or {}
+                    terms_iter = tuple(
+                        (
+                            t,
+                            re.compile(re.escape(fold_fn(t) if fold_fn is not None else t), re.IGNORECASE),
+                            str(term_map[t]) if t in term_map and term_map[t] else None,
+                        )
+                        for t in terms_raw
+                    )
+                for _term, t_rx, mapped_val in terms_iter:
+                    m = t_rx.search(masked)
                     if not m:
                         continue
                     sp = m.group(0).strip()
                     ctx_start = max(0, m.start() - 3)
                     ctx_end = min(len(masked), m.end() + 2)
                     local_ctx = masked[ctx_start:ctx_end]
-                    if fb_excludes and any(re.search(ep, local_ctx, flags=re.IGNORECASE) for ep in fb_excludes):
+                    if fb_exclude_res and any(rx.search(local_ctx) for rx in fb_exclude_res):
                         continue
-                    target_val = str(term_map.get(term) or sp)
-                    chk = _parse_slot_value(attr, target_val, compiled, branch_cat=branch_cat, span=sp, source_field=fk)
+                    target_val = mapped_val or sp
+                    chk = _parse_slot_value(attr, target_val, compiled, branch_cat=branch_cat, span=sp, source_field=fk, compiled_parse=cp)
                     if chk["status"] == "ok" and chk.get("value"):
                         final_v = str(chk["value"])
                         if pcfg.get("canonicalizeToCoarse"):
@@ -2922,16 +3556,17 @@ async def extract_branch_attributes_v4(
                             if v_ent is not None:
                                 final_v = v_ent.canonical_name
                             else:
-                                dc = derive_coarse_category(final_v, pcfg)
+                                dc = derive_coarse_category(final_v, pcfg, compiled_parse=cp)
                                 if dc:
                                     final_v = dc
                         probe = {"status": "ok", "source": "text", "sourceField": fk, "span": sp, "value": final_v}
                         ok_ctx, _ = _check_part_and_local_context(
-                            code, probe, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
+                            code, probe, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
                         )
                         if ok_ctx:
-                            lex_pol_t = dict(pcfg.get("lexiconResolvePolicy") or {})
-                            if compiled.lexicon is not None and lex_pol_t.get("preferLongerEnclosingSurface"):
+                            lex_pol_t: Any = cp.lexicon_policy if cp is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
+                            pref_enc_t = cp.lexicon_policy.prefer_longer_enclosing_surface if cp is not None else bool(lex_pol_t.get("preferLongerEnclosingSurface"))
+                            if compiled.lexicon is not None and pref_enc_t:
                                 enc_t = compiled.lexicon.find_longer_enclosing_surface(
                                     code, masked, sp, category=branch_cat, policy=lex_pol_t
                                 )
@@ -2939,67 +3574,87 @@ async def extract_branch_attributes_v4(
                                     _ecid, elabel, everb, _esurf = enc_t
                                     probe_et = {"status": "ok", "source": "text", "sourceField": fk, "span": everb, "value": elabel}
                                     ok_et, _ = _check_part_and_local_context(
-                                        code, probe_et, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
+                                        code, probe_et, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
                                     )
                                     if ok_et:
                                         final_v, sp = elabel, everb
                             found_fb = (final_v, sp, fk)
                             break
             elif fb_mode == "lexicon_scan" and compiled.lexicon is not None:
-                lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
-                lex_pol.setdefault("minScanSurfaceLen", int(fb_cfg.get("minScanSurfaceLen") or 2))
-                if fb_cfg.get("negativePrefixPatterns"):
-                    lex_pol["negativePrefixPatterns"] = list(
-                        dict.fromkeys([*(lex_pol.get("negativePrefixPatterns") or ()), *fb_cfg["negativePrefixPatterns"]])
-                    )
-                if fb_cfg.get("negativeSuffixPatterns"):
-                    lex_pol["negativeSuffixPatterns"] = list(
-                        dict.fromkeys([*(lex_pol.get("negativeSuffixPatterns") or ()), *fb_cfg["negativeSuffixPatterns"]])
-                    )
-                if fb_cfg.get("rejectConceptIds"):
-                    lex_pol["rejectConceptIds"] = sorted(set(lex_pol.get("rejectConceptIds") or ()) | set(fb_cfg["rejectConceptIds"]))
-                if fb_cfg.get("rejectAncestorConceptIds"):
-                    lex_pol["rejectAncestorConceptIds"] = sorted(set(lex_pol.get("rejectAncestorConceptIds") or ()) | set(fb_cfg["rejectAncestorConceptIds"]))
-                priority_cids = [str(x) for x in (fb_cfg.get("priorityConceptIds") or []) if str(x)]
-                pre_masked = apply_pre_normalize_patterns(masked, lex_pol.get("preNormalizePatterns"))
-                norm_masked_for_gap, norm_masked_spans = compiled.lexicon.normalize_with_spans(pre_masked, attr_code=code)
+                if cfb is not None and cfb.lex_policy is not None:
+                    lex_pol_fb: Any = cfb.lex_policy
+                    priority_cids: Any = cfb.priority_cids
+                    pre_masked = apply_pre_normalize_patterns(masked, None, compiled_pairs=cfb.lex_policy.pre_normalize_patterns)
+                    multi_target = cfb.lex_policy.multi_distinct_target_concept_id
+                    split_re_gap = cfb.multi_gap_re
+                    allow_adj = cfb.lex_policy.detect_concatenated_multi_distinct and cfb.allow_adjacent_concat_multi
+                    allow_standalone = cfb.allow_standalone_token_scan
+                    excl_toks: Any = cfb.exclude_standalone_tokens
+                    tok_pol: Any = cfb.tok_policy
+                else:
+                    lex_pol_fb = dict(pcfg.get("lexiconResolvePolicy") or {})
+                    lex_pol_fb.setdefault("minScanSurfaceLen", int(fb_cfg.get("minScanSurfaceLen") or 2))
+                    if fb_cfg.get("negativePrefixPatterns"):
+                        lex_pol_fb["negativePrefixPatterns"] = list(
+                            dict.fromkeys([*(lex_pol_fb.get("negativePrefixPatterns") or ()), *fb_cfg["negativePrefixPatterns"]])
+                        )
+                    if fb_cfg.get("negativeSuffixPatterns"):
+                        lex_pol_fb["negativeSuffixPatterns"] = list(
+                            dict.fromkeys([*(lex_pol_fb.get("negativeSuffixPatterns") or ()), *fb_cfg["negativeSuffixPatterns"]])
+                        )
+                    if fb_cfg.get("rejectConceptIds"):
+                        lex_pol_fb["rejectConceptIds"] = sorted(set(lex_pol_fb.get("rejectConceptIds") or ()) | set(fb_cfg["rejectConceptIds"]))
+                    if fb_cfg.get("rejectAncestorConceptIds"):
+                        lex_pol_fb["rejectAncestorConceptIds"] = sorted(set(lex_pol_fb.get("rejectAncestorConceptIds") or ()) | set(fb_cfg["rejectAncestorConceptIds"]))
+                    priority_cids = [str(x) for x in (fb_cfg.get("priorityConceptIds") or []) if str(x)]
+                    pre_masked = apply_pre_normalize_patterns(masked, lex_pol_fb.get("preNormalizePatterns"))
+                    multi_target = str(lex_pol_fb.get("multiDistinctTargetConceptId") or "").strip()
+                    split_re_gap = re.compile(r"^(?:\s|" + str(lex_pol_fb.get("multiSplitRegex") or r"[/／、,，;；+＋&＆与和及配拼撞]+") + r")+$")
+                    allow_adj = bool(lex_pol_fb.get("detectConcatenatedMultiDistinct")) and bool(fb_cfg.get("allowAdjacentConcatMulti", True))
+                    allow_standalone = bool(fb_cfg.get("allowStandaloneTokenScan"))
+                    excl_toks = {
+                        compiled.lexicon.normalize(str(x), attr_code=code)
+                        for x in (fb_cfg.get("excludeStandaloneTokens") or [])
+                        if str(x).strip()
+                    }
+                    tok_pol = {**lex_pol_fb, "allowSubstringScan": False}
+
                 scanned_hits = compiled.lexicon._scan_clause_concepts(
-                    code, pre_masked, category=branch_cat, policy=lex_pol, max_hits=12
+                    code, pre_masked, category=branch_cat, policy=lex_pol_fb, max_hits=12
                 )
                 valid_hits: list[tuple[int, int, str, str]] = []
-                for pos_s, pos_e, scid, ssurf in scanned_hits:
-                    verbatim_sp = ssurf
-                    if 0 <= pos_s < pos_e <= len(norm_masked_spans):
-                        o_s = norm_masked_spans[pos_s][0]
-                        o_e = norm_masked_spans[pos_e - 1][1]
-                        cand_sp = pre_masked[o_s:o_e].strip()
-                        if cand_sp and cand_sp in ftxt:
-                            verbatim_sp = cand_sp
-                    if fb_excludes and any(re.search(ep, ssurf, flags=re.IGNORECASE) or re.search(ep, verbatim_sp, flags=re.IGNORECASE) for ep in fb_excludes):
-                        continue
-                    if fb_req_match and not any(re.search(rp, ssurf, flags=re.IGNORECASE) or re.search(rp, verbatim_sp, flags=re.IGNORECASE) for rp in fb_req_match):
-                        continue
-                    clabel = compiled.lexicon.concepts[scid].canonical_label
-                    if exclude_secondary_set and normalize_alias_key(clabel) in exclude_secondary_set:
-                        continue
-                    probe = {"status": "ok", "source": "text", "sourceField": fk, "span": verbatim_sp, "value": clabel}
-                    ok_ctx, _ = _check_part_and_local_context(
-                        code, probe, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn
-                    )
-                    if ok_ctx:
-                        valid_hits.append((pos_s, pos_e, scid, verbatim_sp))
+                if scanned_hits:
+                    norm_masked_for_gap, norm_masked_spans = compiled.lexicon.normalize_with_spans(pre_masked, attr_code=code)
+                    for pos_s, pos_e, scid, ssurf in scanned_hits:
+                        verbatim_sp = ssurf
+                        if 0 <= pos_s < pos_e <= len(norm_masked_spans):
+                            o_s = norm_masked_spans[pos_s][0]
+                            o_e = norm_masked_spans[pos_e - 1][1]
+                            cand_sp = pre_masked[o_s:o_e].strip()
+                            if cand_sp and cand_sp in ftxt:
+                                verbatim_sp = cand_sp
+                        if fb_exclude_res and any(rx.search(ssurf) or rx.search(verbatim_sp) for rx in fb_exclude_res):
+                            continue
+                        if fb_req_match_res and not any(rx.search(ssurf) or rx.search(verbatim_sp) for rx in fb_req_match_res):
+                            continue
+                        clabel = compiled.lexicon.concepts[scid].canonical_label
+                        if exclude_secondary_set and normalize_alias_key(clabel) in exclude_secondary_set:
+                            continue
+                        probe = {"status": "ok", "source": "text", "sourceField": fk, "span": verbatim_sp, "value": clabel}
+                        ok_ctx, _ = _check_part_and_local_context(
+                            code, probe, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
+                        )
+                        if ok_ctx:
+                            valid_hits.append((pos_s, pos_e, scid, verbatim_sp))
                 if valid_hits:
-                    multi_target = str(lex_pol.get("multiDistinctTargetConceptId") or "").strip()
-                    if multi_target and multi_target in compiled.lexicon.concepts and len(valid_hits) >= 2:
-                        split_re = re.compile(r"^(?:\s|" + str(lex_pol.get("multiSplitRegex") or r"[/／、,，;；+＋&＆与和及配拼撞]+") + r")+$")
-                        allow_adj = bool(lex_pol.get("detectConcatenatedMultiDistinct")) and bool(fb_cfg.get("allowAdjacentConcatMulti", True))
+                    if multi_target and multi_target in compiled.lexicon.concepts and len(valid_hits) >= 2 and split_re_gap is not None:
                         for hi in range(len(valid_hits) - 1):
                             _, end_a, cid_a, surf_a = valid_hits[hi]
                             st_b, _, cid_b, surf_b = valid_hits[hi + 1]
                             if cid_a == cid_b:
                                 continue
                             gap = norm_masked_for_gap[end_a:st_b]
-                            if (gap and split_re.fullmatch(gap)) or (gap == "" and allow_adj and len(surf_a) >= 2 and len(surf_b) >= 2):
+                            if (gap and split_re_gap.fullmatch(gap)) or (gap == "" and allow_adj and len(surf_a) >= 2 and len(surf_b) >= 2):
                                 _, mlabel = compiled.lexicon._canonical_output_for(code, multi_target)
                                 found_fb = (mlabel, f"{surf_a}{gap}{surf_b}", fk)
                                 break
@@ -3016,14 +3671,8 @@ async def extract_branch_attributes_v4(
                             chosen_hit = valid_hits[0]
                         _, _, ccid, csurf = chosen_hit
                         found_fb = (compiled.lexicon.concepts[ccid].canonical_label, csurf, fk)
-                elif fb_cfg.get("allowStandaloneTokenScan") and not fb_req_match:
-                    excl_toks = {
-                        compiled.lexicon.normalize(str(x), attr_code=code)
-                        for x in (fb_cfg.get("excludeStandaloneTokens") or [])
-                        if str(x).strip()
-                    }
-                    tok_pol = {**lex_pol, "allowSubstringScan": False}
-                    for raw_tok in re.split(r"[\s,，;；()（）\[\]【】]+", pre_masked):
+                elif allow_standalone and not fb_req_match_res:
+                    for raw_tok in _STANDALONE_TOK_SPLIT_RE.split(pre_masked):
                         tok = raw_tok.strip()
                         if not tok:
                             continue
@@ -3032,36 +3681,54 @@ async def extract_branch_attributes_v4(
                         tok_nk = compiled.lexicon.normalize(tok, attr_code=code)
                         if not tok_nk or tok_nk in excl_toks:
                             continue
-                        if fb_excludes and any(re.search(ep, tok, flags=re.IGNORECASE) for ep in fb_excludes):
+                        if fb_exclude_res and any(rx.search(tok) for rx in fb_exclude_res):
                             continue
                         thit = compiled.lexicon.lookup(code, tok, category=branch_cat)
                         if not thit.matched:
                             thit = compiled.lexicon.resolve_phrase(code, tok, category=branch_cat, policy=tok_pol)
                         if not (thit.matched and thit.concept_id and thit.canonical_label):
                             continue
-                        if not compiled.lexicon._hit_allowed_by_policy(thit, lex_pol):
+                        if not compiled.lexicon._hit_allowed_by_policy(thit, lex_pol_fb):
                             continue
                         if exclude_secondary_set and normalize_alias_key(thit.canonical_label) in exclude_secondary_set:
                             continue
                         probe = {"status": "ok", "source": "text", "sourceField": fk, "span": tok, "value": thit.canonical_label}
                         ok_ctx, _ = _check_part_and_local_context(
-                            code, probe, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn
+                            code, probe, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
                         )
                         if ok_ctx:
                             found_fb = (thit.canonical_label, tok, fk)
                             break
             elif fb_mode == "brand_series_scan" and compiled.lexicon is not None and brand_cid:
-                min_slen = int(fb_cfg.get("minSeriesScanLen") or 2)
-                min_ascii_slen = int(fb_cfg.get("minAsciiSeriesScanLen") or 3)
-                excl_surfs = {
-                    compiled.lexicon.normalize(str(x), attr_code=code)
-                    for x in (fb_cfg.get("excludeScanSurfaces") or [])
-                    if str(x).strip()
-                }
+                if cfb is not None:
+                    min_slen = cfb.min_series_scan_len
+                    min_ascii_slen = cfb.min_ascii_series_scan_len
+                    excl_surfs: Any = cfb.exclude_scan_surfaces
+                else:
+                    min_slen = int(fb_cfg.get("minSeriesScanLen") or 2)
+                    min_ascii_slen = int(fb_cfg.get("minAsciiSeriesScanLen") or 3)
+                    excl_surfs = {
+                        compiled.lexicon.normalize(str(x), attr_code=code)
+                        for x in (fb_cfg.get("excludeScanSurfaces") or [])
+                        if str(x).strip()
+                    }
                 norm_masked = compiled.lexicon.normalize(masked, attr_code=code)
+                if not norm_masked:
+                    continue
+                bs_fc = compiled.lexicon.brand_scoped_series_first_char_index(brand_cid, category=branch_cat)
+                cand_bs_ranked: list[tuple[int, str, str, str]] = []
+                for ch in set(norm_masked):
+                    bucket = bs_fc.get(ch)
+                    if bucket:
+                        for item in bucket:
+                            if item[1] in norm_masked:
+                                cand_bs_ranked.append(item)
+                if not cand_bs_ranked:
+                    continue
+                cand_bs_ranked.sort(key=lambda x: x[0])
                 norm_raw_fb = compiled.lexicon.normalize(fold_fn(nfkc_clean(ftxt)) if fold_fn is not None else nfkc_clean(ftxt), attr_code=code)
-                rej_keys = compiled.lexicon.attr_norm_keys(pcfg.get("rejectLexiconAttrs") or [])
-                lex_pol_s = dict(pcfg.get("lexiconResolvePolicy") or {})
+                rej_keys = cp.reject_lexicon_attrs_keys if cp is not None else compiled.lexicon.attr_norm_keys(pcfg.get("rejectLexiconAttrs") or [])
+                lex_pol_s: Any = cp.lexicon_policy if cp is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
                 scope_codes_fb = [str(sc) for sc in (attr.get("scopeAttrCodes") or []) if str(sc).strip()]
                 scope_surfs_fb = (
                     _collect_scope_attr_surfaces(
@@ -3070,19 +3737,18 @@ async def extract_branch_attributes_v4(
                     if scope_codes_fb and pcfg.get("rejectTextOnlyInScopeAttrSpan")
                     else ()
                 )
-                brand_series_rows = compiled.lexicon.brand_scoped_series_surfaces(brand_cid, category=branch_cat)
-                target_nks_fb = frozenset(r[0] for r in brand_series_rows)
-                scope_spans_fb = (
-                    _find_scope_attr_spans_in_norm_text(norm_masked, scope_surfs_fb, target_surfaces_norm=target_nks_fb)
-                    if scope_surfs_fb
-                    else []
-                )
-                raw_scope_spans_fb = (
-                    _find_scope_attr_spans_in_norm_text(norm_raw_fb, scope_surfs_fb, target_surfaces_norm=target_nks_fb)
-                    if (scope_surfs_fb and norm_raw_fb)
-                    else []
-                )
-                for nk, surf, scid in brand_series_rows:
+                if scope_surfs_fb:
+                    target_nks_fb = compiled.lexicon.brand_scoped_series_nks_set(brand_cid, category=branch_cat)
+                    scope_spans_fb = _find_scope_attr_spans_in_norm_text(norm_masked, scope_surfs_fb, target_surfaces_norm=target_nks_fb)
+                    raw_scope_spans_fb = (
+                        _find_scope_attr_spans_in_norm_text(norm_raw_fb, scope_surfs_fb, target_surfaces_norm=target_nks_fb)
+                        if norm_raw_fb
+                        else []
+                    )
+                else:
+                    scope_spans_fb = []
+                    raw_scope_spans_fb = []
+                for _rank, nk, surf, scid in cand_bs_ranked:
                     if len(nk) < min_slen or nk in rej_keys or nk in excl_surfs:
                         continue
                     if nk.isascii() and len(nk) < min_ascii_slen:
@@ -3101,25 +3767,36 @@ async def extract_branch_attributes_v4(
                     if gloss_fb is not None and gloss_fb.matched and gloss_fb.canonical_label:
                         cand_label = gloss_fb.canonical_label
                     chk = _parse_slot_value(
-                        attr, cand_label, compiled, branch_cat=branch_cat, brand_cid=brand_cid, span=surf, source_field=fk
+                        attr, cand_label, compiled, branch_cat=branch_cat, brand_cid=brand_cid, span=surf, source_field=fk, compiled_parse=cp
                     )
                     if chk["status"] == "ok" and chk.get("value"):
                         found_fb = (cand_label, surf, fk)
                         break
             elif fb_mode == "identifier_scan":
-                tok_re = re.compile(str(fb_cfg.get("tokenRegex") or r"(?<![A-Za-z0-9])([A-Za-z0-9][A-Za-z0-9\-_./]{2,31})(?![A-Za-z0-9])"))
-                rej_tail_pat = str(fb_cfg.get("rejectTrailingContextRegex") or "").strip()
-                rej_tail_re = re.compile(rej_tail_pat, re.IGNORECASE) if rej_tail_pat else None
-                min_scan_len = int(fb_cfg.get("minScanLen") or 5)
-                min_mixed_len = int(fb_cfg.get("minMixedScanLen") or 4)
-                direction = str(fb_cfg.get("scanDirection") or "rtl").strip().lower()
+                if cfb is not None and cfb.token_re is not None:
+                    tok_re = cfb.token_re
+                    rej_tail_re = cfb.reject_trailing_ctx_re
+                    min_scan_len = cfb.min_scan_len
+                    min_mixed_len = cfb.min_mixed_scan_len
+                    direction = cfb.scan_direction
+                else:
+                    tok_re = re.compile(str(fb_cfg.get("tokenRegex") or r"(?<![A-Za-z0-9])([A-Za-z0-9][A-Za-z0-9\-_./]{2,31})(?![A-Za-z0-9])"))
+                    rej_tail_pat = str(fb_cfg.get("rejectTrailingContextRegex") or "").strip()
+                    rej_tail_re = re.compile(rej_tail_pat, re.IGNORECASE) if rej_tail_pat else None
+                    min_scan_len = int(fb_cfg.get("minScanLen") or 5)
+                    min_mixed_len = int(fb_cfg.get("minMixedScanLen") or 4)
+                    direction = str(fb_cfg.get("scanDirection") or "rtl").strip().lower()
                 matches = list(tok_re.finditer(masked))
                 if direction == "rtl":
                     matches.reverse()
                 rej_lex_keys_id = (
-                    compiled.lexicon.attr_norm_keys(pcfg.get("rejectLexiconConceptAttrs") or [])
-                    if compiled.lexicon is not None and pcfg.get("rejectLexiconConceptAttrs")
-                    else frozenset()
+                    cp.reject_lexicon_concept_attrs_keys
+                    if cp is not None
+                    else (
+                        compiled.lexicon.attr_norm_keys(pcfg.get("rejectLexiconConceptAttrs") or [])
+                        if compiled.lexicon is not None and pcfg.get("rejectLexiconConceptAttrs")
+                        else frozenset()
+                    )
                 )
                 for m_tok in matches:
                     cand_tok = m_tok.group(1).strip("-_./")
@@ -3128,27 +3805,33 @@ async def extract_branch_attributes_v4(
                     after_ctx = masked[m_tok.end() : min(len(masked), m_tok.end() + 8)]
                     if rej_tail_re is not None and rej_tail_re.match(after_ctx):
                         continue
-                    if not re.search(r"\d", cand_tok):
+                    if not _DIGIT_RE.search(cand_tok):
                         continue
                     # Walk leftwards across immediately preceding valid space-separated code segments
                     # (e.g. "654321 AAA01" or "XX1234 Y00001 99999" when scanning right-to-left)
                     anchor_tok = cand_tok
                     anchor_start = m_tok.start(1)
                     if pcfg.get("extendSpaceCodeSegments"):
-                        seg_pat_l = str(pcfg.get("spaceSegmentPattern") or r"^[A-Z0-9]{2,8}$")
                         req_upper_l = bool(pcfg.get("spaceSegmentRequireUppercase", False))
                         max_left = int(pcfg.get("spaceSegmentMaxExtra") or 3)
-                        rej_pats_l = [str(p) for p in (pcfg.get("spaceSegmentRejectPatterns") or []) if str(p).strip()]
-                        rej_words_l = {str(w).strip().casefold() for w in (pcfg.get("spaceSegmentRejectWords") or []) if str(w).strip()}
-                        rej_lex_l = (
-                            compiled.lexicon.attr_norm_keys(pcfg.get("spaceSegmentRejectLexiconAttrs") or [])
-                            if compiled.lexicon is not None and pcfg.get("spaceSegmentRejectLexiconAttrs")
-                            else frozenset()
-                        )
+                        if cp is not None:
+                            seg_re_l = cp.space_segment_re or re.compile(r"^[A-Z0-9]{2,8}$")
+                            rej_res_l = cp.space_segment_reject_res
+                            rej_words_l: Any = cp.space_segment_reject_words
+                            rej_lex_l: frozenset[str] = cp.space_segment_reject_lex_keys
+                        else:
+                            seg_re_l = re.compile(str(pcfg.get("spaceSegmentPattern") or r"^[A-Z0-9]{2,8}$"))
+                            rej_res_l = tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("spaceSegmentRejectPatterns") or []) if str(p).strip())
+                            rej_words_l = {str(w).strip().casefold() for w in (pcfg.get("spaceSegmentRejectWords") or []) if str(w).strip()}
+                            rej_lex_l = (
+                                compiled.lexicon.attr_norm_keys(pcfg.get("spaceSegmentRejectLexiconAttrs") or [])
+                                if compiled.lexicon is not None and pcfg.get("spaceSegmentRejectLexiconAttrs")
+                                else frozenset()
+                            )
                         steps_l = 0
                         while steps_l < max_left and anchor_start > 0:
                             prefix_slice = masked[:anchor_start]
-                            m_prev = re.search(r"(?:^|[^A-Za-z0-9\-_./])([A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*)\s+$", prefix_slice)
+                            m_prev = _PREV_SPACE_TOK_RE.search(prefix_slice)
                             if not m_prev:
                                 break
                             ptok = m_prev.group(1)
@@ -3156,9 +3839,9 @@ async def extract_branch_attributes_v4(
                                 break
                             if req_upper_l and any(ch.islower() for ch in ptok):
                                 break
-                            if not re.fullmatch(seg_pat_l, ptok):
+                            if not seg_re_l.fullmatch(ptok):
                                 break
-                            if any(re.search(rp, ptok, flags=re.IGNORECASE) for rp in rej_pats_l):
+                            if rej_res_l and any(rx.search(ptok) for rx in rej_res_l):
                                 break
                             if rej_lex_l and compiled.lexicon is not None and compiled.lexicon.normalize(ptok) in rej_lex_l:
                                 break
@@ -3166,25 +3849,33 @@ async def extract_branch_attributes_v4(
                             anchor_start = m_prev.start(1)
                             steps_l += 1
                     extended = _extend_unbroken_identifier_in_field(
-                        anchor_tok, masked[anchor_start:], pcfg, compiled=compiled, branch_cat=branch_cat
+                        anchor_tok, masked[anchor_start:], pcfg, compiled=compiled, branch_cat=branch_cat, compiled_parse=cp
                     )
-                    chk = parse_identifier_value(extended, pcfg, from_structured=False)
+                    chk = parse_identifier_value(extended, pcfg, from_structured=False, compiled_parse=cp)
                     if chk["status"] != "ok" or not chk.get("value"):
                         continue
                     val_id = str(chk["value"])
-                    has_alpha_id = bool(re.search(r"[A-Za-z]", val_id))
-                    digit_cnt = len(re.findall(r"\d", val_id))
+                    has_alpha_id = bool(_ALPHA_RE.search(val_id))
+                    digit_cnt = sum(1 for ch in val_id if "0" <= ch <= "9")
                     is_multi_seg = " " in val_id or any(ch in val_id for ch in "-_./")
                     if len(val_id) < min_scan_len:
                         if not (has_alpha_id and digit_cnt >= 2 and len(val_id) >= min_mixed_len) and not is_multi_seg:
                             continue
                     if compiled.lexicon is not None and compiled.lexicon.is_open_value_attr(code):
-                        ok_ov, _, _ = compiled.lexicon.validate_open_value(
-                            code,
-                            val_id,
-                            strip_prefix_regex=pcfg.get("openStripPrefixRegex"),
-                            strip_trailing_token_regex=pcfg.get("openStripTrailingTokenRegex"),
-                        )
+                        if cp is not None:
+                            ok_ov, _, _ = compiled.lexicon.validate_open_value(
+                                code,
+                                val_id,
+                                strip_prefix_re=cp.open_strip_prefix_re,
+                                strip_trailing_token_re=cp.open_strip_trailing_token_re,
+                            )
+                        else:
+                            ok_ov, _, _ = compiled.lexicon.validate_open_value(
+                                code,
+                                val_id,
+                                strip_prefix_regex=pcfg.get("openStripPrefixRegex"),
+                                strip_trailing_token_regex=pcfg.get("openStripTrailingTokenRegex"),
+                            )
                         if not ok_ov:
                             continue
                     if rej_lex_keys_id and compiled.lexicon is not None and compiled.lexicon.normalize(val_id, attr_code=code) in rej_lex_keys_id:
@@ -3203,7 +3894,7 @@ async def extract_branch_attributes_v4(
                         other = final_attrs.get(str(ref_code))
                         if other and other.get("status") == "ok" and isinstance(other.get("value"), str):
                             on = normalize_loose(other["value"])
-                            if len(on) >= 2 and (re.fullmatch(rf"{re.escape(on)}\d{{1,2}}", val_loose) or re.fullmatch(rf"\d{{1,2}}{re.escape(on)}", val_loose)):
+                            if len(on) >= 2 and _matches_prefix_or_suffix_short_num(val_loose, on):
                                 collision = True
                                 break
                     if collision:
@@ -3211,19 +3902,23 @@ async def extract_branch_attributes_v4(
                     found_fb = (val_id, extended, fk)
                     break
             elif fb_mode == "measure_scan":
-                m_regexes = [str(p) for p in (fb_cfg.get("measureRegexes") or []) if str(p).strip()]
-                for mpat in m_regexes:
-                    for mm in re.finditer(mpat, masked, flags=re.IGNORECASE):
+                m_res = (
+                    cfb.measure_res
+                    if cfb is not None
+                    else tuple(re.compile(str(p), re.IGNORECASE) for p in (fb_cfg.get("measureRegexes") or []) if str(p).strip())
+                )
+                for mrx in m_res:
+                    for mm in mrx.finditer(masked):
                         sp = mm.group(0).strip()
                         if not sp:
                             continue
-                        if fb_excludes and any(re.search(ep, sp, flags=re.IGNORECASE) for ep in fb_excludes):
+                        if fb_exclude_res and any(rx.search(sp) for rx in fb_exclude_res):
                             continue
-                        chk = parse_decimal_measure(sp, pcfg)
+                        chk = parse_decimal_measure(sp, pcfg, compiled_parse=cp)
                         if chk["status"] == "ok" and chk.get("value"):
                             probe = {"status": "ok", "source": "text", "sourceField": fk, "span": sp, "value": str(chk["value"])}
                             ok_ctx, _ = _check_part_and_local_context(
-                                code, probe, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
+                                code, probe, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
                             )
                             if ok_ctx:
                                 found_fb = (str(chk["value"]), sp, fk)
@@ -3242,8 +3937,10 @@ async def extract_branch_attributes_v4(
     for attr in branch.effective_attrs:
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
+        cp = compiled_ap.get(code)
         cur_slot = final_attrs.get(code)
         fb_cfg = pcfg.get("fallbackScan")
+        cfb = cp.fallback_scan if cp is not None else None
 
         # (a0) Secondary-structured override (e.g. secondary-part value in structured field overridden by primary value in text)
         if (
@@ -3252,8 +3949,12 @@ async def extract_branch_attributes_v4(
             and cur_slot.get("isSecondaryStructured")
             and isinstance(fb_cfg, dict)
         ):
-            sec_set = {normalize_alias_key(str(x)) for x in (pcfg.get("secondaryStructuredValues") or []) if str(x).strip()}
-            ov_fb = _run_fallback_scan_for_attr(attr, fb_cfg, exclude_secondary_set=sec_set)
+            sec_set: Any = (
+                cp.secondary_structured_values
+                if cp is not None
+                else {normalize_alias_key(str(x)) for x in (pcfg.get("secondaryStructuredValues") or []) if str(x).strip()}
+            )
+            ov_fb = _run_fallback_scan_for_attr(attr, fb_cfg, exclude_secondary_set=sec_set, compiled_parse=cp, compiled_fb=cfb)
             if ov_fb:
                 ov_val, ov_span, ov_fk = ov_fb
                 cur_slot["overrodeSecondaryStructured"] = cur_slot["value"]
@@ -3280,87 +3981,155 @@ async def extract_branch_attributes_v4(
             and allow_refine_src
             and isinstance(cur_slot.get("value"), str)
         ):
-            is_coarse_now = is_coarse_value(cur_slot["value"], pcfg)
-            cand_children: list[str] = []
-            s_norm = normalize_loose(cur_slot["value"])
-            s_norms_for_fam = {s_norm}
-            lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
-            cur_hit_cid: str | None = None
-            desc_set: set[str] = set()
-            if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code) and pcfg.get("refineViaLexiconHierarchy", True):
-                cur_hit = compiled.lexicon.resolve_phrase(code, cur_slot["value"], category=branch_cat, policy=lex_pol)
-                if cur_hit.matched and cur_hit.concept_id:
-                    cur_hit_cid = cur_hit.concept_id
-                    if cur_hit.canonical_label:
-                        s_norms_for_fam.add(normalize_loose(cur_hit.canonical_label))
-                        if is_coarse_value(cur_hit.canonical_label, pcfg):
+            cur_val_ref = cur_slot["value"]
+            lex_pol: Any = cp.lexicon_policy if cp is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
+            use_lex_ref = compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code)
+            ref_ck = (code, cur_val_ref)
+            cached_ref = branch.refine_cache.get(ref_ck)
+            if cached_ref is None:
+                is_coarse_now = is_coarse_value(cur_val_ref, pcfg, compiled_parse=cp)
+                cand_children: list[str] = []
+                s_norm = normalize_loose(cur_val_ref)
+                s_norms_for_fam = {s_norm}
+                cur_hit_cid: str | None = None
+                desc_set: set[str] = set()
+                if use_lex_ref and pcfg.get("refineViaLexiconHierarchy", True):
+                    cur_hit = compiled.lexicon.resolve_phrase(code, cur_val_ref, category=branch_cat, policy=lex_pol)
+                    if cur_hit.matched and cur_hit.concept_id:
+                        cur_hit_cid = cur_hit.concept_id
+                        if cur_hit.canonical_label:
+                            s_norms_for_fam.add(normalize_loose(cur_hit.canonical_label))
+                            if is_coarse_value(cur_hit.canonical_label, pcfg, compiled_parse=cp):
+                                is_coarse_now = True
+                        descs = compiled.lexicon.descendants_of(cur_hit.concept_id)
+                        if descs:
                             is_coarse_now = True
-                    descs = compiled.lexicon.descendants_of(cur_hit.concept_id)
-                    if descs:
-                        is_coarse_now = True
-                        desc_set = set(descs)
-                        for dcid in descs:
-                            dent = compiled.lexicon.concepts.get(dcid)
-                            if dent is not None and code in dent.attributes:
-                                for surf in dent.surfaces:
-                                    cs = nfkc_clean(surf)
-                                    if len(cs) >= 2 and normalize_loose(cs) not in s_norms_for_fam:
-                                        cand_children.append(cs)
-                        if lex_pol.get("enableUniqueChildTailMatch"):
-                            for tnk, tsurf, tcid in compiled.lexicon.derived_unique_child_tails_for(code, category=branch_cat):
-                                if tcid in desc_set and normalize_loose(tsurf) not in s_norms_for_fam:
-                                    cand_children.append(tsurf)
-            families = pcfg.get("refinementFamilies") or {}
-            for fh, chs in families.items():
-                if normalize_loose(str(fh)) in s_norms_for_fam:
-                    for ch in chs or []:
-                        cs = nfkc_clean(ch)
-                        if not cs or normalize_loose(cs) in s_norms_for_fam:
+                            desc_set = set(descs)
+                            for dcid in descs:
+                                dent = compiled.lexicon.concepts.get(dcid)
+                                if dent is not None and code in dent.attributes:
+                                    for surf in dent.surfaces:
+                                        cs = nfkc_clean(surf)
+                                        if len(cs) >= 2 and normalize_loose(cs) not in s_norms_for_fam:
+                                            cand_children.append(cs)
+                            use_tail_chk = cp.lexicon_policy.enable_unique_child_tail_match if cp is not None else bool(lex_pol.get("enableUniqueChildTailMatch"))
+                            if use_tail_chk:
+                                for tnk, tsurf, tcid in compiled.lexicon.derived_unique_child_tails_for(code, category=branch_cat):
+                                    if tcid in desc_set and normalize_loose(tsurf) not in s_norms_for_fam:
+                                        cand_children.append(tsurf)
+                if cp is not None:
+                    for fh_l, ch_pairs in cp.refinement_families_norm:
+                        if fh_l in s_norms_for_fam:
+                            for cs, ch_l in ch_pairs:
+                                if not cs or ch_l in s_norms_for_fam:
+                                    continue
+                                if use_lex_ref:
+                                    ch_hit = compiled.lexicon.resolve_phrase(code, cs, category=branch_cat, policy=lex_pol)
+                                    if not ch_hit.matched:
+                                        continue
+                                cand_children.append(cs)
+                else:
+                    families = pcfg.get("refinementFamilies") or {}
+                    for fh, chs in families.items():
+                        if normalize_loose(str(fh)) in s_norms_for_fam:
+                            for ch in chs or []:
+                                cs = nfkc_clean(ch)
+                                if not cs or normalize_loose(cs) in s_norms_for_fam:
+                                    continue
+                                if use_lex_ref:
+                                    ch_hit = compiled.lexicon.resolve_phrase(code, cs, category=branch_cat, policy=lex_pol)
+                                    if not ch_hit.matched:
+                                        continue
+                                cand_children.append(cs)
+                ordered_children_t = tuple(dict.fromkeys(cand_children))
+                ordered_children_set = frozenset(ordered_children_t)
+                by_fc_ref: dict[str, tuple[tuple[int, str], ...]] = {}
+                seen_norm_base: frozenset[str] = frozenset()
+                if is_coarse_now and ordered_children_t and use_lex_ref:
+                    seen_nb: set[str] = set()
+                    fc_tmp: dict[str, list[tuple[int, str]]] = {}
+                    for vocab_rank, ch in enumerate(ordered_children_t):
+                        ch_f = fold_fn(ch) if fold_fn is not None else ch
+                        norm_ch = compiled.lexicon.normalize(ch_f, attr_code=code)
+                        if not norm_ch or norm_ch in seen_nb:
                             continue
-                        if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code):
-                            ch_hit = compiled.lexicon.resolve_phrase(code, cs, category=branch_cat, policy=lex_pol)
-                            if not ch_hit.matched:
-                                continue
-                        cand_children.append(cs)
-            if is_coarse_now and cand_children:
-                ordered_children = list(dict.fromkeys(cand_children))
+                        seen_nb.add(norm_ch)
+                        fc_tmp.setdefault(norm_ch[0], []).append((vocab_rank, norm_ch))
+                    by_fc_ref = {c: tuple(v) for c, v in fc_tmp.items()}
+                    seen_norm_base = frozenset(seen_nb)
+                cached_ref = (is_coarse_now, cur_hit_cid, ordered_children_t, ordered_children_set, by_fc_ref, seen_norm_base)
+                if len(branch.refine_cache) < 2048:
+                    branch.refine_cache[ref_ck] = cached_ref
+
+            is_coarse_now, cur_hit_cid, ordered_children, ordered_children_set, by_fc_ref, seen_norm_base = cached_ref
+            if is_coarse_now and ordered_children:
                 matched_ref: tuple[str, str, str] | None = None
                 refine_mask_cfg = fb_cfg if isinstance(fb_cfg, dict) else {}
-                prefer_desc_ref = bool(lex_pol.get("preferMostSpecificAmongRelated", True))
-                use_tail_ref = bool(lex_pol.get("enableUniqueChildTailMatch", False))
-                neg_suf_ref = [re.compile(str(p), re.IGNORECASE) for p in (lex_pol.get("negativeSuffixPatterns") or ()) if str(p).strip()]
-                neg_pre_ref = [re.compile(str(p), re.IGNORECASE) for p in (lex_pol.get("negativePrefixPatterns") or ()) if str(p).strip()]
+                refine_mask_c = cfb.mask_cfg if cfb is not None else None
+                if cp is not None:
+                    prefer_desc_ref = cp.lexicon_policy.prefer_most_specific_among_related
+                    use_tail_ref = cp.lexicon_policy.enable_unique_child_tail_match
+                    neg_suf_ref = cp.lexicon_policy.negative_suffix_res
+                    neg_pre_ref = cp.lexicon_policy.negative_prefix_res
+                    pre_norm_ref = cp.lexicon_policy.pre_normalize_patterns
+                else:
+                    prefer_desc_ref = bool(lex_pol.get("preferMostSpecificAmongRelated", True))
+                    use_tail_ref = bool(lex_pol.get("enableUniqueChildTailMatch", False))
+                    neg_suf_ref = tuple(re.compile(str(p), re.IGNORECASE) for p in (lex_pol.get("negativeSuffixPatterns") or ()) if str(p).strip())
+                    neg_pre_ref = tuple(re.compile(str(p), re.IGNORECASE) for p in (lex_pol.get("negativePrefixPatterns") or ()) if str(p).strip())
+                    pre_norm_ref = ()
                 for rf in refine_fields:
                     ftxt = field_texts.get(rf, "")
                     if not ftxt:
                         continue
-                    clean_ft = _mask_text_for_scan(ftxt, refine_mask_cfg) if refine_mask_cfg else (fold_fn(nfkc_clean(ftxt)) if fold_fn is not None else nfkc_clean(ftxt))
-                    if lex_pol.get("preNormalizePatterns"):
+                    clean_ft = (
+                        _mask_text_for_scan(ftxt, refine_mask_cfg, compiled_mask=refine_mask_c)
+                        if refine_mask_cfg
+                        else (fold_fn(nfkc_clean(ftxt)) if fold_fn is not None else nfkc_clean(ftxt))
+                    )
+                    if cp is not None:
+                        if pre_norm_ref:
+                            clean_ft = apply_pre_normalize_patterns(clean_ft, None, compiled_pairs=pre_norm_ref)
+                    elif lex_pol.get("preNormalizePatterns"):
                         clean_ft = apply_pre_normalize_patterns(clean_ft, lex_pol.get("preNormalizePatterns"))
                     # Use R9.1 whitespace-normalized matching with verbatim span provenance when lexicon is active
                     field_matches: list[tuple[int, int, int, str, str, str | None]] = []
-                    if compiled.lexicon is not None and not compiled.lexicon.is_open_value_attr(code):
-                        norm_ft, orig_spans = compiled.lexicon.normalize_with_spans(clean_ft, attr_code=code)
-                        if not norm_ft:
+                    if use_lex_ref:
+                        norm_ft_fast = compiled.lexicon.normalize(clean_ft, attr_code=code)
+                        if not norm_ft_fast:
                             continue
-                        eff_children = list(ordered_children)
+                        present_children: list[tuple[int, str]] = []
+                        for ch_f0 in set(norm_ft_fast):
+                            bucket = by_fc_ref.get(ch_f0)
+                            if bucket:
+                                for item in bucket:
+                                    if item[1] in norm_ft_fast:
+                                        present_children.append(item)
                         if use_tail_ref and cur_hit_cid:
-                            seen_ec = set(eff_children)
-                            for tok in re.split(r"[\s,，;；/／、()（）\[\]【】+＋:：]+", clean_ft):
+                            seen_ec_dyn: set[str] = set()
+                            seen_norm_dyn: set[str] = set()
+                            next_rank = len(ordered_children)
+                            for tok in _TAIL_TOK_SPLIT_RE.split(clean_ft):
                                 tok_c = tok.strip()
-                                if len(tok_c) < 3 or tok_c in seen_ec:
+                                if len(tok_c) < 3 or tok_c in ordered_children_set or tok_c in seen_ec_dyn:
                                     continue
                                 thit = compiled.lexicon._lookup_unique_child_tail(code, tok_c, category=branch_cat, policy=lex_pol)
                                 if thit is not None and thit.matched and thit.concept_id and compiled.lexicon.is_descendant(thit.concept_id, cur_hit_cid):
-                                    seen_ec.add(tok_c)
-                                    eff_children.append(tok_c)
-                        seen_norm_ch: set[str] = set()
-                        for vocab_rank, ch in enumerate(eff_children):
-                            ch_f = fold_fn(ch) if fold_fn is not None else ch
-                            norm_ch = compiled.lexicon.normalize(ch_f, attr_code=code)
-                            if not norm_ch or norm_ch in seen_norm_ch:
-                                continue
-                            seen_norm_ch.add(norm_ch)
+                                    seen_ec_dyn.add(tok_c)
+                                    tok_f = fold_fn(tok_c) if fold_fn is not None else tok_c
+                                    norm_tok = compiled.lexicon.normalize(tok_f, attr_code=code)
+                                    if norm_tok and norm_tok not in seen_norm_base and norm_tok not in seen_norm_dyn:
+                                        seen_norm_dyn.add(norm_tok)
+                                        if norm_tok in norm_ft_fast:
+                                            present_children.append((next_rank, norm_tok))
+                                    next_rank += 1
+                        if not present_children:
+                            continue
+                        present_children.sort(key=lambda x: x[0])
+                        norm_ft, orig_spans = compiled.lexicon.normalize_with_spans(clean_ft, attr_code=code)
+                        if not norm_ft:
+                            continue
+                        for vocab_rank, norm_ch in present_children:
                             search_from = 0
                             while search_from < len(norm_ft):
                                 m_st = norm_ft.find(norm_ch, search_from)
@@ -3378,7 +4147,7 @@ async def extract_branch_attributes_v4(
                                 o_en = orig_spans[m_en - 1][1]
                                 matched_text = clean_ft[o_st:o_en]
                                 chk = _parse_slot_value(
-                                    attr, matched_text, compiled, branch_cat=branch_cat, span=matched_text, source_field=rf
+                                    attr, matched_text, compiled, branch_cat=branch_cat, span=matched_text, source_field=rf, compiled_parse=cp
                                 )
                                 if chk["status"] != "ok" or not chk.get("value"):
                                     continue
@@ -3391,7 +4160,7 @@ async def extract_branch_attributes_v4(
                                     "value": parsed_v,
                                 }
                                 ok_ctx, _ = _check_part_and_local_context(
-                                    code, probe_slot, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
+                                    code, probe_slot, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
                                 )
                                 if not ok_ctx:
                                     continue
@@ -3413,7 +4182,7 @@ async def extract_branch_attributes_v4(
                                         continue
                                 matched_text = m.group(0)
                                 chk = _parse_slot_value(
-                                    attr, matched_text, compiled, branch_cat=branch_cat, span=matched_text, source_field=rf
+                                    attr, matched_text, compiled, branch_cat=branch_cat, span=matched_text, source_field=rf, compiled_parse=cp
                                 )
                                 if chk["status"] != "ok" or not chk.get("value"):
                                     continue
@@ -3426,7 +4195,7 @@ async def extract_branch_attributes_v4(
                                     "value": parsed_v,
                                 }
                                 ok_ctx, _ = _check_part_and_local_context(
-                                    code, probe_slot, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn
+                                    code, probe_slot, attr, field_texts, all_listing_text, desc_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
                                 )
                                 if not ok_ctx:
                                     continue
@@ -3466,11 +4235,12 @@ async def extract_branch_attributes_v4(
                     cur_slot.pop("conceptId", None)
 
         # (a2) Longer enclosing concept surface upgrade (R9.1 whitespace-normalized)
-        lex_pol_a2 = dict(pcfg.get("lexiconResolvePolicy") or {})
+        lex_pol_a2: Any = cp.lexicon_policy if cp is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
+        pref_enc_a2 = cp.lexicon_policy.prefer_longer_enclosing_surface if cp is not None else bool(lex_pol_a2.get("preferLongerEnclosingSurface"))
         if (
             compiled.lexicon is not None
             and not compiled.lexicon.is_open_value_attr(code)
-            and lex_pol_a2.get("preferLongerEnclosingSurface")
+            and pref_enc_a2
             and cur_slot
             and cur_slot.get("status") == "ok"
             and isinstance(cur_slot.get("value"), str)
@@ -3483,26 +4253,37 @@ async def extract_branch_attributes_v4(
             if src_kind == "text" and src_fk_cur and src_fk_cur in field_texts:
                 check_fks_a2.append(src_fk_cur)
             elif src_kind == "structured" and str(pcfg.get("structuredMode") or "").strip().lower() == "refinable":
-                clause_split_a2 = str(lex_pol_a2.get("clauseSplitRegex") or r"[,，;；。\n]+")
-                sub_split_a2 = str(lex_pol_a2.get("subSplitRegex") or r"[/／、+＋及与和配-]+")
                 cur_val_str = str(cur_slot["value"])
-                is_single_item = (
-                    len([c for c in re.split(clause_split_a2, cur_val_str) if c.strip()]) <= 1
-                    and len([s for s in re.split(sub_split_a2, cur_val_str) if s.strip()]) <= 1
-                )
+                if cp is not None:
+                    is_single_item = (
+                        len([c for c in cp.lexicon_policy.clause_split_re.split(cur_val_str) if c.strip()]) <= 1
+                        and len([s for s in cp.lexicon_policy.sub_split_re.split(cur_val_str) if s.strip()]) <= 1
+                    )
+                else:
+                    clause_split_a2 = str(lex_pol_a2.get("clauseSplitRegex") or r"[,，;；。\n]+")
+                    sub_split_a2 = str(lex_pol_a2.get("subSplitRegex") or r"[/／、+＋及与和配-]+")
+                    is_single_item = (
+                        len([c for c in re.split(clause_split_a2, cur_val_str) if c.strip()]) <= 1
+                        and len([s for s in re.split(sub_split_a2, cur_val_str) if s.strip()]) <= 1
+                    )
                 if is_single_item:
                     for rf in refine_fields:
                         if rf in field_texts and rf not in check_fks_a2:
                             check_fks_a2.append(rf)
             if check_fks_a2:
                 encl_mask_cfg = fb_cfg if isinstance(fb_cfg, dict) else {}
+                encl_mask_c = cfb.mask_cfg if cfb is not None else None
                 target_surf_a2 = str(cur_slot.get("span") or cur_slot["value"]) if src_kind == "text" else str(cur_slot["value"])
                 cur_hit_a2 = compiled.lexicon.resolve_phrase(code, cur_slot["value"], category=branch_cat, policy=lex_pol_a2)
                 for fk_a2 in check_fks_a2:
                     ftxt_a2 = field_texts.get(fk_a2, "")
                     if not ftxt_a2:
                         continue
-                    masked_a2 = _mask_text_for_scan(ftxt_a2, encl_mask_cfg) if encl_mask_cfg else (fold_fn(nfkc_clean(ftxt_a2)) if fold_fn is not None else nfkc_clean(ftxt_a2))
+                    masked_a2 = (
+                        _mask_text_for_scan(ftxt_a2, encl_mask_cfg, compiled_mask=encl_mask_c)
+                        if encl_mask_cfg
+                        else (fold_fn(nfkc_clean(ftxt_a2)) if fold_fn is not None else nfkc_clean(ftxt_a2))
+                    )
                     enc = compiled.lexicon.find_longer_enclosing_surface(
                         code, masked_a2, target_surf_a2, category=branch_cat, policy=lex_pol_a2
                     )
@@ -3522,7 +4303,7 @@ async def extract_branch_attributes_v4(
                             "value": enc_label,
                         }
                         ok_enc_ctx, _ = _check_part_and_local_context(
-                            code, probe_enc, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn
+                            code, probe_enc, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
                         )
                         if ok_enc_ctx:
                             if src_kind == "structured":
@@ -3538,15 +4319,16 @@ async def extract_branch_attributes_v4(
                             break
 
         # (b) Unverifiable slash-range / dual-value detection on descriptive text (R3.1)
-        if pcfg.get("unverifiableDetectPatterns") and (not cur_slot or cur_slot.get("status") == "missing"):
+        if ((cp is not None and cp.unverifiable_detect_patterns) or (cp is None and pcfg.get("unverifiableDetectPatterns"))) and (not cur_slot or cur_slot.get("status") == "missing"):
             detect_fields = [str(f) for f in (pcfg.get("unverifiableDetectFields") or desc_fields_ordered or ["title"]) if str(f)]
+            u_res = cp.unverifiable_detect_patterns if cp is not None else tuple(re.compile(str(p), re.IGNORECASE) for p in (pcfg.get("unverifiableDetectPatterns") or []) if str(p).strip())
             for dfk in detect_fields:
                 dft = field_texts.get(dfk, "")
                 if not dft:
                     continue
                 folded_dft = fold_fn(nfkc_clean(dft)) if fold_fn is not None else nfkc_clean(dft)
-                for upat in pcfg.get("unverifiableDetectPatterns") or []:
-                    m_u = re.search(str(upat), folded_dft, flags=re.IGNORECASE)
+                for urx in u_res:
+                    m_u = urx.search(folded_dft)
                     if m_u:
                         final_attrs[code] = _make_unverifiable_slot(
                             code,
@@ -3574,7 +4356,7 @@ async def extract_branch_attributes_v4(
                 or (dl_cfg.get("skipIfStructured", True) and bool(cur_slot and cur_slot.get("status") == "ok" and cur_slot.get("source") == "structured"))
             )
             if not skip_dl:
-                dl_hit = _find_delimited_list_first(attr, dl_cfg)
+                dl_hit = _find_delimited_list_first(attr, dl_cfg, compiled_parse=cp)
                 if dl_hit is not None:
                     dl_val, dl_cid, dl_span, dl_fk = dl_hit
                     final_attrs[code] = {
@@ -3593,7 +4375,7 @@ async def extract_branch_attributes_v4(
                     cur_slot = final_attrs[code]
 
         # (c) Config-driven deterministic fallback scan (defer series, identifier, and deferAfterPrimary scans)
-        fb_mode_now = str(fb_cfg.get("mode") or "coarse_rules").strip().lower() if isinstance(fb_cfg, dict) else ""
+        fb_mode_now = cfb.mode if cfb is not None else (str(fb_cfg.get("mode") or "coarse_rules").strip().lower() if isinstance(fb_cfg, dict) else "")
         if fb_mode_now == "brand_series_scan" or pcfg.get("detectSeriesConflictWithText"):
             deferred_series_attrs.append(attr)
         elif fb_mode_now == "identifier_scan":
@@ -3601,7 +4383,7 @@ async def extract_branch_attributes_v4(
         elif isinstance(fb_cfg, dict) and fb_cfg.get("deferAfterPrimary"):
             deferred_primary_attrs.append(attr)
         elif isinstance(fb_cfg, dict) and (not cur_slot or cur_slot.get("status") == "missing"):
-            found_fb = _run_fallback_scan_for_attr(attr, fb_cfg)
+            found_fb = _run_fallback_scan_for_attr(attr, fb_cfg, compiled_parse=cp, compiled_fb=cfb)
             if found_fb:
                 fb_val, fb_span, fb_fk = found_fb
                 final_attrs[code] = {
@@ -3621,8 +4403,10 @@ async def extract_branch_attributes_v4(
     for attr in deferred_series_attrs:
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
+        cp = compiled_ap.get(code)
         cur_slot = final_attrs.get(code)
         fb_cfg = pcfg.get("fallbackScan")
+        cfb = cp.fallback_scan if cp is not None else None
 
         # B0: Pre-validate text-sourced scoped entity slot against lexicon (including R6.2 CJK-gloss strip) so OOV
         # fragments (e.g. a lone sub-entity token or unstripped descriptive phrase) can be recovered by B1 + B2.
@@ -3632,17 +4416,22 @@ async def extract_branch_attributes_v4(
             and cur_slot.get("status") == "ok"
             and cur_slot.get("source") == "text"
         ):
-            probe_norm = _normalize_slot_with_lexicon(compiled, branch_cat, attr, dict(cur_slot), brand_cid=brand_cid)
+            b0_oovs: list[dict[str, Any]] = []
+            probe_norm = _normalize_slot_with_lexicon(
+                compiled, branch_cat, attr, dict(cur_slot), brand_cid=brand_cid, compiled_parse=cp, oov_out=b0_oovs
+            )
             if probe_norm.get("status") == "ok":
                 final_attrs[code] = probe_norm
                 cur_slot = probe_norm
             else:
+                if b0_oovs:
+                    staged_early_oovs.append((code, attr, dict(cur_slot), b0_oovs))
                 final_attrs[code] = _make_missing_slot(code, reason=probe_norm.get("abstainReason"))
                 cur_slot = final_attrs[code]
 
         # B1: Brand-scoped fallback scan when missing
         if isinstance(fb_cfg, dict) and (not cur_slot or cur_slot.get("status") == "missing"):
-            found_fb = _run_fallback_scan_for_attr(attr, fb_cfg)
+            found_fb = _run_fallback_scan_for_attr(attr, fb_cfg, compiled_parse=cp, compiled_fb=cfb)
             if found_fb:
                 fb_val, fb_span, fb_fk = found_fb
                 final_attrs[code] = {
@@ -3666,24 +4455,28 @@ async def extract_branch_attributes_v4(
             and cur_slot.get("status") == "ok"
             and isinstance(cur_slot.get("value"), str)
         ):
-            cur_norm_probe = _normalize_slot_with_lexicon(compiled, branch_cat, attr, dict(cur_slot), brand_cid=brand_cid)
+            cur_norm_probe = _normalize_slot_with_lexicon(compiled, branch_cat, attr, dict(cur_slot), brand_cid=brand_cid, compiled_parse=cp)
             cur_cid = cur_norm_probe.get("conceptId") if cur_norm_probe.get("status") == "ok" else None
             if cur_cid:
                 cur_ent = compiled.lexicon.concepts.get(cur_cid)
                 check_fields = [str(f) for f in (pcfg.get("conflictCheckFields") or desc_fields_ordered or ["title"]) if str(f)]
                 combined_desc = " ".join(field_texts.get(cf, "") for cf in check_fields if field_texts.get(cf))
-                masked_desc = _mask_text_for_scan(combined_desc, fb_cfg) if isinstance(fb_cfg, dict) else combined_desc
+                masked_desc = _mask_text_for_scan(combined_desc, fb_cfg, compiled_mask=(cfb.mask_cfg if cfb is not None else None)) if isinstance(fb_cfg, dict) else combined_desc
                 norm_desc = compiled.lexicon.normalize(combined_desc, attr_code=code)
                 norm_masked_desc = compiled.lexicon.normalize(masked_desc, attr_code=code)
                 if norm_desc:
                     cur_in_desc = False
                     cur_matched_nk = ""
-                    lex_pol_s = dict(pcfg.get("lexiconResolvePolicy") or {})
-                    gloss_sfxs_norm = [
-                        compiled.lexicon.normalize(str(x), attr_code=code)
-                        for x in (lex_pol_s.get("glossStripSuffixes") or pcfg.get("splitSubSeriesCueSuffixes") or [])
-                        if str(x).strip()
-                    ]
+                    lex_pol_s: Any = cp.lexicon_policy if cp is not None else dict(pcfg.get("lexiconResolvePolicy") or {})
+                    gloss_sfxs_norm: Any = (
+                        cp.gloss_sfxs_norm_for_series
+                        if cp is not None
+                        else [
+                            compiled.lexicon.normalize(str(x), attr_code=code)
+                            for x in (lex_pol_s.get("glossStripSuffixes") or pcfg.get("splitSubSeriesCueSuffixes") or [])
+                            if str(x).strip()
+                        ]
+                    )
                     cur_parent_nks: set[str] = set()
                     if cur_ent is not None:
                         c_nk = compiled.lexicon.normalize(cur_ent.canonical_label, attr_code=code)
@@ -3706,13 +4499,17 @@ async def extract_branch_attributes_v4(
                                     if len(snk) > len(cur_matched_nk):
                                         cur_matched_nk = snk
 
-                    min_ascii_slen = int(fb_cfg.get("minAsciiSeriesScanLen") or 3) if isinstance(fb_cfg, dict) else 3
-                    excl_surfs = (
-                        {compiled.lexicon.normalize(str(x), attr_code=code) for x in (fb_cfg.get("excludeScanSurfaces") or []) if str(x).strip()}
-                        if isinstance(fb_cfg, dict)
-                        else set()
+                    min_ascii_slen = cfb.min_ascii_series_scan_len if cfb is not None else (int(fb_cfg.get("minAsciiSeriesScanLen") or 3) if isinstance(fb_cfg, dict) else 3)
+                    excl_surfs: Any = (
+                        cfb.exclude_scan_surfaces
+                        if cfb is not None
+                        else (
+                            {compiled.lexicon.normalize(str(x), attr_code=code) for x in (fb_cfg.get("excludeScanSurfaces") or []) if str(x).strip()}
+                            if isinstance(fb_cfg, dict)
+                            else set()
+                        )
                     )
-                    rej_keys = compiled.lexicon.attr_norm_keys(pcfg.get("rejectLexiconAttrs") or [])
+                    rej_keys = cp.reject_lexicon_attrs_keys if cp is not None else compiled.lexicon.attr_norm_keys(pcfg.get("rejectLexiconAttrs") or [])
                     cur_has_cjk = bool(cur_ent is not None and has_cjk(cur_ent.canonical_label))
                     refined_sub = False
                     scope_codes_b = [str(sc) for sc in (attr.get("scopeAttrCodes") or []) if str(sc).strip()]
@@ -3723,8 +4520,11 @@ async def extract_branch_attributes_v4(
                         if scope_codes_b and pcfg.get("rejectTextOnlyInScopeAttrSpan")
                         else ()
                     )
-                    brand_series_rows_b = compiled.lexicon.brand_scoped_series_surfaces(brand_cid, category=branch_cat)
-                    target_nks_b = frozenset(r[0] for r in brand_series_rows_b)
+                    target_nks_b = (
+                        compiled.lexicon.brand_scoped_series_nks_set(brand_cid, category=branch_cat)
+                        if scope_surfs_b
+                        else frozenset()
+                    )
                     desc_scope_spans = (
                         _find_scope_attr_spans_in_norm_text(norm_desc, scope_surfs_b, target_surfaces_norm=target_nks_b)
                         if scope_surfs_b
@@ -3738,14 +4538,23 @@ async def extract_branch_attributes_v4(
 
                     # B2a: Contiguous longer sub-entity match in descriptive text (skipping `<Latin><CJK>` glosses)
                     if cur_in_desc and pcfg.get("preferLongerTextSeriesMatch") and cur_matched_nk:
-                        for nk, surf, other_cid in brand_series_rows_b:
-                            if other_cid == cur_cid or len(nk) <= len(cur_matched_nk) or nk in rej_keys or nk in excl_surfs:
+                        bs_fc_b2a = compiled.lexicon.brand_scoped_series_first_char_index(brand_cid, category=branch_cat)
+                        cand_b2a: list[tuple[int, str, str, str]] = []
+                        min_b2a_len = len(cur_matched_nk)
+                        for ch in set(norm_desc):
+                            bucket = bs_fc_b2a.get(ch)
+                            if bucket:
+                                for item in bucket:
+                                    nk_i = item[1]
+                                    if len(nk_i) > min_b2a_len and cur_matched_nk in nk_i and nk_i in norm_desc:
+                                        cand_b2a.append(item)
+                        cand_b2a.sort(key=lambda x: x[0])
+                        for _rank, nk, surf, other_cid in cand_b2a:
+                            if other_cid == cur_cid or nk in rej_keys or nk in excl_surfs:
                                 continue
                             other_ent = compiled.lexicon.concepts.get(other_cid)
                             other_lbl = other_ent.canonical_label if other_ent else surf
                             if not cur_has_cjk and has_cjk(other_lbl) and _LATIN_THEN_CJK_RE.fullmatch(other_lbl.strip()):
-                                continue
-                            if cur_matched_nk not in nk:
                                 continue
                             c_pos = nk.find(cur_matched_nk)
                             c_end = c_pos + len(cur_matched_nk)
@@ -3754,7 +4563,7 @@ async def extract_branch_attributes_v4(
                             if not _has_occurrence_outside_spans(norm_desc, nk, desc_scope_spans):
                                 continue
                             chk_sub = _parse_slot_value(
-                                attr, other_lbl, compiled, branch_cat=branch_cat, brand_cid=brand_cid, span=surf, source_field=check_fields[0] if check_fields else ""
+                                attr, other_lbl, compiled, branch_cat=branch_cat, brand_cid=brand_cid, span=surf, source_field=check_fields[0] if check_fields else "", compiled_parse=cp
                             )
                             if chk_sub["status"] != "ok":
                                 continue
@@ -3775,35 +4584,57 @@ async def extract_branch_attributes_v4(
                         and cur_parent_nks
                         and (cur_in_desc or cur_slot.get("source") == "structured")
                     ):
-                        sub_rej_keys = compiled.lexicon.attr_norm_keys(
-                            pcfg.get("splitSubSeriesRejectLexiconAttrs") or pcfg.get("rejectLexiconAttrs") or []
-                        )
-                        sub_generic_excl = {
-                            compiled.lexicon.normalize(str(x), attr_code=code)
-                            for x in (pcfg.get("splitSubSeriesGenericExclude") or [])
-                            if str(x).strip()
-                        }
-                        sub_cue_sfxs = [
-                            compiled.lexicon.normalize(str(x), attr_code=code)
-                            for x in (pcfg.get("splitSubSeriesCueSuffixes") or [])
-                            if str(x).strip()
-                        ]
+                        if cp is not None:
+                            sub_rej_keys: Any = cp.split_sub_series_reject_lex_keys
+                            sub_generic_excl: Any = cp.split_sub_series_generic_exclude
+                            sub_cue_sfxs: Any = cp.split_sub_series_cue_suffixes_norm
+                            prep_re = cp.split_sub_series_skip_prefix_re or re.compile(
+                                r"^(?:de|du|des|di|da|by|of|for|x|&|\+|and|the|a|an|in|on|at|to|from|par|pour|en|au|aux)\b",
+                                re.IGNORECASE,
+                            )
+                        else:
+                            sub_rej_keys = compiled.lexicon.attr_norm_keys(
+                                pcfg.get("splitSubSeriesRejectLexiconAttrs") or pcfg.get("rejectLexiconAttrs") or []
+                            )
+                            sub_generic_excl = {
+                                compiled.lexicon.normalize(str(x), attr_code=code)
+                                for x in (pcfg.get("splitSubSeriesGenericExclude") or [])
+                                if str(x).strip()
+                            }
+                            sub_cue_sfxs = [
+                                compiled.lexicon.normalize(str(x), attr_code=code)
+                                for x in (pcfg.get("splitSubSeriesCueSuffixes") or [])
+                                if str(x).strip()
+                            ]
+                            prep_re = re.compile(
+                                str(
+                                    pcfg.get("splitSubSeriesSkipPrefixRegex")
+                                    or r"^(?:de|du|des|di|da|by|of|for|x|&|\+|and|the|a|an|in|on|at|to|from|par|pour|en|au|aux)\b"
+                                ),
+                                re.IGNORECASE,
+                            )
                         brand_surfs_norm = {
-                            compiled.lexicon.normalize(s)
-                            for s in compiled.lexicon.brand_surfaces_for(brand_cid)
-                            if len(compiled.lexicon.normalize(s)) >= 3
+                            bn for bn in compiled.lexicon.brand_surfaces_norm_for(brand_cid) if len(bn) >= 3
                         }
                         min_sub_ascii = int(pcfg.get("splitSubSeriesMinAsciiLen") or 4)
                         min_sub_cjk = int(pcfg.get("splitSubSeriesMinCjkLen") or 2)
-                        prep_re = re.compile(
-                            str(
-                                pcfg.get("splitSubSeriesSkipPrefixRegex")
-                                or r"^(?:de|du|des|di|da|by|of|for|x|&|\+|and|the|a|an|in|on|at|to|from|par|pour|en|au|aux)\b"
-                            ),
-                            re.IGNORECASE,
-                        )
                         sorted_parent_nks = sorted(cur_parent_nks, key=lambda s: (-len(s), s))
-                        for nk, surf, other_cid in brand_series_rows_b:
+                        parent_prefixes = tuple(p + " " for p in sorted_parent_nks)
+                        bs_fw = compiled.lexicon.brand_scoped_series_first_word_index(brand_cid, category=branch_cat)
+                        cand_b2b: list[tuple[int, str, str, str]] = []
+                        seen_fw: set[str] = set()
+                        for p_nk in sorted_parent_nks:
+                            fw = p_nk.split(" ", 1)[0]
+                            if fw in seen_fw:
+                                continue
+                            seen_fw.add(fw)
+                            bucket = bs_fw.get(fw)
+                            if bucket:
+                                for item in bucket:
+                                    if item[1].startswith(parent_prefixes):
+                                        cand_b2b.append(item)
+                        cand_b2b.sort(key=lambda x: x[0])
+                        for _rank, nk, surf, other_cid in cand_b2b:
                             if other_cid == cur_cid:
                                 continue
                             other_ent = compiled.lexicon.concepts.get(other_cid)
@@ -3835,6 +4666,8 @@ async def extract_branch_attributes_v4(
                                 continue
                             if any(bs in rem for bs in brand_surfs_norm):
                                 continue
+                            if rem not in norm_masked_desc:
+                                continue
 
                             # Verify `rem` appears at strict word boundary in masked description outside own-brand spans
                             rem_hit = False
@@ -3861,7 +4694,7 @@ async def extract_branch_attributes_v4(
                             if desc_scope_spans and not _has_occurrence_outside_spans(norm_desc, rem, desc_scope_spans):
                                 continue
                             chk_sub = _parse_slot_value(
-                                attr, other_lbl, compiled, branch_cat=branch_cat, brand_cid=brand_cid, span=surf, source_field=check_fields[0] if check_fields else ""
+                                attr, other_lbl, compiled, branch_cat=branch_cat, brand_cid=brand_cid, span=surf, source_field=check_fields[0] if check_fields else "", compiled_parse=cp
                             )
                             if chk_sub["status"] != "ok":
                                 continue
@@ -3882,7 +4715,21 @@ async def extract_branch_attributes_v4(
                         and not cur_in_desc
                         and norm_masked_desc
                     ):
-                        for nk, surf, other_cid in brand_series_rows_b:
+                        bs_fc_b = compiled.lexicon.brand_scoped_series_first_char_index(brand_cid, category=branch_cat)
+                        cand_b3: list[tuple[int, str, str, str]] = []
+                        for ch in set(norm_masked_desc):
+                            bucket = bs_fc_b.get(ch)
+                            if bucket:
+                                for item in bucket:
+                                    if item[1] in norm_masked_desc:
+                                        cand_b3.append(item)
+                        cand_b3.sort(key=lambda x: x[0])
+                        has_gloss_s = (
+                            bool(cp.lexicon_policy.prefer_latin_over_cjk_gloss_mode or cp.lexicon_policy.strip_trailing_cjk_gloss_on_oov)
+                            if cp is not None
+                            else bool(lex_pol_s.get("preferLatinOverCjkGlossMode") or lex_pol_s.get("stripTrailingCjkGlossOnOov"))
+                        )
+                        for _rank, nk, surf, other_cid in cand_b3:
                             if other_cid == cur_cid or compiled.lexicon.are_hierarchically_related(cur_cid, other_cid):
                                 continue
                             if len(nk) < 2 or nk in rej_keys or nk in excl_surfs:
@@ -3896,7 +4743,7 @@ async def extract_branch_attributes_v4(
                             other_ent = compiled.lexicon.concepts.get(other_cid)
                             other_lbl = other_ent.canonical_label if other_ent else surf
                             # Skip when `other` is a `<Latin><CJK>` gloss of `cur` or shares a parent/sub-entity prefix
-                            if lex_pol_s.get("preferLatinOverCjkGlossMode") or lex_pol_s.get("stripTrailingCjkGlossOnOov"):
+                            if has_gloss_s:
                                 gloss_o = compiled.lexicon.resolve_latin_cjk_gloss(
                                     code, other_lbl, category=branch_cat, brand_concept_id=brand_cid, policy=lex_pol_s
                                 )
@@ -3919,7 +4766,7 @@ async def extract_branch_attributes_v4(
                             ):
                                 continue
                             chk_other = _parse_slot_value(
-                                attr, other_lbl, compiled, branch_cat=branch_cat, brand_cid=brand_cid, span=surf, source_field=check_fields[0] if check_fields else ""
+                                attr, other_lbl, compiled, branch_cat=branch_cat, brand_cid=brand_cid, span=surf, source_field=check_fields[0] if check_fields else "", compiled_parse=cp
                             )
                             if chk_other["status"] != "ok":
                                 continue
@@ -3945,10 +4792,11 @@ async def extract_branch_attributes_v4(
     for attr in deferred_identifier_attrs:
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
+        cp = compiled_ap.get(code)
         cur_slot = final_attrs.get(code)
         fb_cfg = pcfg.get("fallbackScan")
         if isinstance(fb_cfg, dict) and (not cur_slot or cur_slot.get("status") == "missing"):
-            found_fb = _run_fallback_scan_for_attr(attr, fb_cfg)
+            found_fb = _run_fallback_scan_for_attr(attr, fb_cfg, compiled_parse=cp, compiled_fb=(cp.fallback_scan if cp is not None else None))
             if found_fb:
                 fb_val, fb_span, fb_fk = found_fb
                 final_attrs[code] = {
@@ -3967,10 +4815,11 @@ async def extract_branch_attributes_v4(
     for attr in deferred_primary_attrs:
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
+        cp = compiled_ap.get(code)
         cur_slot = final_attrs.get(code)
         fb_cfg = pcfg.get("fallbackScan")
         if isinstance(fb_cfg, dict) and (not cur_slot or cur_slot.get("status") == "missing"):
-            found_fb = _run_fallback_scan_for_attr(attr, fb_cfg)
+            found_fb = _run_fallback_scan_for_attr(attr, fb_cfg, compiled_parse=cp, compiled_fb=(cp.fallback_scan if cp is not None else None))
             if found_fb:
                 fb_val, fb_span, fb_fk = found_fb
                 final_attrs[code] = {
@@ -3985,20 +4834,99 @@ async def extract_branch_attributes_v4(
                     "span": fb_span,
                 }
 
+    def _record_grounded_oov_entries(
+        attr_code_o: str,
+        attr_obj_o: dict[str, Any],
+        orig_slot_o: dict[str, Any],
+        raw_entries_o: list[dict[str, Any]],
+        *,
+        reverted_to_structured: bool = False,
+        brand_cid_o: str | None = None,
+        brand_val_o: str | None = None,
+    ) -> None:
+        if not raw_entries_o or compiled.lexicon is None:
+            return
+        src_field_o = str(orig_slot_o.get("sourceField") or "").strip()
+        src_kind_o = str(orig_slot_o.get("source") or "text").strip()
+        part_o = str((attr_obj_o.get("parseConfig") or {}).get("part") or "primary").strip() or "primary"
+        for re_item in raw_entries_o:
+            raw_v_o = str(re_item.get("rawValue") or "").strip()
+            sp_hint_o = str(re_item.get("spanHint") or raw_v_o).strip()
+            if not raw_v_o:
+                continue
+            norm_surf_o = compiled.lexicon.normalize(raw_v_o, attr_code=attr_code_o)
+            if not norm_surf_o or norm_surf_o in compiled.lexicon.placeholders:
+                continue
+            # Require verbatim grounding in the declared field (or same-record field for structured)
+            grounded_o, matched_fk_o, _, _ = verify_span_in_fields(
+                sp_hint_o, src_field_o, field_texts, allow_fallback=False, fold_fn=fold_fn
+            )
+            if not grounded_o and raw_v_o != sp_hint_o:
+                grounded_o, matched_fk_o, _, _ = verify_span_in_fields(
+                    raw_v_o, src_field_o, field_texts, allow_fallback=False, fold_fn=fold_fn
+                )
+            if not grounded_o:
+                continue
+            eff_fk_o = matched_fk_o or src_field_o
+            verbatim_o, span_cp_o = _recover_verbatim_span_in_field(
+                sp_hint_o if sp_hint_o else raw_v_o,
+                eff_fk_o,
+                field_texts,
+                compiled.lexicon,
+                attr_code=attr_code_o,
+            )
+            if span_cp_o is None and raw_v_o != sp_hint_o:
+                verbatim_o, span_cp_o = _recover_verbatim_span_in_field(
+                    raw_v_o,
+                    eff_fk_o,
+                    field_texts,
+                    compiled.lexicon,
+                    attr_code=attr_code_o,
+                )
+            dedup_k = (attr_code_o, eff_fk_o, norm_surf_o)
+            if dedup_k in oov_seen_keys:
+                continue
+            oov_seen_keys.add(dedup_k)
+            oov_evidences.append(
+                {
+                    "attrCode": attr_code_o,
+                    "rawValue": raw_v_o,
+                    "normalizedSurface": norm_surf_o,
+                    "span": verbatim_o,
+                    "source": src_kind_o,
+                    "sourceField": eff_fk_o,
+                    "spanCodepoints": span_cp_o,
+                    "part": part_o,
+                    "brandConceptId": brand_cid_o,
+                    "brandValue": brand_val_o,
+                    "missReason": str(re_item.get("missReason") or "lexicon_oov"),
+                    "revertedToStructured": bool(reverted_to_structured),
+                    "isMultiAtom": bool(re_item.get("isMultiAtom", False)),
+                }
+            )
+
+    brand_slot_p3 = final_attrs.get("brand")
+    brand_val_p3 = (
+        str(brand_slot_p3.get("value") or "").strip() or None
+        if isinstance(brand_slot_p3, dict) and brand_slot_p3.get("status") == "ok"
+        else None
+    )
+
     # Post-pass 3 (FINAL HARD GATE): part/local/cross-span context guards + public-lexicon normalization + re-derivation + trailing-slot override
     for attr in branch.effective_attrs:
         code = str(attr["code"])
+        cp = compiled_ap.get(code)
         slot = final_attrs.get(code)
         if not slot or slot.get("status") != "ok":
             continue
         ok_ctx, ctx_reason = _check_part_and_local_context(
-            code, slot, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn
+            code, slot, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
         )
         if not ok_ctx:
             audit_warnings.append({"attr": code, "reason": ctx_reason, "value": slot.get("value"), "span": slot.get("span")})
             final_attrs[code] = _make_missing_slot(code, reason=ctx_reason)
             continue
-        ok_xspan, xspan_reason = _check_cross_attr_span_exclusion(slot, attr, final_attrs, field_texts, fold_fn=fold_fn)
+        ok_xspan, xspan_reason = _check_cross_attr_span_exclusion(slot, attr, final_attrs, field_texts, fold_fn=fold_fn, compiled_parse=cp)
         if not ok_xspan:
             audit_warnings.append({"attr": code, "reason": xspan_reason, "value": slot.get("value"), "span": slot.get("span")})
             final_attrs[code] = _make_missing_slot(code, reason=xspan_reason)
@@ -4010,18 +4938,25 @@ async def extract_branch_attributes_v4(
             audit_warnings.append({"attr": code, "reason": scope_reason, "value": slot.get("value"), "span": slot.get("span")})
             final_attrs[code] = _make_missing_slot(code, reason=scope_reason)
             continue
-        norm_slot = _normalize_slot_with_lexicon(compiled, branch_cat, attr, slot, brand_cid=brand_cid)
+        slot_oovs: list[dict[str, Any]] = []
+        norm_slot = _normalize_slot_with_lexicon(
+            compiled, branch_cat, attr, slot, brand_cid=brand_cid, compiled_parse=cp, oov_out=slot_oovs
+        )
         if norm_slot.get("status") != "ok":
             # If a text/refined value failed lexicon normalization, fall back to a valid structured candidate when available
             cand_fb = candidates.get(code)
             if cand_fb and slot.get("source") != "structured" and cand_fb.get("status") == "ok":
                 fb_copy = {k: v for k, v in cand_fb.items() if k != "locked"}
                 ok_fb_ctx, _ = _check_part_and_local_context(
-                    code, fb_copy, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn
+                    code, fb_copy, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
                 )
                 if ok_fb_ctx:
-                    fb_norm = _normalize_slot_with_lexicon(compiled, branch_cat, attr, fb_copy, brand_cid=brand_cid)
+                    fb_norm = _normalize_slot_with_lexicon(compiled, branch_cat, attr, fb_copy, brand_cid=brand_cid, compiled_parse=cp)
                     if fb_norm.get("status") == "ok":
+                        if slot_oovs:
+                            _record_grounded_oov_entries(
+                                code, attr, slot, slot_oovs, reverted_to_structured=True, brand_cid_o=brand_cid, brand_val_o=brand_val_p3
+                            )
                         audit_warnings.append(
                             {
                                 "attr": code,
@@ -4032,16 +4967,63 @@ async def extract_branch_attributes_v4(
                         )
                         final_attrs[code] = fb_norm
                         continue
+            if slot_oovs:
+                _record_grounded_oov_entries(
+                    code, attr, slot, slot_oovs, reverted_to_structured=False, brand_cid_o=brand_cid, brand_val_o=brand_val_p3
+                )
             audit_warnings.append(
                 {"attr": code, "reason": norm_slot.get("abstainReason"), "value": slot.get("value")}
             )
+        elif slot_oovs:
+            # Multi-value slot partially succeeded while some OOV atoms were dropped -> preserve dropped atom evidences!
+            _record_grounded_oov_entries(
+                code, attr, slot, slot_oovs, reverted_to_structured=False, brand_cid_o=brand_cid, brand_val_o=brand_val_p3
+            )
         final_attrs[code] = norm_slot
+
+    # Validate staged early OOV probes (e.g. B0 text-series probes) against final hard guards before recording
+    if staged_early_oovs:
+        brand_cid_final = _resolve_brand_concept_id(compiled, branch_cat, final_attrs)
+        brand_slot_fin = final_attrs.get("brand")
+        brand_val_fin = (
+            str(brand_slot_fin.get("value") or "").strip() or None
+            if isinstance(brand_slot_fin, dict) and brand_slot_fin.get("status") == "ok"
+            else None
+        )
+        for s_code, s_attr, s_slot, s_oovs in staged_early_oovs:
+            cur_fin = final_attrs.get(s_code)
+            if cur_fin and cur_fin.get("status") == "unverifiable":
+                continue
+            s_cp = compiled_ap.get(s_code)
+            ok_s_ctx, _ = _check_part_and_local_context(
+                s_code, s_slot, s_attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn, compiled_parse=s_cp, folded_all_listing=folded_all_listing
+            )
+            if not ok_s_ctx:
+                continue
+            ok_s_xspan, _ = _check_cross_attr_span_exclusion(s_slot, s_attr, final_attrs, field_texts, fold_fn=fold_fn, compiled_parse=s_cp)
+            if not ok_s_xspan:
+                continue
+            ok_s_scope, _ = _check_scope_attr_span_guard(
+                s_code, s_slot, s_attr, compiled, branch, field_texts, final_attrs, binding, brand_cid_final, fold_fn=fold_fn
+            )
+            if not ok_s_scope:
+                continue
+            _record_grounded_oov_entries(
+                s_code,
+                s_attr,
+                s_slot,
+                s_oovs,
+                reverted_to_structured=bool(cur_fin and cur_fin.get("status") == "ok"),
+                brand_cid_o=brand_cid_final,
+                brand_val_o=brand_val_fin,
+            )
 
     # Re-run deterministic derivations (e.g. metal -> material / color) after fallback & lexicon normalization
     _run_derivations_and_coarse_canon()
     for attr in branch.effective_attrs:
         code = str(attr["code"])
         pcfg = attr.get("parseConfig") or {}
+        cp = compiled_ap.get(code)
         slot = final_attrs.get(code)
         if slot and slot.get("status") == "ok" and (
             slot.get("source") == "derived"
@@ -4051,28 +5033,31 @@ async def extract_branch_attributes_v4(
                 and not compiled.lexicon.is_open_value_attr(code)
             )
         ):
-            final_attrs[code] = _normalize_slot_with_lexicon(compiled, branch_cat, attr, slot, brand_cid=brand_cid)
+            final_attrs[code] = _normalize_slot_with_lexicon(compiled, branch_cat, attr, slot, brand_cid=brand_cid, compiled_parse=cp)
 
         # Declarative trailing-slot override (e.g. 2026-12-13 ruling: multicolor in description + single color in trailing color slot)
         ts_cfg = pcfg.get("trailingSlotOverride")
         if isinstance(ts_cfg, dict) and compiled.lexicon is not None:
+            cts = cp.trailing_slot_override if cp is not None else None
             cur = final_attrs.get(code)
             cur_cid = cur.get("conceptId") if (cur and cur.get("status") == "ok") else None
-            trigger_cids = {str(c).strip() for c in (ts_cfg.get("triggerConceptIds") or []) if str(c).strip()}
+            trigger_cids: Any = cts.trigger_cids if cts is not None else {str(c).strip() for c in (ts_cfg.get("triggerConceptIds") or []) if str(c).strip()}
             should_check = (cur is None or cur.get("status") != "ok") or (cur_cid in trigger_cids)
             if should_check:
-                lex_pol = dict(pcfg.get("lexiconResolvePolicy") or {})
-                for tfk in ts_cfg.get("fields") or ["title"]:
+                lookup_pol: Any = cts.lookup_policy if cts is not None else {**dict(pcfg.get("lexiconResolvePolicy") or {}), "allowSubstringScan": False}
+                ts_fields: Any = cts.fields if cts is not None else (ts_cfg.get("fields") or ["title"])
+                for tfk in ts_fields:
                     ftxt = field_texts.get(str(tfk), "")
                     if not ftxt:
                         continue
                     ov = resolve_trailing_slot_override(
                         ftxt,
                         ts_cfg,
-                        lambda tok, _c=code, _p=lex_pol: compiled.lexicon.resolve_phrase(
-                            _c, tok, category=branch_cat, policy={**_p, "allowSubstringScan": False}
+                        lambda tok, _c=code, _p=lookup_pol: compiled.lexicon.resolve_phrase(
+                            _c, tok, category=branch_cat, policy=_p
                         ),
                         fold_fn=fold_fn,
+                        compiled_override=cts,
                     )
                     if ov is not None:
                         ov_label, ov_tok = ov
@@ -4093,6 +5078,7 @@ async def extract_branch_attributes_v4(
 
     return {
         "attributes": final_attrs,
+        "oovEvidences": oov_evidences,
         "calls9bText": calls_9b_text,
         "textSkipped": calls_9b_text == 0,
         "spanStats": span_stats,

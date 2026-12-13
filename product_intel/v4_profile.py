@@ -19,6 +19,12 @@ import uuid
 from geefox_actuator.models.events import utc_now_iso
 from product_intel.parsers import normalize_alias_key
 from product_intel.store import ProductIntelStore
+from product_intel.v4_compiled_rules import (
+    CompiledAttrParse,
+    CompiledRouteIndex,
+    compile_attr_parse,
+    compile_route_index,
+)
 from product_intel.v4_lexicon import V4PublicLexicon, load_v4_public_lexicon
 
 
@@ -50,7 +56,9 @@ class CompiledBranch:
     disabled_attr_codes: tuple[str, ...]
     effective_attrs: list[dict[str, Any]]
     effective_attrs_by_code: dict[str, dict[str, Any]]
+    compiled_attr_parse: dict[str, CompiledAttrParse] = field(default_factory=dict)
     prompt_cache: dict[tuple[str, ...], tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    refine_cache: dict[tuple[str, str], Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -76,6 +84,10 @@ class CompiledV4Profile:
     vocab_by_attr_scope: dict[tuple[str, str], dict[str, VocabEntry]]
     approved_groups: list[dict[str, Any]]
     lexicon: V4PublicLexicon | None = None
+    compiled_route: CompiledRouteIndex | None = None
+    route_prompt_schema: tuple[str, dict[str, Any]] | None = None
+    vocab_aliases_by_group: dict[tuple[str, str, str], tuple[str, ...]] = field(default_factory=dict)
+    vocab_loose_by_group: dict[tuple[str, str, str], tuple[str, ...]] = field(default_factory=dict)
 
 
 def _canonical_digest(obj: Any) -> str:
@@ -548,6 +560,22 @@ def compile_v4_bundle(
     terminal_cat = str(route_cfg["terminalCategory"]).strip()
     target_cats = tuple(str(c).strip() for c in route_cfg["targetCategories"])
 
+    bindings_by_ds: dict[str, dict[str, Any]] = {}
+    for b in bundle.get("bindings") or []:
+        ds = str(b.get("datasetName") or "").strip()
+        if ds:
+            bindings_by_ds[ds] = deepcopy(b)
+
+    compiled_route = compile_route_index(
+        route_attr=route_attr,
+        route_config=route_cfg,
+        terminal_category=terminal_cat,
+        target_categories=target_cats,
+        bindings_by_dataset=bindings_by_ds,
+        global_config=global_cfg,
+        lexicon=lex,
+    )
+
     branches_by_cat: dict[str, CompiledBranch] = {}
     node_id_map = branch_node_ids or {}
     for b in sorted(bundle.get("branches") or [], key=lambda x: (int(x.get("sortOrder", 0)), str(x.get("routeCanonicalName", "")))):
@@ -555,6 +583,20 @@ def compile_v4_bundle(
         is_term = bool(b.get("terminal", False))
         eff_attrs = [] if is_term else _expand_branch_effective_attrs(root_attrs, b, route_attr_code)
         eff_by_code = {str(a["code"]): a for a in eff_attrs}
+        compiled_ap: dict[str, CompiledAttrParse] = {}
+        for attr in eff_attrs:
+            acode = str(attr["code"])
+            cp = compile_attr_parse(attr, lexicon=lex, fold_fn=compiled_route.fold_fn)
+            compiled_ap[acode] = cp
+            # Warm lexicon scan & tail indexes once at compile time for closed attributes
+            if lex is not None and not lex.is_open_value_attr(acode):
+                lex._surface_scan_first_char_for(
+                    acode,
+                    category=cname,
+                    include_derived_tails=cp.lexicon_policy.enable_unique_child_tail_match,
+                )
+                if cp.lexicon_policy.enable_unique_child_tail_match:
+                    lex._unique_child_tail_lookup_index_for(acode, category=cname)
         branches_by_cat[cname] = CompiledBranch(
             node_id=str(node_id_map.get(cname) or b.get("nodeId") or f"v4_node_{cname}"),
             name=str(b.get("name") or cname),
@@ -565,15 +607,11 @@ def compile_v4_bundle(
             disabled_attr_codes=tuple(str(c).strip() for c in (b.get("disabledAttrCodes") or []) if str(c).strip()),
             effective_attrs=eff_attrs,
             effective_attrs_by_code=eff_by_code,
+            compiled_attr_parse=compiled_ap,
         )
 
-    bindings_by_ds: dict[str, dict[str, Any]] = {}
-    for b in bundle.get("bindings") or []:
-        ds = str(b.get("datasetName") or "").strip()
-        if ds:
-            bindings_by_ds[ds] = deepcopy(b)
-
     vocab_by_attr_scope: dict[tuple[str, str], dict[str, VocabEntry]] = {}
+    vocab_aliases_mut: dict[tuple[str, str, str], list[str]] = {}
     approved_groups = [deepcopy(g) for g in (bundle.get("vocabGroups") or [])]
     for grp in approved_groups:
         ac = str(grp["attrCode"]).strip()
@@ -584,13 +622,24 @@ def compile_v4_bundle(
         for raw_form in [cn, *(grp.get("aliases") or [])]:
             norm = normalize_alias_key(str(raw_form))
             if norm:
+                raw_clean = str(raw_form).strip()
                 bucket[norm] = VocabEntry(
                     group_code=gc,
                     canonical_name=cn,
                     attr_code=ac,
                     scope_key=sk,
-                    raw_alias=str(raw_form).strip(),
+                    raw_alias=raw_clean,
                 )
+    from product_intel.v4_compiled_rules import _normalize_loose
+    for (ac, sk), bucket in vocab_by_attr_scope.items():
+        for ent in bucket.values():
+            if ent.raw_alias:
+                vocab_aliases_mut.setdefault((ac, sk, ent.group_code), []).append(ent.raw_alias)
+    vocab_aliases_by_group = {k: tuple(v) for k, v in vocab_aliases_mut.items()}
+    vocab_loose_by_group = {
+        k: tuple(dict.fromkeys(_normalize_loose(a) for a in v if _normalize_loose(a)))
+        for k, v in vocab_aliases_mut.items()
+    }
 
     prof_meta = bundle.get("profile") or {}
     return CompiledV4Profile(
@@ -615,6 +664,9 @@ def compile_v4_bundle(
         vocab_by_attr_scope=vocab_by_attr_scope,
         approved_groups=approved_groups,
         lexicon=lex,
+        compiled_route=compiled_route,
+        vocab_aliases_by_group=vocab_aliases_by_group,
+        vocab_loose_by_group=vocab_loose_by_group,
     )
 
 
@@ -750,14 +802,16 @@ def import_v4_bundle_to_store(
                         """,
                         (f"als_{uuid.uuid4().hex[:10]}", pid, ac, sk, resolved_gid, clean_form, norm, now),
                     )
-            # Ensure route group aliases created by create_tree_node start with config hit_count=0
-            conn.execute(
-                "UPDATE pi_attr_aliases SET hit_count = 0, source = 'config' WHERE profile_id = ? AND attr_code = ?",
-                (pid, str(next(
-                    a["code"] for a in root_attrs
-                    if isinstance((a.get("parseConfig") or {}).get("routeConfig"), dict)
-                ))),
-            )
+
+    # Ensure route group aliases created by create_tree_node start with config hit_count=0
+    with store._lock, closing(store._connect()) as conn, conn:
+        conn.execute(
+            "UPDATE pi_attr_aliases SET hit_count = 0, source = 'config' WHERE profile_id = ? AND attr_code = ?",
+            (pid, str(next(
+                a["code"] for a in root_attrs
+                if isinstance((a.get("parseConfig") or {}).get("routeConfig"), dict)
+            ))),
+        )
 
     if import_bindings:
         for b in bundle.get("bindings") or []:

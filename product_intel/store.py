@@ -115,13 +115,13 @@ class ProductIntelStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=15000")
         return conn
 
     def _init_schema(self) -> None:
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS pi_settings (
@@ -137,6 +137,8 @@ class ProductIntelStore:
                     parent_profile_id TEXT REFERENCES pi_profiles(id) ON DELETE SET NULL,
                     discover_undiscovered INTEGER NOT NULL DEFAULT 1,
                     ignored_discovery_keys_json TEXT NOT NULL DEFAULT '[]',
+                    active_release_id TEXT,
+                    maintenance_job_id TEXT,
                     version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -201,6 +203,11 @@ class ProductIntelStore:
                     status TEXT NOT NULL DEFAULT 'active',
                     merged_into_group_id TEXT REFERENCES pi_attr_groups(id) ON DELETE SET NULL,
                     embedding_json TEXT,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    natural_key_json TEXT,
+                    value_type TEXT,
+                    target_concept_id TEXT,
+                    declared_in_release_id TEXT,
                     version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -220,6 +227,9 @@ class ProductIntelStore:
                     source TEXT NOT NULL DEFAULT 'manual',
                     hit_count INTEGER NOT NULL DEFAULT 1,
                     last_hit_at TEXT,
+                    rule_id TEXT,
+                    rule_kind TEXT,
+                    declared_in_release_id TEXT,
                     created_at TEXT NOT NULL,
                     UNIQUE (profile_id, attr_code, scope_key, normalized_alias)
                 );
@@ -260,10 +270,16 @@ class ProductIntelStore:
                     id TEXT PRIMARY KEY,
                     profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
                     profile_version INTEGER NOT NULL DEFAULT 1,
+                    item_key TEXT,
                     source_dataset TEXT,
                     source_record_id TEXT,
+                    source_revision TEXT,
                     input_text TEXT NOT NULL DEFAULT '',
                     input_images_json TEXT NOT NULL DEFAULT '[]',
+                    bound_fields_json TEXT NOT NULL DEFAULT '{}',
+                    oov_evidences_json TEXT NOT NULL DEFAULT '[]',
+                    routed_category TEXT,
+                    canonical_brand TEXT,
                     attributes_json TEXT NOT NULL DEFAULT '{}',
                     groups_json TEXT NOT NULL DEFAULT '{}',
                     discovered_attributes_json TEXT NOT NULL DEFAULT '[]',
@@ -273,6 +289,10 @@ class ProductIntelStore:
                     image_triggered INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'completed',
                     error_message TEXT,
+                    last_success_release_id TEXT,
+                    last_attempt_status TEXT,
+                    last_attempt_error TEXT,
+                    last_attempt_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -376,11 +396,34 @@ class ProductIntelStore:
                     source TEXT NOT NULL DEFAULT 'text',
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (profile_id, item_key, attr_code, scope_key, alias_id)
-                );
+                ) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS idx_pi_obs_alias
                     ON pi_item_observations (alias_id);
-                CREATE INDEX IF NOT EXISTS idx_pi_obs_scope
-                    ON pi_item_observations (profile_id, attr_code, scope_key);
+
+                CREATE TABLE IF NOT EXISTS pi_v4_release (
+                    release_id TEXT PRIMARY KEY,
+                    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    parent_release_id TEXT REFERENCES pi_v4_release(release_id) ON DELETE SET NULL,
+                    release_digest TEXT NOT NULL,
+                    key_encoding_version TEXT NOT NULL DEFAULT 'v4_m2_key.v1',
+                    lexicon_version TEXT NOT NULL,
+                    lexicon_manifest_sha256 TEXT NOT NULL,
+                    equivalence_table_sha256 TEXT NOT NULL,
+                    approved_batch_id TEXT,
+                    snapshot_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_pi_v4_release_profile
+                    ON pi_v4_release (profile_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS pi_v4_group_totals (
+                    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    attr_code TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    group_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, attr_code, status)
+                ) WITHOUT ROWID;
                 """
             )
             self._migrate_schema_conn(conn)
@@ -590,6 +633,139 @@ class ProductIntelStore:
 
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_pi_attributes_node ON pi_attributes (profile_id, node_id, sort_order)"
+        )
+
+        # 5. V4 M2 Phase A schema extensions (idempotent ALTER TABLE + WITHOUT ROWID migration + indexes)
+        prof_cols = self._table_columns(conn, "pi_profiles")
+        if "active_release_id" not in prof_cols:
+            conn.execute("ALTER TABLE pi_profiles ADD COLUMN active_release_id TEXT")
+        if "maintenance_job_id" not in prof_cols:
+            conn.execute("ALTER TABLE pi_profiles ADD COLUMN maintenance_job_id TEXT")
+
+        item_cols = self._table_columns(conn, "pi_items")
+        for col_name, col_ddl in (
+            ("item_key", "TEXT"),
+            ("source_revision", "TEXT"),
+            ("bound_fields_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("oov_evidences_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("routed_category", "TEXT"),
+            ("canonical_brand", "TEXT"),
+            ("last_success_release_id", "TEXT"),
+            ("last_attempt_status", "TEXT"),
+            ("last_attempt_error", "TEXT"),
+            ("last_attempt_at", "TEXT"),
+        ):
+            if col_name not in item_cols:
+                conn.execute(f"ALTER TABLE pi_items ADD COLUMN {col_name} {col_ddl}")
+
+        grp_cols = self._table_columns(conn, "pi_attr_groups")
+        for col_name, col_ddl in (
+            ("hit_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("natural_key_json", "TEXT"),
+            ("value_type", "TEXT"),
+            ("target_concept_id", "TEXT"),
+            ("declared_in_release_id", "TEXT"),
+        ):
+            if col_name not in grp_cols:
+                conn.execute(f"ALTER TABLE pi_attr_groups ADD COLUMN {col_name} {col_ddl}")
+
+        alias_cols = self._table_columns(conn, "pi_attr_aliases")
+        for col_name, col_ddl in (
+            ("rule_id", "TEXT"),
+            ("rule_kind", "TEXT"),
+            ("declared_in_release_id", "TEXT"),
+        ):
+            if col_name not in alias_cols:
+                conn.execute(f"ALTER TABLE pi_attr_aliases ADD COLUMN {col_name} {col_ddl}")
+
+        # 5b. Migrate pi_item_observations to WITHOUT ROWID (verifying row count & FK integrity) and drop idx_pi_obs_scope
+        obs_sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pi_item_observations'"
+        ).fetchone()
+        obs_table_sql = str(obs_sql_row["sql"] if obs_sql_row else "")
+        if obs_table_sql and "without rowid" not in obs_table_sql.lower():
+            old_obs_count = int(conn.execute("SELECT COUNT(*) AS cnt FROM pi_item_observations").fetchone()["cnt"])
+            conn.execute("DROP TABLE IF EXISTS pi_item_observations_v4_new")
+            conn.execute(
+                """
+                CREATE TABLE pi_item_observations_v4_new (
+                    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    item_key TEXT NOT NULL,
+                    attr_code TEXT NOT NULL,
+                    scope_key TEXT NOT NULL DEFAULT '',
+                    alias_id TEXT NOT NULL REFERENCES pi_attr_aliases(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL DEFAULT 'text',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, item_key, attr_code, scope_key, alias_id)
+                ) WITHOUT ROWID
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO pi_item_observations_v4_new (
+                    profile_id, item_key, attr_code, scope_key, alias_id, source, updated_at
+                )
+                SELECT profile_id, item_key, attr_code, scope_key, alias_id, source, updated_at
+                FROM pi_item_observations
+                """
+            )
+            new_obs_count = int(
+                conn.execute("SELECT COUNT(*) AS cnt FROM pi_item_observations_v4_new").fetchone()["cnt"]
+            )
+            if new_obs_count != old_obs_count:
+                raise RuntimeError(
+                    f"pi_item_observations WITHOUT ROWID migration row count mismatch: "
+                    f"old={old_obs_count} vs new={new_obs_count}"
+                )
+            fk_issues = conn.execute("PRAGMA foreign_key_check(pi_item_observations_v4_new)").fetchall()
+            if fk_issues:
+                raise RuntimeError(
+                    f"pi_item_observations WITHOUT ROWID migration FK check failed: {len(fk_issues)} violation(s)"
+                )
+            conn.execute("DROP TABLE pi_item_observations")
+            conn.execute("ALTER TABLE pi_item_observations_v4_new RENAME TO pi_item_observations")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_pi_obs_alias ON pi_item_observations (alias_id)")
+
+        conn.execute("DROP INDEX IF EXISTS idx_pi_obs_scope")
+
+        # 5c. V4 M2 indexes (pi_items unique/filter, pi_jobs maintenance check, pagination, alias order)
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_pi_items_profile_item_key
+                ON pi_items (profile_id, item_key)
+                WHERE item_key IS NOT NULL AND item_key != ''
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_items_profile_cat_brand
+                ON pi_items (profile_id, routed_category, canonical_brand)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_jobs_profile_status
+                ON pi_jobs (profile_id, status)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_groups_page
+                ON pi_attr_groups (profile_id, attr_code, scope_key, group_code, id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_groups_page_active
+                ON pi_attr_groups (profile_id, attr_code, scope_key, group_code, id)
+                WHERE status = 'active'
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_aliases_group_order
+                ON pi_attr_aliases (group_id, hit_count DESC, created_at ASC, id ASC)
+            """
         )
 
     # ------------------------------------------------------------------
@@ -1729,20 +1905,23 @@ class ProductIntelStore:
             ).fetchall()
             aliases = [self._row_to_alias(a) for a in alias_rows]
             item["aliases"] = aliases
-            obs_row = conn.execute(
-                """
-                SELECT COUNT(DISTINCT o.item_key) AS cnt
-                FROM pi_item_observations o
-                JOIN pi_attr_aliases a ON a.id = o.alias_id
-                WHERE a.group_id = ?
-                """,
-                (gid,),
-            ).fetchone()
-            obs_cnt = int(obs_row["cnt"]) if obs_row is not None else 0
-            if obs_cnt > 0:
-                item["hitCount"] = obs_cnt
+            if "natural_key_json" in row.keys() and row["natural_key_json"] is not None:
+                item["hitCount"] = int(row["hit_count"] or 0)
             else:
-                item["hitCount"] = sum(int(a.get("hitCount") or 0) for a in aliases)
+                obs_row = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT o.item_key) AS cnt
+                    FROM pi_item_observations o
+                    JOIN pi_attr_aliases a ON a.id = o.alias_id
+                    WHERE a.group_id = ?
+                    """,
+                    (gid,),
+                ).fetchone()
+                obs_cnt = int(obs_row["cnt"]) if obs_row is not None else 0
+                if obs_cnt > 0:
+                    item["hitCount"] = obs_cnt
+                else:
+                    item["hitCount"] = sum(int(a.get("hitCount") or 0) for a in aliases)
         return item
 
     def _generate_group_code(self, conn: sqlite3.Connection, profile_id: str, attr_code: str, scope_key: str) -> str:
@@ -1914,8 +2093,11 @@ class ProductIntelStore:
                 if include_aliases:
                     aliases = aliases_by_gid.get(gid) or []
                     item["aliases"] = aliases
-                    obs_cnt = obs_counts_by_gid.get(gid, 0)
-                    item["hitCount"] = obs_cnt if obs_cnt > 0 else sum(int(a.get("hitCount") or 0) for a in aliases)
+                    if "natural_key_json" in row.keys() and row["natural_key_json"] is not None:
+                        item["hitCount"] = int(row["hit_count"] or 0)
+                    else:
+                        obs_cnt = obs_counts_by_gid.get(gid, 0)
+                        item["hitCount"] = obs_cnt if obs_cnt > 0 else sum(int(a.get("hitCount") or 0) for a in aliases)
                 if include_embeddings:
                     item["embedding"] = _json_loads(row["embedding_json"], None)
                 out.append(item)
@@ -4203,3 +4385,74 @@ class ProductIntelStore:
             if raw:
                 out[raw] = out.get(raw, 0) + int(r["cnt"] or 0)
         return out
+
+    # ------------------------------------------------------------------
+    # V4 M2 Releases & Materialized Group Totals
+    # ------------------------------------------------------------------
+
+    def get_v4_release(self, release_id: str) -> dict[str, Any] | None:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM pi_v4_release WHERE release_id = ?",
+                (release_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "releaseId": row["release_id"],
+                "profileId": row["profile_id"],
+                "parentReleaseId": row["parent_release_id"],
+                "releaseDigest": row["release_digest"],
+                "keyEncodingVersion": row["key_encoding_version"],
+                "lexiconVersion": row["lexicon_version"],
+                "lexiconManifestSha256": row["lexicon_manifest_sha256"],
+                "equivalenceTableSha256": row["equivalence_table_sha256"],
+                "approvedBatchId": row["approved_batch_id"],
+                "snapshot": _json_loads(row["snapshot_json"], {}),
+                "createdAt": row["created_at"],
+            }
+
+    def list_v4_releases(self, profile_id: str) -> list[dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM pi_v4_release WHERE profile_id = ? ORDER BY created_at DESC",
+                (profile_id,),
+            ).fetchall()
+            return [
+                {
+                    "releaseId": r["release_id"],
+                    "profileId": r["profile_id"],
+                    "parentReleaseId": r["parent_release_id"],
+                    "releaseDigest": r["release_digest"],
+                    "keyEncodingVersion": r["key_encoding_version"],
+                    "lexiconVersion": r["lexicon_version"],
+                    "lexiconManifestSha256": r["lexicon_manifest_sha256"],
+                    "equivalenceTableSha256": r["equivalence_table_sha256"],
+                    "approvedBatchId": r["approved_batch_id"],
+                    "createdAt": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def get_v4_group_totals(
+        self,
+        profile_id: str,
+        *,
+        attr_code: str | None = None,
+        status: str | None = None,
+    ) -> dict[tuple[str, str], int]:
+        clauses = ["profile_id = ?"]
+        params: list[Any] = [profile_id]
+        if attr_code:
+            clauses.append("attr_code = ?")
+            params.append(attr_code)
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        where = " AND ".join(clauses)
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT attr_code, status, group_count FROM pi_v4_group_totals WHERE {where}",
+                params,
+            ).fetchall()
+            return {(str(r["attr_code"]), str(r["status"])): int(r["group_count"]) for r in rows}

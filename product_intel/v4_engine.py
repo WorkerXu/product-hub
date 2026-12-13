@@ -1,8 +1,9 @@
-"""Product Hub Attribute Engine V4 (M1: Routing + Structured/Text Extraction + Strict Fault Handling).
+"""Product Hub Attribute Engine V4 (M1 Routing + Extraction + M2 Grouping & Chunk Ledger).
 
 Zero domain vocabulary is hardcoded anywhere in the V4 engine. All routing rules,
 category definitions, attribute contracts, unit conversions, refinement families,
-and coarse derivation dictionaries come strictly from the compiled V4 profile.
+coarse derivation dictionaries, equivalence tables, and approved nickname rules come
+strictly from the compiled V4 profile and frozen M2 release snapshot.
 """
 
 from __future__ import annotations
@@ -20,10 +21,14 @@ from product_intel.replay_bundle import (
     ReplayError,
     get_active_replay_context,
     logical_call_scope,
+    sha256_json,
 )
 from product_intel.store import ProductIntelStore
 from product_intel.v4_extractor import extract_branch_attributes_v4
 from product_intel.v4_fault_injection import V4FaultController, fault_record_scope
+from product_intel.v4_grouping import apply_v4_m2_grouping
+from product_intel.v4_ledger import DEFAULT_MAX_CHUNK_SIZE, build_v4_item_key, commit_v4_chunk
+from product_intel.v4_m2_release import CompiledM2Release
 from product_intel.v4_profile import CompiledV4Profile
 from product_intel.v4_router import extract_record_fields, route_record_v4
 
@@ -37,7 +42,7 @@ class _InjectedFaultAbort(Exception):
 
 
 def _compact_v4_semantic_result(res: dict[str, Any]) -> dict[str, Any]:
-    """Deterministic, timing-free semantic summary for replay parity checks."""
+    """Deterministic, timing-free M1 semantic summary for replay parity checks (pre-M2 projection)."""
     route_trace = (res.get("trace") or {}).get("route") or {}
     return {
         "recordId": res.get("recordId"),
@@ -69,7 +74,7 @@ def _first_non_empty_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str:
     return ""
 
 
-async def run_single_v4(
+async def _extract_single_v4_m1(
     *,
     compiled: CompiledV4Profile,
     record: dict[str, Any],
@@ -78,19 +83,31 @@ async def run_single_v4(
     sem_primary: asyncio.Semaphore | None = None,
     sem_secondary: asyncio.Semaphore | None = None,
     allow_visual_routing: bool = True,
-    store: ProductIntelStore | None = None,
-    persist_result: bool = False,
     job_id: str | None = None,
     fault_controller: V4FaultController | None = None,
     strict_image_faults: bool = False,
+    capture_m1_semantic_digest: bool = False,
 ) -> dict[str, Any]:
-    """Run V4 M1 single-record path: binding -> route -> branch structured/text extraction -> strict fault handling."""
+    """Run M1 routing + structured/text extraction without persisting to SQLite.
+
+    Returns an internal bundle dict:
+        {
+            "result": <M1 item result dict>,
+            "fieldTexts": <dict[str, str]>,
+            "images": <list[str]>,
+            "binding": <dict | None>,
+            "sourceRevision": <str | None>,
+            "m1SemanticDigest": <str | None>,
+        }
+    """
     t0 = time.perf_counter()
     record_id = _first_non_empty_str(record, ("recordId", "id", "record_id"))
     source_dataset = _first_non_empty_str(record, ("sourceDataset", "datasetName", "dataset_name", "source_dataset"))
+    source_revision = _first_non_empty_str(record, ("sourceRevision", "source_revision")) or None
     binding = compiled.bindings_by_dataset.get(source_dataset) if source_dataset else None
+    bmeta = compiled.compiled_route.bindings_meta.get(source_dataset) if (compiled.compiled_route is not None and source_dataset) else None
 
-    field_texts, nested_kv, images = extract_record_fields(record, binding)
+    field_texts, nested_kv, images = extract_record_fields(record, binding, binding_meta=bmeta)
     raw_item = record.get("item") if isinstance(record.get("item"), dict) else None
     raw_exp_img_shas = record.get("expectedImageSha256ByIndex")
     if raw_exp_img_shas is None:
@@ -159,13 +176,14 @@ async def run_single_v4(
         eff_calls_4b_image = max(calls_4b_image, int(call_tracker.get("calls4bImage", 0)))
         eff_calls_9b_text = max(calls_9b_text, int(call_tracker.get("calls9bText", 0)))
 
-        failed_result: dict[str, Any] = {
+        return {
             "recordId": record_id,
             "sourceDataset": source_dataset,
             "status": "failed",
             "category": "FAILED",
             "attributes": {},
             "groups": {},
+            "oovEvidences": [],
             "matchedNodePath": [],
             "errorType": err_type,
             "failedStep": failed_step or "unknown",
@@ -189,26 +207,17 @@ async def run_single_v4(
                 "errorMessage": err_msg,
             },
         }
-        if persist_result and store is not None:
-            saved = store.save_item(
-                profile_id=compiled.profile_id,
-                profile_version=compiled.profile_version,
-                input_text="\n".join(f"{k}: {v}" for k, v in field_texts.items()),
-                input_images=images,
-                attributes={},
-                groups={},
-                discovered_attributes=[],
-                trace=failed_result["trace"],
-                content_hash=content_hash,
-                image_triggered=False,
-                matched_node_path=[],
-                source_dataset=source_dataset or None,
-                source_record_id=record_id or None,
-                status="failed",
-                error_message=f"[{failed_step}:{err_type}] {err_msg}",
-            )
-            failed_result["itemId"] = saved["id"]
-        return failed_result
+
+    def _pack(res_obj: dict[str, Any]) -> dict[str, Any]:
+        m1_dg = sha256_json(_compact_v4_semantic_result(res_obj)) if capture_m1_semantic_digest else None
+        return {
+            "result": res_obj,
+            "fieldTexts": field_texts,
+            "images": images,
+            "binding": binding,
+            "sourceRevision": source_revision,
+            "m1SemanticDigest": m1_dg,
+        }
 
     fault_cm: Any = fault_record_scope(record_id, fault_controller) if fault_controller is not None else nullcontext()
 
@@ -241,6 +250,7 @@ async def run_single_v4(
                 if branch is None or branch.terminal:
                     extract_res: dict[str, Any] = {
                         "attributes": {},
+                        "oovEvidences": [],
                         "calls9bText": 0,
                         "textSkipped": True,
                         "spanStats": {"checked": 0, "directHit": 0, "fallbackHit": 0, "rejected": 0, "byAttr": {}},
@@ -296,6 +306,7 @@ async def run_single_v4(
                     "category": category,
                     "attributes": extract_res["attributes"],
                     "groups": {},
+                    "oovEvidences": extract_res.get("oovEvidences") or [],
                     "matchedNodePath": node_path,
                     "calls": {
                         "calls9bText": calls_9b_text,
@@ -315,33 +326,13 @@ async def run_single_v4(
                     },
                 }
 
-                if persist_result and store is not None:
-                    saved = store.save_item(
-                        profile_id=compiled.profile_id,
-                        profile_version=compiled.profile_version,
-                        input_text="\n".join(f"{k}: {v}" for k, v in field_texts.items()),
-                        input_images=images,
-                        attributes=result["attributes"],
-                        groups=result["groups"],
-                        discovered_attributes=[],
-                        trace=result["trace"],
-                        content_hash=content_hash,
-                        image_triggered=bool(calls_4b_image > 0),
-                        matched_node_path=node_path,
-                        source_dataset=source_dataset or None,
-                        source_record_id=record_id or None,
-                        status="completed",
-                        error_message=None,
-                    )
-                    result["itemId"] = saved["id"]
-
+                # Record pre-M2 M1 semantic result into v2 replay bundle (per M2 design §7.1)
                 if replay_ctx is not None and bundle is not None and bundle.mode == "record":
                     bundle.commit_record(replay_ctx, semantic_result=_compact_v4_semantic_result(result))
 
-                return result
+                return _pack(result)
 
             except (ReplayError, ModelReplayMissError):
-                # Replay misses & integrity failures must abort offline experiments immediately
                 raise
             except ModelClientError as exc:
                 if (
@@ -355,9 +346,139 @@ async def run_single_v4(
                 failed_result = _build_failed_result(exc)
                 if replay_ctx is not None and bundle is not None and bundle.mode == "record":
                     bundle.commit_record(replay_ctx, semantic_result=_compact_v4_semantic_result(failed_result))
-                return failed_result
+                return _pack(failed_result)
     except _InjectedFaultAbort as abort_exc:
-        return _build_failed_result(abort_exc.cause)
+        return _pack(_build_failed_result(abort_exc.cause))
+
+
+def finalize_and_persist_v4_chunk(
+    *,
+    compiled: CompiledV4Profile,
+    extracted_entries: list[dict[str, Any]],
+    m2_release: CompiledM2Release | None = None,
+    store: ProductIntelStore | None = None,
+    persist_result: bool = False,
+    compact_trace: bool = False,
+    seed_declared_groups: bool = False,
+    max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Unified M2 grouping + chunked SQLite ledger write entrypoint.
+
+    Shared by single-record (`run_single_v4`), batch (`run_batch_v4`), offline eval,
+    and dry-run (`persist_result=False`, which computes the exact same logical group codes
+    without writing to SQLite).
+    """
+    t_gl_wall0 = time.perf_counter()
+    t_gl_cpu0 = time.process_time()
+
+    grouped_entries: list[dict[str, Any]] = []
+    final_results: list[dict[str, Any]] = []
+
+    t_grp_cpu0 = time.process_time()
+    for ent in extracted_entries:
+        res = ent["result"]
+        if m2_release is not None:
+            res = apply_v4_m2_grouping(
+                compiled=compiled,
+                m2_release=m2_release,
+                item_result=res,
+                field_texts=ent["fieldTexts"],
+                binding=ent["binding"],
+            )
+        if ent.get("m1SemanticDigest") is not None:
+            res["_m1SemanticDigest"] = ent["m1SemanticDigest"]
+        ik = build_v4_item_key(
+            source_dataset=res.get("sourceDataset"),
+            source_record_id=res.get("recordId"),
+            content_hash=str(res.get("contentHash") or ""),
+        )
+        grouped_entries.append(
+            {
+                "result": res,
+                "fieldTexts": ent["fieldTexts"],
+                "images": ent["images"],
+                "sourceRevision": ent.get("sourceRevision"),
+                "itemKey": ik,
+            }
+        )
+        final_results.append(res)
+    grouping_cpu_ms = round((time.process_time() - t_grp_cpu0) * 1000.0, 3)
+
+    ledger_stats: dict[str, Any] = {
+        "committedItems": 0,
+        "newGroupsCreated": 0,
+        "newAliasesCreated": 0,
+        "cleanedDynamicGroups": 0,
+        "observationsAdded": 0,
+        "observationsRemoved": 0,
+        "ledgerCommitWallMs": 0.0,
+        "ledgerCommitCpuMs": 0.0,
+    }
+    if persist_result and store is not None:
+        ledger_stats = commit_v4_chunk(
+            store,
+            profile_id=compiled.profile_id,
+            profile_version=compiled.profile_version,
+            items=grouped_entries,
+            m2_release=m2_release,
+            compact_trace=compact_trace,
+            seed_declared_groups=seed_declared_groups,
+            max_chunk_size=max_chunk_size,
+        )
+
+    gl_wall_ms = round((time.perf_counter() - t_gl_wall0) * 1000.0, 3)
+    gl_cpu_ms = round((time.process_time() - t_gl_cpu0) * 1000.0, 3)
+
+    stats = {
+        **ledger_stats,
+        "groupingCpuMs": grouping_cpu_ms,
+        "groupingAndLedgerWallMs": gl_wall_ms,
+        "groupingAndLedgerCpuMs": gl_cpu_ms,
+    }
+    return final_results, stats
+
+
+async def run_single_v4(
+    *,
+    compiled: CompiledV4Profile,
+    record: dict[str, Any],
+    model_client: ModelClient,
+    http_client: httpx.AsyncClient | None = None,
+    sem_primary: asyncio.Semaphore | None = None,
+    sem_secondary: asyncio.Semaphore | None = None,
+    allow_visual_routing: bool = True,
+    store: ProductIntelStore | None = None,
+    persist_result: bool = False,
+    job_id: str | None = None,
+    fault_controller: V4FaultController | None = None,
+    strict_image_faults: bool = False,
+    m2_release: CompiledM2Release | None = None,
+    compact_trace: bool = False,
+    seed_declared_groups: bool = False,
+) -> dict[str, Any]:
+    """Run V4 single-record path: M1 route & extract -> unified M2 grouping & ledger writer."""
+    ent = await _extract_single_v4_m1(
+        compiled=compiled,
+        record=record,
+        model_client=model_client,
+        http_client=http_client,
+        sem_primary=sem_primary,
+        sem_secondary=sem_secondary,
+        allow_visual_routing=allow_visual_routing,
+        job_id=job_id,
+        fault_controller=fault_controller,
+        strict_image_faults=strict_image_faults,
+    )
+    final_items, _ = finalize_and_persist_v4_chunk(
+        compiled=compiled,
+        extracted_entries=[ent],
+        m2_release=m2_release,
+        store=store,
+        persist_result=persist_result,
+        compact_trace=compact_trace,
+        seed_declared_groups=seed_declared_groups,
+    )
+    return final_items[0]
 
 
 async def run_batch_v4(
@@ -373,8 +494,13 @@ async def run_batch_v4(
     image_transport: httpx.AsyncBaseTransport | None = None,
     fault_controller: V4FaultController | None = None,
     strict_image_faults: bool = False,
+    m2_release: CompiledM2Release | None = None,
+    compact_trace: bool = True,
+    seed_declared_groups: bool = False,
+    max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
+    capture_m1_semantic_digest: bool = False,
 ) -> dict[str, Any]:
-    """Run V4 M1 extraction across a batch of records with shared semaphores and aggregated stats."""
+    """Run V4 extraction across a batch of records, then apply unified M2 grouping & chunk ledger commit."""
     if getattr(model_client, "replay_bundle", None) is not None:
         seen_ids: set[str] = set()
         for idx, rec in enumerate(records):
@@ -391,10 +517,13 @@ async def run_batch_v4(
     sem_primary = asyncio.Semaphore(max(1, int(concurrency)))
     sem_secondary = asyncio.Semaphore(max(1, int(concurrency)))
 
-    if getattr(model_client, "replay_mode", "off") == "replay":
-        # Strictly offline path: never instantiate httpx.AsyncClient in replay mode!
+    t_ext_wall0 = time.perf_counter()
+    t_ext_cpu0 = time.process_time()
+
+    if getattr(model_client, "replay_mode", "off") == "replay" or not allow_visual_routing:
+        # Strictly offline / no-image path: never instantiate httpx.AsyncClient!
         tasks = [
-            run_single_v4(
+            _extract_single_v4_m1(
                 compiled=compiled,
                 record=rec,
                 model_client=model_client,
@@ -402,15 +531,14 @@ async def run_batch_v4(
                 sem_primary=sem_primary,
                 sem_secondary=sem_secondary,
                 allow_visual_routing=allow_visual_routing,
-                store=store,
-                persist_result=persist_result,
                 job_id=job_id,
                 fault_controller=fault_controller,
                 strict_image_faults=strict_image_faults,
+                capture_m1_semantic_digest=capture_m1_semantic_digest,
             )
             for rec in records
         ]
-        results = await asyncio.gather(*tasks)
+        extracted_entries = list(await asyncio.gather(*tasks))
     else:
         client_kwargs: dict[str, Any] = {
             "timeout": 20.0,
@@ -421,7 +549,7 @@ async def run_batch_v4(
             client_kwargs["transport"] = image_transport
         async with httpx.AsyncClient(**client_kwargs) as http_client:
             tasks = [
-                run_single_v4(
+                _extract_single_v4_m1(
                     compiled=compiled,
                     record=rec,
                     model_client=model_client,
@@ -429,15 +557,28 @@ async def run_batch_v4(
                     sem_primary=sem_primary,
                     sem_secondary=sem_secondary,
                     allow_visual_routing=allow_visual_routing,
-                    store=store,
-                    persist_result=persist_result,
                     job_id=job_id,
                     fault_controller=fault_controller,
                     strict_image_faults=strict_image_faults,
+                    capture_m1_semantic_digest=capture_m1_semantic_digest,
                 )
                 for rec in records
             ]
-            results = await asyncio.gather(*tasks)
+            extracted_entries = list(await asyncio.gather(*tasks))
+
+    extract_wall_ms = round((time.perf_counter() - t_ext_wall0) * 1000.0, 3)
+    extract_cpu_ms = round((time.process_time() - t_ext_cpu0) * 1000.0, 3)
+
+    results, gl_stats = finalize_and_persist_v4_chunk(
+        compiled=compiled,
+        extracted_entries=extracted_entries,
+        m2_release=m2_release,
+        store=store,
+        persist_result=persist_result,
+        compact_trace=compact_trace,
+        seed_declared_groups=seed_declared_groups,
+        max_chunk_size=max_chunk_size,
+    )
 
     wall_ms = round((time.perf_counter() - t_wall0) * 1000.0, 2)
     cpu_ms = round((time.process_time() - t_cpu0) * 1000.0, 2)
@@ -498,8 +639,16 @@ async def run_batch_v4(
             "rejectedRate": round(span_rejected / max(1, span_checked), 4) if span_checked else 0.0,
             "byAttr": span_by_attr,
         },
+        "ledgerStats": gl_stats,
         "timingMs": {
             "wallMs": wall_ms,
             "cpuMs": cpu_ms,
+            "extractWallMs": extract_wall_ms,
+            "extractCpuMs": extract_cpu_ms,
+            "groupingCpuMs": gl_stats["groupingCpuMs"],
+            "ledgerCommitWallMs": gl_stats["ledgerCommitWallMs"],
+            "ledgerCommitCpuMs": gl_stats["ledgerCommitCpuMs"],
+            "groupingAndLedgerWallMs": gl_stats["groupingAndLedgerWallMs"],
+            "groupingAndLedgerCpuMs": gl_stats["groupingAndLedgerCpuMs"],
         },
     }

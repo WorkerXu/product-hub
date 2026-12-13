@@ -37,7 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Literal
+from typing import Any, Iterable, Iterator, Literal
 
 import httpx
 
@@ -57,7 +57,13 @@ from product_intel.service import ProductIntelService, extract_text_and_images_f
 from product_intel.store import ProductIntelStore
 from product_intel.v3_engine import run_batch_v3
 from product_intel.v4_engine import _compact_v4_semantic_result, run_batch_v4
-from product_intel.v4_export import export_v4_predictions_jsonl
+from product_intel.v4_export import (
+    export_v4_group_index_from_sqlite,
+    export_v4_predictions_jsonl,
+    result_to_prediction_record,
+    validate_v4_prediction_record,
+)
+from product_intel.v4_m2_release import CompiledM2Release, load_m2_release
 from product_intel.v4_fault_injection import (
     A11_FAULT_TYPES,
     FaultInjectingImageTransport,
@@ -303,6 +309,130 @@ def load_records_from_jsonl(
         if limit is not None and limit > 0:
             ordered = ordered[:limit]
     return ordered
+
+
+def iter_record_chunks_from_jsonl(
+    path: str | Path,
+    *,
+    record_ids: list[str] | None = None,
+    dataset: str | None = None,
+    limit: int | None = None,
+    chunk_size: int = 32,
+    require_id: bool = False,
+) -> Iterator[list[dict[str, Any]]]:
+    """Stream normalized records from JSONL in chunks of `chunk_size` (O(chunk_size) RAM in order)."""
+    src = Path(path).expanduser().resolve()
+    cap = max(1, int(chunk_size))
+    ds_filter = str(dataset or "").strip() or None
+    lim = int(limit) if limit is not None and int(limit) > 0 else None
+
+    if record_ids is not None:
+        seen_req: set[str] = set()
+        for rid in record_ids:
+            if rid in seen_req:
+                raise ValueError(f"Duplicate record id '{rid}' in record_ids filter.")
+            seen_req.add(rid)
+        req_list = list(record_ids[:lim]) if lim is not None else list(record_ids)
+        id_set = set(req_list)
+        next_idx = 0
+        pending: dict[str, dict[str, Any]] = {}
+        seen_ids: set[str] = set()
+        buf: list[dict[str, Any]] = []
+
+        with src.open("r", encoding="utf-8") as fh:
+            for idx, line in enumerate(fh):
+                s = line.strip()
+                if not s:
+                    continue
+                obj = json.loads(s)
+                if not isinstance(obj, dict):
+                    continue
+                rec = _normalize_record_entry(obj, idx, require_id=require_id)
+                if ds_filter and rec["datasetName"] and rec["datasetName"] != ds_filter:
+                    continue
+                rid = rec["id"]
+                if rid in seen_ids:
+                    raise ValueError(f"Duplicate record id '{rid}' in {src} (line {idx + 1}).")
+                seen_ids.add(rid)
+                if rid not in id_set:
+                    continue
+                if next_idx < len(req_list) and rid == req_list[next_idx]:
+                    buf.append(rec)
+                    next_idx += 1
+                    while next_idx < len(req_list) and req_list[next_idx] in pending:
+                        buf.append(pending.pop(req_list[next_idx]))
+                        next_idx += 1
+                    while len(buf) >= cap:
+                        yield buf[:cap]
+                        buf = buf[cap:]
+                else:
+                    pending[rid] = rec
+
+        # Emit any remaining matched records in exact `record_ids` order (skipping IDs absent from JSONL)
+        while next_idx < len(req_list):
+            rec_p = pending.pop(req_list[next_idx], None)
+            next_idx += 1
+            if rec_p is not None:
+                buf.append(rec_p)
+                if len(buf) >= cap:
+                    yield buf[:cap]
+                    buf = buf[cap:]
+        if buf:
+            yield buf
+        return
+
+    seen_ids = set()
+    buf = []
+    emitted = 0
+    with src.open("r", encoding="utf-8") as fh:
+        for idx, line in enumerate(fh):
+            s = line.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            if not isinstance(obj, dict):
+                continue
+            rec = _normalize_record_entry(obj, idx, require_id=require_id)
+            if ds_filter and rec["datasetName"] and rec["datasetName"] != ds_filter:
+                continue
+            rid = rec["id"]
+            if rid in seen_ids:
+                raise ValueError(f"Duplicate record id '{rid}' in {src} (line {idx + 1}).")
+            seen_ids.add(rid)
+            buf.append(rec)
+            emitted += 1
+            if len(buf) >= cap:
+                yield buf
+                buf = []
+            if lim is not None and emitted >= lim:
+                break
+    if buf:
+        yield buf
+
+
+def _iter_normalized_chunks(
+    records: Iterable[dict[str, Any]],
+    *,
+    chunk_size: int = 32,
+    require_id: bool = False,
+) -> Iterator[list[dict[str, Any]]]:
+    cap = max(1, int(chunk_size))
+    seen_ids: set[str] = set()
+    buf: list[dict[str, Any]] = []
+    for idx, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            raise ValueError(f"Input record at index {idx} must be a JSON object, got {type(rec).__name__}.")
+        norm = _normalize_record_entry(rec, idx, require_id=require_id)
+        rid = norm["id"]
+        if rid in seen_ids:
+            raise ValueError(f"Duplicate record id '{rid}' in input records (index {idx}).")
+        seen_ids.add(rid)
+        buf.append(norm)
+        if len(buf) >= cap:
+            yield buf
+            buf = []
+    if buf:
+        yield buf
 
 
 def _open_readonly_emitted_connection(
@@ -1108,10 +1238,15 @@ def _collect_store_totals(store: ProductIntelStore, profile_id: str) -> dict[str
 
 async def run_offline_eval_v4(
     *,
-    records: list[dict[str, Any]] | None = None,
+    records: list[dict[str, Any]] | Iterable[dict[str, Any]] | None = None,
+    records_jsonl: str | Path | None = None,
+    record_ids: list[str] | None = None,
+    dataset: str | None = None,
+    limit: int | None = None,
     mode: EvalMode,
     v4_profile_dir: str | Path | None = None,
     profile_bundle: dict[str, Any] | None = None,
+    m2_release_path: str | Path | dict[str, Any] | CompiledM2Release | None = None,
     replay_db_path: str | Path | None = None,
     record_db_path: str | Path | None = None,
     replay_format: Literal["auto", "v1", "v2"] = "v2",
@@ -1129,6 +1264,7 @@ async def run_offline_eval_v4(
     primary_url: str = "http://127.0.0.1:18100/v1",
     secondary_url: str = "http://127.0.0.1:18101/v1",
     export_predictions_path: str | Path | None = None,
+    export_group_index_path: str | Path | None = None,
     persist_result: bool = True,
     multi_group_format: str = "list",
     transport: httpx.AsyncBaseTransport | None = None,
@@ -1140,8 +1276,10 @@ async def run_offline_eval_v4(
     fault_count_per_type: int = 1,
     fault_seed: int = 42,
     strict_image_faults: bool = False,
+    include_chunk_series: bool = False,
+    progress_interval_chunks: int = 0,
 ) -> dict[str, Any]:
-    """Run V4 M1 offline evaluation (mock, record, or strict replay) into an isolated temp SQLite dir."""
+    """Run V4 offline evaluation (mock, record, or strict replay) streaming in 32-record chunks."""
     if mode not in ("replay", "mock", "record"):
         raise ValueError(f"Unsupported V4 eval mode: {mode!r}. Expected 'replay', 'mock', or 'record'.")
     if fault_inject_preset and fault_manifest_in:
@@ -1191,11 +1329,29 @@ async def run_offline_eval_v4(
     bundle_integrity: dict[str, Any] | None = None
     bundle_seal: dict[str, Any] | None = None
     require_id = mode in ("record", "replay")
-    normalized_records: list[dict[str, Any]] = (
-        _normalize_and_validate_records(list(records), require_id=require_id)
-        if records is not None
-        else []
+    prevalidated_records: list[dict[str, Any]] | None = (
+        _normalize_and_validate_records(records, require_id=require_id)
+        if isinstance(records, list)
+        else None
     )
+    if records_jsonl is not None and require_id:
+        # Validate required/unique IDs in streaming pass BEFORE opening or creating any replay/record DB
+        src_p = Path(records_jsonl).expanduser().resolve()
+        seen_pre: set[str] = set()
+        with src_p.open("r", encoding="utf-8") as fh_pre:
+            for idx_pre, line_pre in enumerate(fh_pre):
+                s_pre = line_pre.strip()
+                if not s_pre:
+                    continue
+                obj_pre = json.loads(s_pre)
+                if not isinstance(obj_pre, dict):
+                    continue
+                norm_pre = _normalize_record_entry(obj_pre, idx_pre, require_id=True)
+                rid_pre = norm_pre["id"]
+                if rid_pre in seen_pre:
+                    raise ValueError(f"Duplicate record id '{rid_pre}' in {src_p} (line {idx_pre + 1}).")
+                seen_pre.add(rid_pre)
+    frozen_replay_records: list[dict[str, Any]] | None = None
 
     if mode == "replay" and resolved_replay_db is not None:
         if replay_format == "v2" or (replay_format == "auto" and is_replay_bundle_v2_path(resolved_replay_db)):
@@ -1206,19 +1362,18 @@ async def run_offline_eval_v4(
                 try:
                     bundle_integrity = active_bundle.verify_integrity()
                     bundle_format_label = REPLAY_BUNDLE_FORMAT_VERSION
-                    if records is None:
-                        frozen_records = active_bundle.load_frozen_input_records()
-                        normalized_records = _normalize_and_validate_records(frozen_records, require_id=True)
+                    if records is None and records_jsonl is None:
+                        frozen_replay_records = active_bundle.load_frozen_input_records(record_ids=record_ids)
+                        if limit is not None and limit > 0:
+                            frozen_replay_records = frozen_replay_records[:limit]
                 except Exception:
                     active_bundle.close()
                     raise
             elif replay_format == "v2" and not resolved_replay_db.is_file():
-                # Raise ReplayIntegrityError cleanly on missing bundle
                 active_bundle = ReplayBundle.open_readonly(
                     resolved_replay_db, shared_blob_dirs=shared_blob_dirs, verify=True
                 )
             else:
-                # Legacy v1 cassette compatibility (never certified as v2)
                 bundle_format_label = "v1_legacy"
         else:
             bundle_format_label = "v1_legacy"
@@ -1257,11 +1412,19 @@ async def run_offline_eval_v4(
         store.update_settings(settings)
 
         bundle = profile_bundle if profile_bundle is not None else load_v4_bundle_from_dir(v4_profile_dir or DEFAULT_V4_PROFILE_DIR)
-        profile, compiled = import_v4_bundle_to_store(store, bundle)
+        profile, compiled = import_v4_bundle_to_store(
+            store,
+            bundle,
+            import_vocab=(m2_release_path is None),
+        )
 
-        all_v4_inputs: list[dict[str, Any]] = []
-        expected_ids: list[str] = []
-        for norm in normalized_records:
+        compiled_m2: CompiledM2Release | None = None
+        if isinstance(m2_release_path, CompiledM2Release):
+            compiled_m2 = m2_release_path
+        elif m2_release_path is not None:
+            compiled_m2 = load_m2_release(m2_release_path, profile=compiled)
+
+        def _norm_to_v4_input(norm: dict[str, Any]) -> dict[str, Any]:
             ds = norm["datasetName"]
             payload = norm["payload"]
             binding = compiled.bindings_by_dataset.get(ds) or {}
@@ -1277,7 +1440,6 @@ async def run_offline_eval_v4(
             for im in [*explicit_imgs, *imgs]:
                 if im and im not in merged_imgs:
                     merged_imgs.append(im)
-            expected_ids.append(norm["id"])
             v4_rec_in: dict[str, Any] = {
                 "recordId": norm["id"],
                 "sourceDataset": ds or "offline",
@@ -1287,13 +1449,42 @@ async def run_offline_eval_v4(
             }
             if "expectedImageSha256ByIndex" in norm:
                 v4_rec_in["expectedImageSha256ByIndex"] = norm["expectedImageSha256ByIndex"]
-            all_v4_inputs.append(v4_rec_in)
+            return v4_rec_in
+
+        def _make_chunk_iterator() -> Iterator[list[dict[str, Any]]]:
+            if records_jsonl is not None:
+                return iter_record_chunks_from_jsonl(
+                    records_jsonl,
+                    record_ids=record_ids,
+                    dataset=dataset,
+                    limit=limit,
+                    chunk_size=chunk_sz,
+                    require_id=require_id,
+                )
+            if frozen_replay_records is not None:
+                return _iter_normalized_chunks(frozen_replay_records, chunk_size=chunk_sz, require_id=True)
+            if prevalidated_records is not None:
+                return (
+                    prevalidated_records[i : i + chunk_sz]
+                    for i in range(0, len(prevalidated_records), chunk_sz)
+                )
+            if records is not None:
+                return _iter_normalized_chunks(records, chunk_size=chunk_sz, require_id=require_id)
+            return iter(())
 
         fault_plan: V4FaultPlan | None = preloaded_fault_plan
+        buffered_chunks_for_a11: list[list[dict[str, Any]]] | None = None
         if fault_inject_preset == "a11":
+            # A11 preset needs candidate records upfront to build deterministic fault selection plan
+            buffered_chunks_for_a11 = []
+            all_a11_inputs: list[dict[str, Any]] = []
+            for n_chunk in _make_chunk_iterator():
+                v4_c = [_norm_to_v4_input(n) for n in n_chunk]
+                buffered_chunks_for_a11.append(v4_c)
+                all_a11_inputs.extend(v4_c)
             fault_plan = build_a11_fault_plan(
                 compiled,
-                all_v4_inputs,
+                all_a11_inputs,
                 use_images=use_images,
                 fault_types=requested_fault_types,
                 count_per_type=fault_count_per_type,
@@ -1304,7 +1495,9 @@ async def run_offline_eval_v4(
         effective_image_transport = image_transport
 
         if mode == "mock":
-            mock_transport: httpx.AsyncBaseTransport = transport if transport is not None else MockModelTransport()
+            mock_transport: httpx.AsyncBaseTransport = (
+                transport if transport is not None else MockModelTransport(record_requests=False)
+            )
             if fault_controller is not None:
                 mock_transport = FaultInjectingTransport(mock_transport, fault_controller)
                 effective_image_transport = FaultInjectingImageTransport(image_transport, fault_controller)
@@ -1368,13 +1561,63 @@ async def run_offline_eval_v4(
             if fault_controller is not None:
                 model_client = FaultInjectingModelClient(model_client, fault_controller)
 
-        all_results: list[dict[str, Any]] = []
+        # Streaming state (zero O(N) result list accumulation in memory!)
+        expected_ids: list[str] = []
+        pred_seen_ids: set[str] = set()
+        pred_fh: Any = None
+        pred_out_path: Path | None = None
+        if export_predictions_path:
+            pred_out_path = Path(export_predictions_path).expanduser().resolve()
+            pred_out_path.parent.mkdir(parents=True, exist_ok=True)
+            pred_fh = pred_out_path.open("w", encoding="utf-8")
+
+        check_replay_parity = bool(
+            mode == "replay"
+            and bundle_format_label == REPLAY_BUNDLE_FORMAT_VERSION
+            and resolved_replay_db is not None
+        )
+        ro_parity_check: ReplayBundle | None = (
+            ReplayBundle.open_readonly(resolved_replay_db, shared_blob_dirs=shared_blob_dirs, verify=False)
+            if check_replay_parity and resolved_replay_db is not None
+            else None
+        )
+        injected_ids = fault_controller.injected_record_ids if fault_controller is not None else set()
+        parity_checked = 0
+        parity_matched = 0
+        parity_skipped_injected = 0
+        parity_mismatched_ids: list[str] = []
+
+        total = 0
+        succeeded = 0
+        failed = 0
+        calls_9b_text = 0
+        calls_9b_visual = 0
+        calls_4b = 0
+        calls_4b_text = 0
+        calls_4b_image = 0
+        cpu_routed = 0
+        span_checked = 0
+        span_direct = 0
+        span_fallback = 0
+        span_rejected = 0
+        chunk_records: list[dict[str, Any]] = []
+        running_groups_approx = 0
+
         t_wall0 = time.perf_counter()
         t_cpu0 = time.process_time()
 
         try:
-            for offset in range(0, len(all_v4_inputs), chunk_sz):
-                v4_inputs = all_v4_inputs[offset : offset + chunk_sz]
+            chunk_source: Iterator[list[dict[str, Any]]] = (
+                iter(buffered_chunks_for_a11)
+                if buffered_chunks_for_a11 is not None
+                else ([_norm_to_v4_input(n) for n in nc] for nc in _make_chunk_iterator())
+            )
+            for chunk_idx, v4_inputs in enumerate(chunk_source):
+                if not v4_inputs:
+                    continue
+                for vin in v4_inputs:
+                    expected_ids.append(str(vin["recordId"]))
+
                 batch_out = await run_batch_v4(
                     compiled=compiled,
                     records=v4_inputs,
@@ -1386,8 +1629,99 @@ async def run_offline_eval_v4(
                     image_transport=effective_image_transport,
                     fault_controller=fault_controller,
                     strict_image_faults=strict_image_faults,
+                    m2_release=compiled_m2,
+                    compact_trace=True,
+                    seed_declared_groups=(chunk_idx == 0 and compiled_m2 is not None),
+                    max_chunk_size=chunk_sz,
+                    capture_m1_semantic_digest=check_replay_parity,
                 )
-                all_results.extend(batch_out["items"])
+
+                items_chunk = batch_out["items"]
+                c_tot = len(items_chunk)
+                c_ok = int(batch_out["succeededItems"])
+                c_fail = int(batch_out["failedItems"])
+                total += c_tot
+                succeeded += c_ok
+                failed += c_fail
+
+                cs = batch_out["callStats"]
+                calls_9b_text += int(cs["calls9bText"])
+                calls_9b_visual += int(cs["calls9bVisual"])
+                calls_4b += int(cs["calls4bTotal"])
+                calls_4b_text += int(cs["calls4bText"])
+                calls_4b_image += int(cs["calls4bImage"])
+                cpu_routed += int(cs["cpuRoutedCount"])
+
+                ss = batch_out["spanStats"]
+                span_checked += int(ss["checked"])
+                span_direct += int(ss["directHit"])
+                span_fallback += int(ss["fallbackHit"])
+                span_rejected += int(ss["rejected"])
+
+                # Streaming prediction export & validation
+                if pred_fh is not None:
+                    for res in items_chunk:
+                        pred = result_to_prediction_record(res, multi_group_format=multi_group_format)
+                        errs = validate_v4_prediction_record(pred)
+                        if errs:
+                            raise ValueError(
+                                f"Invalid exported prediction ({pred.get('record_id')}): {'; '.join(errs)}"
+                            )
+                        rid = pred["record_id"]
+                        if rid in pred_seen_ids:
+                            raise ValueError(f"Duplicate record_id in V4 prediction export: {rid}")
+                        pred_seen_ids.add(rid)
+                        pred_fh.write(json.dumps(pred, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+                # Streaming replay parity verification (strictly pre-M2 M1 semantic digest!)
+                if ro_parity_check is not None:
+                    for res in items_chunk:
+                        rid = str(res.get("recordId") or "")
+                        if rid in injected_ids:
+                            parity_skipped_injected += 1
+                            continue
+                        parity_checked += 1
+                        rec_sem = ro_parity_check.get_recorded_semantic_result(rid)
+                        cur_digest = res.get("_m1SemanticDigest") or sha256_json(_compact_v4_semantic_result(res))
+                        if rec_sem is not None and rec_sem["result_digest"] == cur_digest:
+                            parity_matched += 1
+                        else:
+                            parity_mismatched_ids.append(rid)
+
+                # Track per-chunk S3 metrics
+                lstats = batch_out.get("ledgerStats") or {}
+                t_ms = batch_out.get("timingMs") or {}
+                running_groups_approx += int(lstats.get("newGroupsCreated") or 0) - int(lstats.get("cleanedDynamicGroups") or 0)
+                chunk_entry = {
+                    "chunkIndex": chunk_idx,
+                    "chunkSize": c_tot,
+                    "processedSoFar": total,
+                    "succeededInChunk": c_ok,
+                    "failedInChunk": c_fail,
+                    "totalGroupsAfterChunk": max(0, running_groups_approx),
+                    "extractWallMs": float(t_ms.get("extractWallMs") or 0.0),
+                    "extractCpuMs": float(t_ms.get("extractCpuMs") or 0.0),
+                    "canonicalizeCpuMs": float(t_ms.get("groupingCpuMs") or 0.0),
+                    "phase4CpuMs": float(t_ms.get("ledgerCommitCpuMs") or 0.0),
+                    "ledgerCommitWallMs": float(t_ms.get("ledgerCommitWallMs") or 0.0),
+                    "groupingAndLedgerWallMs": float(t_ms.get("groupingAndLedgerWallMs") or 0.0),
+                    "groupingAndLedgerCpuMs": float(t_ms.get("groupingAndLedgerCpuMs") or 0.0),
+                    "totalChunkWallMs": float(t_ms.get("wallMs") or 0.0),
+                    "totalChunkCpuMs": float(t_ms.get("cpuMs") or 0.0),
+                    "newGroupsCreated": int(lstats.get("newGroupsCreated") or 0),
+                }
+                chunk_records.append(chunk_entry)
+
+                if progress_interval_chunks > 0 and (chunk_idx + 1) % progress_interval_chunks == 0:
+                    elapsed_w = time.perf_counter() - t_wall0
+                    elapsed_c = time.process_time() - t_cpu0
+                    print(
+                        f"[offline_eval_v4] chunks={chunk_idx + 1} processed={total} "
+                        f"groups~={running_groups_approx} wall={elapsed_w:.1f}s cpu={elapsed_c:.1f}s "
+                        f"chunk_gl_cpu={chunk_entry['groupingAndLedgerCpuMs']:.2f}ms",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
             if active_bundle is not None and active_bundle.mode == "record":
                 bundle_seal = active_bundle.seal_manifest(
@@ -1415,38 +1749,30 @@ async def run_offline_eval_v4(
                         f"missing={missing_m}, extra={extra_m}."
                     )
         finally:
+            if pred_fh is not None:
+                pred_fh.close()
+            if ro_parity_check is not None:
+                ro_parity_check.close()
             await model_client.aclose()
             if active_bundle is not None:
                 active_bundle.close()
 
+        if pred_out_path is not None:
+            exp_set = {str(x) for x in expected_ids}
+            if pred_seen_ids != exp_set:
+                missing_p = sorted(exp_set - pred_seen_ids)[:10]
+                extra_p = sorted(pred_seen_ids - exp_set)[:10]
+                raise ValueError(f"Exported record_id set mismatch: missing={missing_p}, extra={extra_p}")
+
         replay_parity: dict[str, Any] | None = None
-        injected_ids = fault_controller.injected_record_ids if fault_controller is not None else set()
-        if mode == "replay" and bundle_format_label == REPLAY_BUNDLE_FORMAT_VERSION and resolved_replay_db is not None:
-            ro_check = ReplayBundle.open_readonly(resolved_replay_db, shared_blob_dirs=shared_blob_dirs, verify=False)
-            try:
-                matched_n = 0
-                skipped_injected = 0
-                mismatched_ids: list[str] = []
-                for res in all_results:
-                    rid = str(res.get("recordId") or "")
-                    if rid in injected_ids:
-                        skipped_injected += 1
-                        continue
-                    rec_sem = ro_check.get_recorded_semantic_result(rid)
-                    cur_digest = sha256_json(_compact_v4_semantic_result(res))
-                    if rec_sem is not None and rec_sem["result_digest"] == cur_digest:
-                        matched_n += 1
-                    else:
-                        mismatched_ids.append(rid)
-                replay_parity = {
-                    "checkedRecords": len(all_results) - skipped_injected,
-                    "matchedRecords": matched_n,
-                    "mismatchedRecords": len(mismatched_ids),
-                    "mismatchedRecordIds": mismatched_ids,
-                    **({"skippedInjectedRecords": skipped_injected} if skipped_injected else {}),
-                }
-            finally:
-                ro_check.close()
+        if check_replay_parity:
+            replay_parity = {
+                "checkedRecords": parity_checked,
+                "matchedRecords": parity_matched,
+                "mismatchedRecords": len(parity_mismatched_ids),
+                "mismatchedRecordIds": parity_mismatched_ids,
+                **({"skippedInjectedRecords": parity_skipped_injected} if parity_skipped_injected else {}),
+            }
 
         fault_injection_report: dict[str, Any] | None = None
         written_fault_manifest: Path | None = None
@@ -1464,36 +1790,30 @@ async def run_offline_eval_v4(
                 "manifestPath": str(written_fault_manifest) if written_fault_manifest else None,
             }
 
+        group_index_meta: dict[str, Any] | None = None
+        if export_group_index_path is not None:
+            if not persist_result:
+                raise ValueError("--export-group-index requires persist_result=True.")
+            gi_obj = export_v4_group_index_from_sqlite(
+                store.db_path,
+                profile_id=profile["id"],
+                out_json_path=export_group_index_path,
+            )
+            group_index_meta = {
+                "path": str(Path(export_group_index_path).expanduser().resolve()),
+                "groupCount": gi_obj["group_count"],
+                "itemCount": gi_obj["item_count"],
+                "releaseDigest": (gi_obj.get("release") or {}).get("release_digest"),
+            }
+
         wall_sec = round(time.perf_counter() - t_wall0, 3)
         cpu_sec = round(time.process_time() - t_cpu0, 3)
 
-        if export_predictions_path:
-            export_v4_predictions_jsonl(
-                all_results,
-                export_predictions_path,
-                expected_record_ids=expected_ids,
-                multi_group_format=multi_group_format,
-            )
-
-        total = len(all_results)
-        succeeded = sum(1 for r in all_results if r["status"] == "ok")
-        failed = total - succeeded
-        calls_9b_text = sum(int((r.get("calls") or {}).get("calls9bText") or 0) for r in all_results)
-        calls_9b_visual = sum(int((r.get("calls") or {}).get("calls9bVisual") or 0) for r in all_results)
-        calls_4b = sum(int((r.get("calls") or {}).get("calls4b") or 0) for r in all_results)
-        calls_4b_text = sum(int((r.get("calls") or {}).get("calls4bText") or 0) for r in all_results)
-        calls_4b_image = sum(int((r.get("calls") or {}).get("calls4bImage") or 0) for r in all_results)
-        cpu_routed = sum(
-            1 for r in all_results
-            if r["status"] == "ok" and ((r.get("trace") or {}).get("route") or {}).get("method") == "cpu"
-        )
-        span_checked = sum(int((r.get("spanStats") or {}).get("checked") or 0) for r in all_results)
-        span_direct = sum(int((r.get("spanStats") or {}).get("directHit") or 0) for r in all_results)
-        span_fallback = sum(int((r.get("spanStats") or {}).get("fallbackHit") or 0) for r in all_results)
-        span_rejected = sum(int((r.get("spanStats") or {}).get("rejected") or 0) for r in all_results)
         denom = max(1, total)
+        s3_summary = _build_s3_summary(chunk_records, configured_chunk_size=chunk_sz) if chunk_records else None
+        store_totals = _collect_store_totals(store, profile["id"]) if persist_result else None
 
-        return {
+        report: dict[str, Any] = {
             "meta": {
                 "timestampUtc": _utc_now_iso(),
                 "engine": "v4",
@@ -1501,6 +1821,8 @@ async def run_offline_eval_v4(
                 "profileName": profile["name"],
                 "profileId": profile["id"],
                 "profileDigests": compiled.digests,
+                "m2ReleaseId": compiled_m2.release_id if compiled_m2 is not None else None,
+                "m2ReleaseDigest": compiled_m2.release_digest if compiled_m2 is not None else None,
                 "chunkSize": chunk_sz,
                 "concurrency": int(concurrency),
                 "useSecondary": bool(use_secondary),
@@ -1512,7 +1834,8 @@ async def run_offline_eval_v4(
                 "v2IntegrityCertified": bundle_format_label == REPLAY_BUNDLE_FORMAT_VERSION,
                 "bundleIntegrity": bundle_integrity,
                 "bundleSeal": bundle_seal,
-                "exportPredictionsPath": str(Path(export_predictions_path).resolve()) if export_predictions_path else None,
+                "exportPredictionsPath": str(pred_out_path) if pred_out_path else None,
+                "exportGroupIndex": group_index_meta,
                 "exportFaultManifestPath": str(written_fault_manifest) if written_fault_manifest else None,
                 "workDir": str(target_dir),
                 "workDirRetained": bool(keep_work_dir or not auto_temp),
@@ -1545,7 +1868,12 @@ async def run_offline_eval_v4(
                 "rejected": span_rejected,
                 "rejectedRate": round(span_rejected / max(1, span_checked), 4) if span_checked else 0.0,
             },
+            **({"s3": s3_summary} if s3_summary is not None else {}),
+            **({"storeTotals": store_totals} if store_totals is not None else {}),
         }
+        if include_chunk_series:
+            report["chunks"] = chunk_records
+        return report
     finally:
         if auto_temp and not keep_work_dir:
             shutil.rmtree(target_dir, ignore_errors=True)
@@ -1870,7 +2198,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Execution mode
     p.add_argument("--engine", choices=["v3", "v4"], default="v3", help="Engine version to run (default: v3).")
     p.add_argument("--v4-profile-dir", help="V4 profile config directory (default: product_intel/profiles/v4).")
-    p.add_argument("--export-predictions", help="Optional output path for attr-eval v2 prediction JSONL (v4).")
+    p.add_argument("--m2-release", help="Path to frozen V4 M2 release JSON snapshot (rules, equivalence table, lexicon binding).")
+    p.add_argument("--export-predictions", help="Optional output path for attr-eval v2/v3 prediction JSONL (v4).")
+    p.add_argument("--export-group-index", help="Optional output path for V4 group catalog & per-item memberships JSON (v4).")
     p.add_argument("--mode", choices=["replay", "mock", "record"], default="mock", help="Model mode: replay, mock, or record.")
     p.add_argument("--replay-db", help="SQLite cassette/v2 bundle path for replay/record mode (defaults to PRODUCT_INTEL_LLM_REPLAY_DB).")
     p.add_argument("--record-db", help="Optional SQLite cassette/v2 bundle path to record model & image events.")
@@ -1967,6 +2297,10 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
 
+    # Stream JSONL directly in 32-record chunks for V4 (never materialize a 100k list in memory!)
+    stream_v4_jsonl_path: str | None = None
+    records: list[dict[str, Any]] | None = None
+
     # Offline-first guard in replay mode: select local/bundle path BEFORE any SSH/MySQL/network clients!
     if args.mode == "replay":
         if args.clone_profile_from_india:
@@ -1991,13 +2325,16 @@ def main(argv: list[str] | None = None) -> int:
                     "or a v2 replay bundle containing frozen input snapshots."
                 )
         elif args.records_jsonl:
-            records = load_records_from_jsonl(
-                args.records_jsonl,
-                record_ids=record_ids,
-                dataset=args.dataset,
-                limit=args.limit if args.limit > 0 else None,
-                require_id=True,
-            )
+            if args.engine == "v4" and not args.export_only:
+                stream_v4_jsonl_path = args.records_jsonl
+            else:
+                records = load_records_from_jsonl(
+                    args.records_jsonl,
+                    record_ids=record_ids,
+                    dataset=args.dataset,
+                    limit=args.limit if args.limit > 0 else None,
+                    require_id=True,
+                )
         else:
             records = load_records_from_local_store(
                 args.source_store_dir,
@@ -2006,13 +2343,16 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit if args.limit > 0 else None,
             )
     elif args.records_jsonl:
-        records = load_records_from_jsonl(
-            args.records_jsonl,
-            record_ids=record_ids,
-            dataset=args.dataset,
-            limit=args.limit if args.limit > 0 else None,
-            require_id=(args.mode in ("record", "replay")),
-        )
+        if args.engine == "v4" and not args.export_only:
+            stream_v4_jsonl_path = args.records_jsonl
+        else:
+            records = load_records_from_jsonl(
+                args.records_jsonl,
+                record_ids=record_ids,
+                dataset=args.dataset,
+                limit=args.limit if args.limit > 0 else None,
+                require_id=(args.mode in ("record", "replay")),
+            )
     elif args.source_store_dir:
         records = load_records_from_local_store(
             args.source_store_dir,
@@ -2082,9 +2422,14 @@ def main(argv: list[str] | None = None) -> int:
         report = asyncio.run(
             run_offline_eval_v4(
                 records=records,
+                records_jsonl=stream_v4_jsonl_path,
+                record_ids=record_ids if stream_v4_jsonl_path else None,
+                dataset=args.dataset if stream_v4_jsonl_path else None,
+                limit=(args.limit if args.limit > 0 else None) if stream_v4_jsonl_path else None,
                 mode=args.mode,
                 v4_profile_dir=args.v4_profile_dir,
                 profile_bundle=profile_snapshot,
+                m2_release_path=args.m2_release,
                 replay_db_path=args.replay_db,
                 record_db_path=args.record_db,
                 replay_format=args.replay_format,
@@ -2102,6 +2447,7 @@ def main(argv: list[str] | None = None) -> int:
                 primary_url=args.primary_url,
                 secondary_url=args.secondary_url,
                 export_predictions_path=args.export_predictions,
+                export_group_index_path=args.export_group_index,
                 fault_inject_preset=args.fault_inject_preset,
                 fault_manifest_in=args.fault_manifest_in,
                 export_fault_manifest_path=args.export_fault_manifest,
@@ -2113,6 +2459,8 @@ def main(argv: list[str] | None = None) -> int:
                 fault_count_per_type=args.fault_count_per_type,
                 fault_seed=args.fault_seed,
                 strict_image_faults=args.strict_image_faults,
+                include_chunk_series=args.include_chunks,
+                progress_interval_chunks=args.progress_interval,
             )
         )
     else:
