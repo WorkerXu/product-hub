@@ -1,0 +1,550 @@
+"""A single isolated service instance per cold segment. Resume from its durable jobs."""
+
+import asyncio
+import json
+import shutil
+import signal
+import time
+from collections import defaultdict
+from contextlib import closing
+from datetime import datetime
+from unittest.mock import patch
+
+from geefox_actuator.models.events import utc_now_iso
+
+from backend.store import DesktopStore
+from product_intel import v4_jobs as jobs
+from product_intel import v4_windows as windows
+from product_intel.replay_bundle import ReplayBundle
+from product_intel.service import ProductIntelService
+from product_intel.v4_dispatch import auto_scope
+from product_intel.v4_ledger import commit_v4_chunk
+from product_intel.v4_m2_release import load_m2_release
+from product_intel.v4_profile import import_v4_bundle_to_store
+from tools.attr_eval.adapter_product_intel import export_ledger_snapshot_from_sqlite
+from tools.attr_eval.score import score_a10
+
+from .source import DATASETS, LimitedSource, TimedSource, ids_hash, read, save
+from .trace import Trace, observe, size
+from .visual import run_visual
+
+RELEASE = "9198399ff76d3c65aae29520fa2a78c8687ba7e6caaa8fc26454dcd143608f5e"
+MODELS = {"9B": "tencent/WeMM-Ecom-9B-FP8", "4B": "Qwen/Qwen3-VL-4B-Instruct-FP8"}
+
+
+class Paused(Exception):
+    pass
+
+
+class FixtureSource(DesktopStore):
+    def _emitted_scope(self, dataset_name, rule_id, excluded_rules=()):
+        clauses, params = super()._emitted_scope(dataset_name, rule_id, excluded_rules)
+        clauses.append("id IN (" + ",".join("?" for _ in self.ids) + ")")
+        return clauses, [*params, *self.ids]
+
+
+def bootstrap(svc, args, models):
+    store = svc.store
+    if not store.list_profiles():
+        profile, compiled = import_v4_bundle_to_store(store, read(args.profile_json), import_vocab=False)
+        release = load_m2_release(args.m2_release, profile=compiled)
+        if release.release_digest != RELEASE:
+            raise ValueError("Expected rel_m2_309_cand_v1")
+        commit_v4_chunk(
+            store,
+            profile_id=profile["id"],
+            profile_version=compiled.profile_version,
+            items=[],
+            m2_release=release,
+            seed_declared_groups=True,
+        )
+        for b in store.list_bindings():
+            store.update_binding(b["id"], dict(autoTrigger=b["datasetName"] in DATASETS))
+    pid = store.list_profiles()[0]["id"]
+    with jobs.write(store) as db:
+        db.execute("UPDATE pi_profiles SET maintenance_job_id=NULL WHERE maintenance_job_id='m3-capacity-lock'")
+    store.update_settings(
+        dict(
+            engineMode="v4",
+            defaultModel=dict(model=models["9B"], baseUrl=args.primary_url),
+            advancedModel=dict(model=models["4B"], enabled=True, enableThinking=False, baseUrl=args.secondary_url),
+        )
+    )
+    return pid
+
+
+def chunks(rows, n=256):
+    for start in range(0, len(rows), n):
+        yield rows[start : start + n]
+
+
+class Segment:
+    def __init__(self, name, plan, folder, args, allowed_ids, concurrency):
+        self.name, self.folder, self.args = name, folder, args
+        self.rows = plan["records"]
+        self.ids = [r["id"] for r in self.rows] or allowed_ids
+        if ids_hash(self.ids) != plan["order_sha256"] or not set(self.ids) <= set(allowed_ids):
+            raise ValueError("Frozen order or allowed scope mismatch")
+        self.log = Trace(folder)
+        self.n = concurrency
+        self.log("setup", segment=name)
+        if args.fixture:
+            base = FixtureSource(args.fixture)
+            base.ids = self.ids
+        else:
+            base = LimitedSource(self.ids, self.log)
+        self.source = TimedSource(base, self.log)
+        self.started = asyncio.Event()
+        self.stop = False
+        self.locked = False
+        self.svc = ProductIntelService(folder / "store", desktop_store=self.source)
+        self.store = self.svc.store
+        self.scheduler = self.svc.v4
+        self.commit = self.scheduler._commit
+        self.path = folder / args.record_db
+
+    def query(self, sql, params=()):
+        with self.store._borrow_readonly_conn() as db:
+            return [dict(r) for r in db.execute(sql, params)]
+
+    def check(self):
+        if self.scheduler.pool.outage or self.stop:
+            raise Paused(self.scheduler.pool.outage or "signal")
+
+    def interrupt(self):
+        self.stop = True
+        self.scheduler.pool.interrupt("operator_pause")
+        self.log("interrupt", reason="signal")
+
+    async def committed(self, cp, entries):
+        if self.stop:
+            raise jobs.Conflict("Operator pause")
+        if self.name == "interrupt" and not (self.folder / "interrupted.json").exists() and cp.run.block >= 2:
+            save(self.folder / "interrupted.json", dict(t=time.time(), after=cp.run.cursor["after"]))
+            self.log("interrupt", reason="planned", job=cp.run.job_id, cursor=cp.run.cursor)
+            self.scheduler.pool.interrupt("planned_session_change")
+            raise jobs.Conflict("Session change")
+        if self.name == "insert" and not self.locked:
+            self.locked = True
+            with jobs.write(self.store) as db:
+                db.execute("UPDATE pi_profiles SET maintenance_job_id='m3-capacity-lock' WHERE id=?", (self.pid,))
+            self.log("maintenance_begin")
+            asyncio.get_running_loop().call_later(self.args.maintenance, self.unlock)
+        result = await self.commit(cp, entries)
+        self.started.set()
+        return result
+
+    def unlock(self):
+        with jobs.write(self.store) as db:
+            db.execute("UPDATE pi_profiles SET maintenance_job_id=NULL WHERE maintenance_job_id='m3-capacity-lock'")
+        self.log("maintenance_end")
+
+    def leaves(self):
+        return self.query("""SELECT id,status,v4_kind,resume_cursor_json,error_message FROM pi_jobs
+            WHERE v4_kind IS NOT NULL AND v4_next_job_id IS NULL ORDER BY created_at,id""")
+
+    async def resume(self):
+        if self.name != "scan" and self.leaves():
+            start = time.monotonic()
+            if not await self.scheduler.pool.probe(self.scheduler.pool.model):
+                raise Paused("Endpoint unavailable before resume")
+            self.log("ready", elapsed=time.monotonic() - start)
+        self.scheduler.orphans.update(r["id"] for r in jobs.active_jobs(self.store) if r["status"] == "running")
+        self.scheduler.recover()
+        for row in self.leaves():
+            cursor = json.loads(row["resume_cursor_json"])
+            if cursor.get("eof"):
+                continue
+            self.log("resume", job=row["id"], cursor=cursor, status=row["status"])
+            if row["status"] == "queued":
+                await self.scheduler.run(row["id"], True)
+            else:
+                await self.svc.resume_job(row["id"], wait_for_completion=True)
+            self.check()
+        self.check_jobs()
+
+    def check_jobs(self):
+        self.check()
+        for row in self.leaves():
+            if not json.loads(row["resume_cursor_json"]).get("eof"):
+                raise Paused(f"{row['id']}: {row['status']} {row['error_message']}")
+
+    def log_attempts(self):
+        for row in self.query("""SELECT id, job_params_json FROM pi_jobs WHERE v4_kind IS NOT NULL
+                                 AND json_type(job_params_json,'$.attempts')='object'"""):
+            for key, call in json.loads(row["job_params_json"])["attempts"].items():
+                self.log("archive", job=row["id"], ref=key, call=call)
+
+    async def backfill(self, datasets):
+        existing = {
+            r["ds"]
+            for r in self.query("""SELECT json_extract(job_params_json,'$.scope.datasetName') ds
+            FROM pi_jobs WHERE v4_kind='backfill'""")
+        }
+
+        async def launch(ds):
+            self.check()
+            return await self.svc.start_dataset_batch(
+                profile_id=self.pid,
+                dataset_name=ds,
+                limit=0,
+                baseline=True,
+                engine="v4",
+                wait_for_completion=True,
+                concurrency=self.n,
+            )
+
+        # Independent binding cursors compete for the same four blocks and model slots.
+        await asyncio.gather(*(launch(ds) for ds in datasets if ds not in existing))
+        self.check()
+
+    async def drain_inbox(self):
+        # The capacity harness controls the scan clock explicitly. Admit using the same
+        # durable claims as Scheduler._poll_profile without also starting untimed rounds.
+        while True:
+            self.check()
+            admitted = []
+            for _ in range(4):
+                jid = jobs.admit_next(self.store, self.pid, self.config)
+                if not jid:
+                    break
+                self.log("admit", job=jid)
+                admitted.append(self.scheduler.launch(jid))
+            if not admitted:
+                return
+            await asyncio.gather(*admitted)
+
+    def enqueue(self, batch):
+        self.check()
+        start = time.monotonic()
+        rows = self.source.read_emitted_ids([r["id"] for r in batch])
+        groups = defaultdict(list)
+        for entry in batch:
+            r = rows[entry["id"]]
+            groups[r["datasetName"], r["ruleId"]].append(r)
+        for (ds, rule), records in groups.items():
+            ids = [r["id"] for r in records]
+            with patch.object(self.scheduler, "notify"):
+                tickets = self.svc.on_records_persisted(
+                    dataset_name=ds, rule_id=rule, record_ids=ids, items=[r["payload"] for r in records]
+                )
+            if len(tickets) != 1:
+                raise ValueError("Callback not received")
+            self.log("inbox", ids=ids, job=tickets[0], source="callback", elapsed=time.monotonic() - start)
+            start = time.monotonic()
+
+    async def incremental(self, rows):
+        received = {
+            r["record_id"]
+            for r in self.query("""SELECT record_id FROM pi_v4_inbox
+            WHERE kind IN ('debt','resolved') AND json_extract(payload_json,'$.reason')='arrival'""")
+        }
+        pending = [r for r in rows if r["id"] not in received]
+        if self.name == "daily" and pending:
+            # Preserve bursts and relative interarrival gaps, with explicit time compression.
+            first = datetime.fromisoformat(pending[0]["arrival"])
+            duration = (datetime.fromisoformat(pending[-1]["arrival"]) - first).total_seconds()
+            scale = max(1, duration / self.args.arrival_seconds)
+            self.log("cadence", first=first.isoformat(), span=duration, scale=scale)
+            begin = time.monotonic()
+            batches = defaultdict(list)
+            for r in pending:
+                offset = (datetime.fromisoformat(r["arrival"]) - first).total_seconds() / scale
+                batches[int(offset * 10)].append(r)
+            worker = None
+            try:
+                for tick, batch in batches.items():
+                    await asyncio.sleep(max(0, begin + tick / 10 - time.monotonic()))
+                    self.enqueue(batch)
+                    if not worker or worker.done():
+                        if worker:
+                            await worker
+                        worker = asyncio.create_task(self.drain_inbox())
+            finally:
+                if worker:
+                    await worker
+        elif pending:
+            for batch in chunks(pending):
+                self.enqueue(batch)
+        await self.drain_inbox()
+
+    async def catchup(self):
+        for scope in self.scopes:
+            self.check()
+            jid = windows.start_window(
+                self.store, self.source, scope, self.config, kind="catchup", concurrency=self.n
+            )
+            if jid:
+                await self.scheduler.run(jid, True)
+
+    async def scan(self, number):
+        datasets = tuple(sorted(s["datasetName"] for s in self.scopes))
+        # A prior process may have stopped between claims. Finish missing scopes
+        # against the same J and s, preserving earlier commits and the gap.
+        statefile = self.folder / f"round-{number}.json"
+        if statefile.exists():
+            state = read(statefile)
+        else:
+            start = utc_now_iso()
+            self.log("scan_start", number=number, start=start, datasets=datasets)
+            bound = self.source.emitted_window(dataset_name=datasets, by_id=True)
+            state = dict(start=start, bound=bound)
+            save(statefile, state)
+        if state.get("end"):
+            return
+        start, bound = state["start"], state["bound"]
+        claimed = {
+            r["ds"]
+            for r in self.query(
+                """SELECT json_extract(job_params_json,'$.scope.datasetName') ds
+            FROM pi_jobs WHERE v4_kind='scan' AND json_extract(job_params_json,'$.started')=?""",
+                (start,),
+            )
+        }
+        current = []
+        for scope in self.scopes:
+            if scope["datasetName"] not in claimed:
+                jid = windows.start_window(
+                    self.store, self.source, scope, self.config, kind="scan", force=True, scan_bound=(start, bound)
+                )
+                if not jid:
+                    raise ValueError("Scan not admitted")
+                current.append(jid)
+        if current:
+            try:
+                await self.scheduler._scan(current, datasets, self.config)
+            except jobs.Conflict:
+                self.check()
+                raise
+        self.check_jobs()
+        totals = self.query(
+            """SELECT payload_json FROM pi_v4_inbox WHERE kind IN ('scanned','settled')
+            AND json_extract(payload_json,'$.start')=?""",
+            (start,),
+        )
+        if len(totals) != len(self.scopes):
+            raise ValueError("Incomplete scan")
+        state.update(end=utc_now_iso(), scopes=[json.loads(r["payload_json"]) for r in totals])
+        self.log("scan_end", number=number, **state)
+        save(statefile, state)
+
+    async def cycle(self):
+        # Only the isolated SQLite copy changes. Changing rule identity under a wildcard
+        # binding changes the input digest without changing any model prompt or payload.
+        local = DesktopStore(self.folder / "controlled")
+        ds = self.rows[0]["ds"]
+        self.scopes = [s for s in self.scopes if s["datasetName"] == ds]
+        with closing(local._connect()) as db:
+            count = db.execute("SELECT count(*) AS n FROM emitted_records").fetchone()["n"]
+            if not count:
+                for batch in chunks(self.ids):
+                    rows = self.source.read_emitted_ids(batch)
+                    for rid in batch:
+                        r = rows[rid]
+                        db.execute(
+                            """INSERT INTO emitted_records(id,run_id,rule_id,rule_name,node_id,
+                            dataset_name,record_index,payload_json,deliveries_json,emitted_at)
+                            VALUES(?,'run','old','name','node',?,?,?,'[]',?)""",
+                            (
+                                rid,
+                                ds,
+                                self.ids.index(rid),
+                                json.dumps(r["payload"], ensure_ascii=False),
+                                r["emittedAt"],
+                            ),
+                        )
+                db.execute("UPDATE emitted_records SET dataset_name='held' WHERE id=?", (self.ids[0],))
+                db.commit()
+        self.svc.desktop_store = self.source = TimedSource(local, self.log)
+        await self.resume()
+        await self.backfill([ds])
+        await self.scan(1)
+        await self.drain_inbox()
+        with closing(local._connect()) as db:
+            if db.execute("SELECT 1 FROM emitted_records WHERE dataset_name='held'").fetchone():
+                db.execute(
+                    """UPDATE emitted_records SET dataset_name=?,rule_id='new',emitted_at='2000-01-01'
+                              WHERE id IN (?,?)""",
+                    (ds, *self.ids[:2]),
+                )
+                db.commit()
+                self.log(
+                    "injection",
+                    inserted=self.ids[0],
+                    rewritten=self.ids[1],
+                    callback=False,
+                    source="controlled_sqlite_commit",
+                )
+        await self.scan(2)
+        await self.drain_inbox()
+
+    async def workload(self):
+        if self.name == "cycle":
+            await self.cycle()
+            return
+        await self.resume()
+        if self.name == "scan":
+            for i in range(1, self.args.rounds + 1):
+                if i > 1 and self.args.scan_interval:
+                    previous = read(self.folder / f"round-{i - 1}.json")
+                    due = datetime.fromisoformat(previous["start"]).timestamp() + self.args.scan_interval
+                    self.log("scan_due", number=i, due=due)
+                    print(f"scan {i} due {datetime.fromtimestamp(due).astimezone().isoformat()} (CPU only)", flush=True)
+                    while time.time() < due:
+                        self.check()
+                        await asyncio.sleep(min(1, max(0, due - time.time())))
+                await self.scan(i)
+            return
+        if self.name == "visual":
+            if not await run_visual(self.svc, self.profile, self.rows, self.log, self.n):
+                raise Paused("V endpoint unavailable")
+        elif self.name in ("consistency", "interrupt"):
+            if not self.leaves():
+                records = {}
+                for batch in chunks(self.ids):
+                    records.update(self.source.read_emitted_ids(batch))
+                await self.svc.process_batch(
+                    profile_id=self.pid,
+                    engine="v4",
+                    concurrency=self.n,
+                    items=[
+                        dict(
+                            recordId=rid,
+                            sourceDataset=records[rid]["datasetName"],
+                            ruleId=records[rid]["ruleId"],
+                            item=records[rid]["payload"],
+                        )
+                        for rid in self.ids
+                    ],
+                )
+        elif self.name in ("daily", "stress"):
+            await self.incremental(self.rows)
+        elif self.name == "burst":
+            await self.catchup()
+        elif self.name == "insert":
+            main = max(self.scopes, key=lambda s: sum(r["ds"] == s["datasetName"] for r in self.rows))
+            ds = main["datasetName"]
+            others = [r for r in self.rows if r["ds"] != ds]
+            if not others:
+                raise ValueError("Need two datasets for mid-backfill insertion")
+            bg = asyncio.create_task(self.backfill([ds]))
+            while not bg.done() and not self.started.is_set():
+                await asyncio.sleep(0.01)
+            self.log("insertion", backlog_active=not bg.done(), count=len(others))
+            try:
+                await self.incremental(others)
+            finally:
+                await bg
+        else:
+            await self.backfill(sorted({r["ds"] for r in self.rows}))
+        self.check_jobs()
+
+    async def retry(self):
+        failed = self.query("SELECT source_record_id id FROM pi_items WHERE last_attempt_status='failed'")
+        if failed and not (self.folder / "retry.json").exists():
+            self.log("retry", ids=[r["id"] for r in failed])
+            for batch in chunks(failed):
+                self.enqueue(batch)
+            save(self.folder / "retry.json", failed)
+        await self.drain_inbox()
+        self.check_jobs()
+
+    def seal(self, bundle, paused):
+        db = bundle._open_rw()
+        observed = {r[0]: r[1] for r in db.execute("SELECT record_id,attempt_id FROM record_commits")}
+        expected = [] if self.name == "scan" else self.ids
+        if not paused and set(expected) != set(observed):
+            raise ValueError(f"v2 manifest mismatch {len(expected)} expected, {len(observed)} observed")
+        order = [rid for rid in expected if rid in observed]
+        manifest = bundle.seal_manifest(
+            expected_record_ids=order,
+            models=MODELS,
+            config_digest=jobs.digest(self.config),
+            prep_params=self.profile.pixel_params,
+            switches=dict(engine="v4", strict=True, images=True, secondary=True, visual=self.name == "visual"),
+            extra=dict(part=self.log.part, partial=paused, attempts=observed),
+        )
+        self.log("sealed", **manifest)
+        if paused:
+            # Keep the sealed partial intact. A copy-on-resume keeps v2 attempt numbers
+            # monotone, and record_commits selects a whole attempt (never spliced events).
+            bundle.close()
+            self.path.rename(self.folder / f"part-{self.log.part:04d}.db")
+
+    async def run(self):
+        log = self.log
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self.interrupt)
+        log(
+            "open",
+            segment=self.name,
+            concurrency=self.n,
+            models=MODELS,
+            session=self.args.session,
+            primary=self.args.primary_url,
+            secondary=self.args.secondary_url,
+            free=shutil.disk_usage(self.folder).free,
+            **log.disk(self.store),
+        )
+        partials = sorted(self.folder.glob("part-*.db"))
+        if partials and not self.path.exists():
+            tmp = self.folder / "resume.tmp"
+            shutil.copyfile(partials[-1], tmp)
+            tmp.replace(self.path)
+        self.pid = bootstrap(self.svc, self.args, MODELS)
+        self.profile, _, self.config, _ = self.scheduler.context(self.pid)
+        bindings = self.config["bindings"]
+        self.scopes = [auto_scope(b, bindings) for b in bindings if b["autoTrigger"]]
+        bundle = ReplayBundle.open_for_record(self.path)
+        log.observe_bundle(bundle)
+        try:
+            with observe(self.svc, bundle, log, self.n, self.committed):
+                log("begin", **log.disk(self.store))
+                try:
+                    await self.workload()
+                    if self.name not in ("scan", "visual"):
+                        await self.retry()
+                finally:
+                    await self.svc.close()
+                    self.log_attempts()
+                log("end", **log.disk(self.store))
+            self.seal(bundle, False)
+            failed = self.query("SELECT source_record_id id FROM pi_items WHERE last_attempt_status='failed'")
+            count = self.query("SELECT COUNT(*) n FROM pi_items")[0]["n"]
+            if self.name not in ("scan", "visual") and count != len(self.ids):
+                raise ValueError("Missing ledger IDs")
+            debt = self.query(
+                "SELECT COUNT(DISTINCT record_id) n,MIN(created_at) oldest FROM pi_v4_inbox WHERE kind='debt'"
+            )[0]
+            if self.name == "interrupt":
+                leaves = self.leaves()
+                chain = self.store.get_job(leaves[0]["id"])["resumeCursor"]
+                if chain["processed"] != len(self.ids) or not chain["eof"]:
+                    raise ValueError("Resume chain did not account for every business position exactly once")
+                log("recovered", cursor=chain, unique=count)
+                ledger = score_a10(export_ledger_snapshot_from_sqlite(self.store.db_path, profile_id=self.pid))
+                save(self.folder / "a10.json", ledger)
+                if ledger["status"] != "pass":
+                    raise ValueError("A10 failed after resume")
+            if self.name == "cycle":
+                save(self.folder / "watermarks.json", windows.watermarks(self.store, self.scopes[0]))
+            log(
+                "finish",
+                total=count,
+                failed=failed,
+                debt=debt,
+                bundle=size(self.path),
+                free=shutil.disk_usage(self.folder).free,
+                **log.disk(self.store),
+            )
+        except Paused as exc:
+            self.seal(bundle, True)
+            log("pause", reason=str(exc), jobs=self.leaves(), **log.disk(self.store))
+            raise
+        finally:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(sig)
+            self.store.close()
+            bundle.close()
+            log.file.close()
