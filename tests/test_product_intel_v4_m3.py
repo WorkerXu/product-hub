@@ -279,6 +279,37 @@ def register(store, run, ordinal=0):
     return attempts.register(store, run, position=0, step="text", ordinal=ordinal, item_key=DS + ":i0000",
                              revision=None, input_digest="input", role="9B", request_digest="request")
 
+
+def test_terminal_retry_preserves_failure_and_survives_second_block_pause(env):
+    store, source, scope, config, release = env
+    populate(source, 33)
+    original = start(env)
+    cp = block(env, original)
+    first = cp.positions[0]
+    call = dict(step="text_extract", ordinal=1, item_key=first.key, record_id=first.rid,
+                revision=None, input_digest=first.input_digest, role="9B", request_digest="unchanged")
+    receipt = attempts.register(store, original, position=first.after, **call)
+    attempts.finish(store, original, receipt, status="failed", http_status=200, error_type="truncation")
+    submit(store, release, cp, entries(cp, failed=[first.rid]))
+    finish_job(env, jobs.read_run(store, original.job_id))
+    ref = "/".join(receipt)
+    retry = dict(round=1, references={jobs.digest([1, first.key, "text_extract", 1]): ref})
+    with jobs.write(store) as conn:
+        jobs.enqueue(conn, scope, [f"i{i:04}" for i in range(33)], automatic=True, retry=retry)
+    jid = jobs.admit_next(store, scope["profileId"], config)
+    run = jobs.claim(store, jid, config)
+    cp = block(env, run)
+    retry_receipt = attempts.register(store, run, position=1, **call)
+    assert attempts.finish(store, run, retry_receipt, status="ok")["redoOf"] == ref
+    submit(store, release, cp)
+    run = jobs.read_run(store, jid)
+    assert not run.params["redo"] and run.params["retry"] == retry
+    assert attempts.stop(store, run, "pause") == "paused"
+    successor = jobs.resume(store, jid, config)
+    finish_job(env, jobs.claim(store, successor, config))
+    assert store.get_job(original.job_id)["jobParams"]["attempts"][ref]["status"] == "failed"
+    assert not windows.watermarks(store, scope)["debts"]
+
 # The child never acknowledges the injected point. The parent kills it there,
 # waits for the kernel to release its locks and reopens the on-disk database.
 def barrier(pipe, point):

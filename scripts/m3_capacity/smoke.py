@@ -41,17 +41,32 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.lock:
             status = self.server.errors.pop(0) if self.server.errors else 200
         if status == 200:
-            self.reply(json.dumps(generate_mock_chat_response(payload)).encode())
+            result = generate_mock_chat_response(payload)
+            schema = payload.get("response_format", {}).get("json_schema", {})
+            if schema.get("name") == "v4_text_joint_extraction":
+                content = payload["messages"][-1]["content"]
+                with self.server.lock:
+                    for title, remaining in self.server.truncations.items():
+                        if remaining and f"[title] {title}\n" in content:
+                            self.server.truncations[title] -= 1
+                            result["choices"][0]["finish_reason"] = "length"
+                            break
+            self.reply(json.dumps(result).encode())
         else:
             self.reply(b'{"error":"fixture"}', status)
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    # listen() is called by the constructor, before the first c16 burst.
+    request_queue_size = 64
+
+
 @contextmanager
-def endpoint(errors):
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        server.request_queue_size = 64
+def endpoint(errors, truncations=None):
+    with LoopbackServer(("127.0.0.1", 0), Handler) as server:
         server.lock = threading.Lock()
         server.errors = errors
+        server.truncations = truncations or {}
         with BytesIO() as data:
             pic = Image.new("RGB", (512, 512), "white")
             ImageDraw.Draw(pic).ellipse((32, 32, 480, 480), fill="navy")
@@ -166,9 +181,11 @@ def smoke(args):
     ]
     with endpoint([]) as pictures:
         args.fake_ids = fixture(args.fixture, pictures)
+        # These two uniquely titled items occur only in the frozen insert segment.
+        truncations = {fictional("mock-006")["payload"]["title"]: 2, fictional("mock-007")["payload"]["title"]: 3}
         pauses = 0
         for i in range(3):
-            with endpoint([503] if not i else ([500] if i == 1 else [])) as model:
+            with endpoint([503] if not i else ([500] if i == 1 else []), truncations) as model:
                 args.primary_url = args.secondary_url = model + "/v1"
                 args.session = f"mock-{i}"
                 try:
@@ -180,16 +197,33 @@ def smoke(args):
                     continue
                 break
     assert pauses == 2
+    assert not any(truncations.values())
     args.segments = ",".join(SIZES)
     asyncio.run(replay(args))
     bill = read(root / "cost.json")
+    plan = read(root / "plan.json")
+    assert (
+        plan["segments"]["stock"]["order_sha256"] == "670bd0b6ac7288c0694391b35cf882bc1ca0718db3a6171ad5c031d7324581ba"
+    )
+    assert (
+        plan["segments"]["visual"]["order_sha256"] == "b36dc773c2a3061fcfa63c28c5a23ff6e9bfe7238541b994ca2fde0c8cf556d0"
+    )
+    visual = bill["stages"]["visual"]
+    assert visual["counts"]["visual_request"] == visual["good"] == 8
+    assert visual["visual"]["typical"] == 4 and visual["visual"]["upper"] == 200704
+    insert = bill["stages"]["insert"]
+    assert insert["failed"] == [{"id": "mock-007"}] and insert["debt"]["n"] == 1
+    assert insert["counts"]["failed"] == 5 and insert["counts"]["redo"] == 4
+    assert insert["retries"]["rounds"] == {"1": 2, "2": 2} and insert["retries"]["recovered"] == 1
+    assert 0 < insert["retries"]["active"] <= bill["S2"]["T_retry"] <= bill["S2"]["T"]
+    assert "insert 有未结失败或欠账" in bill["S2"]["evidence_gaps"]
     assert bill["S1"]["verdict"] == bill["S2"]["verdict"] == "未证实"
     assert bill["S2"]["F"] > 0 and bill["S2"]["P"] > 0 and bill["S2"]["T"] > 0
     for metric in ("A8", "A9"):
         result = read(root / "consistency" / "0001" / (metric + ".json"))
         assert result["manifest_complete"]
         assert result["comparable_attributes"] >= 30 or result["status"] == "unverifiable"
-    print("smoke OK: two pauses, changed endpoints, strict offline replay, A8/A9, S1/S2")
+    print("smoke OK: frozen order, strict visual, bounded retries, two pauses, offline replay, A8/A9, S1/S2")
 
 
 def check_budget():
@@ -226,6 +260,7 @@ def check_budget():
         for k in SIZES
     }
     stages["visual"].update(visual=dict(typical=1, upper=200704, max_input=50, max_output=100))
+    stages["visual"]["counts"]["visual_request"] = 1000
     stages["scan"]["scans"] = [dict(s=1, F=20, n=600000), dict(s=43201, F=30, n=600000)]
     stages["cycle"]["controlled"] = {"a": {"latency": 1}, "b": {"latency": 2}}
     sessions = []

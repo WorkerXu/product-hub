@@ -36,6 +36,7 @@ class Trace:
         self.path = folder / "events.jsonl"
         self.lock = threading.Lock()
         self.attempts = {}
+        self.archived = set()
         self.part = 1
         if self.path.exists():
             # Recover a torn trailing write without discarding any complete lines.
@@ -48,6 +49,8 @@ class Trace:
                     self.part = e["part"] + 1
                     if e["event"] == "start":
                         self.attempts[e["id"]] = e["attempt"]
+                    if e["event"] == "archive":
+                        self.archived.add(e["ref"])
         self.file = self.path.open("a", buffering=1)
 
     def __call__(self, event, **fields):
