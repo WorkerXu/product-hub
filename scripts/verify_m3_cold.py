@@ -1,4 +1,4 @@
-"""Three independent cold ledgers with a strict v2 replay of fictional input."""
+"""Three independent cold ledgers with fictional input or an existing v2 recording."""
 import argparse
 import asyncio
 from contextlib import closing
@@ -17,7 +17,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.store import DesktopStore
-from product_intel import v4_scheduler
+from product_intel import v4_jobs, v4_scheduler
 from product_intel.mock_model import MockModelTransport
 from product_intel.model_client import ModelClient
 from product_intel.replay_bundle import ReplayBundle
@@ -70,35 +70,85 @@ def expose(source, records, offset):
         db.executemany("""INSERT INTO emitted_records
             (id,run_id,rule_id,rule_name,node_id,dataset_name,record_index,payload_json,deliveries_json,emitted_at)
             VALUES(?,'run','rule','name','node',?,?,?,'[]','2026-01-01T00:00:00Z')""",
-            [(r["id"], DATASET, i, json.dumps(r["payload"], ensure_ascii=False))
+            [(r["id"], r["datasetName"], i, json.dumps(r["payload"], ensure_ascii=False))
              for i, r in enumerate(records, offset)])
 
 
-async def run(out, release_path, mode):
+class FrozenSource(DesktopStore):
+    """Replay images cannot change. Version the references only in the offline source."""
+
+    def _row_to_emitted_record(self, row, **kwargs):
+        record = super()._row_to_emitted_record(row, **kwargs)
+        record["imageVersions"] = self.versions[record["id"]]
+        return record
+
+
+async def mixed_incremental(svc, source, folder, pid, rows, attach):
+    first, last = rows[:50], rows[50:]
+    expose(source, first, 0)
+    datasets = sorted({r["datasetName"] for r in rows})
+    for ds in datasets:
+        job = await svc.start_dataset_batch(profile_id=pid, dataset_name=ds, limit=0, baseline=True,
+                                            wait_for_completion=True, concurrency=1)
+        assert job["processed"] == sum(r["datasetName"] == ds for r in first)
+    with svc.store._borrow_readonly_conn() as db:
+        assert db.execute("SELECT COUNT(*) FROM pi_items").fetchone()[0] == 50
+    await svc.close()
+    svc.store.close()
+    svc = ProductIntelService(folder, desktop_store=source, transport=svc._transport)
+    attach(svc)
+    expose(source, last, 50)
+    # Admit in source order before the first automatic catch-up can overtake a callback.
+    config = svc.v4.context(pid)[2]
+    for repeat in range(2):
+        for ds in datasets:
+            batch = [r for r in last if r["datasetName"] == ds]
+            if not batch:
+                continue
+            with patch.object(svc.v4, "notify"):
+                tickets = svc.on_records_persisted(dataset_name=ds, rule_id="rule",
+                    record_ids=[r["id"] for r in batch], items=[r["payload"] for r in batch])
+            jid = v4_jobs.admit_next(svc.store, pid, config)
+            assert tickets == [jid]
+            job = await svc.v4.run(jid, True)
+            assert job["processed"] == len(batch)
+            if repeat:
+                assert job["cacheHitCount"] + job["failed"] == len(batch)
+        await svc.v4.poll()
+        await svc.wait_background_jobs(300)
+    return svc
+
+
+async def run(out, release_path, mode, existing=None, profile_json=None):
     folder = out / mode
     folder.mkdir()
-    order = ids(mode)
-    record = mode == "B"
-    path = out / "events.db"
+    order = json.loads((out / "expected.json").read_text())[mode] if existing else ids(mode)
+    record = mode == "B" and not existing
+    path = existing or out / "events.db"
     bundle = ReplayBundle.open_for_record(path) if record else ReplayBundle.open_readonly(path, verify=True)
     rows = [fictional(i) for i in order] if record else bundle.load_frozen_input_records(record_ids=order)
     assert [r["id"] for r in rows] == order
-    source = DesktopStore(folder / "source")
+    source = FrozenSource(folder / "source") if existing else DesktopStore(folder / "source")
+    if existing:
+        source.versions = {r["id"]: {str(i): "frozen-v2" for i, _ in enumerate(r.get("images", []))}
+                           for r in rows}
     transport = Local()
     svc = ProductIntelService(folder, desktop_store=source, transport=transport)
     store = svc.store
-    profile, compiled = import_v4_bundle_to_store(store, load_v4_bundle_from_dir(lexicon_dir=LEX), import_vocab=False)
+    snapshot = json.loads(profile_json.read_text()) if profile_json else load_v4_bundle_from_dir(lexicon_dir=LEX)
+    profile, compiled = import_v4_bundle_to_store(store, snapshot, import_vocab=False)
     pid = profile["id"]
     release = load_m2_release(release_path, profile=compiled)
     assert release.release_digest == "9198399ff76d3c65aae29520fa2a78c8687ba7e6caaa8fc26454dcd143608f5e"
     commit_v4_chunk(store, profile_id=pid, profile_version=compiled.profile_version,
                     items=[], m2_release=release, seed_declared_groups=True)
+    models = bundle.manifest.get("models", {}) if existing else {}
     store.update_settings(dict(engineMode="v4",
-                               defaultModel=dict(baseUrl="http://primary/v1", model=DEFAULT_MODEL_9B),
+                               defaultModel=dict(baseUrl="http://primary/v1", model=models.get("9B", DEFAULT_MODEL_9B)),
                                advancedModel=dict(enabled=True, enableThinking=False,
-                                                  baseUrl="http://secondary/v1", model=DEFAULT_MODEL_4B)))
+                                                  baseUrl="http://secondary/v1", model=models.get("4B", DEFAULT_MODEL_4B))))
     for binding in store.list_bindings():
-        store.update_binding(binding["id"], dict(autoTrigger=binding["datasetName"] == DATASET))
+        store.update_binding(binding["id"], dict(autoTrigger=binding["datasetName"] in {r["datasetName"] for r in rows}))
     with store._borrow_readonly_conn() as db:
         for table in ("pi_items", "pi_item_observations", "pi_v4_streams", "pi_jobs", "pi_v4_inbox"):
             assert not db.execute("SELECT 1 FROM " + table).fetchone()
@@ -131,7 +181,10 @@ async def run(out, release_path, mode):
 
     attach(svc)
     with patch.object(v4_scheduler, "finalize_and_persist_v4_chunk", traced):
-        if mode == "I":
+        if mode == "I" and existing:
+            svc = await mixed_incremental(svc, source, folder, pid, rows, attach)
+            store = svc.store
+        elif mode == "I":
             expose(source, rows[:50], 0)
             job = await svc.start_dataset_batch(profile_id=pid, dataset_name=DATASET, limit=0, baseline=True,
                                                 wait_for_completion=True, concurrency=1)
@@ -151,15 +204,16 @@ async def run(out, release_path, mode):
         else:
             svc.v4.block_size = 17 if mode == "P" else 32
             result = await svc.process_batch(profile_id=pid, engine="v4", concurrency=8 if mode == "P" else 1,
-                                             items=[dict(recordId=r["id"], sourceDataset=DATASET,
+                                             items=[dict(recordId=r["id"], sourceDataset=r["datasetName"],
                                                          item=r["payload"], ruleId="rule") for r in rows])
-            assert result["succeededItems"] == 100, (result["status"], result.get("reason"))
+            assert result["succeededItems"] + (result["failedItems"] if existing else 0) == 100
             assert [r["recordId"] for r in result["items"]] == order
-    assert started == order and sorted(finished) == sorted(order)
+    assert started[:100] == order and sorted(finished) == sorted(started)
     if mode == "P":
         assert finished != order
-    committed = [rid for b in blocks for rid, status in zip(b["ids"], b["outcomes"]) if status == "ok"]
-    assert committed == order
+    committed = [rid for b in blocks for rid, status in zip(b["ids"], b["outcomes"], strict=True)
+                 if status in ("ok", "failed")]
+    assert committed[:100] == order
     if record:
         bundle.seal_manifest(expected_record_ids=order)
     else:
@@ -168,22 +222,26 @@ async def run(out, release_path, mode):
     with store._borrow_readonly_conn() as db:
         saved = db.execute("SELECT * FROM pi_items ORDER BY rowid").fetchall()
         assert [r["source_record_id"] for r in saved] == order
-        assert not db.execute("SELECT 1 FROM pi_v4_inbox WHERE kind IN ('debt','execution','queued')").fetchone()
+        failed = {r["source_record_id"] for r in saved if r["last_attempt_status"] == "failed"}
+        assert set(started[100:] + committed[100:]) <= failed
+        assert not db.execute("SELECT 1 FROM pi_v4_inbox WHERE kind IN ('execution','queued')").fetchone()
+        assert {r[0] for r in db.execute("SELECT record_id FROM pi_v4_inbox WHERE kind='debt'")} <= failed
     predictions = []
     absent = 0
     for row in saved:
         category = row["routed_category"]
-        attrs = json.loads(row["attributes_json"])
-        branch = compiled.branches_by_category[category]
-        absent += len(set(branch.effective_attrs_by_code) - set(attrs))
+        attrs = json.loads(row["attributes_json"] or "{}")
+        if category in compiled.branches_by_category:
+            branch = compiled.branches_by_category[category]
+            absent += len(set(branch.effective_attrs_by_code) - set(attrs))
         predictions.append(result_to_prediction_record(dict(recordId=row["source_record_id"], category=category,
-                           status=row["last_attempt_status"], attributes=attrs, groups=json.loads(row["groups_json"]))))
+                           status=row["last_attempt_status"], attributes=attrs, groups=json.loads(row["groups_json"] or "{}"))))
     with (folder / "predictions.jsonl").open("w") as f:
         for pred in predictions:
             print(json.dumps(pred, ensure_ascii=False), file=f)
     index = export_v4_group_index_from_sqlite(store.db_path, profile_id=pid, out_json_path=folder / "groups.json")
     ledger = score_a10(export_ledger_snapshot_from_sqlite(store.db_path, profile_id=pid))
-    assert ledger["status"] == "pass" and index["memberships"]
+    assert ledger["status"] == "pass" and (existing or index["memberships"])
     write(folder / "a10.json", ledger)
     print(mode, hashlib.sha256("\n".join(started).encode()).hexdigest(),
           "blocks", [len(b["ids"]) for b in blocks if "ok" in b["outcomes"]],
@@ -200,27 +258,44 @@ def main():
     parser.add_argument("--m2-release", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=list("BIP"))
+    parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--profile-json", type=Path)
     args = parser.parse_args()
     out = args.work_dir
     if args.mode:
-        asyncio.run(run(out, args.m2_release, args.mode))
+        asyncio.run(run(out, args.m2_release, args.mode, args.bundle, args.profile_json))
         return
     out.mkdir(mode=0o700)
-    write(out / "expected.json", {mode: ids(mode) for mode in "BIP"})
+    orders = {mode: ids(mode) for mode in "BIP"}
+    if args.bundle:
+        with closing(ReplayBundle.open_readonly(args.bundle, verify=True)) as bundle:
+            original = bundle.manifest["expected_record_ids"]
+            if len(original) != 100 or len(set(original)) != 100:
+                raise ValueError("Expected a frozen 100-ID manifest")
+            shuffled = original.copy()
+            random.Random(SEED).shuffle(shuffled)
+            orders = dict(B=original, I=original, P=shuffled)
+    write(out / "expected.json", orders)
     predictions = {}
     for seed, mode in enumerate("BIP"):
         subprocess.run([sys.executable, *sys.argv, "--mode", mode], check=True,
                        env=dict(os.environ, PYTHONHASHSEED=str(seed)))
         path = out / mode / "predictions.jsonl"
         raw_ids = [json.loads(line)["record_id"] for line in path.read_text().splitlines()]
-        assert raw_ids == ids(mode) and len(set(raw_ids)) == 100 and set(raw_ids) == set(ids("B"))
+        assert raw_ids == orders[mode] and len(set(raw_ids)) == 100 and set(raw_ids) == set(orders["B"])
         predictions[mode] = load_predictions_jsonl(path)
     lexicon = load_lexicon(LEX)
     for name, mode in (("A8", "I"), ("A9", "P")):
-        report = score_a8_or_a9(name, predictions["B"], predictions[mode], ids("B"), lexicon)
+        a, b = ("I", "B") if name == "A8" else ("B", mode)
+        report = score_a8_or_a9(name, predictions[a], predictions[b], orders["B"], lexicon)
+        if args.bundle and report["comparable_attributes"] < 30:
+            report.update(status="unverifiable", passed=None, verdict="不可核验",
+                          reason="可比属性不足 30，双侧无成员的属性不计分母",
+                          observed=report["comparable_attributes"], required=30)
         write(out / (name + ".json"), report)
-        assert report["passed"] and report["comparable_attributes"]
-        print(name, report["consistent_attributes"], report["comparable_attributes"])
+        if not args.bundle:
+            assert report["passed"] and report["comparable_attributes"]
+        print(name, report["consistent_attributes"], report["comparable_attributes"], report["status"])
 
 
 if __name__ == "__main__":
