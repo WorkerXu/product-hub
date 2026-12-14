@@ -245,7 +245,7 @@ def claim(store, job_id, config):
 
 
 def enqueue(conn, scope, records, *, automatic, round_id=None, config=None, bypass_cache=False, now=None,
-            differences=None, concurrency=16):
+            differences=None, concurrency=16, retry=None):
     """Automatic input consists solely of source IDs. Keep explicit field order intact."""
     ticket = new_id()
     now = now or utc_now_iso()
@@ -257,17 +257,20 @@ def enqueue(conn, scope, records, *, automatic, round_id=None, config=None, bypa
     meta = dict(scope=scope, kind="manifest", automatic=automatic, roundId=round_id, streamKey=stream,
                 count=len(records), parts=len(parts), bypassCache=bypass_cache, limit=0, concurrency=concurrency,
                 inputDigest=digest([part["digest"] for part in parts]))
+    if retry is not None:
+        meta["retry"] = retry
     parts[0]["meta"] = meta
     conn.executemany("""INSERT INTO pi_v4_inbox(ticket_id,part_no,profile_id,binding_id,kind,
         created_at,payload_json,stream_key,round_id) VALUES(?,?,?,?,?,?,?,?,?)""",
         [(ticket, i, scope["profileId"], scope["bindingId"], "queued" if automatic else "input",
           now, encode(part, ordered=True), stream, round_id) for i, part in enumerate(parts)])
     if automatic:
+        reason = "retry" if retry is not None else "arrival"
         for rid in dict.fromkeys(records):
             pos = differences.get(rid) if differences else None
             add_debt(conn, scope, rid, ticket, now, round_id=round_id,
                      input_digest=pos.input_digest if pos else None,
-                     reason=(pos.skip or "difference") if pos else "arrival")
+                     reason=(pos.skip or "difference") if pos else reason)
     else:
         insert_job(conn, ticket, dict(meta, config=config), initial_cursor(0))
     return ticket
@@ -322,7 +325,11 @@ def admit_next(store, profile_id, config):
         meta = check_manifest(conn, ticket, "queued")
         if meta["scope"]["profileId"] != profile_id or digest(meta["scope"]) != meta["streamKey"]:
             raise Conflict("Inbox scope mismatch")
-        insert_job(conn, ticket, dict(meta, config=config), initial_cursor(0))
+        params = dict(meta, config=config)
+        if "retry" in meta:
+            # Preserve the frozen links across successors as the active redo map drains.
+            params["redo"] = meta["retry"]["references"].copy()
+        insert_job(conn, ticket, params, initial_cursor(0))
         conn.execute("UPDATE pi_v4_inbox SET kind='input' WHERE ticket_id=?", (ticket,))
         return ticket
 

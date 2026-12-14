@@ -48,6 +48,19 @@ m3_record
 - 改样本量先换新 M3_OUT，示例为 m3_record --segments stock --size stock=4096 --concurrency 8。--size 可重复，consistency 固定 100 个唯一 ID。scan 缺省覆盖全部允许 ID。缩小规模时保留缺口。
 - 每次试次目录为 M3_OUT/段名/四位序号。保留 events.jsonl、events.db、store/product_intel.db、done.json，另有 round-*.json、watermarks.json、a10.json、A8.json、A9.json 及 cold-*/{B,I,P} 等适用文件。events.jsonl 采用 Unix 秒 t、单调秒 m、进程片段 part 和逐 ID 尝试号。读页、源重读、收件和交接、队列、写锁、请求登记、HTTP 首响应头与读完、usage、图像、分块、WAL、覆盖范围、维护与恢复均可回查。首响应头时刻只表征 HTTP 首响应。v2 保留原图和送模字节、原序输入、响应、异常与逐次事件。
 
+### 续用 348f028 已完成的录制
+
+等原录制全部结束后，在新代码目录使用上面的 m3_record 函数，M3_OUT 指向完整录制的可写副本，沿用原清单、发布、并发、扫描间隔和到达参数。M3_REVISION 填本次部署的实际提交，M3_SESSION 和两个端点填本次实值。跨部署目录时将公开词表路径指向当前代码的同版词表。
+
+```bash
+export PRODUCT_INTEL_V4_LEXICON_DIR="$PWD/docs/attr-vocab/v3.0.9"
+m3_record --repair --segments stock,insert,cycle,visual
+.venv/bin/python -m scripts.m3_capacity replay --work-dir "$M3_OUT" --segments stock,insert,cycle,visual
+.venv/bin/python -m scripts.m3_capacity bill --work-dir "$M3_OUT" --calendar "$M3_OUT/calendar.json"
+```
+
+--repair 专用于 348f028 冻结计划。它核对计划、已封试次的时序和回放摘要，在新编号中续用失败段的库和日志，仅重做剩余失败 ID。旧 retry.json 计为第一轮。无失败的业务段直接复用。旧 visual 缺少结构化输出约束，整段用新编号重录。退出 75 时换址后重复同一条 --repair 命令，已完成的修复会跳过。repair.json 记录原编号、时序摘要、并发、配置和新代码版本。各段沿用同一份 plan.json。
+
 ### 排卡参考
 
 以下按每件 0.5–2 秒粗排时间，用首批实测更新。估时没有参与判分。双端为 9B 一张 A100 和 4B 一张 L4。图床、故障和重新排卡另计。各段独立建冷库，预热仅指模型服务。维护等待使用隔离库真实维护字段，默认持锁一秒。
@@ -68,7 +81,11 @@ m3_record
 | cycle | 320 件局部受控源，基线、两轮、插入、改写、漏回调与差异消化 | 8–32 分钟 | 双端 |
 | scan | 每轮全开发域、4 绑定合扫、冷库交接 | 每轮暂留 10–90 分钟，正式两次开扫间隔约 12 小时 | 0 |
 
-来源品类取父类、类目或腕表之家来源提示，记录实际路由迁移。存量按来源和来源品类比例系统抽样，稀疏层优先。清单锁定各绑定 K 序，并行完成序见逐块日志。daily 用 emitted_at 排序和模拟投递节奏，源提交真值仅取 cycle 的隔离 SQLite COMMIT。cycle 在首轮越过后恢复先前隐藏的 ID，同时改写另一 ID 的规则身份并回退 K，两个回调均丢弃。实际 M1 输入正文来自同一允许记录。无可靠图片版本会触发差异重读。脚本将未解决的图床或模型失败保留为失败，常规段另做一轮按 ID 重投。
+冻结按排序后的允许 ID 每 4096 个限定一个主键区间，保留逐 ID 二进制白名单，仅读 id、dataset_name、payload_json、emitted_at、record_index。来源品类取父类、类目或腕表之家来源提示，记录实际路由迁移。存量按来源和来源品类比例系统抽样，稀疏层优先。清单锁定各绑定 K 序，并行完成序见逐块日志。daily 用 emitted_at 排序和模拟投递节奏，源提交真值仅取 cycle 的隔离 SQLite COMMIT。cycle 在首轮越过后恢复先前隐藏的 ID，同时改写另一 ID 的规则身份并回退 K，两个回调均丢弃。实际 M1 输入正文来自同一允许记录。无可靠图片版本会触发差异重读。
+
+业务段最多另开两轮终态失败清单。重做与初次抽取共用请求配置，逐次失败保留在原作业，redoOf 关联上次失败票据。清单和轮次同事务入队，断点接回未提交块。成本账 stages.<段>.retries 按轮列出件数、成功恢复数、最终失败数和活动秒数。整窗已含重做实耗，S2.T 还核对 T_retry 和首次发现至成功提交的时延上界。达到上限后仍失败的商品继续计入未结失败和欠账。
+
+visual 通过 V4 的合并看图入口使用三个虚构白名单槽，一次请求携带主图、目标区域、观察枚举和严格 JSON Schema。框、可见性、混淆标志和枚举必填。合法弃权计服务完成，格式错误保留失败。仅成功响应的实际 usage 用于输入、输出覆盖，配额上限不能证明生成长度。探测结果仅用于容量账。
 
 ## 离线核对
 

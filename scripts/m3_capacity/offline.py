@@ -1,6 +1,7 @@
 """Verify and strictly consume the selected complete attempt for every recorded ID."""
 
 from contextlib import closing
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import httpx
@@ -8,12 +9,13 @@ import httpx
 from product_intel.model_client import ModelClient
 from product_intel.replay_bundle import ReplayBundle
 from product_intel.schemas import DEFAULT_MODEL_SETTINGS
+from product_intel.store import ProductIntelStore
 from product_intel.v4_engine import (
     _compact_v4_semantic_result,
     _extract_single_v4_m1,
     v4_input,
 )
-from product_intel.v4_profile import compile_v4_bundle
+from product_intel.v4_profile import import_v4_bundle_to_store, load_v4_profile_from_store
 
 from .source import SIZES, read, sha
 from .trace import Slot
@@ -38,7 +40,11 @@ async def replay(args):
     profile_path = args.profile_json or root / "profile.json"
     if sha(profile_path) != plan["identity"]["profile"]:
         raise ValueError("Replay profile differs from recording")
-    profile = compile_v4_bundle(read(profile_path))
+    # Recording uses the service's SQLite round-trip (including normalized
+    # attribute defaults), not the pre-import compiler result.
+    with TemporaryDirectory() as temp, closing(ProductIntelStore(temp)) as store:
+        saved, _ = import_v4_bundle_to_store(store, read(profile_path), import_vocab=False)
+        profile = load_v4_profile_from_store(store, saved["id"])
     for name in args.segments.split(","):
         if name not in SIZES:
             raise ValueError(name)

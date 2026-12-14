@@ -219,41 +219,63 @@ class TimedSource:
         return timed
 
 
+def metadata_rows(ids, fixture):
+    # One bounded primary-key range per sorted allowlist slice. An unbounded
+    # id IN (...) can fall back to a full scan for *every* slice on MySQL.
+    columns = "id, dataset_name, payload_json, emitted_at, record_index"
+    table = "emitted_records" if fixture else "emitted_records FORCE INDEX (PRIMARY)"
+    guard = "id" if fixture else "BINARY id"
+    marker = "?" if fixture else "%s"
+    ordered = sorted(ids)
+    with closing(DesktopStore(fixture)._connect() if fixture else mysql()) as db:
+        for start in range(0, len(ordered), 4096):
+            group = ordered[start : start + 4096]
+            slots = ",".join([marker] * len(group))
+            sql = (
+                f"SELECT {columns} FROM {table} WHERE id >= {marker} AND id <= {marker} "
+                f"AND {guard} IN ({slots}) ORDER BY id"
+            )
+            params = [group[0], group[-1], *group]
+            if fixture:
+                yield from db.execute(sql, params).fetchall()
+            else:
+                with db.cursor() as cur:
+                    cur.execute(sql, params)
+                    yield from cur.fetchall()
+
+
 def metadata(ids, bindings, fixture=None):
     """Preflight fetches only allowed records. Store sampling covariates, never predictions."""
-    source = DesktopStore(fixture) if fixture else LimitedSource(ids, lambda *a, **k: None)
-    with closing(source._connect()) as db:
-        for start in range(0, len(ids), 1024):
-            group = ids[start : start + 1024]
-            sql = "SELECT * FROM emitted_records WHERE id IN (" + ",".join("?" for _ in group) + ")"
-            for row in db.execute(sql, group).fetchall():
-                ds = row["dataset_name"]
-                if ds not in DATASETS:
-                    continue
-                data = json.loads(row["payload_json"])
-                item = data if isinstance(data, dict) else {}
-                binding = bindings[ds]
-                _, images = extract_text_and_images_from_record(data, image_fields=binding["imageFields"])
-                category = (
-                    item.get("parent_category_name")
-                    or item.get("category_name")
-                    or ("腕表" if ds == "xbiao_watch_products" else "未知")
-                )
-                nfields = sum(bool(item.get(k)) for k in binding["textFields"])
-                title = str(item.get("title") or item.get("sku_name") or "")
-                mixed = category in binding["fieldContracts"].get("mixedSourceCategories", [])
-                yield dict(
-                    id=row["id"],
-                    ds=ds,
-                    layer=f"{ds}/{category}",
-                    category=str(category),
-                    image=bool(images),
-                    fields=nfields,
-                    mixed=mixed,
-                    length=len(title),
-                    arrival=row["emitted_at"],
-                    index=row["record_index"],
-                )
+    for row in metadata_rows(ids, fixture):
+        ds = row["dataset_name"]
+        if ds not in DATASETS:
+            continue
+        data = json.loads(row["payload_json"])
+        item = data if isinstance(data, dict) else {}
+        binding = bindings[ds]
+        _, images = extract_text_and_images_from_record(
+            data, text_fields=["title"], image_fields=binding["imageFields"]
+        )
+        category = (
+            item.get("parent_category_name")
+            or item.get("category_name")
+            or ("腕表" if ds == "xbiao_watch_products" else "未知")
+        )
+        nfields = sum(bool(item.get(k)) for k in binding["textFields"])
+        title = str(item.get("title") or item.get("sku_name") or "")
+        mixed = category in binding["fieldContracts"].get("mixedSourceCategories", [])
+        yield dict(
+            id=row["id"],
+            ds=ds,
+            layer=f"{ds}/{category}",
+            category=str(category),
+            image=bool(images),
+            fields=nfields,
+            mixed=mixed,
+            length=len(title),
+            arrival=row["emitted_at"],
+            index=row["record_index"],
+        )
 
 
 def sampling(rows, counts):

@@ -4,15 +4,21 @@ import argparse
 import asyncio
 import fcntl
 import os
+import shutil
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from product_intel.replay_bundle import ReplayBundle
 from product_intel.v4_profile import load_v4_bundle_from_dir
 from scripts.verify_m3_cold import LEX
 
 from .driver import Paused, Segment
 from .source import SIZES, allowed, freeze, ids_hash, read, save, sha
+
+LEGACY_REVISION = "348f028243c75e0f3c4217266f1d9cebac94b8ca"
 
 
 def parser():
@@ -35,7 +41,9 @@ def parser():
     )
     p.add_argument("--arrival-seconds", type=float, default=60)
     p.add_argument("--maintenance", type=float, default=1)
-    p.add_argument("--rerun", action="store_true", help="Start a fresh numbered run of each selected stage")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--rerun", action="store_true", help="Start a fresh numbered run of each selected stage")
+    mode.add_argument("--repair", action="store_true", help="Extend 348f028 failed jobs and re-record schema-less V")
     p.add_argument("--record-db", default="events.db", help="v2 file name inside each segment")
     for key, value in (("engine", "v4"), ("mode", "record"), ("replay-format", "v2"), ("chunk-size", "32")):
         p.add_argument("--" + key, choices=[value], default=value)
@@ -50,6 +58,61 @@ def directory(root, name, rerun):
     folder = base / f"{number + 1 if rerun or not number else number:04d}"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+def repair_directory(args, name, planned):
+    """Publish a numbered copy atomically. The original sealed trial stays auditable."""
+    from .bill import events, latest
+
+    base = latest(args.work_dir, name)
+    if not base:
+        raise ValueError(f"Missing original trial for {name}")
+    marker = base / "repair.json"
+    if marker.exists():
+        if read(marker)["revision"] != args.revision:
+            raise ValueError("Resume repair with the same revision")
+        return base
+    if not (base / "done.json").exists():
+        raise ValueError(f"Finish the original {name} trial before repair")
+    done = read(base / "done.json")
+    if done["events_sha256"] != sha(base / "events.jsonl"):
+        raise ValueError(f"Timing digest mismatch in {base}")
+    finish = None
+    for event in events(base):
+        if event["event"] == "finish":
+            finish = event
+    if not finish:
+        raise ValueError(f"Missing final accounting for {name}")
+    if name != "visual" and not finish["failed"]:
+        return base
+    with closing(ReplayBundle.open_readonly(base / args.record_db, verify=True)) as bundle:
+        order = [r["id"] for r in planned["records"]]
+        if bundle.manifest["expected_record_ids"] != order or bundle.manifest["extra"]["partial"]:
+            raise ValueError(f"Unexpected original manifest for {name}")
+        config = bundle.manifest["config_digest"]
+    target = base.with_name(f"{int(base.name) + 1:04d}")
+    with TemporaryDirectory(dir=base.parent, prefix=".repair-") as tmp:
+        dest = Path(tmp) / target.name
+        dest.mkdir()
+        if name != "visual":
+            for entry in ("store", "controlled"):
+                if (base / entry).is_dir():
+                    shutil.copytree(base / entry, dest / entry)
+            for entry in (args.record_db, "events.jsonl", "retry.json", "interrupted.json"):
+                if (base / entry).is_file():
+                    shutil.copyfile(base / entry, dest / entry)
+        save(
+            dest / "repair.json",
+            dict(
+                parent=base.name,
+                revision=args.revision,
+                config=config,
+                events_sha256=done["events_sha256"],
+                concurrency=done["concurrency"],
+            ),
+        )
+        dest.rename(target)
+    return target
 
 
 def score(folder, args):
@@ -110,6 +173,9 @@ def record(args):
         maintenance=args.maintenance,
     )
     path = root / "plan.json"
+    args.revision = identity["commit"]
+    if args.repair and (args.action != "run" or not path.exists() or "scan" in names):
+        raise ValueError("Use run --repair --segments with completed non-scan trials")
     sizes = SIZES.copy()
     for option in args.size:
         key, value = option.split("=")
@@ -120,6 +186,11 @@ def record(args):
         raise ValueError("cycle needs at least 3 rows, interrupt needs at least 33")
     if path.exists():
         plan = read(path)
+        if args.repair:
+            previous = plan["identity"]["commit"]
+            if previous not in (LEGACY_REVISION, LEGACY_REVISION[:7]):
+                raise ValueError("Repair requires the original 348f028 plan")
+            identity["commit"] = previous
         if plan["identity"] != identity or sha(path) != (root / "plan.sha256").read_text().strip():
             raise ValueError("Frozen plan, code or configuration changed. Use a fresh work directory.")
         for option in args.size:
@@ -135,7 +206,9 @@ def record(args):
     if args.action == "plan":
         return
     for name in names:
-        folder = directory(root, name, args.rerun)
+        folder = (
+            repair_directory(args, name, plan["segments"][name]) if args.repair else directory(root, name, args.rerun)
+        )
         done = folder / "done.json"
         if not done.exists():
             n = args.concurrency or 8
@@ -143,6 +216,8 @@ def record(args):
                 n = int(name[1:])
             elif name not in ("cold", "warm"):
                 n = calibrate(root, args.concurrency)
+            if args.repair and n != read(folder / "repair.json")["concurrency"]:
+                raise ValueError(f"Frozen concurrency differs for {name}")
             print(f"record {name} n={n} {folder}", flush=True)
             segment = Segment(name, plan["segments"][name], folder, args, ids, n)
             try:
@@ -151,7 +226,7 @@ def record(args):
                 print(f"PAUSED {name}: {exc}. Restore endpoints and rerun without --rerun.", flush=True)
                 report(root, args.calendar)
                 raise SystemExit(75) from exc
-            save(done, dict(concurrency=n, events_sha256=sha(folder / "events.jsonl")))
+            save(done, dict(concurrency=n, revision=args.revision, events_sha256=sha(folder / "events.jsonl")))
         if name == "consistency":
             score(folder, args)
     report(root, args.calendar)

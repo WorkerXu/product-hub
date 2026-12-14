@@ -30,6 +30,7 @@ from .visual import run_visual
 
 RELEASE = "9198399ff76d3c65aae29520fa2a78c8687ba7e6caaa8fc26454dcd143608f5e"
 MODELS = {"9B": "tencent/WeMM-Ecom-9B-FP8", "4B": "Qwen/Qwen3-VL-4B-Instruct-FP8"}
+RETRY_ROUNDS = 2
 
 
 class Paused(Exception):
@@ -124,7 +125,7 @@ class Segment:
             self.log("interrupt", reason="planned", job=cp.run.job_id, cursor=cp.run.cursor)
             self.scheduler.pool.interrupt("planned_session_change")
             raise jobs.Conflict("Session change")
-        if self.name == "insert" and not self.locked:
+        if self.name == "insert" and not self.locked and cp.run.params["kind"] == "backfill":
             self.locked = True
             with jobs.write(self.store) as db:
                 db.execute("UPDATE pi_profiles SET maintenance_job_id='m3-capacity-lock' WHERE id=?", (self.pid,))
@@ -140,7 +141,8 @@ class Segment:
         self.log("maintenance_end")
 
     def leaves(self):
-        return self.query("""SELECT id,status,v4_kind,resume_cursor_json,error_message FROM pi_jobs
+        return self.query("""SELECT id,status,v4_kind,resume_cursor_json,error_message,
+            json_extract(job_params_json,'$.automatic') automatic FROM pi_jobs
             WHERE v4_kind IS NOT NULL AND v4_next_job_id IS NULL ORDER BY created_at,id""")
 
     async def resume(self):
@@ -169,11 +171,11 @@ class Segment:
             if not json.loads(row["resume_cursor_json"]).get("eof"):
                 raise Paused(f"{row['id']}: {row['status']} {row['error_message']}")
 
-    def log_attempts(self):
+    def archived(self):
         for row in self.query("""SELECT id, job_params_json FROM pi_jobs WHERE v4_kind IS NOT NULL
                                  AND json_type(job_params_json,'$.attempts')='object'"""):
             for key, call in json.loads(row["job_params_json"])["attempts"].items():
-                self.log("archive", job=row["id"], ref=key, call=call)
+                yield row["id"], key, call
 
     async def backfill(self, datasets):
         existing = {
@@ -328,12 +330,16 @@ class Segment:
         self.log("scan_end", number=number, **state)
         save(statefile, state)
 
+    def controlled_source(self, local):
+        ds = self.rows[0]["ds"]
+        self.scopes = [s for s in self.scopes if s["datasetName"] == ds]
+        self.svc.desktop_store = self.source = TimedSource(local, self.log)
+
     async def cycle(self):
         # Only the isolated SQLite copy changes. Changing rule identity under a wildcard
         # binding changes the input digest without changing any model prompt or payload.
         local = DesktopStore(self.folder / "controlled")
         ds = self.rows[0]["ds"]
-        self.scopes = [s for s in self.scopes if s["datasetName"] == ds]
         with closing(local._connect()) as db:
             count = db.execute("SELECT count(*) AS n FROM emitted_records").fetchone()["n"]
             if not count:
@@ -355,7 +361,7 @@ class Segment:
                         )
                 db.execute("UPDATE emitted_records SET dataset_name='held' WHERE id=?", (self.ids[0],))
                 db.commit()
-        self.svc.desktop_store = self.source = TimedSource(local, self.log)
+        self.controlled_source(local)
         await self.resume()
         await self.backfill([ds])
         await self.scan(1)
@@ -439,15 +445,57 @@ class Segment:
             await self.backfill(sorted({r["ds"] for r in self.rows}))
         self.check_jobs()
 
+    def retry_round(self):
+        # 348f028 wrote this marker after enqueueing its single retry.
+        legacy = int((self.folder / "retry.json").exists())
+        row = self.query("""SELECT MAX(json_extract(payload_json,'$.meta.retry.round')) n
+            FROM pi_v4_inbox WHERE kind IN ('queued','input') AND part_no=0""")[0]
+        return max(legacy, row["n"] or 0)
+
+    def queue_retries(self, failed, number):
+        previous = {}
+        for _, ref, call in self.archived():
+            if call["committed"] and call["status"] == "failed":
+                key = call["itemKey"]
+                if key not in previous or call["finishedAt"] > previous[key][1]["finishedAt"]:
+                    previous[key] = ref, call
+        groups = defaultdict(list)
+        for row in failed:
+            groups[row["source_dataset"]].append(row)
+        scopes = {s["datasetName"]: s for s in self.scopes}
+        # All tickets and the round number become durable together. Resume drains
+        # these tickets before considering another round, even after a hard exit.
+        with jobs.write(self.store) as db:
+            for dataset, group in groups.items():
+                for batch in chunks(group):
+                    refs = {}
+                    for position, row in enumerate(batch, 1):
+                        key = row["item_key"]
+                        if key in previous:
+                            ref, call = previous[key]
+                            refs[jobs.digest([position, key, call["step"], call["ordinal"]])] = ref
+                    jobs.enqueue(
+                        db,
+                        scopes[dataset],
+                        [r["id"] for r in batch],
+                        automatic=True,
+                        concurrency=self.n,
+                        retry=dict(round=number, references=refs),
+                    )
+
     async def retry(self):
-        failed = self.query("SELECT source_record_id id FROM pi_items WHERE last_attempt_status='failed'")
-        if failed and not (self.folder / "retry.json").exists():
-            self.log("retry", ids=[r["id"] for r in failed])
-            for batch in chunks(failed):
-                self.enqueue(batch)
-            save(self.folder / "retry.json", failed)
         await self.drain_inbox()
         self.check_jobs()
+        for number in range(self.retry_round() + 1, RETRY_ROUNDS + 1):
+            failed = self.query("""SELECT source_record_id id, source_dataset, item_key FROM pi_items
+                WHERE last_attempt_status='failed' ORDER BY source_dataset, source_record_id""")
+            if not failed:
+                return
+            self.log("retry", round=number, ids=[r["id"] for r in failed])
+            self.queue_retries(failed, number)
+            await self.drain_inbox()
+            self.check_jobs()
+            self.log("retry_end", round=number)
 
     def seal(self, bundle, paused):
         db = bundle._open_rw()
@@ -482,6 +530,7 @@ class Segment:
             concurrency=self.n,
             models=MODELS,
             session=self.args.session,
+            revision=self.args.revision,
             primary=self.args.primary_url,
             secondary=self.args.secondary_url,
             free=shutil.disk_usage(self.folder).free,
@@ -502,12 +551,22 @@ class Segment:
             with observe(self.svc, bundle, log, self.n, self.committed):
                 log("begin", **log.disk(self.store))
                 try:
-                    await self.workload()
+                    repair = self.folder / "repair.json"
+                    if self.name not in ("scan", "visual") and (self.retry_round() or repair.exists()):
+                        if repair.exists() and jobs.digest(self.config) != read(repair)["config"]:
+                            raise ValueError("Repair extraction configuration changed")
+                        if self.name == "cycle":
+                            self.controlled_source(DesktopStore(self.folder / "controlled"))
+                        await self.resume()
+                    else:
+                        await self.workload()
                     if self.name not in ("scan", "visual"):
                         await self.retry()
                 finally:
                     await self.svc.close()
-                    self.log_attempts()
+                    for job, ref, call in self.archived():
+                        if ref not in self.log.archived:
+                            self.log("archive", job=job, ref=ref, call=call)
                 log("end", **log.disk(self.store))
             self.seal(bundle, False)
             failed = self.query("SELECT source_record_id id FROM pi_items WHERE last_attempt_status='failed'")
@@ -518,7 +577,7 @@ class Segment:
                 "SELECT COUNT(DISTINCT record_id) n,MIN(created_at) oldest FROM pi_v4_inbox WHERE kind='debt'"
             )[0]
             if self.name == "interrupt":
-                leaves = self.leaves()
+                leaves = [r for r in self.leaves() if not r["automatic"]]
                 chain = self.store.get_job(leaves[0]["id"])["resumeCursor"]
                 if chain["processed"] != len(self.ids) or not chain["eof"]:
                     raise ValueError("Resume chain did not account for every business position exactly once")

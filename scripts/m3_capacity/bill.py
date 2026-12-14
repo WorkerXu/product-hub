@@ -175,6 +175,9 @@ def summarize(folder, planned):
     ledger_start = 0
     offset = 0
     timing = Counter()
+    retry_start = None
+    retried = set()
+    rounds = Counter()
     outcomes = {}
     active_start = None
     setup = None
@@ -196,6 +199,7 @@ def summarize(folder, planned):
                 dict(
                     start=opening,
                     session=e["session"],
+                    revision=e.get("revision"),
                     primary=e["primary"],
                     secondary=e["secondary"],
                     concurrency=e["concurrency"],
@@ -211,6 +215,15 @@ def summarize(folder, planned):
             active_start = elapsed
         if kind == "start":
             attempts[e["id"]] += 1
+        if kind == "retry":
+            retried.update(e["ids"])
+            rounds[e.get("round", 1)] = len(e["ids"])
+            if retry_start is None:
+                retry_start = elapsed
+        if kind in ("retry_end", "end") and retry_start is not None:
+            # Old trials had no retry_end. The active clock excludes inter-session gaps.
+            timing["retry"] += elapsed - retry_start
+            retry_start = None
         if kind == "response":
             # Preserve monotonic duration, align epochs across process restarts.
             for field in ("send", "end"):
@@ -277,7 +290,7 @@ def summarize(folder, planned):
             ok = []
             for rid, outcome in zip(e["ids"], stats["outcomes"], strict=True):
                 counts[outcome] += 1
-                if outcome == "difference":
+                if outcome in ("difference", "failed"):
                     detected.setdefault(rid, t)
                 if outcome in ("cached", "ok"):
                     if rid in detected:
@@ -323,6 +336,9 @@ def summarize(folder, planned):
             seen.update(newly)
             last = timestamp
     good = total - len(finish["failed"])
+    remaining = retried.intersection(r["id"] for r in finish["failed"])
+    if retry_start is not None:
+        timing["retry"] += elapsed - retry_start
     if probes:
         good = sum(e["status"] == "ok" for e in {r["id"]: r for r in probes}.values())
     steady = windows(commits, active_start or 0)
@@ -343,6 +359,13 @@ def summarize(folder, planned):
         unique=total,
         failed=finish["failed"],
         debt=finish["debt"],
+        retries=dict(
+            rounds=rounds,
+            unique=len(retried),
+            recovered=len(retried - remaining),
+            failed=len(remaining),
+            active=timing["retry"],
+        ),
         repeated=sum(v - 1 for v in attempts.values()),
         per_item=elapsed / good if good else None,
         steady=steady,
@@ -358,8 +381,8 @@ def summarize(folder, planned):
             ok=good,
             upper=max((r["pixels"] for r in probes if r["upper"] and r["status"] == "ok"), default=0),
             typical=sum(not r["upper"] and r["status"] == "ok" for r in probes),
-            max_output=max((r["output_tokens"] or 0 for r in responses if r["kind"] == "V"), default=0),
-            max_input=max((r["input_tokens"] or 0 for r in responses if r["kind"] == "V"), default=0),
+            max_output=max((r["output_tokens"] or 0 for r in responses if r["kind"] == "V" and r["ok"]), default=0),
+            max_input=max((r["input_tokens"] or 0 for r in responses if r["kind"] == "V" and r["ok"]), default=0),
         ),
         disk=dict(
             growth=max(0, finish["db"] - ledger_start),
@@ -580,6 +603,8 @@ def calculate(plan, stages, calendar):
         errors.append("V 真实生成长度或输入覆盖未证实")
     if v and v["good"] < plan["segments"]["visual"]["count"]:
         errors.append("V 探测含未成功项")
+    if v and v["counts"].get("visual_request", 0) < v["good"]:
+        errors.append("V 缺严格合并看图请求证据")
     loads = {}
     for name in ("stock", "daily", "stress", "insert", "burst"):
         if name not in stages:
@@ -659,12 +684,15 @@ def calculate(plan, stages, calendar):
         s2_errors.append("受控插入、改写、漏回调未结清")
     observed_bound = max((v["latency"] for v in observed.values() if v), default=0)
     T0 = max((s["waits"].get("detected_to_commit", {}).get("max", 0) for s in stages.values()), default=0)
+    # Whole-window per-item rates already charge the retries. Also bound T by
+    # the slowest measured retry phase, including a terminal unsuccessful round.
+    retry_bound = max((s["timing"].get("retry", 0) for s in stages.values()), default=0)
 
     def daily_schedule(volume, per_item):
         gaps = s2_errors.copy()
         T = None
         if per_item and bs:
-            T = max(T0, (volume + carry) * per_item + mutable * bs) + sum(cost.values())
+            T = max(T0, retry_bound, (volume + carry) * per_item + mutable * bs) + sum(cost.values())
             if pair["usable"] and pair["gap"]:
                 adjusted = session_wall(T, pair, redo, short=True)
                 if adjusted:
@@ -678,6 +706,7 @@ def calculate(plan, stages, calendar):
             F=projected,
             F_measured=F,
             T_observed=T0,
+            T_retry=retry_bound,
             T=T,
             latency=latency,
             latency_margin=DAY - latency if latency else None,
