@@ -48,10 +48,15 @@ export function startRelease(scope: ReleaseScope, preview: Preview, reason: stri
 export function useDebounced(value: string) {
   const [text, setText] = useState(value);
   useEffect(() => {
+    if (!value) {
+      setText("");
+      return;
+    }
     const timer = window.setTimeout(() => setText(value), 150);
     return () => window.clearTimeout(timer);
   }, [value]);
-  return text;
+  // Reset clears the query and the other filters in the same render.
+  return value ? text : "";
 }
 
 export type ReviewCache = Map<string, unknown>;

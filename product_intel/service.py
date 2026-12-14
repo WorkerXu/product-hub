@@ -202,16 +202,17 @@ class ProductIntelService:
         logger.info("Review startup warmup: %d profiles in %.3f s", len(ids), perf_counter() - start)
 
     def clear_v4_caches(self):
-        from .v4_lexicon import _LEXICON_CACHE, _LEXICON_LOCK
+        from .v4_lexicon import _LEXICON_CACHE, _LEXICON_LOCK, _brand_labels
         from .v4_review_vote import _TARGET_INDEX_CACHE, _TARGET_INDEX_LOCK
 
         with self._cache_lock, _LEXICON_LOCK, _TARGET_INDEX_LOCK:
             self._profile_cache.clear()
             self._release_cache.clear()
             _LEXICON_CACHE.clear()
+            _brand_labels.cache_clear()
             _TARGET_INDEX_CACHE.clear()
 
-    def review_context(self, conn, profile_id):
+    def review_context(self, conn, profile_id, *, cached_only=False):
         """For queue reads and decisions only. Publication always recompiles in its transaction."""
         from .v4_lexicon import load_v4_public_lexicon
         from .v4_review_decisions import release_from_conn, ReviewNotFoundError
@@ -232,12 +233,16 @@ class ProductIntelService:
                     self._profile_cache.move_to_end(k)
                     break
             else:
+                if cached_only:
+                    return None
                 profile = load_v4_profile_from_store(self.store, profile_id, conn=conn)
                 self._profile_cache[(*prefix, profile.lexicon.manifest_sha256)] = profile
                 if len(self._profile_cache) > 4:
                     self._profile_cache.popitem(last=False)
             key = (*prefix, row[2], row[3], profile.lexicon.manifest_sha256)
             release = self._release_cache.get(key)
+            if cached_only and not release:
+                return None
             if not release or load_v4_public_lexicon(release.lexicon.bundle_dir) is not release.lexicon:
                 release = release_from_conn(conn, profile, row[2])
                 self._release_cache[key] = release

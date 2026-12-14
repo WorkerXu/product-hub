@@ -1,6 +1,7 @@
 """Review endpoints. A browser actor comes exclusively from the router dependency."""
 
 from contextlib import closing
+import json
 import time
 from typing import Literal
 
@@ -18,6 +19,8 @@ from product_intel.schemas import (
     ReviewReleaseRollbackRequest,
 )
 from product_intel.store import ProfileMaintenanceError
+from product_intel.v4_lexicon import review_brand_labels
+from product_intel.v4_profile import review_display_attributes
 from product_intel.v4_review_decisions import (
     ReviewError,
     ReviewConflictError,
@@ -195,21 +198,35 @@ def register_review_routes(router, service):
     def describe(pid, rows, full):
         with closing(store._open_readonly_conn()) as conn:
             conn.execute("BEGIN")
-            comp, rel = service.review_context(conn, pid)
+            context = service.review_context(conn, pid, cached_only=True)
+            if context:
+                comp, rel = context
+                attrs = {}
+                for branch in comp.branches_by_category.values():
+                    for code, attr in branch.effective_attrs_by_code.items():
+                        attrs.setdefault(code, attr)
+                brands = {}
+                for brand in {c["brandScope"] for c in rows}:
+                    ent = rel.resolve_concept(brand)
+                    brands[brand] = ent.canonical_label if ent else brand
+            else:
+                # Queues outside the lifespan warmup set must not build extraction indexes on GET.
+                attrs, path = review_display_attributes(conn, pid)
+                rid, release = conn.execute("""SELECT p.active_release_id,r.snapshot_json FROM pi_profiles p
+                    LEFT JOIN pi_v4_release r ON r.release_id=p.active_release_id AND r.profile_id=p.id
+                    WHERE p.id=?""", (pid,)).fetchone()
+                if rid and not release:
+                    raise ReviewNotFoundError(rid)
+                snapshot = json.loads(release) if release else {}
+                labels = review_brand_labels(path, snapshot)
+                aliases = snapshot.get("equivalenceTable", {})
+                brands = {key: labels.get(aliases.get(key, key), key) for key in {c["brandScope"] for c in rows}}
             for c in rows:
-                ent = rel.resolve_concept(c["brandScope"])
                 ac = c["attrCode"]
-                attr = next(
-                    (
-                        b.effective_attrs_by_code[ac]
-                        for b in comp.branches_by_category.values()
-                        if ac in b.effective_attrs_by_code
-                    ),
-                    {},
-                )
+                attr = attrs.get(ac, {})
                 detail = c.get("voteDetail")
                 c.update(
-                    brandLabel=ent.canonical_label if ent else c["brandScope"],
+                    brandLabel=brands[c["brandScope"]],
                     attrLabel=attr.get("label", ac),
                     vote9bSummary=_format_vote_short(c["vote9b"]),
                     vote4bSummary=_format_vote_short(c["vote4b"]),
