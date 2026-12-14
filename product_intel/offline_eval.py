@@ -1916,6 +1916,7 @@ async def run_offline_eval_v4(
                 store.db_path,
                 profile_id=profile["id"],
                 out_json_path=export_group_index_path,
+                lexicon=compiled_m2.lexicon if compiled_m2 is not None else compiled.lexicon,
             )
             group_index_meta = {
                 "path": str(Path(export_group_index_path).expanduser().resolve()),

@@ -218,6 +218,27 @@ def _ensure_release_and_declared_groups_conn(
             (m2_release.release_id, now, profile_id),
         )
 
+    # Backfill target_concept_id on category route anchor groups if missing (closed-attribute A12 catalog contract)
+    missing_cat_rows = conn.execute(
+        """
+        SELECT id, canonical_name FROM pi_attr_groups
+        WHERE profile_id = ? AND attr_code = 'category' AND status IN ('active', 'pending')
+          AND (target_concept_id IS NULL OR target_concept_id = '')
+        """,
+        (profile_id,),
+    ).fetchall()
+    if missing_cat_rows and getattr(m2_release, "lexicon", None) is not None:
+        cat_updates: list[tuple[Any, ...]] = []
+        for crow in missing_cat_rows:
+            chit = m2_release.lexicon.lookup("category", str(crow["canonical_name"] or ""))
+            if chit.matched and chit.concept_id:
+                cat_updates.append((chit.concept_id, "concept", now, str(crow["id"])))
+        if cat_updates:
+            conn.executemany(
+                "UPDATE pi_attr_groups SET target_concept_id = ?, value_type = COALESCE(value_type, ?), updated_at = ? WHERE id = ?",
+                cat_updates,
+            )
+
     if not seed_declared_groups or not m2_release.declared_groups:
         return
 
@@ -453,7 +474,11 @@ def _commit_single_chunk(
                     if gk in group_id_by_key:
                         continue
                     gid = f"grp_{uuid.uuid4().hex[:12]}"
-                    g_status = str(gd.get("status") or "active")
+                    vtype_g = str(gd.get("valueType") or "")
+                    if gd.get("isPendingOov") or vtype_g in ("pending_raw", "pending_oov"):
+                        g_status = "pending"
+                    else:
+                        g_status = str(gd.get("status") or "active")
                     decl_rel = gd.get("declaredInReleaseId")
                     new_group_rows.append(
                         (

@@ -1058,6 +1058,23 @@ def _normalize_slot_with_lexicon(
     if not val_str:
         return _make_missing_slot(code, reason="empty_value")
 
+    fold_fn = _fold_fn_for(compiled)
+
+    # R6.5: Brand logo marks & generic pattern words are NOT series (pure CPU, lexicon-driven, never OOV)
+    if code == "series" and lex.has_r65:
+        for cand_s in (val_str, slot.get("rawValue"), slot.get("span")):
+            if isinstance(cand_s, str) and cand_s.strip():
+                is_non_ser, r65_reason = lex.is_r65_non_series(
+                    cand_s,
+                    brand_concept_id=brand_cid,
+                    parse_cfg=pcfg,
+                    compiled_parse=compiled_parse,
+                    unknown_sentinels=compiled.unknown_sentinels,
+                    fold_fn=fold_fn,
+                )
+                if is_non_ser:
+                    return _make_missing_slot(code, reason=r65_reason)
+
     rej_lex_keys = (
         compiled_parse.reject_lexicon_attrs_keys
         if compiled_parse is not None
@@ -1089,7 +1106,6 @@ def _normalize_slot_with_lexicon(
         prefer_longer_enc = bool(lex_pol.get("preferLongerEnclosingSurface", False))
         prefer_span_first_comp = bool(lex_pol.get("preferSpanFirstListedOnComposite", False))
 
-    fold_fn = _fold_fn_for(compiled)
     hit = lex.resolve_phrase(code, val_str, category=branch_cat, brand_concept_id=brand_cid, policy=lex_pol)
     if not hit.matched and fold_fn is not None:
         folded_val = fold_fn(val_str)
@@ -2399,6 +2415,8 @@ async def extract_branch_attributes_v4(
     oov_evidences: list[dict[str, Any]] = []
     oov_seen_keys: set[tuple[str, str, str]] = set()
     staged_early_oovs: list[tuple[str, dict[str, Any], dict[str, Any], list[dict[str, Any]]]] = []
+    r65_alt_series_candidates: dict[str, dict[str, Any]] = {}
+    lex_has_r65 = bool(compiled.lexicon is not None and compiled.lexicon.has_r65)
 
     for attr in branch.effective_attrs:
         code = str(attr["code"])
@@ -2420,7 +2438,7 @@ async def extract_branch_attributes_v4(
             )
             continue
         if cand is not None and cand.get("locked"):
-            final_attrs[code] = {
+            locked_slot = {
                 "code": code,
                 "status": "ok",
                 "rawValue": cand["rawValue"],
@@ -2431,6 +2449,9 @@ async def extract_branch_attributes_v4(
                 "sourceField": cand.get("sourceField") or "",
                 "span": cand.get("span") or "",
             }
+            final_attrs[code] = locked_slot
+            if lex_has_r65 and code == "series":
+                r65_alt_series_candidates["structured"] = dict(locked_slot)
             continue
 
         entry = llm_slots.get(code) if isinstance(llm_slots, dict) else None
@@ -2625,6 +2646,23 @@ async def extract_branch_attributes_v4(
                             audit_warnings.append({"attr": code, "reason": "ungrounded_and_invalid", "value": raw_val, "span": span})
                     else:
                         audit_warnings.append({"attr": code, "reason": parsed_single.get("warning"), "value": raw_val})
+
+        # Preserve structured & text series candidates for post-brand R6.5 fallback when R6.5 is active
+        if lex_has_r65 and code == "series":
+            if cand is not None and cand.get("status") == "ok":
+                r65_alt_series_candidates["structured"] = {
+                    "code": code,
+                    "status": "ok",
+                    "rawValue": cand["rawValue"],
+                    "value": cand["value"],
+                    "values": cand["values"],
+                    "parsedValue": cand.get("parsedValue"),
+                    "source": "structured",
+                    "sourceField": cand.get("sourceField") or "",
+                    "span": cand.get("span") or "",
+                }
+            if text_accepted is not None and text_accepted.get("status") == "ok":
+                r65_alt_series_candidates["text"] = dict(text_accepted)
 
         # Merge structured candidate with text extraction result
         if text_unverifiable is not None and cand is None:
@@ -2987,6 +3025,65 @@ async def extract_branch_attributes_v4(
             else:
                 audit_warnings.append({"attr": code, "reason": "invalid_after_parent_prefix_strip", "value": slot["value"]})
                 final_attrs[code] = _make_missing_slot(code, reason="invalid_after_parent_prefix_strip")
+
+    # Post-pass 1.2 (R6.5): Filter logo marks / pattern words on `series` AFTER brand_cid is finalized
+    # and fall back to another valid series candidate (or leave missing for Phase B1 title scan).
+    if lex_has_r65 and compiled.lexicon is not None and "series" in branch.effective_attrs_by_code:
+        s_attr_r65 = branch.effective_attrs_by_code["series"]
+        s_pcfg_r65 = s_attr_r65.get("parseConfig") or {}
+        s_cp_r65 = compiled_ap.get("series")
+
+        def _series_slot_r65_reason(sl: dict[str, Any] | None) -> str:
+            if not isinstance(sl, dict) or sl.get("status") != "ok":
+                return ""
+            for cand_txt in (sl.get("value"), sl.get("rawValue"), sl.get("span")):
+                if isinstance(cand_txt, str) and cand_txt.strip():
+                    hit_r65, r65_r = compiled.lexicon.is_r65_non_series(
+                        cand_txt,
+                        brand_concept_id=brand_cid,
+                        parse_cfg=s_pcfg_r65,
+                        compiled_parse=s_cp_r65,
+                        unknown_sentinels=compiled.unknown_sentinels,
+                        fold_fn=fold_fn,
+                    )
+                    if hit_r65:
+                        return r65_r
+            return ""
+
+        cur_ser_r65 = final_attrs.get("series")
+        if cur_ser_r65 and cur_ser_r65.get("status") == "ok":
+            r65_hit_reason = _series_slot_r65_reason(cur_ser_r65)
+            if r65_hit_reason:
+                audit_warnings.append(
+                    {"attr": "series", "reason": r65_hit_reason, "value": cur_ser_r65.get("value")}
+                )
+                alt_order = ("text", "structured") if cur_ser_r65.get("source") == "structured" else ("structured", "text")
+                replacement_slot: dict[str, Any] | None = None
+                for alt_k in alt_order:
+                    alt_c = r65_alt_series_candidates.get(alt_k)
+                    if alt_c is not None and not _series_slot_r65_reason(alt_c):
+                        replacement_slot = dict(alt_c)
+                        break
+                if replacement_slot is not None:
+                    final_attrs["series"] = replacement_slot
+                else:
+                    final_attrs["series"] = _make_missing_slot("series", reason=r65_hit_reason)
+        elif cur_ser_r65 and cur_ser_r65.get("status") == "unverifiable":
+            surviving_cands: list[dict[str, Any]] = []
+            dropped_any = False
+            for alt_k in ("structured", "text"):
+                alt_c = r65_alt_series_candidates.get(alt_k)
+                if alt_c is None:
+                    continue
+                if _series_slot_r65_reason(alt_c):
+                    dropped_any = True
+                else:
+                    surviving_cands.append(dict(alt_c))
+            if dropped_any:
+                if len(surviving_cands) == 1:
+                    final_attrs["series"] = surviving_cands[0]
+                elif len(surviving_cands) == 0:
+                    final_attrs["series"] = _make_missing_slot("series", reason="r65_conflict_dropped")
 
     # Post-pass 1.5: cross-attribute collision guard (supports both text and structured when rejectMatchesAttrAllSources=true)
     for attr in branch.effective_attrs:
@@ -3772,6 +3869,13 @@ async def extract_branch_attributes_v4(
                     if ent is None:
                         continue
                     cand_label = ent.canonical_label
+                    if lex_has_r65 and code == "series":
+                        if compiled.lexicon.is_r65_non_series(
+                            surf, brand_concept_id=brand_cid, parse_cfg=pcfg, compiled_parse=cp, unknown_sentinels=compiled.unknown_sentinels, fold_fn=fold_fn
+                        )[0] or compiled.lexicon.is_r65_non_series(
+                            cand_label, brand_concept_id=brand_cid, parse_cfg=pcfg, compiled_parse=cp, unknown_sentinels=compiled.unknown_sentinels, fold_fn=fold_fn
+                        )[0]:
+                            continue
                     gloss_fb = compiled.lexicon.resolve_latin_cjk_gloss(
                         code, cand_label, category=branch_cat, brand_concept_id=brand_cid, policy=lex_pol_s
                     )
@@ -4565,6 +4669,13 @@ async def extract_branch_attributes_v4(
                                 continue
                             other_ent = compiled.lexicon.concepts.get(other_cid)
                             other_lbl = other_ent.canonical_label if other_ent else surf
+                            if lex_has_r65 and code == "series":
+                                if compiled.lexicon.is_r65_non_series(
+                                    surf, brand_concept_id=brand_cid, parse_cfg=pcfg, compiled_parse=cp, unknown_sentinels=compiled.unknown_sentinels, fold_fn=fold_fn
+                                )[0] or compiled.lexicon.is_r65_non_series(
+                                    other_lbl, brand_concept_id=brand_cid, parse_cfg=pcfg, compiled_parse=cp, unknown_sentinels=compiled.unknown_sentinels, fold_fn=fold_fn
+                                )[0]:
+                                    continue
                             if not cur_has_cjk and has_cjk(other_lbl) and _LATIN_THEN_CJK_RE.fullmatch(other_lbl.strip()):
                                 continue
                             c_pos = nk.find(cur_matched_nk)
@@ -4650,6 +4761,13 @@ async def extract_branch_attributes_v4(
                                 continue
                             other_ent = compiled.lexicon.concepts.get(other_cid)
                             other_lbl = other_ent.canonical_label if other_ent else surf
+                            if lex_has_r65 and code == "series":
+                                if compiled.lexicon.is_r65_non_series(
+                                    surf, brand_concept_id=brand_cid, parse_cfg=pcfg, compiled_parse=cp, unknown_sentinels=compiled.unknown_sentinels, fold_fn=fold_fn
+                                )[0] or compiled.lexicon.is_r65_non_series(
+                                    other_lbl, brand_concept_id=brand_cid, parse_cfg=pcfg, compiled_parse=cp, unknown_sentinels=compiled.unknown_sentinels, fold_fn=fold_fn
+                                )[0]:
+                                    continue
                             if not cur_has_cjk and has_cjk(other_lbl) and _LATIN_THEN_CJK_RE.fullmatch(other_lbl.strip()):
                                 continue
                             nk_base = nk
@@ -4753,6 +4871,13 @@ async def extract_branch_attributes_v4(
                                 continue
                             other_ent = compiled.lexicon.concepts.get(other_cid)
                             other_lbl = other_ent.canonical_label if other_ent else surf
+                            if lex_has_r65 and code == "series":
+                                if compiled.lexicon.is_r65_non_series(
+                                    surf, brand_concept_id=brand_cid, parse_cfg=pcfg, compiled_parse=cp, unknown_sentinels=compiled.unknown_sentinels, fold_fn=fold_fn
+                                )[0] or compiled.lexicon.is_r65_non_series(
+                                    other_lbl, brand_concept_id=brand_cid, parse_cfg=pcfg, compiled_parse=cp, unknown_sentinels=compiled.unknown_sentinels, fold_fn=fold_fn
+                                )[0]:
+                                    continue
                             # Skip when `other` is a `<Latin><CJK>` gloss of `cur` or shares a parent/sub-entity prefix
                             if has_gloss_s:
                                 gloss_o = compiled.lexicon.resolve_latin_cjk_gloss(
@@ -4868,6 +4993,16 @@ async def extract_branch_attributes_v4(
             norm_surf_o = compiled.lexicon.normalize(raw_v_o, attr_code=attr_code_o)
             if not norm_surf_o or norm_surf_o in compiled.lexicon.placeholders:
                 continue
+            if lex_has_r65 and attr_code_o == "series":
+                if compiled.lexicon.is_r65_non_series(
+                    raw_v_o,
+                    brand_concept_id=brand_cid_o,
+                    parse_cfg=attr_obj_o.get("parseConfig") or {},
+                    compiled_parse=compiled_ap.get(attr_code_o),
+                    unknown_sentinels=compiled.unknown_sentinels,
+                    fold_fn=fold_fn,
+                )[0]:
+                    continue
             # Require verbatim grounding in the declared field (or same-record field for structured)
             grounded_o, matched_fk_o, _, _ = verify_span_in_fields(
                 sp_hint_o, src_field_o, field_texts, allow_fallback=False, fold_fn=fold_fn
@@ -4957,27 +5092,42 @@ async def extract_branch_attributes_v4(
             # If a text/refined value failed lexicon normalization, fall back to a valid structured candidate when available
             cand_fb = candidates.get(code)
             if cand_fb and slot.get("source") != "structured" and cand_fb.get("status") == "ok":
-                fb_copy = {k: v for k, v in cand_fb.items() if k != "locked"}
-                ok_fb_ctx, _ = _check_part_and_local_context(
-                    code, fb_copy, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
-                )
-                if ok_fb_ctx:
-                    fb_norm = _normalize_slot_with_lexicon(compiled, branch_cat, attr, fb_copy, brand_cid=brand_cid, compiled_parse=cp)
-                    if fb_norm.get("status") == "ok":
-                        if slot_oovs:
-                            _record_grounded_oov_entries(
-                                code, attr, slot, slot_oovs, reverted_to_structured=True, brand_cid_o=brand_cid, brand_val_o=brand_val_p3
+                fb_r65_blocked = False
+                if lex_has_r65 and code == "series":
+                    for ftxt_c in (cand_fb.get("value"), cand_fb.get("rawValue"), cand_fb.get("span")):
+                        if isinstance(ftxt_c, str) and ftxt_c.strip():
+                            if compiled.lexicon.is_r65_non_series(
+                                ftxt_c,
+                                brand_concept_id=brand_cid,
+                                parse_cfg=attr.get("parseConfig") or {},
+                                compiled_parse=cp,
+                                unknown_sentinels=compiled.unknown_sentinels,
+                                fold_fn=fold_fn,
+                            )[0]:
+                                fb_r65_blocked = True
+                                break
+                if not fb_r65_blocked:
+                    fb_copy = {k: v for k, v in cand_fb.items() if k != "locked"}
+                    ok_fb_ctx, _ = _check_part_and_local_context(
+                        code, fb_copy, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
+                    )
+                    if ok_fb_ctx:
+                        fb_norm = _normalize_slot_with_lexicon(compiled, branch_cat, attr, fb_copy, brand_cid=brand_cid, compiled_parse=cp)
+                        if fb_norm.get("status") == "ok":
+                            if slot_oovs:
+                                _record_grounded_oov_entries(
+                                    code, attr, slot, slot_oovs, reverted_to_structured=True, brand_cid_o=brand_cid, brand_val_o=brand_val_p3
+                                )
+                            audit_warnings.append(
+                                {
+                                    "attr": code,
+                                    "reason": "lexicon_oov_reverted_to_structured",
+                                    "rejectedValue": slot.get("value"),
+                                    "restoredValue": fb_norm.get("value"),
+                                }
                             )
-                        audit_warnings.append(
-                            {
-                                "attr": code,
-                                "reason": "lexicon_oov_reverted_to_structured",
-                                "rejectedValue": slot.get("value"),
-                                "restoredValue": fb_norm.get("value"),
-                            }
-                        )
-                        final_attrs[code] = fb_norm
-                        continue
+                            final_attrs[code] = fb_norm
+                            continue
             if slot_oovs:
                 _record_grounded_oov_entries(
                     code, attr, slot, slot_oovs, reverted_to_structured=False, brand_cid_o=brand_cid, brand_val_o=brand_val_p3
@@ -5086,6 +5236,44 @@ async def extract_branch_attributes_v4(
                             "span": ov_tok,
                         }
                         break
+
+    if lex_has_r65 and oov_evidences and compiled.lexicon is not None:
+        final_b_slot = final_attrs.get("brand")
+        final_b_cid = (
+            str(final_b_slot.get("conceptId") or "").strip() or None
+            if isinstance(final_b_slot, dict) and final_b_slot.get("status") == "ok"
+            else brand_cid
+        )
+        series_attr_end = next((a for a in branch.effective_attrs if str(a.get("code")) == "series"), None)
+        if series_attr_end is not None:
+            s_pcfg_end = series_attr_end.get("parseConfig") or {}
+            s_cp_end = compiled_ap.get("series")
+            oov_evidences = [
+                ev
+                for ev in oov_evidences
+                if not (
+                    isinstance(ev, dict)
+                    and str(ev.get("attrCode") or "") == "series"
+                    and (
+                        compiled.lexicon.is_r65_non_series(
+                            str(ev.get("rawValue") or ev.get("span") or "").strip(),
+                            brand_concept_id=final_b_cid,
+                            parse_cfg=s_pcfg_end,
+                            compiled_parse=s_cp_end,
+                            unknown_sentinels=compiled.unknown_sentinels,
+                            fold_fn=fold_fn,
+                        )[0]
+                        or compiled.lexicon.is_r65_non_series(
+                            str(ev.get("normalizedSurface") or "").strip(),
+                            brand_concept_id=final_b_cid,
+                            parse_cfg=s_pcfg_end,
+                            compiled_parse=s_cp_end,
+                            unknown_sentinels=compiled.unknown_sentinels,
+                            fold_fn=fold_fn,
+                        )[0]
+                    )
+                )
+            ]
 
     return {
         "attributes": final_attrs,

@@ -306,6 +306,13 @@ class V4PublicLexicon:
                 )
 
         self.rule_registry: dict[str, dict[str, Any]] = {}
+        self.r65_rule: dict[str, Any] | None = None
+        self.r65_rule_sha256: str | None = None
+        self.has_r65: bool = False
+        r65_global_logos: set[str] = set()
+        r65_brand_logos_mut: dict[str, set[str]] = defaultdict(set)
+        r65_patterns: set[str] = set()
+        r65_desc_raw: list[str] = []
         raw_placeholders: list[str] = []
         self.category_attributes: dict[str, tuple[str, ...]] = {}
         self.vision_allowed_attributes: dict[str, frozenset[str]] = {}
@@ -325,6 +332,59 @@ class V4PublicLexicon:
                     img_a = frozenset(str(a) for a in (info.get("image_allowed") or []) if str(a))
                     self.category_attributes[str(cat_lbl)] = all_a
                     self.vision_allowed_attributes[str(cat_lbl)] = img_a
+            if rid == "R6.5":
+                r65_obj = dict(r)
+                self.r65_rule = r65_obj
+                self.r65_rule_sha256 = hashlib.sha256(
+                    json.dumps(r65_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                self.has_r65 = True
+                for lm in params.get("logo_marks") or []:
+                    if not isinstance(lm, Mapping):
+                        continue
+                    surf = str(lm.get("surface") or "").strip()
+                    nk_lm = self.normalize(surf, attr_code="series")
+                    if not nk_lm:
+                        continue
+                    bs = lm.get("brand_scope")
+                    if bs is None or bs == "" or bs == []:
+                        r65_global_logos.add(nk_lm)
+                    elif isinstance(bs, str):
+                        bs_s = bs.strip()
+                        if bs_s:
+                            r65_brand_logos_mut[bs_s].add(nk_lm)
+                        else:
+                            r65_global_logos.add(nk_lm)
+                    elif isinstance(bs, list):
+                        non_empty_bs = [str(b).strip() for b in bs if str(b or "").strip()]
+                        if not non_empty_bs:
+                            r65_global_logos.add(nk_lm)
+                        else:
+                            for b_id in non_empty_bs:
+                                r65_brand_logos_mut[b_id].add(nk_lm)
+                for pw in params.get("pattern_words") or []:
+                    nk_pw = self.normalize(str(pw or "").strip(), attr_code="series")
+                    if nk_pw:
+                        r65_patterns.add(nk_pw)
+                for dw in params.get("descriptor_words") or []:
+                    dw_s = str(dw or "").strip()
+                    if dw_s:
+                        r65_desc_raw.append(dw_s)
+
+        self.r65_global_logo_marks: frozenset[str] = frozenset(r65_global_logos)
+        self.r65_brand_logo_marks: dict[str, frozenset[str]] = {
+            k: frozenset(v) for k, v in r65_brand_logos_mut.items()
+        }
+        self.r65_pattern_words: frozenset[str] = frozenset(r65_patterns)
+        self.r65_descriptor_words: tuple[str, ...] = tuple(
+            sorted(dict.fromkeys(r65_desc_raw), key=lambda x: (-len(x), x))
+        )
+        desc_norms = sorted(
+            {nk for nk in (self.normalize(w, attr_code="series") for w in self.r65_descriptor_words) if nk},
+            key=lambda x: (-len(x), x),
+        )
+        self.r65_descriptor_words_norm: tuple[str, ...] = tuple(desc_norms)
+        self._r65_default_suffixes_cache: tuple[tuple[str, str], ...] | None = None
 
         self.placeholders: frozenset[str] = frozenset(
             nk for nk in (self.normalize(p) for p in raw_placeholders) if nk
@@ -350,7 +410,17 @@ class V4PublicLexicon:
                 rule_refs=tuple(str(r).strip() for r in (info.get("rule_refs") or []) if str(r).strip()),
             )
 
-        # 3. Concepts & scoped lookup indexes
+        # 3. Concepts & scoped lookup indexes (3.0.9+: retired_concepts are treated as non-existent)
+        retired_ids_set: set[str] = set()
+        for rc in concepts_doc.get("retired_concepts") or []:
+            if isinstance(rc, Mapping):
+                rcid = str(rc.get("concept_id") or rc.get("conceptId") or "").strip()
+            else:
+                rcid = str(rc or "").strip()
+            if rcid:
+                retired_ids_set.add(rcid)
+        self.retired_concept_ids: frozenset[str] = frozenset(retired_ids_set)
+
         self.concepts: dict[str, V4ConceptEntry] = {}
         self._children_by_parent: dict[str, list[str]] = defaultdict(list)
         self._exact_index: dict[tuple[str, str, str | None, str], str] = {}
@@ -386,7 +456,7 @@ class V4PublicLexicon:
                 continue
             cid = str(item.get("concept_id") or "").strip()
             label = str(item.get("canonical_name") or "").strip()
-            if not cid or not label:
+            if not cid or not label or cid in self.retired_concept_ids:
                 continue
             attrs = tuple(str(a).strip() for a in (item.get("applicable_attrs") or []) if str(a).strip())
             cats = tuple(str(c).strip() for c in (item.get("applicable_categories") or []) if str(c).strip()) or ("*",)
@@ -702,6 +772,288 @@ class V4PublicLexicon:
     def is_placeholder(self, text: Any) -> bool:
         nk = self.normalize(text)
         return (not nk) or (nk in self.placeholders)
+
+    # ------------------------------------------------------------------
+    # R6.5: Brand Logo Marks & Generic Pattern Words Non-Series Filter
+    # ------------------------------------------------------------------
+
+    def _get_r65_default_suffixes(self) -> tuple[tuple[str, str], ...]:
+        """Lazy generic R6.2 category/style/collection suffix table derived purely from this lexicon."""
+        if self._r65_default_suffixes_cache is not None:
+            return self._r65_default_suffixes_cache
+        style_attrs = [
+            "category",
+            "bag_style",
+            "jewelry_style",
+            "apparel_style",
+            "shoe_style",
+            "accessory_style",
+        ]
+        raw_sfxs: list[str] = ["系列", "Collection", "Series"]
+        raw_sfxs.extend(self.attr_raw_surfaces(style_attrs))
+        uniq = sorted({s.strip() for s in raw_sfxs if s and s.strip()}, key=lambda x: (-len(x), x))
+        self._r65_default_suffixes_cache = tuple((s, s.casefold()) for s in uniq)
+        return self._r65_default_suffixes_cache
+
+    def _r65_match_exact_token(self, norm_text: str, brand_ids: tuple[str, ...]) -> str | None:
+        if not norm_text:
+            return "r65_empty"
+        if norm_text in self.r65_global_logo_marks:
+            return "r65_logo_mark"
+        for bid in brand_ids:
+            b_marks = self.r65_brand_logo_marks.get(bid)
+            if b_marks and norm_text in b_marks:
+                return "r65_logo_mark"
+        if norm_text in self.r65_pattern_words:
+            return "r65_pattern_word"
+        return None
+
+    @staticmethod
+    def _strip_single_descriptor_norm(norm_text: str, dw: str) -> str:
+        """Remove occurrences of normalized descriptor `dw` honoring ASCII word boundaries."""
+        if not norm_text or not dw or dw not in norm_text:
+            return norm_text
+        need_start_b = dw[0].isascii() and dw[0].isalnum()
+        need_end_b = dw[-1].isascii() and dw[-1].isalnum()
+        dw_len = len(dw)
+        n_len = len(norm_text)
+        out_parts: list[str] = []
+        pos = 0
+        changed = False
+        while pos < n_len:
+            idx = norm_text.find(dw, pos)
+            if idx < 0:
+                out_parts.append(norm_text[pos:])
+                break
+            end = idx + dw_len
+            ok_left = True
+            if need_start_b and idx > 0 and norm_text[idx - 1].isascii() and norm_text[idx - 1].isalnum():
+                ok_left = False
+            ok_right = True
+            if need_end_b and end < n_len and norm_text[end].isascii() and norm_text[end].isalnum():
+                ok_right = False
+            if ok_left and ok_right:
+                out_parts.append(norm_text[pos:idx])
+                out_parts.append(" ")
+                pos = end
+                changed = True
+            else:
+                out_parts.append(norm_text[pos : idx + 1])
+                pos = idx + 1
+        return "".join(out_parts) if changed else norm_text
+
+    def is_r65_non_series(
+        self,
+        candidate: Any,
+        *,
+        brand_concept_id: str | None = None,
+        brand_concept_ids: Iterable[str] | None = None,
+        parse_cfg: Mapping[str, Any] | None = None,
+        compiled_parse: Any = None,
+        extra_parent_values: Iterable[str] | None = None,
+        unknown_sentinels: frozenset[str] | None = None,
+        fold_fn: Any = None,
+    ) -> tuple[bool, str]:
+        """Pure-CPU R6.5 non-series check using ONLY lexicon R6.5 params (zero hardcoded domain terms).
+
+        1. Returns `(False, "")` immediately when this lexicon has no R6.5 rule (e.g. 3.0.7 / 3.0.8).
+        2. Cleans candidate per R6.2 (deprecation markers, slash category prefix, generic/category suffixes)
+           and R6.3 (own-brand leading prefix with ASCII word-boundary protection).
+        3. Strips R6.5 `descriptor_words` iteratively (whole-word/boundary aware).
+        4. Rejects ONLY on exact whole-word match against empty string, global/brand `logo_marks`,
+           or `pattern_words` — formal series like `<logo_mark> <distinguisher>` pass cleanly.
+        """
+        if not self.has_r65:
+            return False, ""
+        if candidate is None:
+            return False, ""
+        raw = unicodedata.normalize("NFKC", str(candidate)).strip()
+        if not raw:
+            return False, ""
+
+        s = fold_fn(raw) if fold_fn is not None else self.fold_trad_to_simp(raw)
+        s = s.strip(" \"'“”‘’「」『』")
+        if not s:
+            return True, "r65_empty"
+
+        # Collect brand IDs and own-brand surfaces from lexicon (zero hardcoded brand words)
+        b_ids_list: list[str] = []
+        if brand_concept_id and str(brand_concept_id).strip():
+            b_ids_list.append(str(brand_concept_id).strip())
+        if brand_concept_ids:
+            for b in brand_concept_ids:
+                bs = str(b or "").strip()
+                if bs and bs not in b_ids_list:
+                    b_ids_list.append(bs)
+        brand_ids = tuple(b_ids_list)
+
+        brand_surfs_raw: list[str] = []
+        for bid in brand_ids:
+            brand_surfs_raw.extend(self.brand_surfaces_for(bid))
+        if extra_parent_values:
+            for pv in extra_parent_values:
+                pvs = str(pv or "").strip()
+                if pvs:
+                    brand_surfs_raw.append(pvs)
+        brand_surfs_folded = sorted(
+            {
+                (fold_fn(unicodedata.normalize("NFKC", p).strip()) if fold_fn is not None else self.fold_trad_to_simp(unicodedata.normalize("NFKC", p).strip()))
+                for p in brand_surfs_raw
+                if p and str(p).strip()
+            },
+            key=lambda x: (-len(x), x),
+        )
+        brand_surfs_norm = sorted(
+            {nk for nk in (self.normalize(p, attr_code="series") for p in brand_surfs_folded) if len(nk) >= 2},
+            key=lambda x: (-len(x), x),
+        )
+
+        # Step 1 (R6.2): Strip deprecation markers, slash category prefix, and generic/category suffixes
+        if compiled_parse is not None and getattr(compiled_parse, "strip_trailing_markers", None):
+            marker_pairs = compiled_parse.strip_trailing_markers
+        elif parse_cfg and parse_cfg.get("stripTrailingMarkers"):
+            mks = [str(x).strip() for x in (parse_cfg.get("stripTrailingMarkers") or []) if str(x).strip()]
+            marker_pairs = tuple((mk, mk.casefold()) for mk in sorted(mks, key=len, reverse=True))
+        else:
+            marker_pairs = (("-废弃", "-废弃"), ("-重复", "-重复"))
+
+        if marker_pairs:
+            changed = True
+            while changed and s:
+                changed = False
+                s_low = s.casefold()
+                for mk, mk_low in marker_pairs:
+                    if s_low.endswith(mk_low):
+                        s = s[: -len(mk)].strip(" -_·/()（）\"'“”‘’「」『』")
+                        changed = True
+                        break
+        if not s:
+            return True, "r65_empty"
+
+        # R6.2 slash category prefix ("Category/Core" -> "Core", preserving numeric ratios like "24/24"
+        # and multi-word formal series containing "/" like "Aurora/VV")
+        if "/" in s or "／" in s:
+            segs = [seg.strip() for seg in re.split(r"\s*[/／]\s*", s) if seg.strip()]
+            if len(segs) >= 2 and not all(seg.isdigit() for seg in segs):
+                rej_set: set[str] = set()
+                if compiled_parse is not None and getattr(compiled_parse, "reject_exact_values", None):
+                    rej_set.update(compiled_parse.reject_exact_values)
+                elif parse_cfg and parse_cfg.get("rejectExactValues"):
+                    rej_set.update(self.normalize(str(x)) for x in (parse_cfg.get("rejectExactValues") or []) if str(x).strip())
+                if unknown_sentinels:
+                    rej_set.update(unknown_sentinels)
+                rej_set.update(self.placeholders)
+                rej_set.update(self.attr_norm_keys(("category", "bag_style", "jewelry_style", "apparel_style", "shoe_style", "accessory_style")))
+                while segs and self.normalize(segs[0]) in rej_set:
+                    segs.pop(0)
+                while segs and self.normalize(segs[-1]) in rej_set:
+                    segs.pop()
+                if not segs:
+                    return True, "r65_empty"
+                s = "/".join(segs).strip()
+
+        # R6.2 trailing generic/category/style suffixes
+        if compiled_parse is not None and getattr(compiled_parse, "strip_suffixes_with_lexicon", None):
+            suffix_pairs = compiled_parse.strip_suffixes_with_lexicon
+        elif parse_cfg and parse_cfg.get("stripSuffixes"):
+            sfxs = [str(x).strip() for x in (parse_cfg.get("stripSuffixes") or []) if str(x).strip()]
+            if parse_cfg.get("stripLexiconSuffixAttrs"):
+                sfxs.extend(self.attr_raw_surfaces(parse_cfg["stripLexiconSuffixAttrs"]))
+            suffix_pairs = tuple((sf, sf.casefold()) for sf in sorted(dict.fromkeys(sfxs), key=len, reverse=True))
+        else:
+            suffix_pairs = self._get_r65_default_suffixes()
+
+        def _strip_r62_suffixes(text_in: str) -> str:
+            cur = text_in
+            changed_sf = True
+            while changed_sf and cur:
+                changed_sf = False
+                cur_low = cur.casefold()
+                c_len = len(cur)
+                for sfx, sfx_low in suffix_pairs:
+                    if c_len > len(sfx) and cur_low.endswith(sfx_low):
+                        # Honor ASCII left word boundary for ASCII suffixes
+                        if sfx_low[0].isascii() and sfx_low[0].isalnum():
+                            prev_ch = cur_low[c_len - len(sfx) - 1]
+                            if prev_ch.isascii() and prev_ch.isalnum():
+                                continue
+                        cand_s = cur[: -len(sfx)].strip(" -_·/()（）\"'“”‘’「」『』")
+                        if cand_s:
+                            cur = cand_s
+                            changed_sf = True
+                            break
+            return cur
+
+        def _strip_r63_brand_prefix_raw(text_in: str) -> str:
+            cur = text_in
+            if not cur or not brand_surfs_folded:
+                return cur
+            cur_low = cur.casefold()
+            for pfx in brand_surfs_folded:
+                p_low = pfx.casefold()
+                if len(cur) < len(pfx) or not cur_low.startswith(p_low):
+                    continue
+                if len(cur) == len(pfx):
+                    return ""
+                rest = cur[len(pfx) :]
+                if not rest:
+                    return ""
+                # Strictly forbid splitting inside an ASCII alphanumeric word (e.g. "Velmontia")
+                if pfx[-1].isascii() and pfx[-1].isalnum() and rest[0].isascii() and rest[0].isalnum():
+                    continue
+                rem = rest.lstrip(" -_·/()（）:：\"'“”‘’「」『』").strip()
+                return rem
+            return cur
+
+        def _strip_r63_brand_prefix_norm(norm_in: str) -> str:
+            if not norm_in or not brand_surfs_norm:
+                return norm_in
+            for bp in brand_surfs_norm:
+                if len(norm_in) < len(bp) or not norm_in.startswith(bp):
+                    continue
+                if len(norm_in) == len(bp):
+                    return ""
+                rest = norm_in[len(bp) :]
+                if bp[-1].isascii() and bp[-1].isalnum() and rest[0].isascii() and rest[0].isalnum():
+                    continue
+                return rest.lstrip(" -_·/()（）:：").strip()
+            return norm_in
+
+        s = _strip_r62_suffixes(s)
+        s = _strip_r63_brand_prefix_raw(s)
+        s = _strip_r62_suffixes(s)
+
+        norm_cur = self.normalize(s, attr_code="series").strip(" ,.;:()[]\"'-·/+*")
+        norm_cur = self.normalize(norm_cur, attr_code="series")
+
+        # Check exact whole-word R6.5 match BEFORE descriptor stripping (protects multi-word pattern/logo containing a descriptor)
+        pre_hit = self._r65_match_exact_token(norm_cur, brand_ids)
+        if pre_hit is not None:
+            return True, pre_hit
+
+        # Step 2: Iteratively strip R6.5 descriptor_words (plus any newly exposed brand prefix)
+        cur = norm_cur
+        if self.r65_descriptor_words_norm and cur:
+            for _ in range(len(cur) + 2):
+                before = cur
+                for dw in self.r65_descriptor_words_norm:
+                    if not cur:
+                        break
+                    if dw in cur:
+                        nxt = self._strip_single_descriptor_norm(cur, dw)
+                        if nxt != cur:
+                            cur = self.normalize(nxt.strip(" ,.;:()[]\"'-·/+*"), attr_code="series")
+                if cur:
+                    b_stripped = _strip_r63_brand_prefix_norm(cur)
+                    if b_stripped != cur:
+                        cur = self.normalize(b_stripped.strip(" ,.;:()[]\"'-·/+*"), attr_code="series")
+                if cur == before or not cur:
+                    break
+
+        post_hit = self._r65_match_exact_token(cur, brand_ids)
+        if post_hit is not None:
+            return True, post_hit
+        return False, ""
 
     # ------------------------------------------------------------------
     # Hierarchy & metadata queries
@@ -2166,6 +2518,7 @@ class V4PublicLexicon:
                         "attrCode": attr,
                         "scopeKey": "",
                         "groupCode": cid,
+                        "targetConceptId": cid,
                         "canonicalName": entry.canonical_label,
                         "status": "active",
                         "aliases": aliases,

@@ -2,7 +2,7 @@
 
 Supports:
 - Loading frozen M2 release snapshots (file path or dict) bound to an explicit
-  public lexicon directory (3.0.7 or 3.0.8) with full manifest SHA-256 verification.
+  public lexicon directory (3.0.7, 3.0.8, or 3.0.9) with full manifest SHA-256 verification.
 - Loading and strictly validating concept equivalence tables (inline or external
   JSON file with optional SHA-256 verification), rejecting:
     * unknown target concept IDs
@@ -130,6 +130,7 @@ class CompiledM2Release:
     declared_group_keys: frozenset[tuple[str, str, str]] = frozenset()
     allowed_equivalence_exceptions: tuple[tuple[str, str], ...] = ()
     cross_attr_collisions: tuple[Mapping[str, Any], ...] = ()
+    r65_rule_sha256: str | None = None
 
     def resolve_representative_concept_id(self, concept_id: str | None) -> str | None:
         if not concept_id:
@@ -329,7 +330,16 @@ def compile_and_validate_equivalence_table(
         resolved[start] = cur
 
     # Validate semantic invariants against lexicon concepts
+    retired_cids = getattr(lexicon, "retired_concept_ids", frozenset()) or frozenset()
     for old_id, rep_id in resolved.items():
+        if old_id in retired_cids:
+            raise V4M2ReleaseError(
+                f"Equivalence source concept '{old_id}' is a retired concept in lexicon {lexicon.version}."
+            )
+        if rep_id in retired_cids:
+            raise V4M2ReleaseError(
+                f"Equivalence target concept '{rep_id}' (from '{old_id}') is a retired concept in lexicon {lexicon.version}."
+            )
         rep_ent = lexicon.concepts.get(rep_id)
         if rep_ent is None:
             raise V4M2ReleaseError(
@@ -481,6 +491,15 @@ def compile_m2_release(
             f"Lexicon manifest SHA-256 mismatch in release '{release_id}': "
             f"expected {exp_manifest_sha}, got {lex.manifest_sha256}."
         )
+    exp_r65_sha = str(
+        release_doc.get("r65RuleSha256") or release_doc.get("r6_5_rule_sha256") or ""
+    ).strip()
+    if exp_r65_sha and (lex.r65_rule_sha256 or "") != exp_r65_sha:
+        raise V4M2ReleaseError(
+            f"Lexicon R6.5 rule SHA-256 mismatch in release '{release_id}': "
+            f"expected {exp_r65_sha}, got {lex.r65_rule_sha256!r}."
+        )
+    retired_cids = getattr(lex, "retired_concept_ids", frozenset()) or frozenset()
 
     # 2. Load & validate equivalence table (lexicon id_mappings + release inline/external equivalence table)
     raw_eq_pairs: list[tuple[str, str]] = []
@@ -594,7 +613,15 @@ def compile_m2_release(
         raw_target_cid = str(r.get("targetConceptId") or r.get("target_concept_id") or "").strip()
         if not raw_target_cid:
             raise V4M2ReleaseError(f"Approved rule '{rule_id}' missing targetConceptId.")
+        if raw_target_cid in retired_cids:
+            raise V4M2ReleaseError(
+                f"Approved rule '{rule_id}' targets retired concept '{raw_target_cid}' in lexicon {lex.version}."
+            )
         target_cid = equivalence_map.get(raw_target_cid, raw_target_cid)
+        if target_cid in retired_cids:
+            raise V4M2ReleaseError(
+                f"Approved rule '{rule_id}' resolves to retired concept '{target_cid}' in lexicon {lex.version}."
+            )
         target_ent = lex.concepts.get(target_cid)
         if target_ent is None:
             raise V4M2ReleaseError(
@@ -719,7 +746,11 @@ def compile_m2_release(
         target_cid: str | None = None
         ordered_parents: tuple[tuple[str, str], ...] = ()
         if raw_cid:
+            if raw_cid in retired_cids:
+                raise V4M2ReleaseError(f"declaredGroups[{idx}] references retired concept '{raw_cid}'.")
             target_cid = equivalence_map.get(raw_cid, raw_cid)
+            if target_cid in retired_cids:
+                raise V4M2ReleaseError(f"declaredGroups[{idx}] resolves to retired concept '{target_cid}'.")
             ent = lex.concepts.get(target_cid)
             if ent is None:
                 raise V4M2ReleaseError(f"declaredGroups[{idx}] references unknown concept '{raw_cid}'.")
@@ -829,7 +860,15 @@ def compile_m2_release(
         raw_bo_cid = str(
             bo.get("targetConceptId") or bo.get("target_concept_id") or bo.get("conceptId") or bo.get("concept_id") or ""
         ).strip()
+        if raw_bo_cid and raw_bo_cid in retired_cids:
+            raise V4M2ReleaseError(
+                f"brandOnlySurfaces[{idx}] references retired concept '{raw_bo_cid}' in lexicon {lex.version}."
+            )
         bo_cid = equivalence_map.get(raw_bo_cid, raw_bo_cid) if raw_bo_cid else ""
+        if bo_cid and bo_cid in retired_cids:
+            raise V4M2ReleaseError(
+                f"brandOnlySurfaces[{idx}] resolves to retired concept '{bo_cid}' in lexicon {lex.version}."
+            )
         if bo_cid and bo_cid not in lex.concepts:
             raise V4M2ReleaseError(
                 f"brandOnlySurfaces[{idx}] references unknown concept '{raw_bo_cid}' (resolved '{bo_cid}')."
@@ -930,6 +969,8 @@ def compile_m2_release(
     }
     if lex_dir_raw:
         canonical_snapshot["lexiconDir"] = str(lex_dir_raw)
+    if lex.r65_rule_sha256:
+        canonical_snapshot["r65RuleSha256"] = lex.r65_rule_sha256
     if allowed_exc_sorted:
         canonical_snapshot["allowedEquivalenceExceptions"] = [list(p) for p in allowed_exc_sorted]
     if canonical_brand_only_list:
@@ -962,6 +1003,7 @@ def compile_m2_release(
         declared_group_keys=declared_group_keys,
         allowed_equivalence_exceptions=allowed_exc_sorted,
         cross_attr_collisions=cross_attr_collisions,
+        r65_rule_sha256=lex.r65_rule_sha256,
     )
 
 

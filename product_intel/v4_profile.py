@@ -739,19 +739,34 @@ def import_v4_bundle_to_store(
             }
         store.upsert_attribute(pid, _store_attr_payload(root_nid, a))
 
+    # Resolve public lexicon once so route anchor groups (e.g. category) and vocab groups carry target_concept_id
+    lex_for_import = None
+    global_cfg_imp = bundle.get("globalConfig") or {}
+    lex_path_imp = global_cfg_imp.get("publicLexiconPath")
+    if lex_path_imp:
+        lex_for_import = load_v4_public_lexicon(str(lex_path_imp))
+
     # Create child tree nodes & upsert branch-specific attributes
     branch_node_ids: dict[str, str] = {}
     for b in sorted(bundle.get("branches") or [], key=lambda x: (int(x.get("sortOrder", 0)), str(x.get("routeCanonicalName", "")))):
         cname = str(b.get("routeCanonicalName") or b.get("name")).strip()
+        r_attr = str(b.get("routeAttrCode") or "category")
+        route_target_cid: str | None = None
+        if lex_for_import is not None:
+            r_hit = lex_for_import.lookup(r_attr, cname)
+            if r_hit.matched and r_hit.concept_id:
+                route_target_cid = r_hit.concept_id
         node = store.create_tree_node(
             pid,
             parent_node_id=root_nid,
             name=str(b.get("name") or cname),
-            route_attr_code=str(b.get("routeAttrCode") or "category"),
+            route_attr_code=r_attr,
             new_group_canonical_name=cname,
             disabled_attr_codes=list(b.get("disabledAttrCodes") or []),
             sort_order=int(b.get("sortOrder", 0)),
             enabled=True,
+            target_concept_id=route_target_cid,
+            value_type="concept" if route_target_cid else None,
         )
         nid = str(node["id"])
         branch_node_ids[cname] = nid
@@ -768,15 +783,18 @@ def import_v4_bundle_to_store(
                 gc = str(grp["groupCode"]).strip()
                 cn = str(grp["canonicalName"]).strip()
                 status = str(grp.get("status") or "active").strip()
+                tcid = str(grp.get("targetConceptId") or "").strip() or None
+                if tcid is None and lex_for_import is not None and gc in lex_for_import.concepts:
+                    tcid = gc
                 gid = f"grp_{uuid.uuid4().hex[:10]}"
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO pi_attr_groups (
                         id, profile_id, attr_code, scope_key, group_code, canonical_name,
-                        status, merged_into_group_id, version, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)
+                        status, target_concept_id, value_type, merged_into_group_id, version, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)
                     """,
-                    (gid, pid, ac, sk, gc, cn, status, now, now),
+                    (gid, pid, ac, sk, gc, cn, status, tcid, "concept" if tcid else None, now, now),
                 )
                 row = conn.execute(
                     """

@@ -1909,6 +1909,9 @@ class ProductIntelStore:
         disabled_attr_codes: list[str] | None = None,
         sort_order: int = 0,
         enabled: bool = True,
+        target_concept_id: str | None = None,
+        value_type: str | None = None,
+        natural_key_json: str | None = None,
     ) -> dict[str, Any]:
         clean_route_attr = slugify_code(str(route_attr_code or ""), fallback="")
         if not clean_route_attr:
@@ -1963,6 +1966,17 @@ class ProductIntelStore:
                 ).fetchone()
                 if existing_alias is not None:
                     resolved_grp = self._resolve_group_row_conn(conn, existing_alias["group_id"])
+                    if resolved_grp is not None and target_concept_id and not resolved_grp["target_concept_id"]:
+                        conn.execute(
+                            """
+                            UPDATE pi_attr_groups
+                            SET target_concept_id = ?, value_type = COALESCE(value_type, ?),
+                                natural_key_json = COALESCE(natural_key_json, ?), updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (target_concept_id, value_type, natural_key_json, now, resolved_grp["id"]),
+                        )
+                        resolved_grp = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (resolved_grp["id"],)).fetchone()
                 else:
                     gid = f"grp_{uuid.uuid4().hex[:10]}"
                     gcode = self._generate_group_code(conn, profile_id, clean_route_attr, scope)
@@ -1970,10 +1984,11 @@ class ProductIntelStore:
                         """
                         INSERT INTO pi_attr_groups (
                             id, profile_id, attr_code, scope_key, group_code, canonical_name,
-                            status, merged_into_group_id, version, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, 1, ?, ?)
+                            status, target_concept_id, value_type, natural_key_json,
+                            merged_into_group_id, version, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, NULL, 1, ?, ?)
                         """,
-                        (gid, profile_id, clean_route_attr, scope, gcode, canon, now, now),
+                        (gid, profile_id, clean_route_attr, scope, gcode, canon, target_concept_id, value_type, natural_key_json, now, now),
                     )
                     self._adjust_v4_group_total_if_seeded_conn(
                         conn,

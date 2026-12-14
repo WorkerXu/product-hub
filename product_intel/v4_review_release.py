@@ -563,6 +563,8 @@ def compute_release_diff(
         full_reasons.append("lexicon_manifest_changed")
     if old_release.key_encoding_version != new_release.key_encoding_version:
         full_reasons.append("key_encoding_changed")
+    if old_release.r65_rule_sha256 != new_release.r65_rule_sha256:
+        full_reasons.append("r65_rule_changed")
     if (old_release.raw_snapshot.get("protectedFeaturePatterns") or {}) != (
         new_release.raw_snapshot.get("protectedFeaturePatterns") or {}
     ):
