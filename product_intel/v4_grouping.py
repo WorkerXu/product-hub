@@ -123,7 +123,7 @@ def _passes_protected_feature_guard(
     if granularity not in ("specific", "composite"):
         return True
     lex = m2_release.lexicon
-    target_ent = lex.concepts.get(target_concept_id)
+    target_ent = m2_release.resolve_concept(target_concept_id)
     if target_ent is None:
         return False
 
@@ -940,6 +940,18 @@ def _surface_violates_brand_only(
     return False, ""
 
 
+def iter_multi_atoms(slot):
+    """Yield the same raw value and source in the delta scanner and the grouper."""
+    if not isinstance(slot, Mapping) or slot.get("status") != "ok":
+        return
+    values = slot.get("value") or slot.get("values") or []
+    for atom in values if isinstance(values, list) else [values]:
+        data = atom if isinstance(atom, Mapping) else {}
+        raw = data.get("value") or data.get("rawValue") if isinstance(atom, Mapping) else atom
+        if raw is not None and str(raw).strip():
+            yield str(raw).strip(), data.get("sourceField") or slot.get("sourceField") or ""
+
+
 def apply_v4_m2_grouping(
     *,
     compiled: CompiledV4Profile,
@@ -1071,19 +1083,56 @@ def apply_v4_m2_grouping(
         # Case 1: Multi-value attribute (`multi_atomic`, e.g. `functions`)
         # ------------------------------------------------------------------
         if multi:
-            atom_values: list[str] = []
-            if slot_status == "ok" and isinstance(slot, dict):
-                raw_v = slot.get("value")
-                if isinstance(raw_v, list):
-                    atom_values = [str(x) for x in raw_v if str(x or "").strip()]
-                elif isinstance(raw_v, str) and raw_v.strip():
-                    atom_values = [raw_v.strip()]
-
+            atoms = list(iter_multi_atoms(slot))
+            atom_values = [a for a, _ in atoms]
             active_entries: list[dict[str, Any] | None] = []
             seen_atom_keys: set[str] = set()
             kept_values: list[str] = []
+            m2_filled_atoms: list[str] = []
 
-            for av in atom_values:
+            def _match_approved_rule_for_atom(raw, norm, field):
+                scopes = [f"brand:{brand_rep_cid}"] if brand_rep_cid and not brand_conflicted else []
+                if not is_brand_scoped:
+                    scopes.append("")
+                for scope in scopes:
+                    rule = m2_release.lookup_approved_rule(code, scope, norm)
+                    if not rule or not m2_release.rule_matches_context(rule, category=category, source_field=field):
+                        continue
+                    if not _passes_protected_feature_guard(
+                        attr_code=code,
+                        granularity=gran,
+                        raw_surface=raw,
+                        target_concept_id=rule.target_concept_id,
+                        m2_release=m2_release,
+                        extra_res=extra_pf_res,
+                    ):
+                        return False
+                    if rule.target_concept_id in seen_atom_keys:
+                        return True
+                    seen_atom_keys.add(rule.target_concept_id)
+                    kept_values.append(rule.target_canonical_name)
+                    m2_filled_atoms.append(rule.target_canonical_name)
+                    entry = _build_concept_group_entry(
+                        attr_code=code,
+                        granularity=gran,
+                        ordered_parents=rule.target_ordered_parents,
+                        rep_concept_id=rule.target_concept_id,
+                        canonical_name=rule.target_canonical_name,
+                        alias_scope_key=rule.alias_scope_key,
+                        raw_alias=rule.surface,
+                        normalized_alias=rule.normalized_surface,
+                        rule_id=rule.rule_id,
+                        rule_kind=rule.rule_kind,
+                        alias_declared_in_release_id=m2_release.release_id,
+                        atom_value=raw,
+                    )
+                    if m2_release.is_declared_group(code, entry["scopeKey"], entry["groupCode"]):
+                        entry["declaredInReleaseId"] = m2_release.release_id
+                    active_entries.append(entry)
+                    return True
+                return False
+
+            for av, atom_field in atoms:
                 if is_open_attr:
                     open_res = _canonicalize_measure_or_open(
                         attr=attr, raw_val=av, parsed_value=None, m2_release=m2_release, compiled_parse=cp
@@ -1117,7 +1166,7 @@ def apply_v4_m2_grouping(
                             kept_values.append(av)
                             active_entries.append(None)
                             continue
-                        rep_ent = lex.concepts.get(rep_cid)
+                        rep_ent = m2_release.resolve_concept(rep_cid)
                         rep_label = rep_ent.canonical_label if rep_ent else (hit.canonical_label or av)
                         nk = lex.normalize(av, attr_code=code) or lex.normalize(rep_label, attr_code=code)
                         if rep_cid in seen_atom_keys:
@@ -1139,13 +1188,14 @@ def apply_v4_m2_grouping(
                             )
                         )
                     else:
+                        if _match_approved_rule_for_atom(av, lex.normalize(av, attr_code=code), atom_field):
+                            continue
                         # Unmapped atom stays paired with explicit None slot (preserving alignment!)
                         kept_values.append(av)
                         active_entries.append(None)
 
             # Check OOV atoms for multi-value: approved rules fill new atoms, remaining valid OOV -> pending
             pending_entries: list[dict[str, Any]] = []
-            m2_filled_atoms: list[str] = []
             seen_pending_keys: set[str] = set()
             scope_key_mv = format_scope_key(ordered_parents) if parents_complete else ""
             for ev in oov_by_attr.get(code, ()):
@@ -1154,47 +1204,10 @@ def apply_v4_m2_grouping(
                 src_f = str(ev.get("sourceField") or "").strip()
                 if not norm_surf or not raw_surf or norm_surf in lex.placeholders:
                     continue
-                # Check brand-scoped then unscoped approved rule
-                matched_rule: CompiledApprovedRule | None = None
-                if brand_rep_cid:
-                    r_cand = m2_release.lookup_approved_rule(code, f"brand:{brand_rep_cid}", norm_surf)
-                    if r_cand is not None and m2_release.rule_matches_context(r_cand, category=category, source_field=src_f):
-                        matched_rule = r_cand
-                if matched_rule is None and not is_brand_scoped:
-                    r_cand = m2_release.lookup_approved_rule(code, "", norm_surf)
-                    if r_cand is not None and m2_release.rule_matches_context(r_cand, category=category, source_field=src_f):
-                        matched_rule = r_cand
-
-                if matched_rule is not None and _passes_protected_feature_guard(
-                    attr_code=code,
-                    granularity=gran,
-                    raw_surface=raw_surf,
-                    target_concept_id=matched_rule.target_concept_id,
-                    m2_release=m2_release,
-                    extra_res=extra_pf_res,
-                ):
-                    if matched_rule.target_concept_id not in seen_atom_keys:
-                        seen_atom_keys.add(matched_rule.target_concept_id)
-                        kept_values.append(matched_rule.target_canonical_name)
-                        m2_filled_atoms.append(matched_rule.target_canonical_name)
-                        _g_ent_mv = _build_concept_group_entry(
-                            attr_code=code,
-                            granularity=gran,
-                            ordered_parents=matched_rule.target_ordered_parents,
-                            rep_concept_id=matched_rule.target_concept_id,
-                            canonical_name=matched_rule.target_canonical_name,
-                            alias_scope_key=matched_rule.alias_scope_key,
-                            raw_alias=matched_rule.surface,
-                            normalized_alias=matched_rule.normalized_surface,
-                            rule_id=matched_rule.rule_id,
-                            rule_kind=matched_rule.rule_kind,
-                            declared_in_release_id=None,
-                            alias_declared_in_release_id=m2_release.release_id,
-                            atom_value=matched_rule.target_canonical_name,
-                        )
-                        if m2_release.is_declared_group(code, _g_ent_mv["scopeKey"], _g_ent_mv["groupCode"]):
-                            _g_ent_mv["declaredInReleaseId"] = m2_release.release_id
-                        active_entries.append(_g_ent_mv)
+                if _match_approved_rule_for_atom(raw_surf, norm_surf, src_f):
+                    continue
+                # Rejected scoped atoms must not leak into the pending ledger.
+                if (code, norm_surf) in m2_release.profile_rule_surfaces:
                     continue
 
                 # Reviewer Directive #2: suppress pending alias if narrowed approved rule owns this key
@@ -1232,7 +1245,7 @@ def apply_v4_m2_grouping(
                     attrs_out[code] = {
                         "code": code,
                         "status": "ok",
-                        "rawValue": [e.get("rawValue") for e in oov_by_attr.get(code, ())],
+                        "rawValue": (orig_mv_slot or {}).get("rawValue", [e.get("rawValue") for e in oov_by_attr.get(code, ())]),
                         "value": kept_values,
                         "values": kept_values,
                         "parsedValue": kept_values,
@@ -1356,13 +1369,13 @@ def apply_v4_m2_grouping(
                     rep_cid = m2_release.resolve_representative_concept_id(m1_cid)
                     if has_retired and rep_cid in retired_cids:
                         rep_cid = None
-                    rep_ent = lex.concepts.get(rep_cid) if rep_cid else None
+                    rep_ent = m2_release.resolve_concept(rep_cid) if rep_cid else None
                     if rep_cid is None or rep_ent is None or code not in rep_ent.attributes:
                         # Re-lookup in release lexicon by value if old concept was removed in 3.0.8/3.0.9
                         lk2 = lex.lookup(code, val_str, category=category, brand_concept_id=brand_rep_cid)
                         if lk2.matched and lk2.concept_id and lk2.concept_id not in retired_cids:
                             rep_cid = m2_release.resolve_representative_concept_id(lk2.concept_id)
-                            rep_ent = lex.concepts.get(rep_cid) if (rep_cid and rep_cid not in retired_cids) else None
+                            rep_ent = m2_release.resolve_concept(rep_cid) if (rep_cid and rep_cid not in retired_cids) else None
                         else:
                             rep_cid = None
                             rep_ent = None
@@ -1535,7 +1548,7 @@ def apply_v4_m2_grouping(
                             lk_new = lex.resolve_phrase("series", cvs, category=category, brand_concept_id=brand_rep_cid)
                         if lk_new.matched and lk_new.concept_id and lk_new.concept_id not in retired_cids:
                             rep_c = m2_release.resolve_representative_concept_id(lk_new.concept_id) or lk_new.concept_id
-                            rep_e = lex.concepts.get(rep_c) if (rep_c and rep_c not in retired_cids) else None
+                            rep_e = m2_release.resolve_concept(rep_c) if (rep_c and rep_c not in retired_cids) else None
                             if rep_c and rep_e and "series" in rep_e.attributes:
                                 t_brands = tuple(
                                     m2_release.resolve_representative_concept_id(b) or b for b in rep_e.brand_scopes
@@ -1580,7 +1593,7 @@ def apply_v4_m2_grouping(
                         if can_brand_u and brand_rep_cid and cv_norm:
                             r_cv = m2_release.lookup_approved_rule("series", f"brand:{brand_rep_cid}", cv_norm)
                             if r_cv is not None and m2_release.rule_matches_context(r_cv, category=category, source_field=str(slot.get("sourceField") or "")):
-                                r_ent = lex.concepts.get(r_cv.target_concept_id)
+                                r_ent = m2_release.resolve_concept(r_cv.target_concept_id)
                                 if r_ent is not None and r_cv.target_concept_id not in retired_cids:
                                     surviving_resolved.setdefault(r_cv.target_concept_id, (r_ent, cvs, r_cv))
                                     continue
@@ -1818,7 +1831,7 @@ def apply_v4_m2_grouping(
                 re_lk = lex.lookup(code, orig_raw_v, category=category, brand_concept_id=brand_rep_cid)
                 if re_lk.matched and re_lk.concept_id:
                     re_rep_cid = m2_release.resolve_representative_concept_id(re_lk.concept_id)
-                    re_ent = lex.concepts.get(re_rep_cid) if re_rep_cid else None
+                    re_ent = m2_release.resolve_concept(re_rep_cid) if re_rep_cid else None
                     if re_rep_cid and re_ent and code in re_ent.attributes:
                         re_brands = tuple(
                             m2_release.resolve_representative_concept_id(b) or b for b in re_ent.brand_scopes

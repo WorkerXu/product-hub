@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import re
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Response, Depends, Request
+from backend.review_auth import ReviewAuth, authorize
+from backend.review_routes import IntelRoute, register_review_routes, job_details
 
 from product_intel.schemas import (
     AliasCreateRequest,
@@ -25,9 +28,6 @@ from product_intel.schemas import (
     ProfileCreateRequest,
     ProfileUpdateRequest,
     ResumeJobRequest,
-    ReviewDecisionBatchRequest,
-    ReviewReleasePublishRequest,
-    ReviewReleaseRollbackRequest,
     RunBatchRequest,
     RunSingleRequest,
     TreeNodeCreateRequest,
@@ -35,15 +35,6 @@ from product_intel.schemas import (
 )
 from product_intel.service import ProductIntelService
 from product_intel.store import ProfileMaintenanceError
-from product_intel.v4_review_release import (
-    ReviewConflictError,
-    ReviewNotFoundError,
-    ReviewValidationError,
-    publish_review_release,
-    rollback_review_release,
-    submit_review_decisions,
-)
-
 _IMAGE_FIELD_NAME_RE = re.compile(
     r"(?:^|_|-)(?:image|images|img|imgs|pic|pics|photo|photos|thumb|thumbnail|cover|gallery|banner|avatar|poster)(?:$|_|s\b|\d|url|urls)",
     re.IGNORECASE,
@@ -65,9 +56,40 @@ def _looks_like_image_value(value: Any) -> bool:
 def create_product_intel_router(
     pi_service: ProductIntelService,
     desktop_store: Any = None,
+    auth: ReviewAuth | None = None,
 ) -> APIRouter:
-    router = APIRouter(prefix="/desktop/product-intel", tags=["product-intel"])
     store = pi_service.store
+    auth = auth or ReviewAuth(store.data_dir)
+
+    async def protect(request: Request):
+        authorize(request, auth)
+        if request.method not in ("POST", "PUT", "DELETE", "PATCH") or "/review/" in request.url.path:
+            return
+        # Existing writes may identify a profile through an entity instead of the payload.
+        params = request.path_params
+        pid = params.get("profile_id") or request.query_params.get("profileId")
+        if not pid and request.headers.get("content-type", "").startswith("application/json"):
+            raw = await request.body()
+            body = await request.json() if raw else None
+            if isinstance(body, dict) and isinstance(body.get("profileId"), str):
+                pid = body["profileId"]
+        with closing(store._open_readonly_conn()) as conn:
+            for param, table in (
+                ("group_id", "pi_attr_groups"),
+                ("alias_id", "pi_attr_aliases"),
+                ("discovery_id", "pi_discoveries"),
+                ("job_id", "pi_jobs"),
+                ("binding_id", "pi_dataset_bindings"),
+            ):
+                if param in params:
+                    row = conn.execute(f"SELECT profile_id FROM {table} WHERE id=?", (params[param],)).fetchone()
+                    if row:
+                        pid = row[0]
+            if pid:
+                store._check_profile_maintenance_conn(conn, pid)
+
+    router = APIRouter(prefix="/desktop/product-intel", tags=["product-intel"],
+                       route_class=IntelRoute,dependencies=[Depends(protect)])
 
     # ------------------------------------------------------------------
     # Settings
@@ -593,9 +615,9 @@ def create_product_intel_router(
     @router.get("/jobs/{job_id}")
     async def get_job(job_id: str) -> dict[str, Any]:
         try:
-            return store.get_job(job_id)
+            return job_details(store.get_job(job_id))
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail="找不到指定的批跑任务。") from exc
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "找不到指定任务。"}) from exc
 
     @router.post("/jobs/run-dataset")
     async def run_dataset_batch(req: BatchRunDatasetRequest) -> dict[str, Any]:
@@ -629,7 +651,7 @@ def create_product_intel_router(
             job = pi_service.cancel_job(job_id)
             return {"job": job}
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail="找不到指定的批跑任务。") from exc
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "找不到指定任务。"}) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -651,146 +673,5 @@ def create_product_intel_router(
             raise HTTPException(status_code=500, detail=f"恢复数据集批跑失败：{exc}") from exc
 
     # ------------------------------------------------------------------
-    # V4 M2 Offline Review, Releases & Rollback (Design §6.2)
-    # ------------------------------------------------------------------
-
-    @router.get("/review/candidates")
-    async def list_review_candidates(
-        profileId: str = Query(..., min_length=1),
-        batchId: str | None = None,
-        attrCode: str | None = None,
-        brandScope: str | None = None,
-        voteStatus: str | None = None,
-        reviewStatus: str | None = "pending",
-        candidateKind: str | None = None,
-        limit: int = Query(default=50, ge=1, le=1000),
-        offset: int = Query(default=0, ge=0),
-    ) -> dict[str, Any]:
-        try:
-            return await asyncio.to_thread(
-                store.list_review_candidates,
-                profile_id=profileId,
-                batch_id=batchId,
-                attr_code=attrCode,
-                brand_scope=brandScope,
-                vote_status=voteStatus,
-                review_status=reviewStatus,
-                candidate_kind=candidateKind,
-                limit=limit,
-                offset=offset,
-            )
-        except ProfileMaintenanceError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "profile_maintenance",
-                    "profileId": exc.profile_id,
-                    "maintenanceJobId": exc.maintenance_job_id,
-                    "message": str(exc),
-                },
-            ) from exc
-
-    @router.post("/review/decisions")
-    async def create_review_decisions(req: ReviewDecisionBatchRequest) -> dict[str, Any]:
-        try:
-            return await asyncio.to_thread(
-                submit_review_decisions,
-                store,
-                profile_id=req.profileId,
-                candidate_ids=req.candidateIds,
-                action=req.action,
-                target_concept_id=req.targetConceptId,
-                rule_kind=req.ruleKind,
-                applicable_categories=req.applicableCategories,
-                allowed_fields=req.allowedFields,
-                base_release_id=req.baseReleaseId,
-                operator=req.operator,
-                reason=req.reason,
-                idempotency_key=req.idempotencyKey,
-            )
-        except ProfileMaintenanceError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "profile_maintenance",
-                    "profileId": exc.profile_id,
-                    "maintenanceJobId": exc.maintenance_job_id,
-                    "message": str(exc),
-                },
-            ) from exc
-        except ReviewNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ReviewConflictError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ReviewValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    @router.post("/review/releases")
-    async def create_review_release(req: ReviewReleasePublishRequest) -> dict[str, Any]:
-        try:
-            return await asyncio.to_thread(
-                publish_review_release,
-                store,
-                profile_id=req.profileId,
-                base_release_id=req.baseReleaseId,
-                release_id=req.releaseId,
-                candidate_ids=req.candidateIds,
-                release_snapshot=req.releaseSnapshot,
-                operator=req.operator,
-                reason=req.reason,
-                max_chunk_size=req.maxChunkSize,
-            )
-        except ProfileMaintenanceError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "profile_maintenance",
-                    "profileId": exc.profile_id,
-                    "maintenanceJobId": exc.maintenance_job_id,
-                    "message": str(exc),
-                },
-            ) from exc
-        except ReviewNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ReviewConflictError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ReviewValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"发布重算失败：{exc}") from exc
-
-    @router.post("/review/releases/{release_id}/rollback")
-    async def rollback_release_endpoint(
-        release_id: str,
-        req: ReviewReleaseRollbackRequest,
-    ) -> dict[str, Any]:
-        try:
-            return await asyncio.to_thread(
-                rollback_review_release,
-                store,
-                profile_id=req.profileId,
-                target_release_id=release_id,
-                operator=req.operator,
-                reason=req.reason,
-                max_chunk_size=req.maxChunkSize,
-            )
-        except ProfileMaintenanceError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "profile_maintenance",
-                    "profileId": exc.profile_id,
-                    "maintenanceJobId": exc.maintenance_job_id,
-                    "message": str(exc),
-                },
-            ) from exc
-        except ReviewNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ReviewConflictError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ReviewValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"回滚重算失败：{exc}") from exc
-
+    register_review_routes(router, pi_service)
     return router

@@ -1262,6 +1262,7 @@ async def test_online_run_batch_response_omits_timing_ms_when_disabled(
         app.include_router(create_product_intel_router(svc))
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api_client:
+            api_client.headers["X-Product-Hub-CSRF"] = (await api_client.get("/desktop/product-intel/csrf-token")).json()["csrfToken"]
             resp = await api_client.post(
                 "/desktop/product-intel/run-batch",
                 json={

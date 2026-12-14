@@ -9,7 +9,11 @@ directory (e.g., `docs/attr-vocab/v3/`).
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from functools import lru_cache
+from threading import RLock
+from types import MappingProxyType
+
 from dataclasses import dataclass
 import hashlib
 import json
@@ -294,7 +298,7 @@ class V4PublicLexicon:
         )
         self.tm_sentinel: str = _parse_codepoint_spec(str(algo.get("tm_sentinel") or "U+E000"))
         self._tm_sentinel_re: re.Pattern[str] = re.compile(rf"\s*{re.escape(self.tm_sentinel)}\s*")
-        self._norm_cache: dict[tuple[str, bool], str] = {}
+        self._norm_cache = lru_cache(32768)(self._normalize_text)
         self._brand_surfaces_norm_cache: dict[str, tuple[str, ...]] = {}
 
         # Verify R9.1 test vectors from normalization_and_rules.json
@@ -412,14 +416,21 @@ class V4PublicLexicon:
             )
 
         # 3. Concepts & scoped lookup indexes (3.0.9+: retired_concepts are treated as non-existent)
+        retired_names = defaultdict(list)
         retired_ids_set: set[str] = set()
         for rc in concepts_doc.get("retired_concepts") or []:
             if isinstance(rc, Mapping):
+                code = rc.get("attr")
+                names = [rc.get("original_canonical_name"), *(rc.get("original_surfaces") or []),
+                         *(rc.get("original_synonyms") or [])]
+                for norm in {self.normalize(n, attr_code=code) for n in names if n}:
+                    retired_names[code, norm].append(MappingProxyType(dict(rc)))
                 rcid = str(rc.get("concept_id") or rc.get("conceptId") or "").strip()
             else:
                 rcid = str(rc or "").strip()
             if rcid:
                 retired_ids_set.add(rcid)
+        self.retired_surface_index = MappingProxyType({k: tuple(v) for k, v in retired_names.items()})
         self.retired_concept_ids: frozenset[str] = frozenset(retired_ids_set)
 
         self.concepts: dict[str, V4ConceptEntry] = {}
@@ -629,13 +640,9 @@ class V4PublicLexicon:
             if preserve_standalone_tm_spaces is None
             else bool(preserve_standalone_tm_spaces)
         )
-        cacheable = len(s_in) <= 64
-        if cacheable:
-            ck = (s_in, keep_tm_spaces)
-            cached = self._norm_cache.get(ck)
-            if cached is not None:
-                return cached
+        return (self._norm_cache if len(s_in) <= 64 else self._normalize_text)(s_in, keep_tm_spaces)
 
+    def _normalize_text(self, s_in: str, keep_tm_spaces: bool) -> str:
         if s_in.isascii() and self._ascii_norm_stays_ascii:
             s = s_in.strip()
             if not s:
@@ -687,10 +694,6 @@ class V4PublicLexicon:
                         s = _BETWEEN_ZH_RE.sub("", s)
                 res = s
 
-        if cacheable:
-            if len(self._norm_cache) >= 32768:
-                self._norm_cache.clear()
-            self._norm_cache[ck] = res
         return res
 
     def normalize_with_spans(
@@ -2642,7 +2645,8 @@ class V4PublicLexicon:
         return groups
 
 
-_LEXICON_CACHE: dict[tuple[str, str], V4PublicLexicon] = {}
+_LEXICON_CACHE = OrderedDict()
+_LEXICON_LOCK = RLock()
 
 
 def load_v4_public_lexicon(
@@ -2659,10 +2663,11 @@ def load_v4_public_lexicon(
         raise V4LexiconError(f"Configured publicLexiconPath does not contain concepts.json: {resolved}")
     man = resolved / "manifest.json"
     sig = _file_sha256(man) if man.is_file() else _file_sha256(resolved / "concepts.json")
-    ck = (str(resolved), sig)
-    cached = _LEXICON_CACHE.get(ck)
-    if cached is not None:
-        return cached
-    lex = V4PublicLexicon(resolved, verify_sha256=verify_sha256)
-    _LEXICON_CACHE[ck] = lex
-    return lex
+    ck = (str(resolved), sig, verify_sha256)
+    with _LEXICON_LOCK:
+        if ck not in _LEXICON_CACHE:
+            _LEXICON_CACHE[ck] = V4PublicLexicon(resolved, verify_sha256=verify_sha256)
+            if len(_LEXICON_CACHE) > 4:
+                _LEXICON_CACHE.popitem(last=False)
+        _LEXICON_CACHE.move_to_end(ck)
+        return _LEXICON_CACHE[ck]

@@ -65,6 +65,7 @@ from product_intel.v4_review_miner import (
     prescreen_candidates_batch,
     prescreen_review_candidate,
 )
+import product_intel.v4_review_release as review_release
 from product_intel.v4_review_release import (
     publish_review_release,
     rollback_review_release,
@@ -93,6 +94,23 @@ from tools.attr_eval.score import score_a10
 # ----------------------------------------------------------------------
 # Synthetic / Fictional Lexicon & Profile Builder (ZERO real prod data)
 # ----------------------------------------------------------------------
+
+def _preview_args(store, pid, *, release_snapshot=None, target_release_id=None):
+    base = store.get_profile_maintenance_state(pid)["activeReleaseId"]
+    preview = review_release.preview_review_release(
+        store,
+        profile_id=pid,
+        mode="rollback" if target_release_id else "publish",
+        base_release_id=base,
+        release_snapshot=release_snapshot,
+        target_release_id=target_release_id,
+    )
+    return dict(
+        base_release_id=base,
+        preview_fingerprint=preview["previewFingerprint"],
+        idempotency_key=f"test-{preview['profileChangeSeq']}",
+    )
+
 
 def _write_synthetic_lexicon(lex_dir: Path, *, version: str = "3.0.8-synth") -> Path:
     lex_dir.mkdir(parents=True, exist_ok=True)
@@ -1188,6 +1206,7 @@ def test_phase_c_fastapi_four_actions_idempotency_publish_rollback_and_equivalen
     async def _run_api_flow() -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            client.headers["X-Product-Hub-CSRF"] = (await client.get("/desktop/product-intel/csrf-token")).json()["csrfToken"]
             # 1. GET /review/candidates sorted by distinctItemCount DESC, id ASC
             r_list = await client.get(f"/desktop/product-intel/review/candidates?profileId={pid}&batchId=b_api")
             assert r_list.status_code == 200
@@ -1203,7 +1222,7 @@ def test_phase_c_fastapi_four_actions_idempotency_publish_rollback_and_equivalen
                 "targetConceptId": "series_alpha_star",
                 "ruleKind": "nickname",
                 "baseReleaseId": "rel_r1",
-                "operator": "reviewer_a",
+                "expectedRowVersions": {'cand_new_miss': 1, 'cand_redir_36': 1},
                 "reason": "批量核准星辉俗称",
                 "idempotencyKey": "idem_dec_001",
             }
@@ -1235,7 +1254,7 @@ def test_phase_c_fastapi_four_actions_idempotency_publish_rollback_and_equivalen
                     "candidateIds": ["cand_reject_1"],
                     "action": "reject",
                     "baseReleaseId": "rel_stale_999",
-                    "operator": "reviewer_a",
+                    "expectedRowVersions": {'cand_reject_1': 1},
                     "reason": "测试过时版本",
                     "idempotencyKey": "idem_dec_stale",
                 },
@@ -1250,7 +1269,7 @@ def test_phase_c_fastapi_four_actions_idempotency_publish_rollback_and_equivalen
                     "candidateIds": ["cand_reject_1"],
                     "action": "reject",
                     "baseReleaseId": "rel_r1",
-                    "operator": "reviewer_a",
+                    "expectedRowVersions": {'cand_reject_1': 1},
                     "reason": "噪声词驳回",
                     "idempotencyKey": "idem_dec_rej",
                 },
@@ -1258,13 +1277,17 @@ def test_phase_c_fastapi_four_actions_idempotency_publish_rollback_and_equivalen
             assert r_rej.status_code == 200
 
             # 3. POST /review/releases -> freeze R2 and run 32-item delta recompute in place
+            preview = await client.post("/desktop/product-intel/review/releases/preview", json={
+                "profileId":pid, "mode":"publish", "baseReleaseId":"rel_r1", "targetReleaseId":"rel_r2"})
+            assert preview.status_code == 200, preview.text
             r_pub = await client.post(
                 "/desktop/product-intel/review/releases",
                 json={
                     "profileId": pid,
                     "baseReleaseId": "rel_r1",
                     "releaseId": "rel_r2",
-                    "operator": "release_mgr",
+                    "idempotencyKey": "idem_pub", "asyncExecution": False,
+                    "previewFingerprint": preview.json()["previewFingerprint"],
                     "reason": "发布R2俗称规则",
                     "maxChunkSize": 32,
                 },
@@ -1286,7 +1309,7 @@ def test_phase_c_fastapi_four_actions_idempotency_publish_rollback_and_equivalen
                     "profileId": pid,
                     "candidateIds": ["cand_new_miss"],
                     "action": "reject",
-                    "operator": "reviewer_a",
+                    "expectedRowVersions": {'cand_new_miss': 1},
                     "reason": "试图篡改已发布决定",
                     "idempotencyKey": "idem_mut_pub",
                 },
@@ -1335,11 +1358,15 @@ def test_phase_c_fastapi_four_actions_idempotency_publish_rollback_and_equivalen
             commit_v4_chunk(store, profile_id=pid, profile_version=1, items=new_between, m2_release=rel_r2)
 
             # 4. POST /review/releases/rel_r1/rollback -> reverse delta recompute back to R1!
+            preview = await client.post("/desktop/product-intel/review/releases/preview", json={
+                "profileId":pid, "mode":"rollback", "baseReleaseId":"rel_r2", "targetReleaseId":"rel_r1"})
+            assert preview.status_code == 200, preview.text
             r_rb = await client.post(
                 "/desktop/product-intel/review/releases/rel_r1/rollback",
                 json={
                     "profileId": pid,
-                    "operator": "release_mgr",
+                    "baseReleaseId":"rel_r2", "idempotencyKey": "idem_rb", "asyncExecution": False,
+                    "previewFingerprint": preview.json()["previewFingerprint"],
                     "reason": "回滚验证旧版等价",
                     "maxChunkSize": 32,
                 },
@@ -1436,11 +1463,10 @@ def test_phase_c_mid_recompute_failure_maintenance_pause_resume_and_rollback(tmp
         publish_review_release(
             store,
             profile_id=pid,
-            base_release_id="rel_crash_r1",
+            **_preview_args(store, pid, release_snapshot=rel_r2_doc),
             release_snapshot=rel_r2_doc,
             operator="op_crash",
             reason="测试中途失败",
-            compiled=compiled,
             max_chunk_size=32,
             inject_chunk_error_hook=_fail_second_chunk,
         )
@@ -1456,6 +1482,7 @@ def test_phase_c_mid_recompute_failure_maintenance_pause_resume_and_rollback(tmp
 
     async def _check_503() -> None:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            client.headers["X-Product-Hub-CSRF"] = (await client.get("/desktop/product-intel/csrf-token")).json()["csrfToken"]
             r_g = await client.get(f"/desktop/product-intel/groups?profileId={pid}")
             assert r_g.status_code == 503
             assert r_g.json()["detail"]["code"] == "profile_maintenance"
@@ -1473,11 +1500,10 @@ def test_phase_c_mid_recompute_failure_maintenance_pause_resume_and_rollback(tmp
     res_resume = publish_review_release(
         store,
         profile_id=pid,
-        base_release_id="rel_crash_r1",
+        **_preview_args(store, pid, release_snapshot=rel_r2_doc),
         release_snapshot=rel_r2_doc,
         operator="op_crash",
         reason="续算恢复R2",
-        compiled=compiled,
         max_chunk_size=32,
     )
     assert res_resume["resumedFromJobId"] == mstate["maintenanceJobId"]
@@ -1510,11 +1536,10 @@ def test_phase_c_mid_recompute_failure_maintenance_pause_resume_and_rollback(tmp
         publish_review_release(
             store,
             profile_id=pid,
-            base_release_id="rel_crash_r2",
+            **_preview_args(store, pid, release_snapshot=rel_r3_doc),
             release_snapshot=rel_r3_doc,
             operator="op_crash",
             reason="测试R3中途失败后回滚",
-            compiled=compiled,
             max_chunk_size=32,
             inject_chunk_error_hook=_fail_second_chunk,
         )
@@ -1523,10 +1548,10 @@ def test_phase_c_mid_recompute_failure_maintenance_pause_resume_and_rollback(tmp
     rb_after_crash = rollback_review_release(
         store,
         profile_id=pid,
+        **_preview_args(store, pid, target_release_id="rel_crash_r2"),
         target_release_id="rel_crash_r2",
         operator="op_crash",
         reason="中止R3并回滚R2",
-        compiled=compiled,
         max_chunk_size=32,
     )
     assert rb_after_crash["toReleaseId"] == "rel_crash_r2"
@@ -1839,11 +1864,10 @@ def test_phase_c_rollback_restores_brand_only_invalidated_m1_slot_losslessly(tmp
     publish_review_release(
         store,
         profile_id=pid,
-        base_release_id="rel_bo_rb_r1",
+        **_preview_args(store, pid, release_snapshot=rel_r2_doc),
         release_snapshot=rel_r2_doc,
         operator="op_bo",
         reason="启用俗称限品牌",
-        compiled=compiled,
     )
     assert store.list_groups(profile_id=pid, attr_code="series")[0]["hitCount"] == 1
     rel_r2_c = load_m2_release(store.get_v4_release("rel_bo_rb_r2")["snapshot"], profile=compiled)
@@ -1854,10 +1878,10 @@ def test_phase_c_rollback_restores_brand_only_invalidated_m1_slot_losslessly(tmp
     rollback_review_release(
         store,
         profile_id=pid,
+        **_preview_args(store, pid, target_release_id="rel_bo_rb_r1"),
         target_release_id="rel_bo_rb_r1",
         operator="op_bo",
         reason="回滚验证无损还原",
-        compiled=compiled,
     )
     assert store.list_groups(profile_id=pid, attr_code="series")[0]["hitCount"] == 2
     eq1 = verify_release_equivalence_against_full_rebuild(store, compiled=compiled, target_release=rel_r1)
@@ -2182,7 +2206,6 @@ def test_phase_c_cli_scripts_end_to_end_synthetic(tmp_path: Path) -> None:
                 "cli_op",
                 "--reason",
                 "发布v2",
-                "--verify-equivalence",
                 "--out-report",
                 str(pub2),
             ]
@@ -2206,7 +2229,6 @@ def test_phase_c_cli_scripts_end_to_end_synthetic(tmp_path: Path) -> None:
                 "cli_op",
                 "--reason",
                 "回滚到v1",
-                "--verify-equivalence",
                 "--out-report",
                 str(rb1),
             ]
@@ -3160,6 +3182,7 @@ def test_phase_c_review_tables_sections_sorting_and_batch_decisions_cli(tmp_path
                     now,
                 ),
             )
+        store.refresh_candidate_sections(conn, pid, "b_tbl")
 
     out_json = tmp_path / "tbl_review.json"
     out_md = tmp_path / "tbl_review.md"

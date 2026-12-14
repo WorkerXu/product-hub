@@ -8,13 +8,14 @@ Subcommands:
 - `import-votes`: import 9B & 4B vote JSONLs and adjudicate agree/disagree/missing_vote/failed/abstain
 - `export-review`: export pending candidates into JSON & concise Markdown review tables
 - `decide`: submit batch review decisions with operator, reason, and idempotency key
-- `publish`: publish frozen release & execute 32-item in-place delta recomputation (+ optional equivalence check)
-- `rollback`: roll back profile to a historical release (+ optional equivalence check)
+- `publish`: publish frozen release & execute 32-item in-place delta recomputation (mandatory equivalence check)
+- `rollback`: roll back profile to a historical release (mandatory equivalence check)
 """
 
 from __future__ import annotations
 
 import argparse
+import uuid
 import asyncio
 import json
 from pathlib import Path
@@ -49,7 +50,7 @@ from product_intel.v4_review_release import (
     publish_review_release,
     rollback_review_release,
     submit_review_decisions,
-    verify_release_equivalence_against_full_rebuild,
+    preview_review_release,
 )
 from product_intel.v4_review_vote import (
     DEFAULT_MAX_TARGET_OPTIONS,
@@ -292,10 +293,13 @@ def _cmd_decide(args: argparse.Namespace) -> int:
         raw = json.loads(Path(args.decisions_json).expanduser().resolve().read_text(encoding="utf-8"))
         batches = raw if isinstance(raw, list) else [raw]
         for idx, b in enumerate(batches):
+            if "operatorType" in b or "operator_type" in b:
+                raise ValueError("operatorType is not a supported parameter")
             res = submit_review_decisions(
                 store,
                 profile_id=pid,
                 candidate_ids=list(b.get("candidateIds") or []),
+                expected_row_versions=b.get("expectedRowVersions"),
                 action=str(b.get("action") or args.action or "approve"),
                 target_concept_id=b.get("targetConceptId"),
                 rule_kind=b.get("ruleKind"),
@@ -342,19 +346,30 @@ def _cmd_publish(args: argparse.Namespace) -> int:
             snap = json.loads(Path(args.release_json).expanduser().resolve().read_text(encoding="utf-8"))
         cids = [c.strip() for c in args.candidate_ids.split(",") if c.strip()] if args.candidate_ids else None
         try:
+            base = args.base_release_id or store.get_profile_maintenance_state(pid)["activeReleaseId"]
+            fp = (
+                args.preview_fingerprint
+                or preview_review_release(
+                    store,
+                    profile_id=pid,
+                    base_release_id=base,
+                    target_release_id=args.release_id,
+                    candidate_ids=cids,
+                    release_snapshot=snap,
+                )["previewFingerprint"]
+            )
             rep = publish_review_release(
                 store,
                 profile_id=pid,
-                base_release_id=args.base_release_id,
+                base_release_id=base,
                 release_id=args.release_id,
                 candidate_ids=cids,
                 release_snapshot=snap,
                 operator=args.operator,
                 reason=args.reason,
-                compiled=compiled,
                 max_chunk_size=args.chunk_size,
-                verify_equivalence=bool(args.verify_equivalence),
-                equivalence_verifier=verify_release_equivalence_against_full_rebuild,
+                preview_fingerprint=fp,
+                idempotency_key=args.idempotency_key or uuid.uuid4().hex,
             )
         except ReviewEquivalenceError as exc:
             _write_optional_json(args.out_report, exc.report)
@@ -372,16 +387,23 @@ def _cmd_rollback(args: argparse.Namespace) -> int:
     try:
         pid, compiled = _ensure_profile(store, profile_id=args.profile_id, profile_dir=args.profile_dir)
         try:
+            base = store.get_profile_maintenance_state(pid)["activeReleaseId"]
+            fp = (
+                args.preview_fingerprint
+                or preview_review_release(
+                    store, profile_id=pid, mode="rollback", base_release_id=base, target_release_id=args.release_id
+                )["previewFingerprint"]
+            )
             rep = rollback_review_release(
                 store,
+                base_release_id=base,
                 profile_id=pid,
                 target_release_id=args.release_id,
                 operator=args.operator,
                 reason=args.reason,
-                compiled=compiled,
                 max_chunk_size=args.chunk_size,
-                verify_equivalence=bool(args.verify_equivalence),
-                equivalence_verifier=verify_release_equivalence_against_full_rebuild,
+                preview_fingerprint=fp,
+                idempotency_key=args.idempotency_key or uuid.uuid4().hex,
             )
         except ReviewEquivalenceError as exc:
             _write_optional_json(args.out_report, exc.report)
@@ -491,7 +513,7 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--rule-kind", default=None)
     pd.add_argument("--base-release-id", default=None)
     pd.add_argument("--operator", required=True)
-    pd.add_argument("--reason", required=True)
+    pd.add_argument("--reason", default="")
     pd.add_argument("--idempotency-key", required=True)
     pd.add_argument("--out-report", default=None)
     pd.set_defaults(func=_cmd_decide)
@@ -506,9 +528,10 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--release-json", default=None)
     pp.add_argument("--candidate-ids", default=None)
     pp.add_argument("--operator", required=True)
-    pp.add_argument("--reason", required=True)
+    pp.add_argument("--reason", default="")
     pp.add_argument("--chunk-size", type=int, default=32)
-    pp.add_argument("--verify-equivalence", action="store_true")
+    pp.add_argument("--preview-fingerprint")
+    pp.add_argument("--idempotency-key")
     pp.add_argument("--out-report", default=None)
     pp.set_defaults(func=_cmd_publish)
 
@@ -519,9 +542,10 @@ def build_parser() -> argparse.ArgumentParser:
     prb.add_argument("--profile-dir", default=None)
     prb.add_argument("--release-id", required=True)
     prb.add_argument("--operator", required=True)
-    prb.add_argument("--reason", required=True)
+    prb.add_argument("--reason", default="")
     prb.add_argument("--chunk-size", type=int, default=32)
-    prb.add_argument("--verify-equivalence", action="store_true")
+    prb.add_argument("--preview-fingerprint")
+    prb.add_argument("--idempotency-key")
     prb.add_argument("--out-report", default=None)
     prb.set_defaults(func=_cmd_rollback)
 

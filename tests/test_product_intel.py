@@ -948,6 +948,7 @@ async def test_rest_api_dataset_batch_and_auto_trigger(
     try:
         app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
         with TestClient(app) as tc:
+            tc.headers["X-Product-Hub-CSRF"] = tc.get("/desktop/product-intel/csrf-token").json()["csrfToken"]
             # Verify pi_* admin tools are NOT exposed on MCP
             hub_client = ProductHubClient(base_url="http://testserver", transport=_TestClientTransport(tc))
             mcp = create_mcp_server(client=hub_client)
@@ -1251,6 +1252,7 @@ def test_product_intel_group_edit_batch_delete_and_dataset_fields_api(tmp_path: 
 
     app = backend_server.create_desktop_app(data_dir=tmp_path / "pi_api_data", dist_dir=Path(__file__).resolve().parents[1] / "dist-web")
     with TestClient(app) as client:
+        client.headers["X-Product-Hub-CSRF"] = client.get("/desktop/product-intel/csrf-token").json()["csrfToken"]
         # 1. Seed emitted dataset records so /datasets/{name}/fields inspects real keys + image suggestions
         app.state.desktop_store.record_emitted_items(
             run_id="run_seed_fields",
@@ -2124,6 +2126,7 @@ def test_v2_idempotent_legacy_db_migration_and_tree_rest_api(tmp_path: Path):
     # Exercise all new REST API endpoints on the migrated database!
     app = create_desktop_app(data_dir=data_dir, dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as tc:
+        tc.headers["X-Product-Hub-CSRF"] = tc.get("/desktop/product-intel/csrf-token").json()["csrfToken"]
         r_tree = tc.get("/desktop/product-intel/profiles/prof_legacy_1/tree")
         assert r_tree.status_code == 200
         assert r_tree.json()["totalNodes"] == 1

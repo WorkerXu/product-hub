@@ -5,6 +5,10 @@ dataset batch jobs, and non-blocking Data Center auto-trigger hooks.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from contextlib import closing
+from time import perf_counter
+from threading import RLock
 import json
 import logging
 from pathlib import Path
@@ -174,6 +178,73 @@ class ProductIntelService:
         self._cancelled_jobs: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._profile_locks: dict[str, asyncio.Lock] = {}
+        self._cache_lock = RLock()
+        self._profile_cache = OrderedDict()
+        self._release_cache = OrderedDict()
+        self.set_change_callback(None)
+        from .v4_review_release import recover_review_jobs
+
+        recover_review_jobs(self.store)
+
+    def warm_review_caches(self) -> None:
+        """Preload only the most recently used queues that fit the profile cache."""
+        start = perf_counter()
+        with closing(self.store._open_readonly_conn()) as conn:
+            conn.execute("BEGIN")
+            ids = conn.execute("""SELECT id FROM pi_profiles AS p WHERE EXISTS (
+                SELECT 1 FROM pi_v4_review_candidate WHERE profile_id=p.id)
+                ORDER BY updated_at DESC LIMIT 4""").fetchall()
+            for row in reversed(ids):
+                try:
+                    self.review_context(conn, row[0])
+                except (ValueError, KeyError, OSError):
+                    logger.exception("Could not warm review profile %s", row[0])
+        logger.info("Review startup warmup: %d profiles in %.3f s", len(ids), perf_counter() - start)
+
+    def clear_v4_caches(self):
+        from .v4_lexicon import _LEXICON_CACHE, _LEXICON_LOCK
+        from .v4_review_vote import _TARGET_INDEX_CACHE, _TARGET_INDEX_LOCK
+
+        with self._cache_lock, _LEXICON_LOCK, _TARGET_INDEX_LOCK:
+            self._profile_cache.clear()
+            self._release_cache.clear()
+            _LEXICON_CACHE.clear()
+            _TARGET_INDEX_CACHE.clear()
+
+    def review_context(self, conn, profile_id):
+        """For queue reads and decisions only. Publication always recompiles in its transaction."""
+        from .v4_lexicon import load_v4_public_lexicon
+        from .v4_review_decisions import release_from_conn, ReviewNotFoundError
+        from .v4_profile import load_v4_profile_from_store
+
+        row = conn.execute(
+            """SELECT p.version,p.updated_at,p.active_release_id,r.release_digest
+            FROM pi_profiles p LEFT JOIN pi_v4_release r ON p.active_release_id=r.release_id
+            WHERE p.id=?""",
+            (profile_id,),
+        ).fetchone()
+        if not row:
+            raise ReviewNotFoundError(profile_id)
+        with self._cache_lock:
+            prefix = (profile_id, row[0], row[1])
+            for k, profile in self._profile_cache.items():
+                if k[:3] == prefix and load_v4_public_lexicon(profile.lexicon.bundle_dir) is profile.lexicon:
+                    self._profile_cache.move_to_end(k)
+                    break
+            else:
+                profile = load_v4_profile_from_store(self.store, profile_id, conn=conn)
+                self._profile_cache[(*prefix, profile.lexicon.manifest_sha256)] = profile
+                if len(self._profile_cache) > 4:
+                    self._profile_cache.popitem(last=False)
+            key = (*prefix, row[2], row[3], profile.lexicon.manifest_sha256)
+            release = self._release_cache.get(key)
+            if not release or load_v4_public_lexicon(release.lexicon.bundle_dir) is not release.lexicon:
+                release = release_from_conn(conn, profile, row[2])
+                self._release_cache[key] = release
+                if len(self._release_cache) > 8:
+                    self._release_cache.popitem(last=False)
+            self._release_cache.move_to_end(key)
+            return profile, release
 
     def _get_profile_lock(self, profile_id: str) -> asyncio.Lock:
         lock = self._profile_locks.get(profile_id)
@@ -186,7 +257,15 @@ class ProductIntelService:
         self._loop = loop
 
     def set_change_callback(self, cb: Callable[[str, str, str | None, dict[str, Any] | None], Any] | None) -> None:
-        self.store.set_change_callback(cb)
+        def notify(topic, action, entity_id, meta):
+            if action.startswith(("profile_", "attribute_", "tree_node_", "binding_", "group_", "groups_", "alias_")):
+                with self._cache_lock:
+                    self._profile_cache.clear()
+                    self._release_cache.clear()
+            if cb:
+                cb(topic, action, entity_id, meta)
+
+        self.store.set_change_callback(notify)
 
     def _build_model_client(self) -> ModelClient:
         settings = self.store.get_settings(include_secrets=True)

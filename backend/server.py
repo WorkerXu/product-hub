@@ -75,9 +75,9 @@ from backend.events import ChangeBroadcaster
 from backend.extension_bridge import ExtensionBridgeHub, _resolve_wake_lang
 from backend.http_probe import HttpProbeRequest, probe_http_endpoint
 from backend.plugin_routes import create_plugin_router
+from backend.review_auth import ReviewAuth
 from backend.product_intel_routes import create_product_intel_router
 from backend.ws_session_auth import (
-    WsSessionCookieManager,
     is_same_origin,
     parse_cookie_value,
 )
@@ -3503,8 +3503,12 @@ def create_desktop_app(
     dist_dir: str | Path | None = None,
     report_boot_stage: Callable[[str], None] | None = None,
     listen_port: int | None = None,
+    auth_mode: str | None = None,
+    proxy_secret: str | None = None,
+    listen_host: str | None = None,
 ) -> FastAPI:
     resolved_data = Path(data_dir or (APP_ROOT / "data")).resolve()
+    auth = ReviewAuth(resolved_data, auth_mode, proxy_secret, listen_host)
     resolved_dist = Path(dist_dir or (APP_ROOT / "dist-web")).resolve()
     if report_boot_stage is not None:
         report_boot_stage("database")
@@ -3629,6 +3633,7 @@ def create_desktop_app(
             )
             store.recover_interrupted_tasks()
             pi_service.bind_event_loop(asyncio.get_running_loop())
+            await asyncio.to_thread(pi_service.warm_review_caches)
             async with mcp_server.session_manager.run():
                 async with core_lifespan(app):
                     queue.start()
@@ -3660,7 +3665,7 @@ def create_desktop_app(
         dynamic_proxy_pool=dynamic_proxy_pool,
     )
     core_app.include_router(desktop_router)
-    core_app.include_router(create_product_intel_router(pi_service, desktop_store=store))
+    core_app.include_router(create_product_intel_router(pi_service, desktop_store=store, auth=auth))
     core_app.include_router(create_plugin_router(APP_ROOT))
     core_app.mount("/mcp", mcp_http_app, name="mcp")
 
@@ -3683,17 +3688,22 @@ def create_desktop_app(
     core_app.state.extension_hub = extension_hub
     core_app.state.change_broadcaster = broadcaster
     core_app.state.product_intel_service = pi_service
-    ws_cookie_auth = WsSessionCookieManager(store.data_dir)
+    ws_cookie_auth = auth.ws
     core_app.state.ws_cookie_auth = ws_cookie_auth
+    core_app.state.review_auth = auth
 
     @core_app.get("/_internal/auth/ws-cookie")
     async def verify_ws_session_cookie(request: Request) -> Response:
         auth_enabled = (request.headers.get("x-product-hub-auth-enabled") or "").strip()
-        if auth_enabled != "1":
+        if auth_enabled == "0":
             return Response(status_code=204)
         origin = request.headers.get("x-original-origin") or request.headers.get("origin")
         host = request.headers.get("x-original-host") or request.headers.get("host")
-        if not is_same_origin(origin, host):
+        try:
+            same_origin = is_same_origin(origin, host)
+        except ValueError:
+            same_origin = False
+        if not same_origin:
             return Response(status_code=401)
         token = parse_cookie_value(request.headers.get("cookie"))
         if ws_cookie_auth.verify_token(token) is None:
@@ -3713,34 +3723,6 @@ def create_desktop_app(
             effective_send = send
             if scope["type"] in ("http", "websocket"):
                 path = scope.get("path", "")
-                if scope["type"] == "http" and path != "/_internal/auth/ws-cookie":
-                    remote_user = ""
-                    cookie_header = ""
-                    forwarded_proto = ""
-                    for raw_k, raw_v in scope.get("headers") or ():
-                        k = raw_k.lower()
-                        if k == b"x-product-hub-remote-user":
-                            remote_user = raw_v.decode("latin-1").strip()
-                        elif k == b"cookie":
-                            cookie_header = raw_v.decode("latin-1")
-                        elif k == b"x-forwarded-proto":
-                            forwarded_proto = raw_v.decode("latin-1").strip().lower()
-                    if remote_user and ws_cookie_auth.needs_cookie_refresh(cookie_header, remote_user):
-                        secure_cookie = forwarded_proto == "https" or scope.get("scheme") == "https"
-                        set_cookie_bytes = ws_cookie_auth.build_set_cookie_header(
-                            remote_user,
-                            secure=secure_cookie,
-                        ).encode("ascii")
-
-                        async def send_with_ws_cookie(message):
-                            if message.get("type") == "http.response.start":
-                                headers = list(message.get("headers") or ())
-                                headers.append((b"set-cookie", set_cookie_bytes))
-                                message = {**message, "headers": headers}
-                            await send(message)
-
-                        effective_send = send_with_ws_cookie
-
                 if path.startswith("/api/actuator/"):
                     scope = dict(scope)
                     scope["path"] = path[len("/api/actuator"):]
@@ -3763,11 +3745,12 @@ def create_desktop_app(
                 ):
                     token = _editor_run.set(True)
                     try:
-                        await self.app_inner(scope, receive, effective_send)
+                        await auth.dispatch(scope, receive, effective_send, self.app_inner)
                     finally:
                         _editor_run.reset(token)
                     return
-            await self.app_inner(scope, receive, effective_send)
+                return await auth.dispatch(scope, receive, effective_send, self.app_inner)
+            await self.app_inner(scope, receive, send)
 
     core_app.add_middleware(PathRewriteMiddleware)
 
@@ -3806,6 +3789,7 @@ def main() -> None:
         data_dir=args.data_dir,
         dist_dir=args.dist_dir,
         listen_port=args.port,
+        listen_host=args.host,
     )
     uvicorn.run(
         app,
@@ -3813,6 +3797,8 @@ def main() -> None:
         port=args.port,
         log_level="info",
         timeout_graceful_shutdown=3,
+        proxy_headers=False,
+        forwarded_allow_ips="",
     )
 
 

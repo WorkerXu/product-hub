@@ -55,8 +55,9 @@ def test_is_same_origin_blocks_cswsh() -> None:
 
 
 def test_server_issues_ws_cookie_and_validates_auth_request_endpoint(tmp_path: Path) -> None:
-    app = create_desktop_app(data_dir=tmp_path)
-    with TestClient(app) as client:
+    secret = "ab" * 32
+    app = create_desktop_app(data_dir=tmp_path, auth_mode="proxy_authenticated", proxy_secret=secret)
+    with TestClient(app, headers={"X-Product-Hub-Proxy-Secret": secret}) as client:
         # 1. Request without trusted remote-user header never sets cookie
         r_anon = client.get("/api/actuator/health")
         assert r_anon.status_code == 200

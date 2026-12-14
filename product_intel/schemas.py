@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel as PydanticModel, ConfigDict, Field, StrictInt
+
+
+class BaseModel(PydanticModel):
+    model_config = ConfigDict(extra="forbid")
 
 ValueType = Literal["text", "enum", "numeric", "composite", "identifier"]
 ImagePolicy = Literal["never", "on_missing", "on_ambiguous", "always"]
@@ -334,33 +338,52 @@ class BatchRunDatasetRequest(BaseModel):
     triggerSource: str = "manual"
 
 
-class ReviewDecisionBatchRequest(BaseModel):
+class ReviewBatchRequest(BaseModel):
     profileId: str = Field(min_length=1)
-    candidateIds: list[str] = Field(min_length=1, max_length=2000)
+    candidateIds: list[str] = Field(min_length=1, max_length=500)
+    expectedRowVersions: dict[str, StrictInt]
+    baseReleaseId: str | None = None
+    reason: str = Field(default="", max_length=1000)
+    idempotencyKey: str = Field(min_length=1, max_length=160)
+
+
+class ReviewDecisionBatchRequest(ReviewBatchRequest):
     action: Literal["approve", "reject", "assign"]
     targetConceptId: str | None = None
     ruleKind: Literal["official", "synonym", "nickname"] | None = None
     applicableCategories: list[str] = Field(default_factory=list)
     allowedFields: list[str] = Field(default_factory=list)
-    baseReleaseId: str | None = None
-    operator: str = Field(min_length=1, max_length=120)
+
+
+class ReviewConceptRequest(ReviewBatchRequest):
+    attrCode: str = Field(min_length=1)
+    canonicalName: str = Field(min_length=1)
+    brandScope: str = ""
+    applicableCategories: list[str] = Field(min_length=1)
+    allowedFields: list[str] = Field(default_factory=list)
     reason: str = Field(min_length=1, max_length=1000)
-    idempotencyKey: str = Field(min_length=1, max_length=160)
+    baseReleaseId: str | None
 
 
-class ReviewReleasePublishRequest(BaseModel):
+class ReviewReleasePreviewRequest(BaseModel):
     profileId: str = Field(min_length=1)
-    baseReleaseId: str | None = None
-    releaseId: str | None = None
+    mode: Literal["publish", "rollback"]
+    baseReleaseId: str | None
+    targetReleaseId: str | None = None
     candidateIds: list[str] | None = None
-    releaseSnapshot: dict[str, Any] | None = None
-    operator: str = Field(min_length=1, max_length=120)
-    reason: str = Field(min_length=1, max_length=1000)
-    maxChunkSize: int = Field(default=32, ge=1, le=256)
+    exactPreviewMaxItems: int = Field(default=20000, ge=1, le=20000)
 
 
 class ReviewReleaseRollbackRequest(BaseModel):
     profileId: str = Field(min_length=1)
-    operator: str = Field(min_length=1, max_length=120)
-    reason: str = Field(min_length=1, max_length=1000)
-    maxChunkSize: int = Field(default=32, ge=1, le=256)
+    baseReleaseId: str | None
+    previewFingerprint: str = Field(min_length=1)
+    idempotencyKey: str = Field(min_length=1, max_length=160)
+    reason: str = Field(default="", max_length=1000)
+    asyncExecution: bool = True
+    maxChunkSize: int = Field(default=32, ge=1, le=32)
+
+
+class ReviewReleasePublishRequest(ReviewReleaseRollbackRequest):
+    releaseId: str | None = None
+    candidateIds: list[str] | None = None

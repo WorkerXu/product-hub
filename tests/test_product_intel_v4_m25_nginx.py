@@ -1,0 +1,239 @@
+"""T2 integration. Real TCP peer, Basic Auth, nginx auth_request and WebSocket upgrade."""
+
+import base64
+import hashlib
+from pathlib import Path
+import socket
+import subprocess
+import threading
+import time
+
+import httpx
+import pytest
+import uvicorn
+from fastapi import Request, WebSocket
+from websockets.sync.client import connect
+from websockets.exceptions import InvalidStatus
+
+from backend.server import create_desktop_app
+from test_product_intel_v4_m25_review import setup, batch, ROOT, API, ok
+
+SECRET = "ab" * 32
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def nginx_config(root, port, up):
+    def proxy(location, **kw):
+        user = "$remote_user" if location == "/" else ""
+        internal = location == "= /_internal/auth/ws-cookie"
+        ws = location == "/ws/"
+        trusted = internal or ws or location == "/"
+        config = kw.get("config", "")
+        headers = {
+            "X-Product-Hub-Proxy-Secret": SECRET if trusted else "",
+            "X-Product-Hub-Remote-User": user,
+            "X-Product-Hub-Auth-Enabled": "1" if internal else "",
+            "Host": "$http_host",
+            "X-Forwarded-Host": "$http_host",
+            "X-Forwarded-Proto": "$scheme",
+            "X-Forwarded-For": "$http_cf_connecting_ip",
+            "X-Real-IP": "$remote_addr",
+            "X-Original-Host": "$http_host" if internal else "",
+            "X-Original-Origin": "$http_origin" if internal else "",
+            "Forwarded": "",
+            "Authorization": "$http_authorization" if location == "/mcp" else "",
+        }
+        if ws:
+            headers.update(Upgrade="$http_upgrade", Connection="upgrade")
+        if internal:
+            headers["Content-Length"] = ""
+        lines = "\n".join(f'proxy_set_header {h} "{v}";' for h, v in headers.items())
+        return f"location {location} {{ {config} {lines} proxy_http_version 1.1; proxy_pass http://127.0.0.1:{up}; }}"
+
+    return f"""worker_processes 1;
+    pid {root}/nginx.pid;
+    error_log {root}/error.log;
+    events {{ worker_connections 64; }}
+    http {{
+      access_log off;
+      client_body_temp_path {root}/body;
+      proxy_temp_path {root}/proxy;
+      fastcgi_temp_path {root}/fastcgi;
+      scgi_temp_path {root}/scgi;
+      uwsgi_temp_path {root}/uwsgi;
+      server {{ listen 127.0.0.1:{port};
+        {proxy("/", config=f'auth_basic "Test"; auth_basic_user_file {root}/users;')}
+        {proxy("= /_internal/auth/ws-cookie", config="internal; proxy_pass_request_body off;")}
+        {proxy("/ws/", config="auth_request /_internal/auth/ws-cookie;")}
+        {proxy("/mcp")}
+        {proxy("= /favicon.ico")}
+      }}
+    }}"""
+
+
+def test_auth_modes(tmp_path):
+    for mode, secret, host in (
+        ("local_unauthenticated", None, "0.0.0.0"),
+        ("proxy_authenticated", "short", "127.0.0.1"),
+        ("proxy_authenticated", "", "127.0.0.1"),
+        ("typo", None, "localhost"),
+    ):
+        with pytest.raises(ValueError):
+            create_desktop_app(tmp_path, auth_mode=mode, proxy_secret=secret, listen_host=host)
+
+
+def test_nginx_auth_chain(tmp_path, monkeypatch):
+    nginx = Path("/usr/sbin/nginx")
+    assert nginx.is_file()
+    for name, val in (
+        ("REVIEWERS", "alice,bob,bot"),
+        ("RELEASERS", "alice"),
+        ("AI_OPERATORS", "bot"),
+        ("REVIEW_VIEWERS", ""),
+    ):
+        monkeypatch.setenv("PRODUCT_HUB_" + name, val)
+    store, pid, *_ = setup(tmp_path)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "favicon.ico").write_bytes(b"icon")
+    app = create_desktop_app(store.data_dir, dist, auth_mode="proxy_authenticated", proxy_secret=SECRET)
+
+    @app.get("/_test/peer")
+    def peer(request: Request):
+        return [request.client.host, request.headers.get("x-forwarded-for")]
+
+    @app.websocket("/ws/m25")
+    async def handshake(ws: WebSocket):
+        await ws.accept()
+        await ws.send_text("ok")
+        await ws.close()
+
+    up, port = free_port(), free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=up,
+            proxy_headers=False,
+            forwarded_allow_ips="",
+            log_level="error",
+            timeout_graceful_shutdown=1,
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    digest = base64.b64encode(hashlib.sha1(b"fiction").digest()).decode()
+    (tmp_path / "users").write_text("".join(f"{name}:{{SHA}}{digest}\n" for name in ("alice", "bob", "bot", "viewer")))
+    cfg = tmp_path / "nginx.conf"
+    cfg.write_text(nginx_config(tmp_path, port, up))
+    thread.start()
+    proc = subprocess.Popen([str(nginx), "-c", str(cfg), "-p", str(tmp_path), "-g", "daemon off;"])
+    url = f"http://127.0.0.1:{port}"
+    backend = f"http://127.0.0.1:{up}"
+    spoof = {
+        "X-Product-Hub-Remote-User": "alice",
+        "X-Product-Hub-Proxy-Secret": "bad",
+        "X-Product-Hub-Auth-Enabled": "0",
+        "CF-Connecting-IP": "203.0.113.10",
+        "X-Forwarded-For": "203.0.113.10",
+    }
+
+    def browser(name):
+        c = httpx.Client(base_url=url, auth=(name, "fiction"), trust_env=False, headers=spoof)
+        token = ok(c.get("/api/actuator" + ROOT + "/csrf-token"))["csrfToken"]
+        c.headers.update({"X-Product-Hub-CSRF": token, "Origin": url, "Sec-Fetch-Site": "same-origin"})
+        return c
+
+    clients = []
+    try:
+        for _ in range(500):
+            if server.started and proc.poll() is None:
+                break
+            time.sleep(0.01)
+        assert server.started and proc.poll() is None
+        assert httpx.get(url + ROOT + "/csrf-token", headers=spoof).status_code == 401
+        for path in (ROOT + "/csrf-token", "/_internal/auth/ws-cookie"):
+            for headers in (spoof, {}):
+                r = httpx.get(backend + path, headers=headers)
+                assert r.status_code == 401 and "set-cookie" not in r.headers
+        assert httpx.get(url + "/favicon.ico", headers=spoof).content == b"icon"
+        with httpx.stream("GET", url + "/mcp", headers=spoof) as response:
+            assert response.status_code == 200
+        clients.extend(browser(name) for name in ("alice", "bob", "bot", "viewer"))
+        alice, bob, bot, viewer = clients
+        assert ok(alice.get("/_test/peer")) == ["127.0.0.1", "203.0.113.10"]
+        assert ok(bob.get(API + "/status", params={"profileId": pid}))["operator"]["currentOperator"] == "bob"
+        assert app.state.ws_cookie_auth.verify_token(alice.cookies["ph_ws_session"])[0] == "alice"
+        wsurl = url.replace("http:", "ws:") + "/ws/m25"
+        with connect(
+            wsurl,
+            origin=url,
+            additional_headers={"Cookie": "ph_ws_session=" + alice.cookies["ph_ws_session"]},
+            proxy=None,
+        ) as ws:
+            assert ws.recv() == "ok"
+        with pytest.raises(InvalidStatus):
+            connect(wsurl, origin=url, additional_headers={"Cookie": "ph_ws_session=fake"}, proxy=None)
+        for token in ("fake", app.state.ws_cookie_auth.issue_token("alice", now=1), bob.cookies["ph_ws_session"]):
+            r = alice.get(ROOT + "/csrf-token", headers={"Cookie": "ph_ws_session=" + token})
+            assert r.status_code == 401 and "set-cookie" not in r.headers
+        payload = dict(**batch(pid), action="approve")
+        path = API + "/decisions"
+        for override in (
+            {"Origin": "null"},
+            {"Origin": "https://foreign.invalid"},
+            {"Sec-Fetch-Site": "cross-site"},
+            {"X-Product-Hub-CSRF": ""},
+            {"X-Product-Hub-CSRF": "fake"},
+        ):
+            ok(alice.post(path, json=payload, headers=override), 403)
+        for t, code in (
+            (bob.cookies["ph_csrf_token"], "csrf_subject_mismatch"),
+            ("fake", "csrf_token_invalid"),
+            (app.state.review_auth.issue(hashlib.sha256(b"proxy:alice").hexdigest()[:32], 0), "csrf_token_invalid"),
+        ):
+            result = alice.post(path, json=payload, headers={"Cookie": "ph_csrf_token=" + t, "X-Product-Hub-CSRF": t})
+            assert ok(result, 403)["detail"]["code"] == code
+        # Refresh an expired CSRF credential without replaying a write.
+        expired = app.state.review_auth.issue(hashlib.sha256(b"proxy:alice").hexdigest()[:32], 0)
+        fresh = ok(alice.get(ROOT + "/csrf-token", headers={"Cookie": "ph_csrf_token=" + expired}))["csrfToken"]
+        assert fresh != expired and fresh == alice.cookies["ph_csrf_token"]
+        alice.headers["X-Product-Hub-CSRF"] = fresh
+        assert ok(alice.post(path, json=payload, headers={"Cookie": ""}), 403)["detail"]["code"] == "csrf_token_invalid"
+        monkeypatch.setenv("PRODUCT_HUB_REVIEW_VIEWERS", "bob")
+        ok(viewer.get(API + "/status", params={"profileId": pid}), 403)
+        monkeypatch.setenv("PRODUCT_HUB_REVIEW_VIEWERS", "")
+        ok(viewer.post(path, json=payload), 403)
+        ok(bob.post(API + "/releases", json={}), 403)
+        monkeypatch.setenv("PRODUCT_HUB_RELEASERS", "")
+        ok(alice.post(API + "/releases", json={}), 403)
+        monkeypatch.setenv("PRODUCT_HUB_REVIEWERS", "")
+        ok(alice.post(path, json=payload), 403)
+        monkeypatch.setenv("PRODUCT_HUB_REVIEWERS", "alice,bot")
+        for i in (1, 2, 3):
+            r = bot.post(path, json=dict(**batch(pid, ids=[f"c{i}"]), action="approve"))
+            assert ok(r, 403)["detail"]["code"] == "ai_approval_restricted_section"
+        ok(bot.post(path, json=payload))
+        assert store.get_review_candidate("c0")["spotCheckStatus"] == "pending_spot_check"
+        check = batch(pid, version=2, key="check")
+        assert ok(bot.post(API + "/spot-check", json=check), 403)["detail"]["code"] == "ai_spot_check_forbidden"
+        ok(alice.post(API + "/spot-check", json=check))
+        assert (
+            ok(alice.post(path, json=dict(**batch(pid, ids=["c1"], key="human"), action="approve")))["operator"]
+            == "alice"
+        )
+        with store._connect() as db:
+            db.execute("UPDATE pi_profiles SET maintenance_job_id='failed' WHERE id=?", (pid,))
+        ok(alice.post(path, json=payload), 503)
+    finally:
+        for c in clients:
+            c.close()
+        proc.terminate()
+        proc.wait(timeout=5)
+        server.should_exit = True
+        thread.join(timeout=10)
+        store.close()
