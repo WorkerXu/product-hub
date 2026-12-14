@@ -45,6 +45,7 @@ from product_intel.v4_review_miner import (
     mine_candidates_from_store_items,
 )
 from product_intel.v4_review_release import (
+    ReviewEquivalenceError,
     publish_review_release,
     rollback_review_release,
     submit_review_decisions,
@@ -334,61 +335,63 @@ def _cmd_decide(args: argparse.Namespace) -> int:
 
 def _cmd_publish(args: argparse.Namespace) -> int:
     store = ProductIntelStore(args.store_dir)
-    pid, compiled = _ensure_profile(store, profile_id=args.profile_id, profile_dir=args.profile_dir)
-    snap = None
-    if args.release_json:
-        snap = json.loads(Path(args.release_json).expanduser().resolve().read_text(encoding="utf-8"))
-    cids = [c.strip() for c in args.candidate_ids.split(",") if c.strip()] if args.candidate_ids else None
-    rep = publish_review_release(
-        store,
-        profile_id=pid,
-        base_release_id=args.base_release_id,
-        release_id=args.release_id,
-        candidate_ids=cids,
-        release_snapshot=snap,
-        operator=args.operator,
-        reason=args.reason,
-        compiled=compiled,
-        max_chunk_size=args.chunk_size,
-    )
-    if args.verify_equivalence:
-        target_rel = load_m2_release(store.get_v4_release(rep["toReleaseId"])["snapshot"], profile=compiled)
-        rep["equivalenceCheck"] = verify_release_equivalence_against_full_rebuild(
-            store,
-            compiled=compiled,
-            target_release=target_rel,
-            max_chunk_size=args.chunk_size,
-        )
-    _write_optional_json(args.out_report, rep)
-    print(json.dumps(rep, ensure_ascii=False, indent=2))
-    store.close()
-    return 0
+    try:
+        pid, compiled = _ensure_profile(store, profile_id=args.profile_id, profile_dir=args.profile_dir)
+        snap = None
+        if args.release_json:
+            snap = json.loads(Path(args.release_json).expanduser().resolve().read_text(encoding="utf-8"))
+        cids = [c.strip() for c in args.candidate_ids.split(",") if c.strip()] if args.candidate_ids else None
+        try:
+            rep = publish_review_release(
+                store,
+                profile_id=pid,
+                base_release_id=args.base_release_id,
+                release_id=args.release_id,
+                candidate_ids=cids,
+                release_snapshot=snap,
+                operator=args.operator,
+                reason=args.reason,
+                compiled=compiled,
+                max_chunk_size=args.chunk_size,
+                verify_equivalence=bool(args.verify_equivalence),
+                equivalence_verifier=verify_release_equivalence_against_full_rebuild,
+            )
+        except ReviewEquivalenceError as exc:
+            _write_optional_json(args.out_report, exc.report)
+            print(json.dumps(exc.report, ensure_ascii=False, indent=2))
+            return 1
+        _write_optional_json(args.out_report, rep)
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        store.close()
 
 
 def _cmd_rollback(args: argparse.Namespace) -> int:
     store = ProductIntelStore(args.store_dir)
-    pid, compiled = _ensure_profile(store, profile_id=args.profile_id, profile_dir=args.profile_dir)
-    rep = rollback_review_release(
-        store,
-        profile_id=pid,
-        target_release_id=args.release_id,
-        operator=args.operator,
-        reason=args.reason,
-        compiled=compiled,
-        max_chunk_size=args.chunk_size,
-    )
-    if args.verify_equivalence:
-        target_rel = load_m2_release(store.get_v4_release(rep["toReleaseId"])["snapshot"], profile=compiled)
-        rep["equivalenceCheck"] = verify_release_equivalence_against_full_rebuild(
-            store,
-            compiled=compiled,
-            target_release=target_rel,
-            max_chunk_size=args.chunk_size,
-        )
-    _write_optional_json(args.out_report, rep)
-    print(json.dumps(rep, ensure_ascii=False, indent=2))
-    store.close()
-    return 0
+    try:
+        pid, compiled = _ensure_profile(store, profile_id=args.profile_id, profile_dir=args.profile_dir)
+        try:
+            rep = rollback_review_release(
+                store,
+                profile_id=pid,
+                target_release_id=args.release_id,
+                operator=args.operator,
+                reason=args.reason,
+                compiled=compiled,
+                max_chunk_size=args.chunk_size,
+                verify_equivalence=bool(args.verify_equivalence),
+                equivalence_verifier=verify_release_equivalence_against_full_rebuild,
+            )
+        except ReviewEquivalenceError as exc:
+            _write_optional_json(args.out_report, exc.report)
+            print(json.dumps(exc.report, ensure_ascii=False, indent=2))
+            return 1
+        _write_optional_json(args.out_report, rep)
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        store.close()
 
 
 def build_parser() -> argparse.ArgumentParser:

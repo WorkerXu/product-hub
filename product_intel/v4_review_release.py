@@ -40,6 +40,7 @@ from product_intel.v4_grouping import (
     _attr_granularity,
     _passes_protected_feature_guard,
     apply_v4_m2_grouping,
+    normalize_oov_evidence_surface,
     restore_m1_base_attributes,
 )
 from product_intel.v4_ledger import (
@@ -74,6 +75,15 @@ class ReviewConflictError(ValueError):
 
 class ReviewValidationError(ValueError):
     """Raised when review decision or release parameters fail semantic validation (HTTP 422)."""
+
+
+class ReviewEquivalenceError(RuntimeError):
+    """Raised when `--verify-equivalence` detects drift against full CPU rebuild."""
+
+    def __init__(self, message: str, *, report: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.report = report
+        self.equivalence_check = dict(report.get("equivalenceCheck") or {})
 
 
 def _canonical_json(obj: Any) -> str:
@@ -529,6 +539,7 @@ def submit_review_decisions(
 def _rule_sig(r: Any) -> tuple[Any, ...]:
     return (
         r.target_concept_id,
+        r.target_canonical_name,
         r.target_group_scope_key,
         r.rule_kind,
         tuple(sorted(r.applicable_categories)),
@@ -658,8 +669,10 @@ def _find_affected_item_keys_conn(
     scanned = 0
     breakdown = {
         "fromRetiredOrRedirectedObs": 0,
+        "fromPendingOrExistingAliasObs": 0,
         "fromEquivalenceObs": 0,
         "fromBrandOnlyScan": 0,
+        "fromRuleOovScan": 0,
         "fromNewRuleSourceScan": 0,
         "fromInterruptedRecovery": 0,
         "fromFullScan": 0,
@@ -683,6 +696,45 @@ def _find_affected_item_keys_conn(
         breakdown["fromFullScan"] = len(rows)
         return sorted(affected), scanned, breakdown
 
+    lex_t = target_release.lexicon
+
+    def _collect_obs_for_alias_ids(
+        alias_ids: set[str],
+        *,
+        breakdown_key: str,
+        allowed_brands: set[str] | None = None,
+    ) -> None:
+        if not alias_ids:
+            return
+        aid_list = sorted(alias_ids)
+        for off in range(0, len(aid_list), 400):
+            sl = aid_list[off : off + 400]
+            ph = ",".join("?" for _ in sl)
+            if allowed_brands is None:
+                obs_rows = conn.execute(
+                    f"SELECT DISTINCT item_key FROM pi_item_observations WHERE profile_id = ? AND alias_id IN ({ph})",
+                    [profile_id, *sl],
+                ).fetchall()
+            else:
+                b_list = sorted(allowed_brands)
+                ph_b = ",".join("?" for _ in b_list)
+                obs_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT o.item_key
+                    FROM pi_item_observations o
+                    JOIN pi_items i ON i.profile_id = o.profile_id AND i.item_key = o.item_key
+                    WHERE o.profile_id = ?
+                      AND o.alias_id IN ({ph})
+                      AND (i.canonical_brand IN ({ph_b}) OR i.canonical_brand IS NULL)
+                    """,
+                    [profile_id, *sl, *b_list],
+                ).fetchall()
+            for orow in obs_rows:
+                ik = str(orow["item_key"])
+                if ik not in affected:
+                    affected.add(ik)
+                    breakdown[breakdown_key] += 1
+
     # Path 1a: Retired or redirected rules -> reverse lookup via pi_attr_aliases + pi_item_observations
     rem_rules = diff["removedOrChangedRules"]
     if rem_rules:
@@ -696,19 +748,92 @@ def _find_affected_item_keys_conn(
                 (profile_id, r.attr_code, r.alias_scope_key, r.normalized_surface),
             ).fetchall():
                 rem_alias_ids.add(str(arow["id"]))
-        if rem_alias_ids:
-            aid_list = sorted(rem_alias_ids)
-            for off in range(0, len(aid_list), 400):
-                sl = aid_list[off : off + 400]
-                ph = ",".join("?" for _ in sl)
-                for orow in conn.execute(
-                    f"SELECT DISTINCT item_key FROM pi_item_observations WHERE profile_id = ? AND alias_id IN ({ph})",
-                    [profile_id, *sl],
+        _collect_obs_for_alias_ids(rem_alias_ids, breakdown_key="fromRetiredOrRedirectedObs")
+
+    # Path 1a-add: Added or modified rules -> reverse lookup existing & pending aliases using canonical R9.1 normalization
+    # Covers exact alias key hits, brand-scoped rules over unscoped pending aliases, narrowing suppression, and format variants.
+    add_rules = diff["addedOrChangedRules"]
+    all_changed_rules = [*add_rules, *rem_rules]
+    if all_changed_rules:
+        exact_scope_aids: set[str] = set()
+        unscoped_aid_brands: dict[str, set[str]] = defaultdict(set)
+
+        # 1) Indexed exact-key lookup for added/modified rules (unfiltered by category/field!)
+        for r in add_rules:
+            for arow in conn.execute(
+                """
+                SELECT id FROM pi_attr_aliases
+                WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias = ?
+                """,
+                (profile_id, r.attr_code, r.alias_scope_key, r.normalized_surface),
+            ).fetchall():
+                exact_scope_aids.add(str(arow["id"]))
+            if r.alias_scope_key:
+                # Brand-scoped rule on an unscoped attr (e.g. shared style/material) can absorb/block scope_key='' pending alias
+                for arow in conn.execute(
+                    """
+                    SELECT id FROM pi_attr_aliases
+                    WHERE profile_id = ? AND attr_code = ? AND scope_key = '' AND normalized_alias = ?
+                    """,
+                    (profile_id, r.attr_code, r.normalized_surface),
                 ).fetchall():
-                    ik = str(orow["item_key"])
-                    if ik not in affected:
-                        affected.add(ik)
-                        breakdown["fromRetiredOrRedirectedObs"] += 1
+                    unscoped_aid_brands[str(arow["id"])].add(r.brand_scope)
+
+        # 2) Format-normalized sweep over pending aliases for affected attr_codes via target_release.lexicon.normalize
+        rule_surfs_by_attr_scope: dict[tuple[str, str], set[str]] = defaultdict(set)
+        brand_rule_surfs_by_attr: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+        affected_attr_codes = sorted({r.attr_code for r in all_changed_rules})
+        for r in all_changed_rules:
+            rule_surfs_by_attr_scope[(r.attr_code, r.alias_scope_key)].add(r.normalized_surface)
+            if r.brand_scope:
+                brand_rule_surfs_by_attr[r.attr_code][r.normalized_surface].add(r.brand_scope)
+
+        for off in range(0, len(affected_attr_codes), 400):
+            ac_sl = affected_attr_codes[off : off + 400]
+            ph_ac = ",".join("?" for _ in ac_sl)
+            for arow in conn.execute(
+                f"""
+                SELECT a.id, a.attr_code, a.scope_key, a.normalized_alias, a.raw_alias
+                FROM pi_attr_aliases a
+                LEFT JOIN pi_attr_groups g ON g.id = a.group_id
+                WHERE a.profile_id = ?
+                  AND a.attr_code IN ({ph_ac})
+                  AND (a.rule_kind = 'pending_oov' OR g.status = 'pending')
+                """,
+                [profile_id, *ac_sl],
+            ).fetchall():
+                aid = str(arow["id"])
+                ac = str(arow["attr_code"])
+                sk = str(arow["scope_key"] or "")
+                cand_norms: set[str] = set()
+                na = lex_t.normalize(str(arow["normalized_alias"] or ""), attr_code=ac)
+                if na:
+                    cand_norms.add(na)
+                nr = lex_t.normalize(str(arow["raw_alias"] or ""), attr_code=ac)
+                if nr:
+                    cand_norms.add(nr)
+                if not cand_norms:
+                    continue
+                if cand_norms & rule_surfs_by_attr_scope.get((ac, sk), set()):
+                    exact_scope_aids.add(aid)
+                if sk == "" and ac in brand_rule_surfs_by_attr:
+                    bmap = brand_rule_surfs_by_attr[ac]
+                    for cn in cand_norms:
+                        if cn in bmap:
+                            unscoped_aid_brands[aid].update(bmap[cn])
+
+        _collect_obs_for_alias_ids(exact_scope_aids, breakdown_key="fromPendingOrExistingAliasObs")
+        if unscoped_aid_brands:
+            aids_by_brand_set: dict[frozenset[str], set[str]] = defaultdict(set)
+            for aid, bset in unscoped_aid_brands.items():
+                if aid not in exact_scope_aids and bset:
+                    aids_by_brand_set[frozenset(bset)].add(aid)
+            for bset_f, aids in aids_by_brand_set.items():
+                _collect_obs_for_alias_ids(
+                    aids,
+                    breakdown_key="fromPendingOrExistingAliasObs",
+                    allowed_brands=set(bset_f),
+                )
 
     # Path 1b: Changed equivalence concept IDs -> groups -> aliases -> observations
     eq_cids = sorted(diff["changedEquivalenceConceptIds"])
@@ -767,7 +892,6 @@ def _find_affected_item_keys_conn(
                         affected.add(ik)
                         breakdown["fromBrandOnlyScan"] += 1
         # Also scan items whose bound fields or attributes contain any changed brand-only surface
-        lex_t = target_release.lexicon
         cur = conn.execute(
             f"SELECT item_key, bound_fields_json, attributes_json FROM pi_items WHERE {eff_item_where}",
             (profile_id,),
@@ -788,13 +912,73 @@ def _find_affected_item_keys_conn(
                 affected.add(ik)
                 breakdown["fromBrandOnlyScan"] += 1
 
-    # Path 2: Added or modified rules -> scan pi_items indexed by (profile_id, routed_category, canonical_brand)
-    add_rules = diff["addedOrChangedRules"]
-    if add_rules:
-        lex_t = target_release.lexicon
-        # Group added rules by (brand_scope) so brand-scoped rules only scan matching brand items!
+    # Path 2a: OOV evidence scan for ALL added/modified/removed rules WITHOUT category/field narrowing filters.
+    # Catches format-normalized OOV absorption (scalar + multi-value), narrowed-rule pending suppression on publish,
+    # and pending restoration on rollback (including previously suppressed or deduplicated OOVs).
+    if all_changed_rules:
+        oov_surfs_by_brand: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+        for r in all_changed_rules:
+            oov_surfs_by_brand[r.brand_scope][r.attr_code].add(r.normalized_surface)
+
+        for b_scope, surfs_by_attr in oov_surfs_by_brand.items():
+            oov_clauses = [
+                eff_item_where,
+                "oov_evidences_json IS NOT NULL",
+                "oov_evidences_json != ''",
+                "oov_evidences_json != '[]'",
+            ]
+            oov_params: list[Any] = [profile_id]
+            if b_scope:
+                oov_clauses.append("(canonical_brand = ? OR canonical_brand IS NULL)")
+                oov_params.append(b_scope)
+            cur_oov = conn.execute(
+                f"SELECT item_key, oov_evidences_json FROM pi_items WHERE {' AND '.join(oov_clauses)}",
+                oov_params,
+            )
+            for row in cur_oov:
+                scanned += 1
+                ik = str(row["item_key"])
+                if ik in affected:
+                    continue
+                oov_evs = _safe_json_loads(row["oov_evidences_json"], [])
+                if not isinstance(oov_evs, list) or not oov_evs:
+                    continue
+                hit_oov = False
+                for ev in oov_evs:
+                    if not isinstance(ev, Mapping):
+                        continue
+                    ev_ac = str(ev.get("attrCode") or "").strip()
+                    target_surfs = surfs_by_attr.get(ev_ac)
+                    if not target_surfs:
+                        continue
+                    ev_ns = normalize_oov_evidence_surface(ev, lexicon=lex_t, attr_code=ev_ac)
+                    if ev_ns and ev_ns in target_surfs:
+                        hit_oov = True
+                        break
+                if hit_oov:
+                    affected.add(ik)
+                    breakdown["fromRuleOovScan"] += 1
+
+    # Path 2b: Bound-field scan for added/modified rules (plus conflict-unblock removed rules)
+    # Indexed by (profile_id, routed_category, canonical_brand) to catch prior MISSING / dual-slot items.
+    field_scan_rules: list[Any] = list(add_rules)
+    if rem_rules:
+        seen_fkeys = {(r.attr_code, r.alias_scope_key, r.normalized_surface) for r in field_scan_rules}
+        for r in rem_rules:
+            # Removing a rule can unblock a competing rule in target_release that previously abstained on conflict
+            if (
+                (r.attr_code, r.brand_scope) in target_release.rules_by_attr_brand
+                or (r.attr_code, "") in target_release.rules_by_attr_brand
+            ):
+                fk_r = (r.attr_code, r.alias_scope_key, r.normalized_surface)
+                if fk_r not in seen_fkeys:
+                    seen_fkeys.add(fk_r)
+                    field_scan_rules.append(r)
+
+    if field_scan_rules:
+        # Group rules by brand_scope so brand-scoped rules only scan matching brand items!
         rules_by_brand: dict[str, list[Any]] = defaultdict(list)
-        for r in add_rules:
+        for r in field_scan_rules:
             rules_by_brand[r.brand_scope].append(r)
 
         for b_scope, r_list in rules_by_brand.items():
@@ -813,13 +997,13 @@ def _find_affected_item_keys_conn(
                 params.extend(cat_union)
             where_sql = " AND ".join(clauses)
 
-            # Precompute rules by attr_code and first-char lookup for fast matching
+            # Precompute rules by attr_code
             rules_by_attr: dict[str, list[Any]] = defaultdict(list)
             for r in r_list:
                 rules_by_attr[r.attr_code].append(r)
 
             cur = conn.execute(
-                f"SELECT item_key, routed_category, bound_fields_json, oov_evidences_json FROM pi_items WHERE {where_sql}",
+                f"SELECT item_key, routed_category, bound_fields_json FROM pi_items WHERE {where_sql}",
                 params,
             )
             for row in cur:
@@ -828,50 +1012,31 @@ def _find_affected_item_keys_conn(
                 if ik in affected:
                     continue
                 cat = str(row["routed_category"] or "")
-                oov_evs = _safe_json_loads(row["oov_evidences_json"], [])
                 field_texts = _safe_json_loads(row["bound_fields_json"], {})
-                if not isinstance(field_texts, Mapping):
-                    field_texts = {}
+                if not isinstance(field_texts, Mapping) or not field_texts:
+                    continue
 
                 hit = False
-                # Check OOV evidences first
-                if isinstance(oov_evs, list) and oov_evs:
-                    for ev in oov_evs:
-                        if not isinstance(ev, Mapping):
+                for ac, ac_rules in rules_by_attr.items():
+                    applicable_r = [r for r in ac_rules if (not r.applicable_categories or cat in r.applicable_categories)]
+                    if not applicable_r:
+                        continue
+                    for fk, fv in field_texts.items():
+                        if not fv:
                             continue
-                        ev_ac = str(ev.get("attrCode") or "")
-                        ev_ns = str(ev.get("normalizedSurface") or "")
-                        ev_sf = str(ev.get("sourceField") or "")
-                        for r in rules_by_attr.get(ev_ac, ()):
-                            if ev_ns == r.normalized_surface and target_release.rule_matches_context(
-                                r, category=cat, source_field=ev_sf
+                        norm_fv = lex_t.normalize(str(fv), attr_code=ac)
+                        if not norm_fv:
+                            continue
+                        for r in applicable_r:
+                            if r.normalized_surface in norm_fv and target_release.rule_matches_context(
+                                r, category=cat, source_field=str(fk)
                             ):
                                 hit = True
                                 break
                         if hit:
                             break
-                # Check bound fields (catches prior MISSING / style-occupied dual-slot items!)
-                if not hit and field_texts:
-                    for ac, ac_rules in rules_by_attr.items():
-                        applicable_r = [r for r in ac_rules if (not r.applicable_categories or cat in r.applicable_categories)]
-                        if not applicable_r:
-                            continue
-                        for fk, fv in field_texts.items():
-                            if not fv:
-                                continue
-                            norm_fv = lex_t.normalize(str(fv), attr_code=ac)
-                            if not norm_fv:
-                                continue
-                            for r in applicable_r:
-                                if r.normalized_surface in norm_fv and target_release.rule_matches_context(
-                                    r, category=cat, source_field=str(fk)
-                                ):
-                                    hit = True
-                                    break
-                            if hit:
-                                break
-                        if hit:
-                            break
+                    if hit:
+                        break
                 if hit:
                     affected.add(ik)
                     breakdown["fromNewRuleSourceScan"] += 1
@@ -1169,6 +1334,8 @@ def _execute_in_place_recompute(
     included_candidate_ids: list[str] | None = None,
     max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
     inject_chunk_error_hook: Callable[[int, sqlite3.Connection], None] | None = None,
+    verify_equivalence: bool = False,
+    equivalence_verifier: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Unified in-place 32-item chunked delta recomputation & rollback engine inside maintenance window."""
     t_wall0 = time.perf_counter()
@@ -1507,11 +1674,11 @@ def _execute_in_place_recompute(
                         raise
 
         # ------------------------------------------------------------------
-        # Final Transaction: Reconcile directory, verify A10=0, flip active_release_id & end maintenance
+        # Finalize: Reconcile directory, verify A10=0, optional full-rebuild equivalence check,
+        # then atomically flip active_release_id & end maintenance (M2 Design §6.3).
         # ------------------------------------------------------------------
-        now_end = utc_now_iso()
-        wall_ms = round((time.perf_counter() - t_wall0) * 1000.0, 2)
-        cpu_ms = round((time.process_time() - t_cpu0) * 1000.0, 2)
+        now_reconcile = utc_now_iso()
+        published_cands = list(included_candidate_ids or [])
 
         with store._lock:
             conn = store.get_v4_writer_conn()
@@ -1521,7 +1688,7 @@ def _execute_in_place_recompute(
                     conn,
                     profile_id=profile_id,
                     target_release=target_release,
-                    now=now_end,
+                    now=now_reconcile,
                 )
                 after_counts = _snapshot_counts_conn(conn, profile_id)
 
@@ -1550,8 +1717,182 @@ def _execute_in_place_recompute(
                     "cleanedAliases": audit_info["cleanedAliases"],
                 }
 
-                # Bind published candidates' decided_release_id ONLY on publish (rollback keeps original decisions!)
-                published_cands = list(included_candidate_ids or [])
+                if not verify_equivalence:
+                    now_end = now_reconcile
+                    wall_ms = round((time.perf_counter() - t_wall0) * 1000.0, 2)
+                    cpu_ms = round((time.process_time() - t_cpu0) * 1000.0, 2)
+
+                    # Bind published candidates' decided_release_id ONLY on publish (rollback keeps original decisions!)
+                    if operation == "publish" and published_cands:
+                        for off in range(0, len(published_cands), 400):
+                            sl = published_cands[off : off + 400]
+                            ph = ",".join("?" for _ in sl)
+                            conn.execute(
+                                f"""
+                                UPDATE pi_v4_review_candidate
+                                SET decided_release_id = ?, updated_at = ?
+                                WHERE profile_id = ? AND id IN ({ph})
+                                """,
+                                [target_release.release_id, now_end, profile_id, *sl],
+                            )
+
+                    result_payload: dict[str, Any] = {
+                        "jobId": job_id,
+                        "operation": operation,
+                        "profileId": profile_id,
+                        "operator": operator,
+                        "reason": reason,
+                        "fromReleaseId": from_rel_id,
+                        "fromReleaseDigest": from_rel_digest,
+                        "toReleaseId": target_release.release_id,
+                        "toReleaseDigest": target_release.release_digest,
+                        "resumedFromJobId": resumed_from_job_id,
+                        "approvedCandidateCount": len(published_cands),
+                        "publishedCandidateIds": published_cands if operation == "publish" else [],
+                        "scannedItems": scanned_items,
+                        "affectedItems": len(affected_keys),
+                        "actuallyChangedItems": actually_changed_items,
+                        "chunksProcessed": chunks_processed,
+                        "scanBreakdown": scan_breakdown,
+                        "memberDiff": member_diff,
+                        "countDiff": count_diff,
+                        "audit": audit_info,
+                        "maintenanceWindowWallMs": wall_ms,
+                        "maintenanceWindowCpuMs": cpu_ms,
+                        "startedAt": now_start,
+                        "finishedAt": now_end,
+                    }
+
+                    conn.execute(
+                        "UPDATE pi_profiles SET active_release_id = ?, maintenance_job_id = NULL, updated_at = ? WHERE id = ?",
+                        (target_release.release_id, now_end, profile_id),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE pi_jobs
+                        SET status = 'completed',
+                            total = ?,
+                            processed = ?,
+                            succeeded = ?,
+                            failed = 0,
+                            job_params_json = ?,
+                            finished_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            len(affected_keys),
+                            scanned_items,
+                            len(affected_keys),
+                            json.dumps(result_payload, ensure_ascii=False, separators=(",", ":")),
+                            now_end,
+                            job_id,
+                        ),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+        if not verify_equivalence:
+            return result_payload
+
+        # Run full-rebuild equivalence check INSIDE the maintenance window BEFORE flipping active_release_id!
+        verifier_fn = equivalence_verifier or verify_release_equivalence_against_full_rebuild
+        eq_res = verifier_fn(
+            store,
+            compiled=compiled,
+            target_release=target_release,
+            max_chunk_size=cap,
+        )
+        now_end = utc_now_iso()
+        wall_ms = round((time.perf_counter() - t_wall0) * 1000.0, 2)
+        cpu_ms = round((time.process_time() - t_cpu0) * 1000.0, 2)
+        eq_passed = bool(isinstance(eq_res, Mapping) and eq_res.get("equivalent") is True)
+
+        result_payload = {
+            "jobId": job_id,
+            "operation": operation,
+            "profileId": profile_id,
+            "operator": operator,
+            "reason": reason,
+            "fromReleaseId": from_rel_id,
+            "fromReleaseDigest": from_rel_digest,
+            "toReleaseId": target_release.release_id,
+            "toReleaseDigest": target_release.release_digest,
+            "resumedFromJobId": resumed_from_job_id,
+            "approvedCandidateCount": len(published_cands),
+            "publishedCandidateIds": published_cands if (operation == "publish" and eq_passed) else [],
+            "scannedItems": scanned_items,
+            "affectedItems": len(affected_keys),
+            "actuallyChangedItems": actually_changed_items,
+            "chunksProcessed": chunks_processed,
+            "scanBreakdown": scan_breakdown,
+            "memberDiff": member_diff,
+            "countDiff": count_diff,
+            "audit": audit_info,
+            "verificationFailed": not eq_passed,
+            "equivalenceCheck": eq_res,
+            "maintenanceWindowWallMs": wall_ms,
+            "maintenanceWindowCpuMs": cpu_ms,
+            "startedAt": now_start,
+            "finishedAt": now_end,
+        }
+
+        if not eq_passed:
+            # M2 Design §6.3: Failure MUST NOT mark release active and MUST leave maintenance_job_id set
+            # without silent auto-rollback so diffs/state remain intact for diagnosis, retry, or explicit rollback.
+            result_payload["status"] = "failed"
+            result_payload["autoRolledBack"] = False
+            diff_cnt = int(eq_res.get("diffCount") or len(eq_res.get("diffs") or [])) if isinstance(eq_res, Mapping) else 1
+            err_msg = (
+                f"Equivalence verification failed during {operation} "
+                f"({from_rel_id} -> {target_release.release_id}): diffCount={diff_cnt}"
+            )
+            with store._lock:
+                conn = store.get_v4_writer_conn()
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        """
+                        UPDATE pi_jobs
+                        SET status = 'failed',
+                            total = ?,
+                            processed = ?,
+                            succeeded = ?,
+                            failed = ?,
+                            error_message = ?,
+                            job_params_json = ?,
+                            finished_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            len(affected_keys),
+                            scanned_items,
+                            len(affected_keys),
+                            max(1, diff_cnt),
+                            err_msg,
+                            json.dumps(result_payload, ensure_ascii=False, separators=(",", ":")),
+                            now_end,
+                            job_id,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            raise ReviewEquivalenceError(err_msg, report=result_payload)
+
+        # Equivalence passed -> atomically bind candidates, flip active_release_id, clear maintenance lock, complete job
+        with store._lock:
+            conn = store.get_v4_writer_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
                 if operation == "publish" and published_cands:
                     for off in range(0, len(published_cands), 400):
                         sl = published_cands[off : off + 400]
@@ -1564,34 +1905,6 @@ def _execute_in_place_recompute(
                             """,
                             [target_release.release_id, now_end, profile_id, *sl],
                         )
-
-                result_payload: dict[str, Any] = {
-                    "jobId": job_id,
-                    "operation": operation,
-                    "profileId": profile_id,
-                    "operator": operator,
-                    "reason": reason,
-                    "fromReleaseId": from_rel_id,
-                    "fromReleaseDigest": from_rel_digest,
-                    "toReleaseId": target_release.release_id,
-                    "toReleaseDigest": target_release.release_digest,
-                    "resumedFromJobId": resumed_from_job_id,
-                    "approvedCandidateCount": len(published_cands),
-                    "publishedCandidateIds": published_cands if operation == "publish" else [],
-                    "scannedItems": scanned_items,
-                    "affectedItems": len(affected_keys),
-                    "actuallyChangedItems": actually_changed_items,
-                    "chunksProcessed": chunks_processed,
-                    "scanBreakdown": scan_breakdown,
-                    "memberDiff": member_diff,
-                    "countDiff": count_diff,
-                    "audit": audit_info,
-                    "maintenanceWindowWallMs": wall_ms,
-                    "maintenanceWindowCpuMs": cpu_ms,
-                    "startedAt": now_start,
-                    "finishedAt": now_end,
-                }
-
                 conn.execute(
                     "UPDATE pi_profiles SET active_release_id = ?, maintenance_job_id = NULL, updated_at = ? WHERE id = ?",
                     (target_release.release_id, now_end, profile_id),
@@ -1627,6 +1940,8 @@ def _execute_in_place_recompute(
 
         return result_payload
 
+    except ReviewEquivalenceError:
+        raise
     except Exception as exc:
         # Failure leaves `active_release_id` untouched and keeps `maintenance_job_id = job_id` for resume or rollback!
         now_fail = utc_now_iso()
@@ -1689,6 +2004,8 @@ def publish_review_release(
     compiled: CompiledV4Profile | None = None,
     max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
     inject_chunk_error_hook: Callable[[int, sqlite3.Connection], None] | None = None,
+    verify_equivalence: bool = False,
+    equivalence_verifier: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Freeze approved candidates (or explicit snapshot) into a new immutable release and delta-recompute in place."""
     clean_op = str(operator or "").strip()
@@ -1824,6 +2141,8 @@ def publish_review_release(
         included_candidate_ids=[c["id"] for c in included_cands],
         max_chunk_size=max_chunk_size,
         inject_chunk_error_hook=inject_chunk_error_hook,
+        verify_equivalence=verify_equivalence,
+        equivalence_verifier=equivalence_verifier,
     )
 
 
@@ -1841,6 +2160,8 @@ def rollback_review_release(
     compiled: CompiledV4Profile | None = None,
     max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
     inject_chunk_error_hook: Callable[[int, sqlite3.Connection], None] | None = None,
+    verify_equivalence: bool = False,
+    equivalence_verifier: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Roll back a V4 profile to a historical immutable release via reverse delta recomputation."""
     clean_op = str(operator or "").strip()
@@ -1879,6 +2200,8 @@ def rollback_review_release(
         included_candidate_ids=None,
         max_chunk_size=max_chunk_size,
         inject_chunk_error_hook=inject_chunk_error_hook,
+        verify_equivalence=verify_equivalence,
+        equivalence_verifier=equivalence_verifier,
     )
 
 
