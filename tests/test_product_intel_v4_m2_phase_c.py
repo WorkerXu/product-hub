@@ -57,10 +57,13 @@ from product_intel.v4_profile import (
 from product_intel.v4_review_miner import (
     AllowlistVerificationError,
     AllowlistViolationError,
+    build_prescreen_context,
     compute_record_ids_sha256,
     load_and_verify_allowlist,
     mine_candidates_from_records,
     mine_candidates_from_store_items,
+    prescreen_candidates_batch,
+    prescreen_review_candidate,
 )
 from product_intel.v4_review_release import (
     publish_review_release,
@@ -69,13 +72,19 @@ from product_intel.v4_review_release import (
     verify_release_equivalence_against_full_rebuild,
 )
 from product_intel.v4_review_vote import (
+    DEFAULT_MAX_TARGET_OPTIONS,
+    DEFAULT_MAX_TOKENS_9B,
+    VoteJsonParseError,
     VotePayloadContaminationError,
     adjudicate_vote_pair,
     assert_pure_text_vote_payload,
+    build_candidate_target_options,
+    derive_candidate_context_scope,
     execute_vote_requests_jsonl,
     export_review_tables,
     generate_vote_requests,
     import_votes_to_store,
+    parse_vote_response_json,
 )
 from tools.attr_eval.adapter_product_intel import export_ledger_snapshot_from_sqlite
 from tools.attr_eval.score import score_a10
@@ -1868,7 +1877,26 @@ def test_phase_c_cli_scripts_end_to_end_synthetic(tmp_path: Path) -> None:
     store_dir = store.data_dir
     pid = profile["id"]
 
-    # Build base frozen release via scripts/build_m2_release.py
+    # Build base frozen release via scripts/build_m2_release.py (declare dual-slot collision "星篮子")
+    nick_path = tmp_path / "cli_nicknames.json"
+    nick_path.write_text(
+        json.dumps(
+            {
+                "version": "synth",
+                "entries": [],
+                "cross_attr_non_series_collisions": [
+                    {
+                        "surface": "星篮子",
+                        "applicable_attrs": ["bag_style"],
+                        "non_series_concept_ids": ["bag_style_handbag"],
+                        "note": "synthetic dual-slot nickname collision",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
     base_rel_path = tmp_path / "rel_cli_v1.json"
     rc = build_cli.main(
         [
@@ -1878,6 +1906,8 @@ def test_phase_c_cli_scripts_end_to_end_synthetic(tmp_path: Path) -> None:
             str(lex_dir),
             "--equivalence",
             str(lex_dir / "equivalence.json"),
+            "--nickname-surfaces",
+            str(nick_path),
             "--no-default-equivalence-exception",
             "--allowed-equivalence-exception",
             "shape_rect_a:shape_rect_b",
@@ -2034,6 +2064,10 @@ def test_phase_c_cli_scripts_end_to_end_synthetic(tmp_path: Path) -> None:
         == 0
     )
     assert json.loads(rev_j.read_text(encoding="utf-8"))["agreeCount"] == 1
+    rev_dec = tmp_path / "cli_review_decisions.json"
+    assert rev_dec.is_file()
+    dec_batches = json.loads(rev_dec.read_text(encoding="utf-8"))
+    assert len(dec_batches) == 1 and dec_batches[0]["action"] == "approve"
 
     # 5. decide
     assert (
@@ -2181,3 +2215,1026 @@ def test_phase_c_cli_scripts_end_to_end_synthetic(tmp_path: Path) -> None:
     )
     assert json.loads(rb1.read_text(encoding="utf-8"))["equivalenceCheck"]["equivalent"] is True
 
+
+
+# ----------------------------------------------------------------------
+# Reworked Voting Pipeline Tests (Prescreen, <=8 Options, Compact Prompt,
+# Retry/Fence Parsing, Core-Field Adjudication, Sectioned Review Tables)
+# ----------------------------------------------------------------------
+
+def _write_prescreen_lexicon(lex_dir: Path, *, include_r65: bool) -> Path:
+    """Create a fictional lexicon with R6.1, R6.4, optional R6.5, and A4 size regex."""
+    _write_synthetic_lexicon(lex_dir, version="3.0.9-synth" if include_r65 else "3.0.8-synth")
+
+    # Add 4 fictional brands sharing a requires_brand_scope generic series for R6.4 multi-brand testing
+    concepts_doc = json.loads((lex_dir / "concepts.json").read_text(encoding="utf-8"))
+    for b_idx, (bid, bname) in enumerate(
+        [
+            ("brand_delta", "云岚"),
+            ("brand_epsilon", "霜辰"),
+        ],
+        start=1,
+    ):
+        concepts_doc["concepts"].append(
+            {
+                "concept_id": bid,
+                "canonical_name": bname,
+                "applicable_attrs": ["brand"],
+                "applicable_categories": ["*"],
+                "synonym_entries": [{"surface": bname, "normalized_key": bname}],
+            }
+        )
+    for bid in ("brand_beta", "brand_gamma", "brand_delta", "brand_epsilon"):
+        concepts_doc["concepts"].append(
+            {
+                "concept_id": f"series_{bid}_classic_generic",
+                "canonical_name": "经典系列",
+                "applicable_attrs": ["series"],
+                "applicable_categories": ["箱包", "腕表"],
+                "brand_scope": [bid],
+                "requires_brand_scope": True,
+                "export_global_key": False,
+                "synonym_entries": [{"surface": "经典系列", "normalized_key": "经典系列"}],
+            }
+        )
+    (lex_dir / "concepts.json").write_text(json.dumps(concepts_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Add A4 case_diameter_mm regex to open_value_rules.json
+    open_doc = json.loads((lex_dir / "open_value_rules.json").read_text(encoding="utf-8"))
+    open_doc["open_attributes"]["case_diameter_mm"] = {
+        "eval_bucket": "A4",
+        "categories": ["腕表"],
+        "evidence_policy": "text_or_structured_only",
+        "validation_regex": r"^\d+(?:\.\d+)?mm$",
+        "required_units": ["mm"],
+    }
+    (lex_dir / "open_value_rules.json").write_text(json.dumps(open_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Add R6.1, R6.4, and optionally R6.5 to normalization_and_rules.json
+    norm_doc = json.loads((lex_dir / "normalization_and_rules.json").read_text(encoding="utf-8"))
+    norm_doc["rules"].append(
+        {
+            "rule_id": "R6.1",
+            "params": {
+                "category_words": ["男士腕表", "手表"],
+                "generic_words": ["精选款", "watches", "men"],
+            },
+        }
+    )
+    norm_doc["rules"].append(
+        {
+            "rule_id": "R6.4",
+            "params": {
+                "restricted_words": ["热销款", "通用款"],
+            },
+        }
+    )
+    if include_r65:
+        norm_doc["rules"].append(
+            {
+                "rule_id": "R6.5",
+                "params": {
+                    "logo_marks": ["双星标", "星徽章"],
+                    "pattern_words": ["星格纹", "云朵印花"],
+                    "descriptor_words": ["摩登风", "复古气质"],
+                },
+            }
+        )
+    (lex_dir / "normalization_and_rules.json").write_text(json.dumps(norm_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Recompute manifest sha256
+    files_meta = {}
+    for fn in ("concepts.json", "open_value_rules.json", "normalization_and_rules.json", "equivalence.json"):
+        files_meta[fn] = {"sha256": hashlib.sha256((lex_dir / fn).read_bytes()).hexdigest()}
+    (lex_dir / "manifest.json").write_text(
+        json.dumps({"version": concepts_doc["version"], "files": files_meta}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return lex_dir
+
+
+def test_phase_c_prescreening_rules_and_r65_toggle(tmp_path: Path) -> None:
+    """Prescreening excludes color/category/generic/R6.4/R6.5/numeric shapes and skips R6.5 cleanly when absent."""
+    # --- A. With R6.5 present ---
+    lex_with_r65 = _write_prescreen_lexicon(tmp_path / "lex_r65", include_r65=True)
+    store = ProductIntelStore(tmp_path / "store_r65")
+    bundle = _build_synthetic_bundle(lex_with_r65)
+    profile, compiled = import_v4_bundle_to_store(store, bundle, import_vocab=False)
+    pid = profile["id"]
+    rel_r65 = compile_m2_release(
+        {
+            "releaseId": "rel_ps_r65",
+            "lexiconDir": str(lex_with_r65),
+            "equivalenceTablePath": str(lex_with_r65 / "equivalence.json"),
+            "allowedEquivalenceExceptions": [["shape_rect_a", "shape_rect_b"]],
+            "crossAttrCollisions": [
+                {
+                    "surface": "星篮子",
+                    "applicable_attrs": ["bag_style"],
+                    "non_series_concept_ids": ["bag_style_handbag"],
+                }
+            ],
+            "approvedRules": [],
+            "declaredGroups": [],
+        },
+        profile=compiled,
+    )
+    ctx_r65 = build_prescreen_context(rel_r65, compiled=compiled)
+    assert ctx_r65.r65_available is True
+
+    # Other attribute concepts (color, bag_style, material, category)
+    for surf, expected_attr in [
+        ("黑色", "color"),
+        ("手提包", "bag_style"),
+        ("精钢", "case_material"),
+        ("箱包", "category"),
+        ("星辉 手提包", "bag_style"),
+    ]:
+        ok, reasons, primary = prescreen_review_candidate(
+            attr_code="series",
+            brand_scope="brand_alpha",
+            normalized_surface=surf,
+            raw_surface=surf,
+            ctx=ctx_r65,
+        )
+        assert ok is True, (surf, reasons)
+        assert primary == "other_attr_concept"
+        assert any(f"other_attr_concept:{expected_attr}" in r for r in reasons), reasons
+
+    # R6.1 category / generic / placeholder / English generic phrase / slash composite
+    for surf, expected_cat in [
+        ("未知", "r6_1_placeholder"),
+        ("背包", "r6_1_category_or_generic"),
+        ("精选款", "r6_1_category_or_generic"),
+        ("MEN'S WATCHES", "r6_1_category_or_generic"),
+        ("黑色/手提包", "r6_1_category_or_generic"),
+    ]:
+        ok, reasons, primary = prescreen_review_candidate(
+            attr_code="series",
+            brand_scope="brand_alpha",
+            normalized_surface=surf,
+            raw_surface=surf,
+            ctx=ctx_r65,
+        )
+        assert ok is True, (surf, reasons)
+        assert primary == expected_cat, (surf, primary, reasons)
+
+    # R6.4 generic restricted (from R6.4 params and >=4-brand colliding generic)
+    for surf in ("热销款", "经典系列"):
+        ok, reasons, primary = prescreen_review_candidate(
+            attr_code="series",
+            brand_scope="brand_alpha",
+            normalized_surface=surf,
+            raw_surface=surf,
+            ctx=ctx_r65,
+        )
+        assert ok is True, (surf, reasons)
+        assert primary == "r6_4_generic_restricted", (surf, primary, reasons)
+
+    # R6.5 logo_marks / pattern_words / descriptor_words
+    for surf, sub_key in [
+        ("双星标", "logo_marks"),
+        ("星格纹", "pattern_words"),
+        ("摩登风", "descriptor_words"),
+    ]:
+        ok, reasons, primary = prescreen_review_candidate(
+            attr_code="series",
+            brand_scope="brand_alpha",
+            normalized_surface=surf,
+            raw_surface=surf,
+            ctx=ctx_r65,
+        )
+        assert ok is True, (surf, reasons)
+        assert primary == "r6_5_logo_or_pattern"
+        assert any(sub_key in r for r in reasons), reasons
+
+    # Pure numeric, pure size/season, pure model-code shape
+    for surf in ("12345", "40mm", "2025年", "AB-12345"):
+        ok, reasons, primary = prescreen_review_candidate(
+            attr_code="series",
+            brand_scope="brand_alpha",
+            normalized_surface=surf,
+            raw_surface=surf,
+            ctx=ctx_r65,
+        )
+        assert ok is True, (surf, reasons)
+        assert primary == "numeric_size_or_model_shape", (surf, primary, reasons)
+
+    # Dual-slot collision ("星篮子") and valid fictional nickname ("兴耀") MUST NOT be screened out
+    for surf in ("星篮子", "兴耀"):
+        ok, reasons, primary = prescreen_review_candidate(
+            attr_code="series",
+            brand_scope="brand_alpha",
+            normalized_surface=surf,
+            raw_surface=surf,
+            ctx=ctx_r65,
+        )
+        assert ok is False, (surf, reasons, primary)
+
+    # End-to-end mining with prescreening: screened candidates persisted with vote_status='screened_out',
+    # excluded from gen-votes, reported in mine_report["prescreen"], and exported to review table section 5.
+    recs = [
+        # Screened out: color in series_other_name ("黑色")
+        {"id": "ps_1", "datasetName": "ds_synth_b", "payload": {"title": "星辉 黑色 手提包", "category_name": "箱包", "brand_name": "星辉", "series_other_name": "黑色"}},
+        {"id": "ps_2", "datasetName": "ds_synth_b", "payload": {"title": "星辉 黑色 托特包", "category_name": "箱包", "brand_name": "星辉", "series_other_name": "黑色"}},
+        # Screened out: R6.5 descriptor ("摩登风")
+        {"id": "ps_3", "datasetName": "ds_synth_b", "payload": {"title": "星辉 摩登风 手提包", "category_name": "箱包", "brand_name": "星辉", "series_other_name": "摩登风"}},
+        {"id": "ps_4", "datasetName": "ds_synth_b", "payload": {"title": "星辉 摩登风 托特包", "category_name": "箱包", "brand_name": "星辉", "series_other_name": "摩登风"}},
+        # Screened out: pure model code shape ("AB-12345")
+        {"id": "ps_5", "datasetName": "ds_synth_b", "payload": {"title": "星辉 AB-12345 手提包", "category_name": "箱包", "brand_name": "星辉", "series_other_name": "AB-12345"}},
+        {"id": "ps_6", "datasetName": "ds_synth_b", "payload": {"title": "星辉 AB-12345 托特包", "category_name": "箱包", "brand_name": "星辉", "series_other_name": "AB-12345"}},
+        # Kept for voting: real fictional nickname ("兴耀", homophone of "星耀", not already matched by CPU)
+        {"id": "ps_7", "datasetName": "ds_synth_b", "payload": {"title": "星辉 兴耀 手提包", "category_name": "箱包", "brand_name": "星辉", "series_other_name": "兴耀"}},
+        {"id": "ps_8", "datasetName": "ds_synth_b", "payload": {"title": "星辉 兴耀 托特包", "category_name": "箱包", "brand_name": "星辉", "series_other_name": "兴耀"}},
+    ]
+    allow_ids = [r["id"] for r in recs]
+    allow_path = tmp_path / "ps_allow.json"
+    allow_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "allowed-ids-v1",
+                "allowed_count": len(allow_ids),
+                "sha256": compute_record_ids_sha256(allow_ids),
+                "record_ids": allow_ids,
+            }
+        ),
+        encoding="utf-8",
+    )
+    allow = load_and_verify_allowlist(allow_path)
+    mine_rep = mine_candidates_from_records(
+        store,
+        compiled=compiled,
+        allowlist=allow,
+        records=recs,
+        batch_id="batch_ps_r65",
+        m2_release=rel_r65,
+        min_distinct_items=2,
+        workers=1,
+    )
+    ps_stats = mine_rep["prescreen"]
+    assert ps_stats["r65RulePresent"] is True
+    assert ps_stats["beforePrescreen"] == 4
+    assert ps_stats["screenedOutCount"] == 3
+    assert ps_stats["remainingForVoteCount"] == 1
+    assert ps_stats["byReason"]["other_attr_concept"] == 1
+    assert ps_stats["byReason"]["r6_5_logo_or_pattern"] == 1
+    assert ps_stats["byReason"]["numeric_size_or_model_shape"] == 1
+
+    # generate_vote_requests MUST skip screened_out candidates
+    gen_rep = generate_vote_requests(
+        store,
+        profile_id=pid,
+        m2_release=rel_r65,
+        compiled=compiled,
+        batch_id="batch_ps_r65",
+        out_9b_path=tmp_path / "ps_req_9b.jsonl",
+        out_4b_path=tmp_path / "ps_req_4b.jsonl",
+    )
+    assert gen_rep["candidateCount"] == 1
+    ps_reqs_9b = [json.loads(ln) for ln in (tmp_path / "ps_req_9b.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(ps_reqs_9b) == 1 and ps_reqs_9b[0]["normalizedSurface"] == "兴耀"
+
+    # export_review_tables includes all 3 screened_out candidates in section 5
+    exp_rep = export_review_tables(
+        store,
+        profile_id=pid,
+        batch_id="batch_ps_r65",
+        out_json_path=tmp_path / "ps_review.json",
+        out_md_path=tmp_path / "ps_review.md",
+        out_decisions_json_path=tmp_path / "ps_decisions.json",
+    )
+    assert exp_rep["screenedOutCount"] == 3
+    assert {c["normalizedSurface"] for c in exp_rep["screenedOut"]} == {"黑色", "摩登风", "ab-12345"}
+    md_text = (tmp_path / "ps_review.md").read_text(encoding="utf-8")
+    assert "5. 预筛排除" in md_text
+    assert "r6_5_logo_or_pattern" in md_text
+    store.close()
+
+    # --- B. With R6.5 ABSENT: R6.5 terms are skipped cleanly ---
+    lex_no_r65 = _write_prescreen_lexicon(tmp_path / "lex_no_r65", include_r65=False)
+    _snap_no_r65, rel_no_r65 = build_m2_candidate_release(
+        release_id="rel_ps_no_r65",
+        lexicon_dir=lex_no_r65,
+        equivalence_path=lex_no_r65 / "equivalence.json",
+        allowed_equivalence_exceptions=frozenset({("shape_rect_a", "shape_rect_b")}),
+        profile=None,
+    )
+    ctx_no_r65 = build_prescreen_context(rel_no_r65, compiled=None)
+    assert ctx_no_r65.r65_available is False
+    for surf in ("双星标", "星格纹", "摩登风"):
+        ok, reasons, primary = prescreen_review_candidate(
+            attr_code="series",
+            brand_scope="brand_alpha",
+            normalized_surface=surf,
+            raw_surface=surf,
+            ctx=ctx_no_r65,
+        )
+        assert ok is False, (surf, reasons, primary)
+    # Non-R6.5 checks (e.g. color) still work when R6.5 is absent
+    ok_c, _, primary_c = prescreen_review_candidate(
+        attr_code="series",
+        brand_scope="brand_alpha",
+        normalized_surface="黑色",
+        raw_surface="黑色",
+        ctx=ctx_no_r65,
+    )
+    assert ok_c is True and primary_c == "other_attr_concept"
+
+
+def test_phase_c_target_options_deterministic_and_bounded(tmp_path: Path) -> None:
+    """Candidate target options are deterministic, <=8, scoped to attr+brand, <=5 surfaces each, and #1 populates suggestion."""
+    lex_dir = _write_synthetic_lexicon(tmp_path / "lex_rank")
+    concepts_doc = json.loads((lex_dir / "concepts.json").read_text(encoding="utf-8"))
+
+    # Add 10 more series concepts under brand_alpha (total 12+ reps) and 7 surfaces on series_alpha_star eq group
+    for c in concepts_doc["concepts"]:
+        if c["concept_id"] == "series_alpha_star":
+            c["synonym_entries"].extend(
+                [
+                    {"surface": "星耀一", "normalized_key": "星耀一"},
+                    {"surface": "星耀二", "normalized_key": "星耀二"},
+                    {"surface": "星耀三", "normalized_key": "星耀三"},
+                    {"surface": "星耀四", "normalized_key": "星耀四"},
+                ]
+            )
+    for i in range(1, 11):
+        concepts_doc["concepts"].append(
+            {
+                "concept_id": f"series_alpha_extra_{i:02d}",
+                "canonical_name": f"星途{i:02d}" if i != 9 else "极光航线",
+                "applicable_attrs": ["series"],
+                "applicable_categories": ["箱包", "腕表"],
+                "brand_scope": ["brand_alpha"],
+                "requires_brand_scope": False,
+                "export_global_key": True,
+                "synonym_entries": [
+                    {
+                        "surface": f"星途{i:02d}" if i != 9 else "极光航线",
+                        "normalized_key": f"星途{i:02d}" if i != 9 else "极光航线",
+                    }
+                ],
+            }
+        )
+    (lex_dir / "concepts.json").write_text(json.dumps(concepts_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    files_meta = {
+        fn: {"sha256": hashlib.sha256((lex_dir / fn).read_bytes()).hexdigest()}
+        for fn in ("concepts.json", "open_value_rules.json", "normalization_and_rules.json", "equivalence.json")
+    }
+    (lex_dir / "manifest.json").write_text(
+        json.dumps({"version": concepts_doc["version"], "files": files_meta}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    store = ProductIntelStore(tmp_path / "store_rank")
+    bundle = _build_synthetic_bundle(lex_dir)
+    profile, compiled = import_v4_bundle_to_store(store, bundle, import_vocab=False)
+    _snap_rk, rel = build_m2_candidate_release(
+        release_id="rel_rank_v1",
+        lexicon_dir=lex_dir,
+        equivalence_path=lex_dir / "equivalence.json",
+        allowed_equivalence_exceptions=frozenset({("shape_rect_a", "shape_rect_b")}),
+        profile=compiled,
+    )
+
+    # 1. Literal / pinyin overlap ranks series_alpha_star #1, strictly <=8 options, <=5 surfaces each, brand+attr scoped
+    opts_1 = build_candidate_target_options(
+        m2_release=rel,
+        attr_code="series",
+        brand_scope="brand_alpha",
+        normalized_surface="兴耀",  # homophone pinyin of 星耀 (xingyao)
+        raw_surface="兴耀",
+        representative_samples=[],
+        compiled=compiled,
+        max_options=DEFAULT_MAX_TARGET_OPTIONS,
+    )
+    opts_2 = build_candidate_target_options(
+        m2_release=rel,
+        attr_code="series",
+        brand_scope="brand_alpha",
+        normalized_surface="兴耀",
+        raw_surface="兴耀",
+        representative_samples=[],
+        compiled=compiled,
+        max_options=DEFAULT_MAX_TARGET_OPTIONS,
+    )
+    assert opts_1 == opts_2  # strictly deterministic
+    assert len(opts_1) == 8 <= DEFAULT_MAX_TARGET_OPTIONS
+    assert opts_1[0]["conceptId"] == "series_alpha_star"
+    assert opts_1[0]["canonicalName"] == "星耀"
+    for opt in opts_1:
+        assert opt["conceptId"].startswith("series_alpha_")  # strictly same attr & same brand_alpha
+        assert opt["canonicalName"]
+        assert 1 <= len(opt["surfaces"]) <= 5  # capped at 5 even for eq group with 7+ surfaces
+
+    # 2. Bilingual / English overlap folds Starlight into primary rep series_alpha_star
+    opts_en = build_candidate_target_options(
+        m2_release=rel,
+        attr_code="series",
+        brand_scope="brand_alpha",
+        normalized_surface="starlight mini",
+        raw_surface="Starlight Mini",
+        representative_samples=[],
+        compiled=compiled,
+    )
+    assert len(opts_en) <= 8
+    assert opts_en[0]["conceptId"] == "series_alpha_star"
+
+    # 3. Sample co-occurrence (matchedSeriesConceptId + title snippet) ranks series_alpha_extra_09 #1
+    opts_co = build_candidate_target_options(
+        m2_release=rel,
+        attr_code="series",
+        brand_scope="brand_alpha",
+        normalized_surface="小极光",
+        raw_surface="小极光",
+        representative_samples=[
+            {
+                "matchedSeriesConceptId": "series_alpha_extra_09",
+                "fieldSnippets": {"title": "星辉 极光航线 小极光 手提包"},
+            },
+            {
+                "matchedSeriesConceptId": "series_alpha_extra_09",
+                "fieldSnippets": {"title": "星辉 极光航线 限定小极光"},
+            },
+        ],
+        compiled=compiled,
+    )
+    assert len(opts_co) <= 8
+    assert opts_co[0]["conceptId"] == "series_alpha_extra_09"
+    assert opts_co[0]["canonicalName"] == "极光航线"
+
+    # 4. Mining writes top-1 into suggestedTargetConceptId
+    recs = [
+        {"id": "rk_1", "datasetName": "ds_synth_b", "payload": {"title": "星辉 兴耀 手提包", "category_name": "箱包", "brand_name": "星辉", "series_other_name": "兴耀"}},
+        {"id": "rk_2", "datasetName": "ds_synth_b", "payload": {"title": "星辉 兴耀 托特包", "category_name": "箱包", "brand_name": "星辉", "series_other_name": "兴耀"}},
+    ]
+    allow_ids = [r["id"] for r in recs]
+    allow_path = tmp_path / "rk_allow.json"
+    allow_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "allowed-ids-v1",
+                "allowed_count": len(allow_ids),
+                "sha256": compute_record_ids_sha256(allow_ids),
+                "record_ids": allow_ids,
+            }
+        ),
+        encoding="utf-8",
+    )
+    mine_candidates_from_records(
+        store,
+        compiled=compiled,
+        allowlist=load_and_verify_allowlist(allow_path),
+        records=recs,
+        batch_id="batch_rk",
+        m2_release=rel,
+        min_distinct_items=2,
+        workers=1,
+    )
+    listed = store.list_review_candidates(profile_id=profile["id"], batch_id="batch_rk")["candidates"]
+    cand = next(c for c in listed if c["normalizedSurface"] == "兴耀")
+    assert cand["suggestedTargetConceptId"] == "series_alpha_star"
+    assert cand["suggestedTargetName"] == "星耀"
+    store.close()
+
+
+def test_phase_c_vote_prompt_schema_fenced_json_and_truncation_retry(tmp_path: Path) -> None:
+    """9B uses max_tokens=1024 & compact 5-field Chinese prompt; fenced JSON parses; truncation retries once with 2x max_tokens."""
+    store, profile, compiled, lex_dir = _setup_synth_env(tmp_path)
+    pid = profile["id"]
+    _snap_retry, rel = build_m2_candidate_release(
+        release_id="rel_retry_v1",
+        lexicon_dir=lex_dir,
+        equivalence_path=lex_dir / "equivalence.json",
+        allowed_equivalence_exceptions=frozenset({("shape_rect_a", "shape_rect_b")}),
+        profile=compiled,
+    )
+
+    # Direct unit test of fenced JSON + trailing text parsing
+    fenced_raw = (
+        "```json\n"
+        '{"action":"approve_alias","target_concept_id":"series_alpha_star","brand_scope":"brand_alpha",'
+        '"evidence_quotes":["q1","q2","q3","q4"],"reason":"样本支持星耀俗称"}\n'
+        "```\n这是额外说明，不应破坏解析。"
+    )
+    parsed = parse_vote_response_json(fenced_raw)
+    assert parsed["action"] == "approve_alias"
+    assert parsed["target_concept_id"] == "series_alpha_star"
+    assert parsed["brand_scope"] == "brand_alpha"
+    assert len(parsed["evidence_quotes"]) == 3  # capped at <=3
+    with pytest.raises(VoteJsonParseError):
+        parse_vote_response_json('{"action":"reject","reason":"理由写得太长被截断了')
+
+    # Seed 3 candidates for generate_vote_requests + mock HTTP execution
+    now = "2026-12-14T00:00:00Z"
+    with closing(store._connect()) as conn, conn:
+        for cid, surf in [("cand_fence", "小星耀"), ("cand_retry_ok", "星耀迷"), ("cand_retry_fail", "星耀断")]:
+            conn.execute(
+                """
+                INSERT INTO pi_v4_review_candidate (
+                    id, profile_id, batch_id, attr_code, brand_scope, normalized_surface,
+                    raw_surface, candidate_kind, distinct_item_count,
+                    representative_samples_json, vote_status, review_status,
+                    applicable_categories_json, allowed_fields_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, 'b_retry', 'series', 'brand_alpha', ?, ?, 'nickname_clue', 5, ?, 'pending', 'pending', '["箱包"]', '["series_other_name"]', ?, ?)
+                """,
+                (
+                    cid,
+                    pid,
+                    surf,
+                    surf,
+                    json.dumps(
+                        [
+                            {
+                                "sourceField": "series_other_name",
+                                "span": surf,
+                                "fieldSnippets": {"title": f"星辉 {surf} 手提包"},
+                            }
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    now,
+                    now,
+                ),
+            )
+
+    req_9b = tmp_path / "retry_req_9b.jsonl"
+    req_4b = tmp_path / "retry_req_4b.jsonl"
+    gen_rep = generate_vote_requests(
+        store,
+        profile_id=pid,
+        m2_release=rel,
+        compiled=compiled,
+        batch_id="b_retry",
+        out_9b_path=req_9b,
+        out_4b_path=req_4b,
+    )
+    assert gen_rep["candidateCount"] == 3
+    retry_reqs_9b = [json.loads(ln) for ln in req_9b.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(retry_reqs_9b) == 3
+    for r in retry_reqs_9b:
+        payload = r["payload"]
+        assert_pure_text_vote_payload(payload)
+        assert payload["max_tokens"] == DEFAULT_MAX_TOKENS_9B == 1024
+        schema_props = payload["response_format"]["json_schema"]["schema"]["properties"]
+        assert set(schema_props.keys()) == {
+            "action",
+            "target_concept_id",
+            "brand_scope",
+            "evidence_quotes",
+            "reason",
+        }
+        sys_msg = payload["messages"][0]["content"]
+        assert "批准" in sys_msg and "驳回" in sys_msg
+        user_obj = json.loads(payload["messages"][1]["content"])
+        assert len(user_obj["target_options"]) <= 8
+        for opt in user_obj["target_options"]:
+            assert len(opt["surfaces"]) <= 5
+
+    # Mock HTTP transport:
+    # - cand_fence: returns fenced JSON on attempt 1
+    # - cand_retry_ok: returns truncated JSON on attempt 1 (max_tokens=1024), valid JSON on attempt 2 (max_tokens=2048)
+    # - cand_retry_fail: returns truncated JSON on both attempts
+    attempts_by_surface: dict[str, list[int]] = {}
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert_pure_text_vote_payload(body)
+        user_obj = json.loads(body["messages"][1]["content"])
+        surf = user_obj["candidate"]["raw_surface"]
+        mt = int(body["max_tokens"])
+        attempts_by_surface.setdefault(surf, []).append(mt)
+        att_n = len(attempts_by_surface[surf])
+
+        if surf == "小星耀":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": "```json\n"
+                                + json.dumps(
+                                    {
+                                        "action": "approve_alias",
+                                        "target_concept_id": "series_alpha_star",
+                                        "brand_scope": "brand_alpha",
+                                        "evidence_quotes": ["星辉 小星耀 手提包"],
+                                        "reason": "该品牌下通行俗称",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n```"
+                            },
+                        }
+                    ]
+                },
+            )
+        if surf == "星耀迷":
+            if att_n == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {"content": '{"action":"approve_alias","target_concept_id":"series_alpha_star","reason":"截断了'},
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "action": "approve_alias",
+                                        "target_concept_id": "series_alpha_star",
+                                        "brand_scope": "brand_alpha",
+                                        "evidence_quotes": ["星辉 星耀迷 手提包"],
+                                        "reason": "重试后解析成功",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": '{"action":"reject","reason":"永远被截断'},
+                    }
+                ]
+            },
+        )
+
+    out_votes = tmp_path / "retry_votes_9b.jsonl"
+    exec_rep = asyncio.run(
+        execute_vote_requests_jsonl(
+            requests_path=req_9b,
+            out_votes_path=out_votes,
+            base_url="http://mock-vote.local/v1",
+            concurrency=2,
+            transport=httpx.MockTransport(_mock_handler),
+        )
+    )
+    assert exec_rep["okCount"] == 2
+    assert exec_rep["failedCount"] == 1
+    assert exec_rep["retriedCount"] == 2
+    assert exec_rep["retryRecoveredCount"] == 1
+    assert attempts_by_surface["小星耀"] == [1024]
+    assert attempts_by_surface["星耀迷"] == [1024, 2048]
+    assert attempts_by_surface["星耀断"] == [1024, 2048]
+
+    votes_by_id = {
+        json.loads(ln)["candidateId"]: json.loads(ln)
+        for ln in out_votes.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    }
+    assert votes_by_id["cand_fence"]["status"] == "ok"
+    assert votes_by_id["cand_fence"]["retriedForTruncation"] is False
+    assert votes_by_id["cand_retry_ok"]["status"] == "ok"
+    assert votes_by_id["cand_retry_ok"]["retriedForTruncation"] is True
+    assert votes_by_id["cand_retry_ok"]["vote"]["target_concept_id"] == "series_alpha_star"
+    assert votes_by_id["cand_retry_fail"]["status"] == "failed"
+    assert votes_by_id["cand_retry_fail"]["retriedForTruncation"] is True
+    store.close()
+
+
+def test_phase_c_adjudication_core_fields_and_cpu_context(tmp_path: Path) -> None:
+    """Adjudication agrees on double-reject regardless of secondary fields, agrees on same core approve, and limits disagree reasons."""
+    store, profile, compiled, lex_dir = _setup_synth_env(tmp_path)
+    _snap_adj, rel = build_m2_candidate_release(
+        release_id="rel_adj_v1",
+        lexicon_dir=lex_dir,
+        equivalence_path=lex_dir / "equivalence.json",
+        allowed_equivalence_exceptions=frozenset({("shape_rect_a", "shape_rect_b")}),
+        profile=compiled,
+    )
+
+    cand_series = {
+        "id": "c_series",
+        "attrCode": "series",
+        "brandScope": "brand_alpha",
+        "normalizedSurface": "小星耀",
+        "rawSurface": "小星耀",
+        "applicableCategories": ["箱包"],
+        "allowedFields": ["series_other_name"],
+        "representativeSamples": [{"category": "箱包", "sourceField": "series_other_name"}],
+    }
+    cand_color = {
+        "id": "c_color",
+        "attrCode": "color",
+        "brandScope": "",
+        "normalizedSurface": "墨黑",
+        "rawSurface": "墨黑",
+        "applicableCategories": ["箱包", "腕表"],
+        "allowedFields": ["title"],
+        "representativeSamples": [
+            {"category": "箱包", "sourceField": "title"},
+            {"category": "腕表", "sourceField": "title"},
+        ],
+    }
+
+    # 1. Double reject with totally different secondary fields (and even different target_concept_id) -> agree(reject)
+    st, det = adjudicate_vote_pair(
+        candidate=cand_series,
+        vote_9b_raw={
+            "status": "ok",
+            "vote": {
+                "action": "reject",
+                "target_concept_id": "series_alpha_star",
+                "brand_scope": "brand_alpha",
+                "applicable_categories": ["箱包"],
+                "allowed_fields": ["title"],
+                "brand_only": True,
+                "reason": "泛词",
+            },
+        },
+        vote_4b_raw={
+            "status": "ok",
+            "vote": {
+                "action": "reject",
+                "target_concept_id": None,
+                "brand_scope": "",
+                "applicable_categories": ["腕表"],
+                "allowed_fields": ["series_name"],
+                "brand_only": False,
+                "reason": "非俗称",
+            },
+        },
+        m2_release=rel,
+        compiled=compiled,
+    )
+    assert st == "agree"
+    assert det["agreedAction"] == "reject"
+    assert det["agreedBrandOnly"] is True  # derived from CPU context (brand_alpha)
+    assert det["agreedApplicableCategories"] == ["箱包"]
+    assert det["agreedAllowedFields"] == ["series_other_name"]
+
+    # 2. Double approve for equivalent target IDs with differing secondary fields -> agree(approve_alias) + CPU context
+    st_app, det_app = adjudicate_vote_pair(
+        candidate=cand_series,
+        vote_9b_raw={
+            "status": "ok",
+            "vote": {
+                "action": "approve_alias",
+                "target_concept_id": "series_alpha_star",
+                "brand_scope": "brand_alpha",
+                "applicable_categories": ["腕表"],
+                "allowed_fields": ["title"],
+                "brand_only": False,
+                "reason": "一致",
+            },
+        },
+        vote_4b_raw={
+            "status": "ok",
+            "vote": {
+                "action": "approve_alias",
+                "target_concept_id": "series_alpha_star_en",  # folds to series_alpha_star
+                "brand_scope": "brand_alpha",
+                "applicable_categories": [],
+                "allowed_fields": [],
+                "brand_only": True,
+                "reason": "一致",
+            },
+        },
+        m2_release=rel,
+        compiled=compiled,
+    )
+    assert st_app == "agree"
+    assert det_app["agreedAction"] == "approve_alias"
+    assert det_app["agreedTargetConceptId"] == "series_alpha_star"
+    assert det_app["agreedBrandOnly"] is True
+    assert det_app["agreedApplicableCategories"] == ["箱包"]
+    assert det_app["agreedAllowedFields"] == ["series_other_name"]
+
+    # Brandless attribute -> brand_only=False via CPU context
+    st_col, det_col = adjudicate_vote_pair(
+        candidate=cand_color,
+        vote_9b_raw={"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "color_black", "brand_scope": ""}},
+        vote_4b_raw={"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "color_black", "brand_scope": ""}},
+        m2_release=rel,
+        compiled=compiled,
+    )
+    assert st_col == "agree"
+    assert det_col["agreedBrandOnly"] is False
+    assert det_col["agreedApplicableCategories"] == sorted(["腕表", "箱包"])
+
+    # 3. Action mismatch -> disagree with only action reason
+    st_act, det_act = adjudicate_vote_pair(
+        candidate=cand_series,
+        vote_9b_raw={"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_star", "brand_scope": "brand_alpha"}},
+        vote_4b_raw={"status": "ok", "vote": {"action": "reject", "target_concept_id": None, "brand_scope": "brand_alpha"}},
+        m2_release=rel,
+        compiled=compiled,
+    )
+    assert st_act == "disagree"
+    assert len(det_act["reasons"]) == 1 and det_act["reasons"][0].startswith("action:")
+
+    # 4. Target mismatch with differing secondary fields -> disagree with ONLY target reason
+    st_tgt, det_tgt = adjudicate_vote_pair(
+        candidate=cand_series,
+        vote_9b_raw={
+            "status": "ok",
+            "vote": {
+                "action": "approve_alias",
+                "target_concept_id": "series_alpha_star",
+                "brand_scope": "brand_alpha",
+                "applicable_categories": ["箱包"],
+                "allowed_fields": ["title"],
+                "brand_only": True,
+            },
+        },
+        vote_4b_raw={
+            "status": "ok",
+            "vote": {
+                "action": "approve_alias",
+                "target_concept_id": "series_alpha_orbit",
+                "brand_scope": "brand_alpha",
+                "applicable_categories": ["腕表"],
+                "allowed_fields": ["series_name"],
+                "brand_only": False,
+            },
+        },
+        m2_release=rel,
+        compiled=compiled,
+    )
+    assert st_tgt == "disagree"
+    assert all(r.startswith("target:") for r in det_tgt["reasons"]), det_tgt["reasons"]
+
+    # 5. Brand scope mismatch -> disagree with ONLY brand_scope (and target if different) reasons
+    st_br, det_br = adjudicate_vote_pair(
+        candidate=cand_series,
+        vote_9b_raw={"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_star", "brand_scope": "brand_alpha"}},
+        vote_4b_raw={"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_star", "brand_scope": "brand_beta"}},
+        m2_release=rel,
+        compiled=compiled,
+    )
+    assert st_br == "disagree"
+    assert len(det_br["reasons"]) == 1 and det_br["reasons"][0].startswith("brand_scope:"), det_br["reasons"]
+    store.close()
+
+
+def test_phase_c_review_tables_sections_sorting_and_batch_decisions_cli(tmp_path: Path) -> None:
+    """Review tables export 5 ordered sections sorted desc by distinctItemCount + ready-to-submit batch decisions JSON."""
+    import scripts.v4_review_cli as review_cli
+
+    store, profile, compiled, lex_dir = _setup_synth_env(tmp_path)
+    pid = profile["id"]
+    rel_path = tmp_path / "rel_tbl.json"
+    rel_snap, _rel = build_m2_candidate_release(
+        release_id="rel_tbl_v1",
+        lexicon_dir=lex_dir,
+        equivalence_path=lex_dir / "equivalence.json",
+        allowed_equivalence_exceptions=frozenset({("shape_rect_a", "shape_rect_b")}),
+        profile=compiled,
+    )
+    rel_path.write_text(json.dumps(rel_snap, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    now = "2026-12-14T00:00:00Z"
+    rows_to_insert = [
+        # 1. agreeApprove (15, 40)
+        ("tbl_aa_low", "series", "brand_alpha", "星耀小号", 15, "agree", {"agreedAction": "approve_alias", "agreedTargetConceptId": "series_alpha_star", "agreedTargetCanonicalName": "星耀", "agreedRuleKind": "nickname", "agreedApplicableCategories": ["箱包"], "agreedAllowedFields": ["series_other_name"], "agreedBrandOnly": True}, "series_alpha_star", "星耀", {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_star"}}, {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_star"}}),
+        ("tbl_aa_high", "color", "", "炭黑", 40, "agree", {"agreedAction": "approve_alias", "agreedTargetConceptId": "color_black", "agreedTargetCanonicalName": "黑色", "agreedRuleKind": "synonym", "agreedApplicableCategories": ["箱包"], "agreedAllowedFields": ["title"], "agreedBrandOnly": False}, "color_black", "黑色", {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "color_black"}}, {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "color_black"}}),
+        # 2. agreeReject (5, 30)
+        ("tbl_ar_low", "series", "brand_alpha", "潮流款", 5, "agree", {"agreedAction": "reject", "reasons": ["unanimous_reject"]}, None, None, {"status": "ok", "vote": {"action": "reject"}}, {"status": "ok", "vote": {"action": "reject"}}),
+        ("tbl_ar_high", "series", "brand_alpha", "百搭款", 30, "agree", {"agreedAction": "reject", "reasons": ["unanimous_reject"]}, None, None, {"status": "ok", "vote": {"action": "reject"}}, {"status": "ok", "vote": {"action": "reject"}}),
+        # 3. disagreeCore (8, 25)
+        ("tbl_dc_low", "series", "brand_alpha", "星轨迷", 8, "disagree", {"reasons": ["target:series_alpha_star!=series_alpha_orbit"]}, "series_alpha_star", "星耀", {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_star"}}, {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_orbit"}}),
+        ("tbl_dc_high", "series", "brand_alpha", "新星云", 25, "disagree", {"reasons": ["action:approve_alias!=reject"]}, "series_alpha_star", "星耀", {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_star"}}, {"status": "ok", "vote": {"action": "reject"}}),
+        # 4. crossBrandOrMultiTarget (7, 20)
+        ("tbl_cb_low", "series", "brand_alpha", "潮汐", 7, "disagree", {"reasons": ["cross_brand_confusion:other_brands=['brand_beta']"], "guardConflictType": "cross_brand_confusion"}, "series_alpha_star", "星耀", {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_star"}}, {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_star"}}),
+        ("tbl_cb_high", "series", "brand_alpha", "星云包", 20, "disagree", {"reasons": ["same_brand_multi_target:existing=['series_alpha_star']"], "guardConflictType": "same_brand_multi_target"}, "series_alpha_orbit", "轨道", {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_orbit"}}, {"status": "ok", "vote": {"action": "approve_alias", "target_concept_id": "series_alpha_orbit"}}),
+        # 5. screenedOut (3, 50)
+        ("tbl_so_low", "series", "brand_alpha", "40mm", 3, "screened_out", {"reasons": ["numeric_size_or_model_shape:case_diameter_mm"]}, None, None, None, None),
+        ("tbl_so_high", "series", "brand_alpha", "黑色", 50, "screened_out", {"reasons": ["other_attr_concept:color"]}, None, None, None, None),
+        # 6. other (abstain / failed)
+        ("tbl_oth", "series", "brand_alpha", "待确认词", 11, "abstain", {"reasons": ["abstain:9b=abstain,4b=abstain"]}, None, None, {"status": "ok", "vote": {"action": "abstain"}}, {"status": "ok", "vote": {"action": "abstain"}}),
+    ]
+
+    with closing(store._connect()) as conn, conn:
+        for cid, ac, bs, surf, cnt, vst, vdet, scid, sname, v9, v4 in rows_to_insert:
+            samples = [
+                {"sourceField": "title", "span": surf, "category": "箱包", "fieldSnippets": {"title": f"样本A {surf} 片段一"}},
+                {"sourceField": "series_other_name", "span": surf, "category": "箱包", "fieldSnippets": {"series_other_name": f"样本B {surf} 片段二"}},
+            ]
+            conn.execute(
+                """
+                INSERT INTO pi_v4_review_candidate (
+                    id, profile_id, batch_id, attr_code, brand_scope, normalized_surface,
+                    raw_surface, candidate_kind, distinct_item_count,
+                    representative_samples_json, vote_9b_json, vote_4b_json,
+                    vote_status, vote_detail_json, review_status,
+                    suggested_target_concept_id, suggested_target_name,
+                    applicable_categories_json, allowed_fields_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, 'b_tbl', ?, ?, ?, ?, 'nickname_clue', ?, ?, ?, ?, ?, ?, 'pending', ?, ?, '["箱包"]', '["title"]', ?, ?)
+                """,
+                (
+                    cid,
+                    pid,
+                    ac,
+                    bs,
+                    surf,
+                    surf,
+                    cnt,
+                    json.dumps(samples, ensure_ascii=False),
+                    json.dumps(v9, ensure_ascii=False) if v9 is not None else None,
+                    json.dumps(v4, ensure_ascii=False) if v4 is not None else None,
+                    vst,
+                    json.dumps(vdet, ensure_ascii=False),
+                    scid,
+                    sname,
+                    now,
+                    now,
+                ),
+            )
+
+    out_json = tmp_path / "tbl_review.json"
+    out_md = tmp_path / "tbl_review.md"
+    out_dec = tmp_path / "tbl_review_decisions.json"
+    rep = export_review_tables(
+        store,
+        profile_id=pid,
+        batch_id="b_tbl",
+        out_json_path=out_json,
+        out_md_path=out_md,
+        out_decisions_json_path=out_dec,
+    )
+
+    # Verify exact section partitioning & descending distinctItemCount sorting
+    assert [c["id"] for c in rep["agreeApprove"]] == ["tbl_aa_high", "tbl_aa_low"]
+    assert [c["id"] for c in rep["agreeReject"]] == ["tbl_ar_high", "tbl_ar_low"]
+    assert [c["id"] for c in rep["disagreeCore"]] == ["tbl_dc_high", "tbl_dc_low"]
+    assert [c["id"] for c in rep["crossBrandOrMultiTarget"]] == ["tbl_cb_high", "tbl_cb_low"]
+    assert [c["id"] for c in rep["screenedOut"]] == ["tbl_so_high", "tbl_so_low"]
+    assert [c["id"] for c in rep["other"]] == ["tbl_oth"]
+
+    # Verify Markdown headers, ordering, columns, and representative sample snippets
+    md = out_md.read_text(encoding="utf-8")
+    sec_markers = [
+        "## 1. 一致批准",
+        "## 2. 一致驳回",
+        "## 3. 分歧",
+        "## 4. 跨品牌易混或同品牌多去向",
+        "## 5. 预筛排除",
+        "## 6. 弃权 / 失败 / 缺票 / 待投",
+    ]
+    positions = [md.index(m) for m in sec_markers]
+    assert positions == sorted(positions)
+    assert "| candidateId | 写法 | 品牌 | 属性 | 商品数 | 9B 票 | 4B 票 | 建议目标 | 代表样本片段 |" in md
+    assert "样本A 炭黑 片段一" in md and "样本B 炭黑 片段二" in md
+
+    # Verify exported batch decisions JSON can be submitted directly via CLI `decide --decisions-json`
+    store.close()
+    assert out_dec.is_file()
+    rc = review_cli.main(
+        [
+            "decide",
+            "--store-dir",
+            str(store.data_dir),
+            "--profile-id",
+            pid,
+            "--m2-release",
+            str(rel_path),
+            "--decisions-json",
+            str(out_dec),
+            "--operator",
+            "main_agent",
+            "--reason",
+            "批量提交核对结果",
+            "--idempotency-key",
+            "tbl_batch_idem",
+        ]
+    )
+    assert rc == 0
+
+    check_store = ProductIntelStore(store.data_dir)
+    all_cands = {
+        c["id"]: c
+        for c in check_store.list_review_candidates(profile_id=pid, batch_id="b_tbl", review_status="", limit=100)["candidates"]
+    }
+    assert all_cands["tbl_aa_high"]["reviewStatus"] == "approved"
+    assert all_cands["tbl_aa_high"]["targetConceptId"] == "color_black"
+    assert all_cands["tbl_aa_low"]["reviewStatus"] == "approved"
+    assert all_cands["tbl_aa_low"]["targetConceptId"] == "series_alpha_star"
+    assert all_cands["tbl_ar_high"]["reviewStatus"] == "rejected"
+    assert all_cands["tbl_ar_low"]["reviewStatus"] == "rejected"
+    assert all_cands["tbl_so_high"]["reviewStatus"] == "rejected"
+    assert all_cands["tbl_so_low"]["reviewStatus"] == "rejected"
+    # Disagreements & other remain pending for user review
+    assert all_cands["tbl_dc_high"]["reviewStatus"] == "pending"
+    assert all_cands["tbl_cb_high"]["reviewStatus"] == "pending"
+    assert all_cands["tbl_oth"]["reviewStatus"] == "pending"
+    check_store.close()

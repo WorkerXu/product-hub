@@ -51,6 +51,7 @@ from product_intel.v4_review_release import (
     verify_release_equivalence_against_full_rebuild,
 )
 from product_intel.v4_review_vote import (
+    DEFAULT_MAX_TARGET_OPTIONS,
     DEFAULT_MODEL_4B,
     DEFAULT_MODEL_9B,
     execute_vote_requests_jsonl,
@@ -184,6 +185,7 @@ def _cmd_gen_votes(args: argparse.Namespace) -> int:
         store,
         profile_id=pid,
         m2_release=rel,
+        compiled=compiled,
         batch_id=args.batch_id,
         out_9b_path=args.out_9b,
         out_4b_path=args.out_4b,
@@ -238,12 +240,17 @@ def _cmd_import_votes(args: argparse.Namespace) -> int:
 def _cmd_export_review(args: argparse.Namespace) -> int:
     store = ProductIntelStore(args.store_dir)
     pid, _compiled = _ensure_profile(store, profile_id=args.profile_id, profile_dir=args.profile_dir)
+    out_decisions = args.out_decisions_json
+    if not out_decisions and args.out_json:
+        jp = Path(args.out_json)
+        out_decisions = str(jp.with_name(f"{jp.stem}_decisions.json"))
     rep = export_review_tables(
         store,
         profile_id=pid,
         batch_id=args.batch_id,
         out_json_path=args.out_json,
         out_md_path=args.out_md,
+        out_decisions_json_path=out_decisions,
         review_status=args.review_status,
         limit=args.limit,
     )
@@ -253,11 +260,19 @@ def _cmd_export_review(args: argparse.Namespace) -> int:
                 "profileId": rep["profileId"],
                 "batchId": rep["batchId"],
                 "total": rep["total"],
+                "exportedCount": rep["exportedCount"],
                 "agreeCount": rep["agreeCount"],
+                "agreeApproveCount": rep["agreeApproveCount"],
+                "agreeRejectCount": rep["agreeRejectCount"],
                 "disagreeCount": rep["disagreeCount"],
+                "disagreeCoreCount": rep["disagreeCoreCount"],
+                "crossBrandOrMultiTargetCount": rep["crossBrandOrMultiTargetCount"],
+                "screenedOutCount": rep["screenedOutCount"],
                 "otherCount": rep["otherCount"],
+                "batchDecisionsCount": rep["batchDecisionsCount"],
                 "outJson": args.out_json,
                 "outMd": args.out_md,
+                "outDecisionsJson": rep["outDecisionsJson"],
             },
             ensure_ascii=False,
             indent=2,
@@ -419,7 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--model-4b", default=DEFAULT_MODEL_4B)
     pg.add_argument("--min-distinct-items", type=int, default=1)
     pg.add_argument("--limit", type=int, default=500)
-    pg.add_argument("--max-options", type=int, default=40)
+    pg.add_argument("--max-options", type=int, default=DEFAULT_MAX_TARGET_OPTIONS)
     pg.add_argument("--include-voted", action="store_true")
     pg.add_argument("--out-report", default=None)
     pg.set_defaults(func=_cmd_gen_votes)
@@ -448,15 +463,16 @@ def build_parser() -> argparse.ArgumentParser:
     pi.set_defaults(func=_cmd_import_votes)
 
     # export-review
-    pe = sub.add_parser("export-review", help="Export pending review tables (agree vs disagree short table).")
+    pe = sub.add_parser("export-review", help="Export pending review tables (sectioned MD, full JSON, and batch decisions JSON).")
     pe.add_argument("--store-dir", required=True)
     pe.add_argument("--profile-id", default=None)
     pe.add_argument("--profile-dir", default=None)
     pe.add_argument("--batch-id", default=None)
     pe.add_argument("--review-status", default="pending")
-    pe.add_argument("--limit", type=int, default=1000)
+    pe.add_argument("--limit", type=int, default=10000)
     pe.add_argument("--out-json", required=True)
     pe.add_argument("--out-md", required=True)
+    pe.add_argument("--out-decisions-json", default=None)
     pe.set_defaults(func=_cmd_export_review)
 
     # decide
