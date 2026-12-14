@@ -1,4 +1,4 @@
-"""M2 candidate release snapshot builder (3.0.8 lexicon + equivalence + brand-only nicknames + approved decisions).
+"""M2 candidate release snapshot builder (3.0.8 / 3.0.9 lexicon + equivalence + brand-only nicknames + approved decisions).
 
 Zero hardcoded domain terms in engine code: all vocabularies, equivalence exceptions,
 brand-only nickname manifests, and approved alias decisions are passed explicitly as
@@ -177,6 +177,10 @@ def build_m2_candidate_release(
             raw_cid = str(e.get("concept_id") or e.get("targetConceptId") or "").strip()
             if not surface or not raw_cid:
                 continue
+            if raw_cid in lex.retired_concept_ids:
+                raise V4M2ReleaseError(
+                    f"nickname_surfaces entry[{idx}] targets retired concept '{raw_cid}' in lexicon {lex.version}."
+                )
             rep_cid = eq_map.get(raw_cid, raw_cid)
             ent = lex.concepts.get(rep_cid)
             if ent is None or nickname_attr_code not in ent.attributes:
@@ -317,6 +321,8 @@ def build_m2_candidate_release(
             equivalence_path_in_snapshot if equivalence_path_in_snapshot is not None else str(equivalence_path or eq_path)
         )
         release_doc["equivalenceTableSha256"] = eq_sha
+    if lex.r65_rule_sha256:
+        release_doc["r65RuleSha256"] = lex.r65_rule_sha256
     if brand_only_surfaces:
         release_doc["brandOnlySurfaces"] = brand_only_surfaces
     if cross_attr_collisions:
@@ -340,6 +346,8 @@ def build_m2_candidate_release(
         "releaseDigest": compiled_rel.release_digest,
         "lexiconVersion": compiled_rel.lexicon_version,
         "lexiconManifestSha256": compiled_rel.lexicon_manifest_sha256,
+        "r65RuleSha256": compiled_rel.r65_rule_sha256,
+        "retiredConceptCount": len(lex.retired_concept_ids),
         "equivalenceTableSha256": compiled_rel.equivalence_table_sha256,
         "equivalencePairCount": len(compiled_rel.equivalence_map),
         "allowedEquivalenceExceptions": [list(p) for p in compiled_rel.allowed_equivalence_exceptions],

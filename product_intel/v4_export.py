@@ -299,30 +299,48 @@ def export_v4_predictions_jsonl(
     return exported
 
 
-def _compact_membership_entry(entry: Any) -> Any:
-    if entry is None:
+def _resolve_category_lexicon_fallback(
+    conn: sqlite3.Connection,
+    *,
+    profile_id: str,
+    release_snapshot: dict[str, Any] | None,
+) -> Any:
+    """Lazy-load public lexicon only if an existing DB has category groups missing target_concept_id."""
+    lex_dir_cand: str | None = None
+    if isinstance(release_snapshot, dict):
+        ld = release_snapshot.get("lexiconDir") or release_snapshot.get("lexicon_dir")
+        if isinstance(ld, str) and ld.strip():
+            lex_dir_cand = ld.strip()
+    if not lex_dir_cand:
+        try:
+            row = conn.execute(
+                """
+                SELECT parse_config_json FROM pi_attributes
+                WHERE profile_id = ? AND code = 'category'
+                ORDER BY id ASC LIMIT 1
+                """,
+                (profile_id,),
+            ).fetchone()
+            if row is not None and row["parse_config_json"]:
+                pcfg = json.loads(row["parse_config_json"])
+                gcfg = ((pcfg.get("_v4Meta") or {}).get("globalConfig") or {}) if isinstance(pcfg, dict) else {}
+                plp = gcfg.get("publicLexiconPath")
+                if isinstance(plp, str) and plp.strip():
+                    lex_dir_cand = plp.strip()
+        except Exception:
+            lex_dir_cand = None
+    try:
+        from product_intel.v4_lexicon import load_v4_public_lexicon
+
+        return load_v4_public_lexicon(lex_dir_cand or "docs/attr-vocab/v3", verify_sha256=False)
+    except Exception:
         return None
-    if isinstance(entry, dict):
-        if "items" in entry or "pending" in entry:
-            out: dict[str, Any] = {
-                "items": [_compact_membership_entry(x) for x in (entry.get("items") or [])],
-            }
-            if entry.get("pending"):
-                out["pending"] = [_compact_membership_entry(x) for x in (entry.get("pending") or [])]
-            return out
-        return {
-            "group_id": entry.get("groupId") or entry.get("group_id"),
-            "group_code": entry.get("groupCode") or entry.get("group_code"),
-            "alias_id": entry.get("aliasId") or entry.get("alias_id"),
-            "status": entry.get("status") or ("pending" if entry.get("isPendingOov") else "active"),
-            "is_pending_oov": bool(entry.get("isPendingOov", False)),
-            "target_concept_id": entry.get("targetConceptId"),
-            "scope_key": entry.get("scopeKey") or "",
-            **({"value": entry["value"]} if "value" in entry else {}),
-        }
-    if isinstance(entry, list):
-        return [_compact_membership_entry(x) for x in entry]
-    return entry
+
+
+def _is_pending_group_row(status_raw: str, value_type: str | None) -> bool:
+    st = str(status_raw or "").strip().lower()
+    vt = str(value_type or "").strip().lower()
+    return st == "pending" or vt in ("pending_raw", "pending_oov")
 
 
 def export_v4_group_index_from_sqlite(
@@ -330,8 +348,18 @@ def export_v4_group_index_from_sqlite(
     *,
     profile_id: str,
     out_json_path: str | Path | None = None,
+    lexicon: Any = None,
 ) -> dict[str, Any]:
-    """Export release metadata, full group catalog (incl. 0-hit), and per-item memberships from ONE read snapshot."""
+    """Export release metadata, full group catalog (incl. 0-hit), and flat per-element memberships from ONE read snapshot.
+
+    Aligns strictly with `tools/attr_eval/schema.py:parse_group_index` and
+    `tools/attr_eval/score.py:_validate_a12_materials`:
+    - Unified `group_id == group_code` across predictions, group catalog, and memberships.
+    - Closed `category` route anchor groups carry their lexicon `target_concept_id`.
+    - OOV pending groups (`pending_raw` / `pending_oov`) always export `status="pending"`.
+    - Every catalog entry and membership row carries `release_id`.
+    - `memberships` is a flat list of `(item x attr x element)` rows; multi-value rows include `atom_index` and `surface`.
+    """
     db = Path(db_path).expanduser().resolve()
     if not db.is_file():
         raise FileNotFoundError(f"SQLite database not found: {db}")
@@ -346,9 +374,10 @@ def export_v4_group_index_from_sqlite(
                 raise KeyError(f"Profile '{profile_id}' not found in {db}")
 
             prof_cols = set(prof.keys())
-            active_rel_id = prof["active_release_id"] if "active_release_id" in prof_cols else None
+            active_rel_id = str(prof["active_release_id"]).strip() if ("active_release_id" in prof_cols and prof["active_release_id"]) else None
 
             release_meta: dict[str, Any] | None = None
+            release_snapshot: dict[str, Any] | None = None
             has_rel_tbl = (
                 conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pi_v4_release'"
@@ -368,16 +397,50 @@ def export_v4_group_index_from_sqlite(
                     ).fetchone()
                 )
                 if rel_row is not None:
+                    raw_snap_str = rel_row["snapshot_json"] if "snapshot_json" in set(rel_row.keys()) else None
+                    if isinstance(raw_snap_str, str) and raw_snap_str.strip():
+                        try:
+                            parsed_snap = json.loads(raw_snap_str)
+                            if isinstance(parsed_snap, dict):
+                                release_snapshot = parsed_snap
+                        except Exception:
+                            release_snapshot = None
+                    eq_sha = rel_row["equivalence_table_sha256"]
+                    has_external_eq = bool(
+                        release_snapshot
+                        and (
+                            release_snapshot.get("equivalenceTablePath")
+                            or (
+                                eq_sha
+                                and release_snapshot.get("equivalenceTableInlineSha256")
+                                and eq_sha != release_snapshot.get("equivalenceTableInlineSha256")
+                            )
+                        )
+                    )
                     release_meta = {
                         "release_id": rel_row["release_id"],
                         "parent_release_id": rel_row["parent_release_id"],
                         "release_digest": rel_row["release_digest"],
                         "key_encoding_version": rel_row["key_encoding_version"],
                         "lexicon_version": rel_row["lexicon_version"],
+                        "vocab_version": rel_row["lexicon_version"],
                         "lexicon_manifest_sha256": rel_row["lexicon_manifest_sha256"],
-                        "equivalence_table_sha256": rel_row["equivalence_table_sha256"],
+                        "manifest_sha256": rel_row["lexicon_manifest_sha256"],
+                        "equivalence_table_sha256": eq_sha,
+                        **({"equivalence_sha256": eq_sha} if has_external_eq else {}),
+                        **(
+                            {"r6_5_rule_sha256": release_snapshot["r65RuleSha256"]}
+                            if (release_snapshot and release_snapshot.get("r65RuleSha256"))
+                            else {}
+                        ),
                         "approved_batch_id": rel_row["approved_batch_id"],
                     }
+
+            eff_release_id: str | None = (
+                str(release_meta["release_id"]).strip()
+                if (release_meta and release_meta.get("release_id"))
+                else active_rel_id
+            )
 
             g_rows = conn.execute(
                 """
@@ -387,24 +450,82 @@ def export_v4_group_index_from_sqlite(
                 """,
                 (profile_id,),
             ).fetchall()
+
+            # Check if any active category route group lacks target_concept_id (legacy DB fallback)
+            eff_lex = lexicon
+            if eff_lex is None and any(
+                str(r["attr_code"]) == "category"
+                and not (r["target_concept_id"] if "target_concept_id" in set(r.keys()) else None)
+                for r in g_rows
+            ):
+                eff_lex = _resolve_category_lexicon_fallback(
+                    conn, profile_id=profile_id, release_snapshot=release_snapshot
+                )
+
+            # Detect any legacy cross-attr duplicate group_code (e.g. non-M2 import_vocab=True)
+            gcode_counts: dict[str, int] = {}
+            for r in g_rows:
+                gc = str(r["group_code"] or "").strip()
+                if gc:
+                    gcode_counts[gc] = gcode_counts.get(gc, 0) + 1
+
             groups_catalog: list[dict[str, Any]] = []
+            catalog_by_phys_id: dict[str, dict[str, Any]] = {}
+            catalog_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+            used_catalog_gids: set[str] = set()
+
             for r in g_rows:
                 rkeys = set(r.keys())
-                groups_catalog.append(
-                    {
-                        "group_id": str(r["id"]),
-                        "group_code": str(r["group_code"]),
-                        "attr_code": str(r["attr_code"]),
-                        "scope_key": str(r["scope_key"] or ""),
-                        "value_type": r["value_type"] if "value_type" in rkeys else None,
-                        "target_concept_id": r["target_concept_id"] if "target_concept_id" in rkeys else None,
-                        "canonical_name": str(r["canonical_name"]),
-                        "status": str(r["status"]),
-                        "hit_count": int(r["hit_count"]) if ("hit_count" in rkeys and r["hit_count"] is not None) else None,
-                        "natural_key_json": r["natural_key_json"] if "natural_key_json" in rkeys else None,
-                        "declared_in_release_id": r["declared_in_release_id"] if "declared_in_release_id" in rkeys else None,
-                    }
+                phys_gid = str(r["id"])
+                gcode = str(r["group_code"] or "").strip()
+                acode = str(r["attr_code"] or "").strip()
+                skey = str(r["scope_key"] or "").strip()
+                vtype = str(r["value_type"]).strip() if ("value_type" in rkeys and r["value_type"] is not None) else None
+                target_cid = (
+                    str(r["target_concept_id"]).strip()
+                    if ("target_concept_id" in rkeys and r["target_concept_id"] is not None and str(r["target_concept_id"]).strip())
+                    else None
                 )
+                canon = str(r["canonical_name"] or "")
+                raw_st = str(r["status"] or "active").strip().lower()
+                eff_status = "pending" if _is_pending_group_row(raw_st, vtype) else raw_st
+
+                if acode == "category" and target_cid is None and eff_lex is not None:
+                    chit = eff_lex.lookup("category", canon)
+                    if chit.matched and chit.concept_id:
+                        target_cid = chit.concept_id
+
+                # Unified group_id = group_code (matches predictions.groups); fall back to physical id only on legacy collision
+                if gcode and gcode_counts.get(gcode, 0) == 1 and gcode not in used_catalog_gids:
+                    eff_gid = gcode
+                elif gcode and gcode not in used_catalog_gids and (
+                    ("natural_key_json" in rkeys and r["natural_key_json"])
+                    or ("hit_count" in rkeys and int(r["hit_count"] or 0) > 0)
+                ):
+                    eff_gid = gcode
+                else:
+                    eff_gid = phys_gid
+                used_catalog_gids.add(eff_gid)
+
+                cat_entry: dict[str, Any] = {
+                    "group_id": eff_gid,
+                    "group_code": gcode,
+                    "physical_group_id": phys_gid,
+                    "attr_code": acode,
+                    "scope_key": skey,
+                    "value_type": vtype,
+                    "target_concept_id": target_cid,
+                    "canonical_name": canon,
+                    "status": eff_status,
+                    "release_id": eff_release_id,
+                    "hit_count": int(r["hit_count"]) if ("hit_count" in rkeys and r["hit_count"] is not None) else None,
+                    "natural_key_json": r["natural_key_json"] if "natural_key_json" in rkeys else None,
+                    "declared_in_release_id": r["declared_in_release_id"] if "declared_in_release_id" in rkeys else None,
+                }
+                groups_catalog.append(cat_entry)
+                catalog_by_phys_id[phys_gid] = cat_entry
+                if gcode:
+                    catalog_by_key[(acode, skey, gcode)] = cat_entry
 
             item_rows = conn.execute(
                 """
@@ -414,6 +535,48 @@ def export_v4_group_index_from_sqlite(
                 """,
                 (profile_id,),
             ).fetchall()
+
+            def _resolve_membership_target(acode: str, elem: Any) -> tuple[str, str, str, str, str | None] | None:
+                if elem is None:
+                    return None
+                if isinstance(elem, str):
+                    tok = elem.strip()
+                    if not tok:
+                        return None
+                    cat = catalog_by_phys_id.get(tok)
+                    if cat is not None:
+                        return cat["group_id"], cat["group_code"], cat["scope_key"], cat["status"], None
+                    return tok, tok, "", "active", None
+                if not isinstance(elem, dict):
+                    return None
+                phys = str(elem.get("groupId") or elem.get("group_id") or "").strip()
+                gc = str(elem.get("groupCode") or elem.get("group_code") or "").strip()
+                sk = str(elem.get("scopeKey") or elem.get("scope_key") or "").strip()
+                cat = catalog_by_phys_id.get(phys) if phys else None
+                if cat is None and gc:
+                    cat = catalog_by_key.get((acode, sk, gc))
+                is_pend = _is_pending_group_dict(elem) or _is_pending_group_row(
+                    str(elem.get("status") or ""),
+                    str(elem.get("valueType") or elem.get("value_type") or ""),
+                )
+                if cat is not None:
+                    eff_gid = cat["group_id"]
+                    eff_gc = cat["group_code"]
+                    eff_sk = cat["scope_key"]
+                    eff_st = "pending" if (is_pend or cat["status"] == "pending") else cat["status"]
+                else:
+                    eff_gid = gc or phys
+                    eff_gc = gc or eff_gid
+                    eff_sk = sk
+                    eff_st = "pending" if is_pend else (str(elem.get("status") or "active").strip().lower() or "active")
+                if not eff_gid:
+                    return None
+                surf_v = elem.get("value")
+                if surf_v is None:
+                    surf_v = elem.get("rawAlias") or elem.get("raw_alias") or elem.get("canonicalName") or elem.get("canonical_name")
+                surf_str = str(surf_v).strip() if surf_v is not None and str(surf_v).strip() else None
+                return eff_gid, eff_gc, eff_sk, eff_st, surf_str
+
             memberships: list[dict[str, Any]] = []
             for r in item_rows:
                 rkeys = set(r.keys())
@@ -421,26 +584,111 @@ def export_v4_group_index_from_sqlite(
                     (r["item_key"] if "item_key" in rkeys and r["item_key"] else None)
                     or r["source_record_id"]
                     or r["id"]
-                )
+                ).strip()
+                rec_id = str(r["source_record_id"] or r["id"]).strip()
                 g_raw = json.loads(r["groups_json"] or "{}") if r["groups_json"] else {}
-                compact_attrs = {
-                    str(ac): _compact_membership_entry(gv)
-                    for ac, gv in (g_raw.items() if isinstance(g_raw, dict) else ())
-                }
-                last_att = r["last_attempt_status"] if "last_attempt_status" in rkeys else r["status"]
-                raw_st = str(r["status"] or "completed").lower()
-                memberships.append(
-                    {
-                        "item_key": ikey,
-                        "record_id": str(r["source_record_id"] or r["id"]),
-                        "source_dataset": r["source_dataset"],
-                        "item_status": "ok" if raw_st in ("completed", "ok") else "FAILED",
-                        "last_attempt_status": last_att,
-                        "routed_category": r["routed_category"] if "routed_category" in rkeys else None,
-                        "canonical_brand": r["canonical_brand"] if "canonical_brand" in rkeys else None,
-                        "attrs": compact_attrs,
-                    }
-                )
+                a_raw = json.loads(r["attributes_json"] or "{}") if ("attributes_json" in rkeys and r["attributes_json"]) else {}
+                if not isinstance(g_raw, dict):
+                    continue
+                if not isinstance(a_raw, dict):
+                    a_raw = {}
+
+                for acode_k in sorted(g_raw.keys()):
+                    acode = str(acode_k)
+                    gv = g_raw[acode_k]
+                    if gv is None:
+                        continue
+                    slot_obj = a_raw.get(acode) if isinstance(a_raw.get(acode), dict) else {}
+                    slot_vals = slot_obj.get("value") if isinstance(slot_obj.get("value"), list) else None
+
+                    if isinstance(gv, list):
+                        for atom_idx, elem in enumerate(gv):
+                            res_m = _resolve_membership_target(acode, elem)
+                            if res_m is None:
+                                continue
+                            egid, egc, esk, est, esurf = res_m
+                            if esurf is None and slot_vals is not None and atom_idx < len(slot_vals):
+                                sv = str(slot_vals[atom_idx] or "").strip()
+                                if sv:
+                                    esurf = sv
+                            row_m: dict[str, Any] = {
+                                "record_id": rec_id,
+                                "item_key": ikey,
+                                "attr_code": acode,
+                                "group_id": egid,
+                                "group_code": egc,
+                                "scope_key": esk,
+                                "status": est,
+                                "release_id": eff_release_id,
+                                "atom_index": atom_idx,
+                            }
+                            if esurf is not None:
+                                row_m["surface"] = esurf
+                            memberships.append(row_m)
+                    elif isinstance(gv, dict) and ("items" in gv or "pending" in gv):
+                        active_items = gv.get("items") if isinstance(gv.get("items"), list) else []
+                        pending_items = gv.get("pending") if isinstance(gv.get("pending"), list) else []
+                        for atom_idx, elem in enumerate(active_items):
+                            res_m = _resolve_membership_target(acode, elem)
+                            if res_m is None:
+                                continue
+                            egid, egc, esk, est, esurf = res_m
+                            if esurf is None and slot_vals is not None and atom_idx < len(slot_vals):
+                                sv = str(slot_vals[atom_idx] or "").strip()
+                                if sv:
+                                    esurf = sv
+                            row_m = {
+                                "record_id": rec_id,
+                                "item_key": ikey,
+                                "attr_code": acode,
+                                "group_id": egid,
+                                "group_code": egc,
+                                "scope_key": esk,
+                                "status": est,
+                                "release_id": eff_release_id,
+                                "atom_index": atom_idx,
+                            }
+                            if esurf is not None:
+                                row_m["surface"] = esurf
+                            memberships.append(row_m)
+                        base_idx = len(active_items)
+                        for p_off, elem in enumerate(pending_items):
+                            res_m = _resolve_membership_target(acode, elem)
+                            if res_m is None:
+                                continue
+                            egid, egc, esk, _est, esurf = res_m
+                            row_m = {
+                                "record_id": rec_id,
+                                "item_key": ikey,
+                                "attr_code": acode,
+                                "group_id": egid,
+                                "group_code": egc,
+                                "scope_key": esk,
+                                "status": "pending",
+                                "release_id": eff_release_id,
+                                "atom_index": base_idx + p_off,
+                            }
+                            if esurf is not None:
+                                row_m["surface"] = esurf
+                            memberships.append(row_m)
+                    else:
+                        # Scalar attribute: omit `atom_index` and `surface` so A12 `_match_case_memberships` matches cleanly
+                        res_m = _resolve_membership_target(acode, gv)
+                        if res_m is None:
+                            continue
+                        egid, egc, esk, est, _esurf = res_m
+                        memberships.append(
+                            {
+                                "record_id": rec_id,
+                                "item_key": ikey,
+                                "attr_code": acode,
+                                "group_id": egid,
+                                "group_code": egc,
+                                "scope_key": esk,
+                                "status": est,
+                                "release_id": eff_release_id,
+                            }
+                        )
         finally:
             try:
                 conn.execute("ROLLBACK")
@@ -452,7 +700,8 @@ def export_v4_group_index_from_sqlite(
         "profile_id": profile_id,
         "release": release_meta,
         "group_count": len(groups_catalog),
-        "item_count": len(memberships),
+        "item_count": len(item_rows),
+        "membership_count": len(memberships),
         "groups": groups_catalog,
         "memberships": memberships,
     }

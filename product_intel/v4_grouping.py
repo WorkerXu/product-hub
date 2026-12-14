@@ -425,6 +425,14 @@ def _overlaps_any_span(span: tuple[int, int], blocked: list[tuple[int, int]]) ->
     return False
 
 
+def _contained_in_any_span(span: tuple[int, int], containers: list[tuple[int, int]]) -> bool:
+    s0, e0 = span
+    for s1, e1 in containers:
+        if s1 <= s0 and e0 <= e1:
+            return True
+    return False
+
+
 def _scan_approved_rules_in_fields(
     *,
     attr: dict[str, Any],
@@ -463,6 +471,8 @@ def _scan_approved_rules_in_fields(
     extra_pf_res = m2_release.protected_feature_res.get(code, ())
     fold_fn = _fold_fn_for(compiled)
     folded_all_listing = fold_fn(all_listing_text) if fold_fn is not None else all_listing_text
+    r65_active = code == "series" and lex.has_r65
+    pcfg = attr.get("parseConfig") or {}
 
     # Collect all valid non-overlapping rule hits across scan fields
     valid_hits: list[tuple[int, int, CompiledApprovedRule, str, str, list[int]]] = []
@@ -502,6 +512,25 @@ def _scan_approved_rules_in_fields(
             for _rank, rule in cands:
                 if not m2_release.rule_matches_context(rule, category=category, source_field=fk):
                     continue
+                if r65_active and (
+                    lex.is_r65_non_series(
+                        rule.surface,
+                        brand_concept_id=brand_rep_cid,
+                        parse_cfg=pcfg,
+                        compiled_parse=compiled_parse,
+                        unknown_sentinels=compiled.unknown_sentinels,
+                        fold_fn=fold_fn,
+                    )[0]
+                    or lex.is_r65_non_series(
+                        rule.target_canonical_name,
+                        brand_concept_id=brand_rep_cid,
+                        parse_cfg=pcfg,
+                        compiled_parse=compiled_parse,
+                        unknown_sentinels=compiled.unknown_sentinels,
+                        fold_fn=fold_fn,
+                    )[0]
+                ):
+                    continue
                 needle = rule.normalized_surface
                 pos = norm_ft_sp.find(needle)
                 while pos >= 0:
@@ -519,6 +548,17 @@ def _scan_approved_rules_in_fields(
                         else:
                             o_start, o_end = 0, len(raw_ft)
                             verbatim = rule.surface
+
+                        if r65_active and lex.is_r65_non_series(
+                            verbatim,
+                            brand_concept_id=brand_rep_cid,
+                            parse_cfg=pcfg,
+                            compiled_parse=compiled_parse,
+                            unknown_sentinels=compiled.unknown_sentinels,
+                            fold_fn=fold_fn,
+                        )[0]:
+                            pos = norm_ft_sp.find(needle, pos + 1)
+                            continue
 
                         # Check part / negation / gift / compatibility context guard
                         probe_slot = {
@@ -605,6 +645,343 @@ def restore_m1_base_attributes(persisted_attrs: Mapping[str, Any]) -> dict[str, 
             continue
         restored[str(code)] = deepcopy(dict(slot))
     return restored
+
+
+def _slot_violates_r65(
+    slot: Mapping[str, Any],
+    *,
+    lex: Any,
+    brand_ids: tuple[str, ...],
+    attr: dict[str, Any],
+    compiled: CompiledV4Profile,
+    compiled_parse: Any = None,
+) -> tuple[bool, str]:
+    """Return `(True, reason)` if any surface of a `series` slot hits R6.5 non-series rules."""
+    if not getattr(lex, "has_r65", False):
+        return False, ""
+    from product_intel.v4_extractor import _fold_fn_for
+
+    pcfg = attr.get("parseConfig") or {}
+    fold_fn = _fold_fn_for(compiled)
+    seen_cands: set[str] = set()
+    for key in ("rawValue", "span", "value"):
+        v = slot.get(key)
+        if not isinstance(v, str):
+            continue
+        vs = v.strip()
+        if not vs or vs in seen_cands:
+            continue
+        seen_cands.add(vs)
+        hit, reason = lex.is_r65_non_series(
+            vs,
+            brand_concept_ids=brand_ids,
+            parse_cfg=pcfg,
+            compiled_parse=compiled_parse,
+            unknown_sentinels=compiled.unknown_sentinels,
+            fold_fn=fold_fn,
+        )
+        if hit:
+            return True, reason or "r65_non_series"
+    return False, ""
+
+
+def _mask_text_for_series_scan(
+    txt: str,
+    fb_cfg: Mapping[str, Any],
+    *,
+    compiled_mask: Any = None,
+    fold_fn: Any = None,
+) -> str:
+    masked = fold_fn(nfkc_clean(txt)) if fold_fn is not None else nfkc_clean(txt)
+    if not masked:
+        return ""
+    if compiled_mask is not None:
+        for rx in getattr(compiled_mask, "mask_regexes", ()) or ():
+            masked = rx.sub(lambda m: " " * len(m.group(0)), masked)
+        for rx in getattr(compiled_mask, "mask_terms_res", ()) or ():
+            masked = rx.sub(lambda m: " " * len(m.group(0)), masked)
+    else:
+        for p in fb_cfg.get("maskRegexes") or []:
+            ps = str(p).strip()
+            if ps:
+                masked = re.sub(ps, lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
+        for mt in sorted(
+            [str(m).strip() for m in (fb_cfg.get("maskTerms") or []) if str(m).strip()],
+            key=len,
+            reverse=True,
+        ):
+            mt_f = fold_fn(mt) if fold_fn is not None else mt
+            masked = re.sub(re.escape(mt_f), lambda m: " " * len(m.group(0)), masked, flags=re.IGNORECASE)
+    return masked
+
+
+def _scan_lexicon_series_in_fields(
+    *,
+    attr: dict[str, Any],
+    category: str,
+    brand_rep_cid: str,
+    brand_ids: tuple[str, ...],
+    field_texts: Mapping[str, str],
+    struct_fields: list[str],
+    text_fields: list[str],
+    m2_release: CompiledM2Release,
+    compiled: CompiledV4Profile,
+    all_listing_text: str,
+    text_ctx_fields: set[str] | frozenset[str],
+    compiled_parse: Any = None,
+) -> tuple[str, Any, str, str, str] | None:
+    """Pure-CPU formal-series recovery scan under 3.0.9 after an R6.5 / retired-concept invalidation.
+
+    Returns `(rep_cid, rep_ent, matched_field, verbatim_span, matched_source)` if uniquely matched, else None.
+    """
+    from product_intel.v4_extractor import _check_part_and_local_context, _fold_fn_for
+    from product_intel.v4_parsers import apply_text_cleaners
+
+    lex = m2_release.lexicon
+    pcfg = attr.get("parseConfig") or {}
+    fb_cfg = pcfg.get("fallbackScan") if isinstance(pcfg.get("fallbackScan"), dict) else {}
+    cfb = compiled_parse.fallback_scan if compiled_parse is not None else None
+    fold_fn = _fold_fn_for(compiled)
+    folded_all_listing = fold_fn(all_listing_text) if fold_fn is not None else all_listing_text
+
+    # 1. Check structured series fields first (e.g. secondary series_other_name when series_name was a logo mark)
+    parent_vals = list(lex.brand_surfaces_for(brand_rep_cid))
+    struct_hits: list[tuple[str, Any, str, str]] = []
+    for fk in struct_fields:
+        raw_ft = str(field_texts.get(fk) or "").strip()
+        if not raw_ft:
+            continue
+        if lex.is_r65_non_series(
+            raw_ft,
+            brand_concept_ids=brand_ids,
+            parse_cfg=pcfg,
+            compiled_parse=compiled_parse,
+            unknown_sentinels=compiled.unknown_sentinels,
+            fold_fn=fold_fn,
+        )[0]:
+            continue
+        parsed = apply_text_cleaners(
+            raw_ft,
+            pcfg,
+            parent_values=parent_vals,
+            span=raw_ft,
+            source_field=fk,
+            unknown_sentinels=compiled.unknown_sentinels,
+            fold_fn=fold_fn,
+            compiled_parse=compiled_parse,
+            use_lexicon_suffixes=True,
+        )
+        cand_v = str(parsed.get("value") or "").strip() if parsed.get("status") == "ok" else raw_ft
+        if not cand_v or lex.is_r65_non_series(
+            cand_v,
+            brand_concept_ids=brand_ids,
+            parse_cfg=pcfg,
+            compiled_parse=compiled_parse,
+            unknown_sentinels=compiled.unknown_sentinels,
+            fold_fn=fold_fn,
+        )[0]:
+            continue
+        lk = lex.lookup("series", cand_v, category=category, brand_concept_id=brand_rep_cid)
+        if not lk.matched:
+            lk = lex.resolve_phrase("series", cand_v, category=category, brand_concept_id=brand_rep_cid)
+        if not (lk.matched and lk.concept_id):
+            continue
+        rep_cid = m2_release.resolve_representative_concept_id(lk.concept_id)
+        if not rep_cid or rep_cid in lex.retired_concept_ids:
+            continue
+        rep_ent = lex.concepts.get(rep_cid)
+        if rep_ent is None or "series" not in rep_ent.attributes:
+            continue
+        if lex.is_r65_non_series(
+            rep_ent.canonical_label,
+            brand_concept_ids=brand_ids,
+            parse_cfg=pcfg,
+            compiled_parse=compiled_parse,
+            unknown_sentinels=compiled.unknown_sentinels,
+            fold_fn=fold_fn,
+        )[0]:
+            continue
+        probe_slot = {"rawValue": raw_ft, "span": raw_ft, "value": rep_ent.canonical_label}
+        bo_v, _ = _surface_violates_brand_only(
+            attr_code="series",
+            slot=probe_slot,
+            rep_cid=rep_cid,
+            rep_ent=rep_ent,
+            brand_rep_cid=brand_rep_cid,
+            brand_conflicted=False,
+            m2_release=m2_release,
+        )
+        if bo_v:
+            continue
+        struct_hits.append((rep_cid, rep_ent, fk, raw_ft))
+
+    if struct_hits:
+        distinct_s = {h[0] for h in struct_hits}
+        if len(distinct_s) == 1:
+            rc, re_ent, fk, rv = struct_hits[0]
+            return rc, re_ent, fk, rv, "structured"
+        return None
+
+    # 2. Scan descriptive text fields via brand-scoped first-char series index (longest-first, boundary-checked)
+    bs_fc = lex.brand_scoped_series_first_char_index(brand_rep_cid, category=category)
+    if not bs_fc:
+        return None
+
+    min_ascii_len = (
+        cfb.min_ascii_series_scan_len
+        if cfb is not None
+        else int(fb_cfg.get("minAsciiSeriesScanLen") or 3)
+    )
+    excl_surfs: Any = (
+        cfb.exclude_scan_surfaces
+        if cfb is not None
+        else {
+            lex.normalize(str(x), attr_code="series")
+            for x in (fb_cfg.get("excludeScanSurfaces") or [])
+            if str(x).strip()
+        }
+    )
+    rej_keys: Any = (
+        compiled_parse.reject_lexicon_attrs_keys
+        if compiled_parse is not None
+        else lex.attr_norm_keys(pcfg.get("rejectLexiconAttrs") or [])
+    )
+    brand_surfs_norm = lex.brand_surfaces_norm_for(brand_rep_cid)
+    mask_c = cfb.mask_cfg if cfb is not None else None
+
+    text_hits: list[tuple[int, int, str, Any, str, str]] = []
+    # (field_order, -len(nk), rep_cid, rep_ent, fk, verbatim)
+    for f_idx, fk in enumerate(text_fields):
+        raw_ft = str(field_texts.get(fk) or "")
+        if not raw_ft:
+            continue
+        masked_ft = (
+            _mask_text_for_series_scan(raw_ft, fb_cfg, compiled_mask=mask_c, fold_fn=fold_fn)
+            if (fb_cfg or mask_c is not None)
+            else (fold_fn(nfkc_clean(raw_ft)) if fold_fn is not None else nfkc_clean(raw_ft))
+        )
+        norm_ft = lex.normalize(masked_ft, attr_code="series")
+        if not norm_ft:
+            continue
+
+        cands: list[tuple[int, str, str, str]] = []
+        seen_ranks: set[int] = set()
+        for ch in set(norm_ft):
+            bucket = bs_fc.get(ch)
+            if bucket:
+                for item in bucket:
+                    if item[0] not in seen_ranks and item[1] in norm_ft:
+                        seen_ranks.add(item[0])
+                        cands.append(item)
+        if not cands:
+            continue
+        cands.sort(key=lambda x: x[0])
+
+        norm_sp, span_map = lex.normalize_with_spans(masked_ft, attr_code="series")
+        brand_spans = _find_brand_spans_in_norm_text(norm_sp, brand_surfs_norm)
+        occupied: list[tuple[int, int]] = []
+
+        for _rank, nk, surf, cid in cands:
+            if not nk or nk in rej_keys or nk in excl_surfs:
+                continue
+            if nk.isascii() and len(nk) < min_ascii_len:
+                continue
+            rep_cid = m2_release.resolve_representative_concept_id(cid)
+            if not rep_cid or rep_cid in lex.retired_concept_ids:
+                continue
+            rep_ent = lex.concepts.get(rep_cid)
+            if rep_ent is None or "series" not in rep_ent.attributes:
+                continue
+            if lex.is_r65_non_series(
+                surf,
+                brand_concept_ids=brand_ids,
+                parse_cfg=pcfg,
+                compiled_parse=compiled_parse,
+                unknown_sentinels=compiled.unknown_sentinels,
+                fold_fn=fold_fn,
+            )[0] or lex.is_r65_non_series(
+                rep_ent.canonical_label,
+                brand_concept_ids=brand_ids,
+                parse_cfg=pcfg,
+                compiled_parse=compiled_parse,
+                unknown_sentinels=compiled.unknown_sentinels,
+                fold_fn=fold_fn,
+            )[0]:
+                continue
+
+            pos = norm_sp.find(nk)
+            while pos >= 0:
+                end = pos + len(nk)
+                if (
+                    _ascii_boundary_ok(norm_sp, pos, end)
+                    and not _contained_in_any_span((pos, end), brand_spans)
+                    and not _overlaps_any_span((pos, end), occupied)
+                ):
+                    if end <= len(span_map):
+                        o_start = span_map[pos][0]
+                        o_end = span_map[end - 1][1]
+                        verbatim = masked_ft[o_start:o_end]
+                    else:
+                        verbatim = surf
+                    if lex.is_r65_non_series(
+                        verbatim,
+                        brand_concept_ids=brand_ids,
+                        parse_cfg=pcfg,
+                        compiled_parse=compiled_parse,
+                        unknown_sentinels=compiled.unknown_sentinels,
+                        fold_fn=fold_fn,
+                    )[0]:
+                        pos = norm_sp.find(nk, pos + 1)
+                        continue
+                    probe_bo = {"rawValue": verbatim, "span": verbatim, "value": rep_ent.canonical_label}
+                    bo_v, _ = _surface_violates_brand_only(
+                        attr_code="series",
+                        slot=probe_bo,
+                        rep_cid=rep_cid,
+                        rep_ent=rep_ent,
+                        brand_rep_cid=brand_rep_cid,
+                        brand_conflicted=False,
+                        m2_release=m2_release,
+                    )
+                    if bo_v:
+                        pos = norm_sp.find(nk, pos + 1)
+                        continue
+                    probe_slot = {
+                        "code": "series",
+                        "status": "ok",
+                        "value": rep_ent.canonical_label,
+                        "rawValue": verbatim,
+                        "source": "text",
+                        "sourceField": fk,
+                        "span": verbatim,
+                    }
+                    ok_ctx, _ = _check_part_and_local_context(
+                        "series",
+                        probe_slot,
+                        attr,
+                        dict(field_texts),
+                        all_listing_text,
+                        text_ctx_fields,
+                        fold_fn=fold_fn,
+                        compiled_parse=compiled_parse,
+                        folded_all_listing=folded_all_listing,
+                    )
+                    if ok_ctx:
+                        occupied.append((pos, end))
+                        text_hits.append((f_idx, -len(nk), rep_cid, rep_ent, fk, verbatim))
+                        break
+                pos = norm_sp.find(nk, pos + 1)
+
+    if not text_hits:
+        return None
+    text_hits.sort(key=lambda x: (x[0], x[1], x[2]))
+    top_f = text_hits[0][0]
+    top_hits = [h for h in text_hits if h[0] == top_f]
+    distinct_t = {h[2] for h in top_hits}
+    if len(distinct_t) > 1:
+        return None
+    _, _, best_cid, best_ent, best_fk, best_verb = top_hits[0]
+    return best_cid, best_ent, best_fk, best_verb, "text"
 
 
 def _surface_violates_brand_only(
@@ -716,7 +1093,16 @@ def apply_v4_m2_grouping(
     labeled_fields = [str(f) for f in (contracts.get("labeledTextFields") or []) if str(f)]
     text_ctx_fields = set(desc_fields) | set(labeled_fields)
     has_any_approved_rules = bool(m2_release.rules_by_key)
-    all_listing_text = " ".join(str(v) for v in field_texts.values() if v) if has_any_approved_rules else ""
+    has_r65 = bool(getattr(lex, "has_r65", False))
+    retired_cids = getattr(lex, "retired_concept_ids", frozenset()) or frozenset()
+    has_retired = bool(retired_cids)
+    _all_listing_cache: list[str] = []
+
+    def _get_all_listing_text() -> str:
+        if not _all_listing_cache:
+            _all_listing_cache.append(" ".join(str(v) for v in field_texts.values() if v))
+        return _all_listing_cache[0]
+
     compiled_ap = branch.compiled_attr_parse
 
     ordered_attrs = _topological_attr_order(branch.effective_attrs)
@@ -731,6 +1117,12 @@ def apply_v4_m2_grouping(
 
     # Helper to determine verified brand status (updated right after `brand` is processed!)
     brand_rep_cid: str | None = None
+    raw_brand_slot = raw_attrs.get("brand")
+    raw_brand_cid: str | None = (
+        str(raw_brand_slot.get("conceptId") or "").strip() or None
+        if isinstance(raw_brand_slot, Mapping) and str(raw_brand_slot.get("status") or "").strip().lower() == "ok"
+        else None
+    )
     brand_conflicted = False
 
     def _collect_scan_fields(attr: dict[str, Any]) -> list[str]:
@@ -831,9 +1223,12 @@ def apply_v4_m2_grouping(
                     hit = lex.lookup(code, av, category=category, brand_concept_id=brand_rep_cid)
                     if not hit.matched:
                         hit = lex.resolve_phrase(code, av, category=category, brand_concept_id=brand_rep_cid)
-                    if hit.matched and hit.concept_id:
+                    if hit.matched and hit.concept_id and hit.concept_id not in retired_cids:
                         rep_cid = m2_release.resolve_representative_concept_id(hit.concept_id)
-                        assert rep_cid is not None
+                        if not rep_cid or rep_cid in retired_cids:
+                            kept_values.append(av)
+                            active_entries.append(None)
+                            continue
                         rep_ent = lex.concepts.get(rep_cid)
                         rep_label = rep_ent.canonical_label if rep_ent else (hit.canonical_label or av)
                         nk = lex.normalize(av, attr_code=code) or lex.normalize(rep_label, attr_code=code)
@@ -977,6 +1372,31 @@ def apply_v4_m2_grouping(
         # Case 2: Scalar slot already `ok` in M1 (preserve 3.0.7 attribute value!)
         # ------------------------------------------------------------------
         invalidated_orig_slot: dict[str, Any] | None = None
+        invalidated_by_r65_or_retired = False
+        series_brand_ids: tuple[str, ...] = ()
+        if code == "series" and not brand_conflicted:
+            series_brand_ids = tuple(
+                dict.fromkeys(b for b in (brand_rep_cid, raw_brand_cid if brand_rep_cid else None) if b)
+            )
+
+        def _invalidate_slot(reason_str: str) -> None:
+            nonlocal invalidated_orig_slot
+            if isinstance(slot, dict):
+                invalidated_orig_slot = deepcopy(slot)
+            attrs_out[code] = {
+                "code": code,
+                "status": "missing",
+                "rawValue": None,
+                "value": None,
+                "values": [],
+                "parsedValue": None,
+                "source": "none",
+                "sourceField": "",
+                "span": "",
+                "abstainReason": reason_str,
+                "_m1OriginalSlot": invalidated_orig_slot,
+            }
+
         if slot_status == "ok" and isinstance(slot, dict):
             val_str = str(slot.get("value") or "").strip()
             if not val_str:
@@ -1004,143 +1424,237 @@ def apply_v4_m2_grouping(
                         resolved_parent_ids[code] = g_ent["groupCode"]
                 continue
 
-            # Closed concept-backed scalar slot:
-            # Reviewer #1: NEVER overwrite M1's 3.0.7 `attributes[code]["value"]`,
-            # ONLY map to representative concept ID when computing `groups[code]`!
-            m1_cid = str(slot.get("conceptId") or "").strip() or None
-            if m1_cid is None:
-                lk = lex.lookup(code, val_str, category=category, brand_concept_id=brand_rep_cid)
-                if not lk.matched:
-                    lk = lex.resolve_phrase(code, val_str, category=category, brand_concept_id=brand_rep_cid)
-                if lk.matched and lk.concept_id:
-                    m1_cid = lk.concept_id
+            # R6.5 non-series check (pure CPU, lexicon-driven, no-op when release lexicon lacks R6.5)
+            if code == "series" and has_r65:
+                r65_hit, r65_reason = _slot_violates_r65(
+                    slot,
+                    lex=lex,
+                    brand_ids=series_brand_ids,
+                    attr=attr,
+                    compiled=compiled,
+                    compiled_parse=cp,
+                )
+                if r65_hit:
+                    _invalidate_slot(r65_reason)
+                    invalidated_by_r65_or_retired = True
+                    slot_status = "missing"
 
-            if m1_cid is None:
-                continue
+            if slot_status == "ok":
+                # Closed concept-backed scalar slot:
+                # Reviewer #1: NEVER overwrite M1's 3.0.7 `attributes[code]["value"]`,
+                # ONLY map to representative concept ID when computing `groups[code]`!
+                m1_cid = str(slot.get("conceptId") or "").strip() or None
+                if m1_cid is None:
+                    lk = lex.lookup(code, val_str, category=category, brand_concept_id=brand_rep_cid)
+                    if not lk.matched:
+                        lk = lex.resolve_phrase(code, val_str, category=category, brand_concept_id=brand_rep_cid)
+                    if lk.matched and lk.concept_id:
+                        m1_cid = lk.concept_id
 
-            rep_cid = m2_release.resolve_representative_concept_id(m1_cid)
-            rep_ent = lex.concepts.get(rep_cid) if rep_cid else None
-            if rep_cid is None or rep_ent is None or code not in rep_ent.attributes:
-                # Re-lookup in release lexicon by value if old concept was removed in 3.0.8
-                lk2 = lex.lookup(code, val_str, category=category, brand_concept_id=brand_rep_cid)
-                if lk2.matched and lk2.concept_id:
-                    rep_cid = m2_release.resolve_representative_concept_id(lk2.concept_id)
-                    rep_ent = lex.concepts.get(rep_cid) if rep_cid else None
-                else:
-                    rep_cid = None
-                    rep_ent = None
-
-            if rep_cid is None or rep_ent is None:
-                continue
-
-            # Re-verify brand scope & per-surface brand_only restrictions under release snapshot
-            target_brands = tuple(
-                m2_release.resolve_representative_concept_id(b) or b for b in rep_ent.brand_scopes
-            )
-            bo_violates, bo_reason = _surface_violates_brand_only(
-                attr_code=code,
-                slot=slot,
-                rep_cid=rep_cid,
-                rep_ent=rep_ent,
-                brand_rep_cid=brand_rep_cid,
-                brand_conflicted=brand_conflicted,
-                m2_release=m2_release,
-            )
-
-            def _invalidate_slot(reason_str: str) -> None:
-                nonlocal invalidated_orig_slot
-                invalidated_orig_slot = deepcopy(slot)
-                attrs_out[code] = {
-                    "code": code,
-                    "status": "missing",
-                    "rawValue": None,
-                    "value": None,
-                    "values": [],
-                    "parsedValue": None,
-                    "source": "none",
-                    "sourceField": "",
-                    "span": "",
-                    "abstainReason": reason_str,
-                    "_m1OriginalSlot": invalidated_orig_slot,
-                }
-
-            if bo_violates:
-                _invalidate_slot(bo_reason)
-                if not brand_rep_cid or brand_conflicted:
+                if m1_cid is None:
                     continue
-                # Verified brand present: fall through to Case 4 so this brand's own rule/lexicon can resolve!
-                slot_status = "missing"
-            else:
-                eff_parents = ordered_parents
-                scope_failed = False
-                if target_brands:
-                    if brand_conflicted:
-                        if lexicon_changed or m2_release.brand_only_allowed_brands:
-                            _invalidate_slot("m2_brand_conflict_scope_invalidated")
-                        continue
-                    if brand_rep_cid:
-                        if brand_rep_cid not in target_brands:
-                            if lexicon_changed or m2_release.brand_only_allowed_brands or has_any_approved_rules:
-                                _invalidate_slot("m2_cross_brand_scope_invalidated")
-                                scope_failed = True
-                            else:
-                                continue
-                        else:
-                            eff_parents = (("brand", brand_rep_cid),)
-                    else:
-                        if rep_ent.requires_brand_scope or not rep_ent.export_global_key or len(target_brands) != 1:
-                            if lexicon_changed or m2_release.brand_only_allowed_brands:
-                                _invalidate_slot("m2_missing_brand_scope_invalidated")
-                            continue
-                        eff_parents = (("brand", target_brands[0]),)
-                elif is_brand_scoped:
-                    if not parents_complete:
-                        continue
-                    eff_parents = ordered_parents
-                else:
-                    eff_parents = ()
 
-                if scope_failed:
-                    # Cross-brand M1 leak invalidated under verified brand -> fall through to Case 4!
+                # 3.0.9 retired concept check: retired IDs are treated as non-existent!
+                if has_retired and m1_cid in retired_cids:
+                    _invalidate_slot("m2_retired_concept_invalidated")
+                    invalidated_by_r65_or_retired = True
                     slot_status = "missing"
                 else:
-                    eff_scope_key = format_scope_key(eff_parents)
-                    raw_surf_clean = val_str
-                    norm_surf = lex.normalize(val_str, attr_code=code) or lex.normalize(rep_ent.canonical_label, attr_code=code)
-                    raw_v_orig = slot.get("rawValue")
-                    if isinstance(raw_v_orig, str) and raw_v_orig.strip() and raw_v_orig.strip() != val_str:
-                        raw_v_clean = nfkc_clean(raw_v_orig)
-                        if raw_v_clean and raw_v_clean != val_str:
-                            raw_lk = lex.lookup(code, raw_v_clean, category=category, brand_concept_id=brand_rep_cid)
-                            if raw_lk.matched and raw_lk.concept_id:
-                                raw_lk_rep = m2_release.resolve_representative_concept_id(raw_lk.concept_id)
-                                if raw_lk_rep == rep_cid and raw_lk.normalized_key:
-                                    raw_surf_clean = raw_v_clean
-                                    norm_surf = raw_lk.normalized_key
-                    g_ent = _build_concept_group_entry(
-                        attr_code=code,
-                        granularity=gran,
-                        ordered_parents=eff_parents,
-                        rep_concept_id=rep_cid,
-                        canonical_name=rep_ent.canonical_label,
-                        alias_scope_key=eff_scope_key,
-                        raw_alias=raw_surf_clean,
-                        normalized_alias=norm_surf,
-                        rule_kind="official",
-                    )
-                    if m2_release.is_declared_group(code, g_ent["scopeKey"], g_ent["groupCode"]):
-                        g_ent["declaredInReleaseId"] = m2_release.release_id
-                    groups_out[code] = g_ent
-                    resolved_parent_ids[code] = rep_cid
-                    if code == "brand":
-                        brand_rep_cid = rep_cid
-                    continue
+                    rep_cid = m2_release.resolve_representative_concept_id(m1_cid)
+                    if has_retired and rep_cid in retired_cids:
+                        rep_cid = None
+                    rep_ent = lex.concepts.get(rep_cid) if rep_cid else None
+                    if rep_cid is None or rep_ent is None or code not in rep_ent.attributes:
+                        # Re-lookup in release lexicon by value if old concept was removed in 3.0.8/3.0.9
+                        lk2 = lex.lookup(code, val_str, category=category, brand_concept_id=brand_rep_cid)
+                        if lk2.matched and lk2.concept_id and lk2.concept_id not in retired_cids:
+                            rep_cid = m2_release.resolve_representative_concept_id(lk2.concept_id)
+                            rep_ent = lex.concepts.get(rep_cid) if (rep_cid and rep_cid not in retired_cids) else None
+                        else:
+                            rep_cid = None
+                            rep_ent = None
+
+                    if rep_cid is None or rep_ent is None:
+                        if has_r65 or has_retired:
+                            _invalidate_slot("m2_removed_concept_invalidated")
+                            invalidated_by_r65_or_retired = True
+                            slot_status = "missing"
+                        else:
+                            continue
+
+            if slot_status == "ok" and code == "series" and (has_r65 or has_retired) and lexicon_changed and compiled.lexicon is not None:
+                # Detect aliases/pattern synonyms removed from formal series in 3.0.9 (e.g. M1 replayed 3.0.7)
+                removed_syn = False
+                old_brand_for_lk = raw_brand_cid or brand_rep_cid
+                for probe_k in ("rawValue", "span"):
+                    pv = str(slot.get(probe_k) or "").strip()
+                    if not pv or pv == val_str:
+                        continue
+                    old_lk = compiled.lexicon.lookup("series", pv, category=category, brand_concept_id=old_brand_for_lk)
+                    if not (old_lk.matched and old_lk.concept_id == m1_cid):
+                        continue
+                    new_lk = lex.lookup("series", pv, category=category, brand_concept_id=brand_rep_cid)
+                    new_rep = m2_release.resolve_representative_concept_id(new_lk.concept_id) if (new_lk.matched and new_lk.concept_id) else None
+                    if new_rep == rep_cid:
+                        continue
+                    new_rp = lex.resolve_phrase("series", pv, category=category, brand_concept_id=brand_rep_cid)
+                    new_rp_rep = m2_release.resolve_representative_concept_id(new_rp.concept_id) if (new_rp.matched and new_rp.concept_id) else None
+                    if new_rp_rep == rep_cid:
+                        continue
+                    # Also check if moved to an approved rule targeting the same rep_cid
+                    pv_norm = lex.normalize(pv, attr_code="series")
+                    if brand_rep_cid and pv_norm:
+                        appr_r = m2_release.lookup_approved_rule("series", f"brand:{brand_rep_cid}", pv_norm)
+                        if appr_r is not None and appr_r.target_concept_id == rep_cid:
+                            continue
+                    removed_syn = True
+                    break
+                if removed_syn:
+                    _invalidate_slot("m2_removed_synonym_invalidated")
+                    invalidated_by_r65_or_retired = True
+                    slot_status = "missing"
+
+            if slot_status == "ok":
+                assert rep_cid is not None and rep_ent is not None
+                # Re-verify brand scope & per-surface brand_only restrictions under release snapshot
+                target_brands = tuple(
+                    m2_release.resolve_representative_concept_id(b) or b for b in rep_ent.brand_scopes
+                )
+                bo_violates, bo_reason = _surface_violates_brand_only(
+                    attr_code=code,
+                    slot=slot,
+                    rep_cid=rep_cid,
+                    rep_ent=rep_ent,
+                    brand_rep_cid=brand_rep_cid,
+                    brand_conflicted=brand_conflicted,
+                    m2_release=m2_release,
+                )
+
+                if bo_violates:
+                    _invalidate_slot(bo_reason)
+                    if not brand_rep_cid or brand_conflicted:
+                        continue
+                    # Verified brand present: fall through to Case 4 so this brand's own rule/lexicon can resolve!
+                    slot_status = "missing"
+                else:
+                    eff_parents = ordered_parents
+                    scope_failed = False
+                    if target_brands:
+                        if brand_conflicted:
+                            if lexicon_changed or m2_release.brand_only_allowed_brands:
+                                _invalidate_slot("m2_brand_conflict_scope_invalidated")
+                            continue
+                        if brand_rep_cid:
+                            if brand_rep_cid not in target_brands:
+                                if lexicon_changed or m2_release.brand_only_allowed_brands or has_any_approved_rules:
+                                    _invalidate_slot("m2_cross_brand_scope_invalidated")
+                                    scope_failed = True
+                                else:
+                                    continue
+                            else:
+                                eff_parents = (("brand", brand_rep_cid),)
+                        else:
+                            if rep_ent.requires_brand_scope or not rep_ent.export_global_key or len(target_brands) != 1:
+                                if lexicon_changed or m2_release.brand_only_allowed_brands:
+                                    _invalidate_slot("m2_missing_brand_scope_invalidated")
+                                continue
+                            eff_parents = (("brand", target_brands[0]),)
+                    elif is_brand_scoped:
+                        if not parents_complete:
+                            continue
+                        eff_parents = ordered_parents
+                    else:
+                        eff_parents = ()
+
+                    if scope_failed:
+                        # Cross-brand M1 leak invalidated under verified brand -> fall through to Case 4!
+                        slot_status = "missing"
+                    else:
+                        eff_scope_key = format_scope_key(eff_parents)
+                        raw_surf_clean = val_str
+                        norm_surf = lex.normalize(val_str, attr_code=code) or lex.normalize(rep_ent.canonical_label, attr_code=code)
+                        raw_v_orig = slot.get("rawValue")
+                        if isinstance(raw_v_orig, str) and raw_v_orig.strip() and raw_v_orig.strip() != val_str:
+                            raw_v_clean = nfkc_clean(raw_v_orig)
+                            if raw_v_clean and raw_v_clean != val_str:
+                                raw_lk = lex.lookup(code, raw_v_clean, category=category, brand_concept_id=brand_rep_cid)
+                                if raw_lk.matched and raw_lk.concept_id:
+                                    raw_lk_rep = m2_release.resolve_representative_concept_id(raw_lk.concept_id)
+                                    if raw_lk_rep == rep_cid and raw_lk.normalized_key:
+                                        raw_surf_clean = raw_v_clean
+                                        norm_surf = raw_lk.normalized_key
+                        g_ent = _build_concept_group_entry(
+                            attr_code=code,
+                            granularity=gran,
+                            ordered_parents=eff_parents,
+                            rep_concept_id=rep_cid,
+                            canonical_name=rep_ent.canonical_label,
+                            alias_scope_key=eff_scope_key,
+                            raw_alias=raw_surf_clean,
+                            normalized_alias=norm_surf,
+                            rule_kind="official",
+                        )
+                        if m2_release.is_declared_group(code, g_ent["scopeKey"], g_ent["groupCode"]):
+                            g_ent["declaredInReleaseId"] = m2_release.release_id
+                        groups_out[code] = g_ent
+                        resolved_parent_ids[code] = rep_cid
+                        if code == "brand":
+                            brand_rep_cid = rep_cid
+                        continue
 
         # ------------------------------------------------------------------
         # Case 3: Scalar slot is `unverifiable` -> never fill via nickname!
+        #         Exception under 3.0.9: if conflict was caused by an R6.5 non-series
+        #         or retired concept (e.g. structured logo mark vs title formal series),
+        #         resolve the false conflict via Case 4 scan.
         # ------------------------------------------------------------------
         if slot_status == "unverifiable":
-            continue
+            resolved_false_conflict = False
+            if code == "series" and (has_r65 or has_retired) and isinstance(slot, dict):
+                cvals = slot.get("conflictingValues")
+                if isinstance(cvals, list) and cvals:
+                    from product_intel.v4_extractor import _fold_fn_for
+
+                    pcfg_u = attr.get("parseConfig") or {}
+                    fold_fn_u = _fold_fn_for(compiled)
+                    had_invalid_cand = False
+                    remaining_valid: set[str] = set()
+                    for cv in cvals:
+                        cvs = str(cv or "").strip()
+                        if not cvs:
+                            continue
+                        if has_r65 and lex.is_r65_non_series(
+                            cvs,
+                            brand_concept_ids=series_brand_ids,
+                            parse_cfg=pcfg_u,
+                            compiled_parse=cp,
+                            unknown_sentinels=compiled.unknown_sentinels,
+                            fold_fn=fold_fn_u,
+                        )[0]:
+                            had_invalid_cand = True
+                            continue
+                        # Also check if candidate mapped to a retired/removed concept in old lexicon
+                        lk_new = lex.lookup("series", cvs, category=category, brand_concept_id=brand_rep_cid)
+                        if not lk_new.matched:
+                            lk_new = lex.resolve_phrase("series", cvs, category=category, brand_concept_id=brand_rep_cid)
+                        if lk_new.matched and lk_new.concept_id and lk_new.concept_id not in retired_cids:
+                            rep_c = m2_release.resolve_representative_concept_id(lk_new.concept_id) or lk_new.concept_id
+                            remaining_valid.add(rep_c)
+                        elif compiled.lexicon is not None:
+                            lk_old = compiled.lexicon.lookup("series", cvs, category=category, brand_concept_id=raw_brand_cid or brand_rep_cid)
+                            if lk_old.matched and lk_old.concept_id and lk_old.concept_id in retired_cids:
+                                had_invalid_cand = True
+                            else:
+                                remaining_valid.add(lex.normalize(cvs, attr_code="series") or cvs)
+                        else:
+                            remaining_valid.add(lex.normalize(cvs, attr_code="series") or cvs)
+                    if had_invalid_cand and len(remaining_valid) < 2:
+                        _invalidate_slot("r65_conflict_invalidated")
+                        invalidated_by_r65_or_retired = True
+                        slot_status = "missing"
+                        resolved_false_conflict = True
+            if not resolved_false_conflict:
+                continue
 
         # ------------------------------------------------------------------
         # Case 4: Scalar slot is `missing` -> try M2 approved rules (OOV first, then dual-slot scan),
@@ -1160,6 +1674,33 @@ def apply_v4_m2_grouping(
 
         # 4a. Check captured OOV evidences for this attribute first
         attr_oovs = oov_by_attr.get(code, [])
+        if code == "series" and has_r65 and attr_oovs:
+            from product_intel.v4_extractor import _fold_fn_for
+
+            pcfg_oov = attr.get("parseConfig") or {}
+            fold_fn_oov = _fold_fn_for(compiled)
+            attr_oovs = [
+                ev
+                for ev in attr_oovs
+                if not (
+                    lex.is_r65_non_series(
+                        str(ev.get("rawValue") or ev.get("span") or "").strip(),
+                        brand_concept_ids=series_brand_ids,
+                        parse_cfg=pcfg_oov,
+                        compiled_parse=cp,
+                        unknown_sentinels=compiled.unknown_sentinels,
+                        fold_fn=fold_fn_oov,
+                    )[0]
+                    or lex.is_r65_non_series(
+                        str(ev.get("normalizedSurface") or "").strip(),
+                        brand_concept_ids=series_brand_ids,
+                        parse_cfg=pcfg_oov,
+                        compiled_parse=cp,
+                        unknown_sentinels=compiled.unknown_sentinels,
+                        fold_fn=fold_fn_oov,
+                    )[0]
+                )
+            ]
         if attr_oovs and (not is_brand_scoped or can_apply_brand_scoped):
             oov_rule_hits: list[tuple[int, CompiledApprovedRule, dict[str, Any]]] = []
             for ev in attr_oovs:
@@ -1218,7 +1759,7 @@ def apply_v4_m2_grouping(
                     scan_fields=scan_fields,
                     m2_release=m2_release,
                     compiled=compiled,
-                    all_listing_text=all_listing_text,
+                    all_listing_text=_get_all_listing_text(),
                     text_ctx_fields=text_ctx_fields,
                     compiled_parse=cp,
                 )
@@ -1275,7 +1816,7 @@ def apply_v4_m2_grouping(
             continue
 
         # 4b2. If an M1 cross-brand leak was invalidated under a verified brand, re-check release lexicon under that verified brand
-        if invalidated_orig_slot is not None and can_apply_brand_scoped and brand_rep_cid:
+        if invalidated_orig_slot is not None and not invalidated_by_r65_or_retired and can_apply_brand_scoped and brand_rep_cid:
             orig_raw_v = str(invalidated_orig_slot.get("rawValue") or invalidated_orig_slot.get("span") or "").strip()
             if orig_raw_v:
                 re_lk = lex.lookup(code, orig_raw_v, category=category, brand_concept_id=brand_rep_cid)
@@ -1323,6 +1864,86 @@ def apply_v4_m2_grouping(
                             resolved_parent_ids[code] = re_rep_cid
                             continue
 
+        # 4b3. If a `series` slot was invalidated by R6.5 / retired concept, scan remaining valid candidates in listing
+        if (
+            code == "series"
+            and invalidated_by_r65_or_retired
+            and can_apply_brand_scoped
+            and brand_rep_cid
+        ):
+            series_struct_fields: list[str] = []
+            seen_sf: set[str] = set()
+            for f in (
+                *(attr.get("sourceFieldHints") or []),
+                *(contracts.get("seriesFields") or []),
+                "series_name",
+                "series_other_name",
+                "alias_name",
+                "sub_name",
+            ):
+                fs = str(f or "").strip()
+                if fs and fs not in seen_sf and fs in field_texts:
+                    seen_sf.add(fs)
+                    series_struct_fields.append(fs)
+            series_text_fields: list[str] = []
+            seen_tf: set[str] = set()
+            for f in (*desc_fields, "title", "name", "sku_name"):
+                fs = str(f or "").strip()
+                if fs and fs not in seen_tf and fs not in seen_sf and fs in field_texts:
+                    seen_tf.add(fs)
+                    series_text_fields.append(fs)
+            fb_hit = _scan_lexicon_series_in_fields(
+                attr=attr,
+                category=category,
+                brand_rep_cid=brand_rep_cid,
+                brand_ids=series_brand_ids,
+                field_texts=field_texts,
+                struct_fields=series_struct_fields,
+                text_fields=series_text_fields,
+                m2_release=m2_release,
+                compiled=compiled,
+                all_listing_text=_get_all_listing_text(),
+                text_ctx_fields=text_ctx_fields,
+                compiled_parse=cp,
+            )
+            if fb_hit is not None:
+                fb_cid, fb_ent, fb_fk, fb_verb, fb_src = fb_hit
+                fb_parents = (("brand", brand_rep_cid),)
+                fb_scope = format_scope_key(fb_parents)
+                fb_norm = lex.normalize(fb_verb, attr_code="series") or lex.normalize(fb_ent.canonical_label, attr_code="series")
+                attrs_out[code] = {
+                    "code": code,
+                    "status": "ok",
+                    "rawValue": fb_verb,
+                    "value": fb_ent.canonical_label,
+                    "values": [fb_ent.canonical_label],
+                    "conceptId": fb_cid,
+                    "parsedValue": fb_ent.canonical_label,
+                    "source": fb_src,
+                    "sourceField": fb_fk,
+                    "span": fb_verb,
+                    "m2RuleFilled": True,
+                    "m2Source": "r65_fallback_lexicon_scan",
+                    "_m1OriginalSlot": invalidated_orig_slot,
+                }
+                m2_rule_filled_attrs.append(code)
+                g_ent = _build_concept_group_entry(
+                    attr_code=code,
+                    granularity=gran,
+                    ordered_parents=fb_parents,
+                    rep_concept_id=fb_cid,
+                    canonical_name=fb_ent.canonical_label,
+                    alias_scope_key=fb_scope,
+                    raw_alias=fb_verb,
+                    normalized_alias=fb_norm,
+                    rule_kind="official",
+                )
+                if m2_release.is_declared_group(code, g_ent["scopeKey"], g_ent["groupCode"]):
+                    g_ent["declaredInReleaseId"] = m2_release.release_id
+                groups_out[code] = g_ent
+                resolved_parent_ids[code] = fb_cid
+                continue
+
         # 4c. Still missing -> evaluate unapproved OOV for internal pending group
         if attr_oovs and (not is_brand_scoped or (can_apply_brand_scoped and parents_complete)):
             # Only attach pending group when there is a single unambiguous normalized OOV surface
@@ -1337,6 +1958,14 @@ def apply_v4_m2_grouping(
                     continue
                 if ev.get("revertedToStructured"):
                     continue
+                if invalidated_by_r65_or_retired and invalidated_orig_slot is not None:
+                    orig_norm_set = {
+                        lex.normalize(str(invalidated_orig_slot.get(k) or ""), attr_code=code)
+                        for k in ("rawValue", "span", "value")
+                        if invalidated_orig_slot.get(k)
+                    }
+                    if ns in orig_norm_set:
+                        continue
                 # Reviewer Directive #2: if an approved rule narrows conditions on this exact alias key,
                 # DO NOT create a pending alias/group (avoid unique key collision on pi_attr_aliases)!
                 if m2_release.is_narrowed_blocked_surface(
@@ -1370,6 +1999,48 @@ def apply_v4_m2_grouping(
     out = dict(item_result)
     out["attributes"] = attrs_out
     out["groups"] = groups_out
+    if has_r65 and oov_evidences:
+        from product_intel.v4_extractor import _fold_fn_for
+
+        series_attr = next((a for a in branch.effective_attrs if str(a.get("code")) == "series"), None)
+        if series_attr is not None:
+            s_pcfg = series_attr.get("parseConfig") or {}
+            s_cp = compiled_ap.get("series")
+            s_fold = _fold_fn_for(compiled)
+            final_b_ids = (
+                tuple(dict.fromkeys(b for b in (brand_rep_cid, raw_brand_cid if brand_rep_cid else None) if b))
+                if not brand_conflicted
+                else ()
+            )
+            filtered_oovs: list[dict[str, Any]] = []
+            for ev in oov_evidences:
+                if isinstance(ev, dict) and str(ev.get("attrCode") or "") == "series":
+                    rs = str(ev.get("rawValue") or ev.get("span") or "").strip()
+                    ns = str(ev.get("normalizedSurface") or "").strip()
+                    if (
+                        rs
+                        and lex.is_r65_non_series(
+                            rs,
+                            brand_concept_ids=final_b_ids,
+                            parse_cfg=s_pcfg,
+                            compiled_parse=s_cp,
+                            unknown_sentinels=compiled.unknown_sentinels,
+                            fold_fn=s_fold,
+                        )[0]
+                    ) or (
+                        ns
+                        and lex.is_r65_non_series(
+                            ns,
+                            brand_concept_ids=final_b_ids,
+                            parse_cfg=s_pcfg,
+                            compiled_parse=s_cp,
+                            unknown_sentinels=compiled.unknown_sentinels,
+                            fold_fn=s_fold,
+                        )[0]
+                    ):
+                        continue
+                filtered_oovs.append(ev)
+            out["oovEvidences"] = filtered_oovs
     out["canonicalBrand"] = brand_rep_cid
     out["m2ReleaseId"] = m2_release.release_id
     out["m2ReleaseDigest"] = m2_release.release_digest

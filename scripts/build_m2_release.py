@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Build a frozen M2 candidate release JSON file from 3.0.8 vocab, equivalence, brand-only nicknames, and approved decisions.
+"""Build a frozen M2 candidate release JSON file from 3.0.8 / 3.0.9 vocab, equivalence, brand-only nicknames, and approved decisions.
 
 Example usage:
     .venv/bin/python scripts/build_m2_release.py \
-      --release-id rel_m2_308_cand_v1 \
-      --lexicon-dir docs/attr-vocab/v3.0.8 \
-      --equivalence docs/attr-vocab/v3.0.8/equivalence.json \
+      --release-id rel_m2_309_cand_v1 \
+      --lexicon-dir /root/attr-public/v3.0.9 \
+      --equivalence /root/attr-public/v3.0.9/equivalence.json \
       --allowed-equivalence-exception shape_rectangular:shape_rectangle \
-      --nickname-surfaces /root/attr-public/drafts/nickname_surfaces_3.0.8_reviewed.json \
+      --nickname-surfaces /root/attr-public/drafts/nickname_surfaces_3.0.9.json \
       --approved-decisions-json /tmp/approved_decisions.json \
-      --out /tmp/m2_release_308_cand_v1.json
+      --out /tmp/m2_release_309_cand_v1.json
 """
 
 from __future__ import annotations
@@ -32,13 +32,13 @@ from product_intel.v4_m2_release_builder import (
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build a frozen V4 M2 candidate release configuration JSON.")
-    p.add_argument("--release-id", required=True, help="Immutable release ID (e.g. rel_m2_308_cand_v1).")
+    p.add_argument("--release-id", required=True, help="Immutable release ID (e.g. rel_m2_309_cand_v1).")
     p.add_argument("--parent-release-id", default=None, help="Optional parent release ID.")
     p.add_argument("--approved-batch-id", default=None, help="Optional approved batch ID for provenance.")
     p.add_argument(
         "--lexicon-dir",
         default="docs/attr-vocab/v3.0.8",
-        help="Path to 3.0.8 public lexicon directory (default: docs/attr-vocab/v3.0.8).",
+        help="Path to 3.0.8 or 3.0.9 public lexicon directory (default: docs/attr-vocab/v3.0.8).",
     )
     p.add_argument(
         "--lexicon-dir-in-snapshot",
@@ -64,7 +64,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--nickname-surfaces",
         default=None,
-        help="Path to reviewed nickname_surfaces_3.0.8_reviewed.json.",
+        help="Path to brand-only nickname surfaces manifest JSON (e.g. nickname_surfaces_3.0.9.json or nickname_surfaces_3.0.8_reviewed.json).",
     )
     p.add_argument(
         "--nickname-attr-code",
