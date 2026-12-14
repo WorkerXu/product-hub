@@ -819,6 +819,10 @@ class ProductIntelStore:
         return created
 
     def _migrate_schema_conn(self, conn: sqlite3.Connection) -> None:
+        # Concurrent resume processes can open the same ledger. Serialize the schema
+        # checks and DROP/CREATE trigger pairs along with the legacy queue backfill.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         now = utc_now_iso()
 
         # 1. pi_attr_aliases: hit_count & last_hit_at
@@ -1366,9 +1370,6 @@ class ProductIntelStore:
             """
         )
 
-        # All schema changes and the legacy queue backfill share one transaction.
-        if not conn.in_transaction:
-            conn.execute("BEGIN IMMEDIATE")
         cols = self._table_columns(conn, "pi_v4_review_candidate")
         for name, spec in {
             "queue_section": "TEXT NOT NULL DEFAULT 'abstain'",
