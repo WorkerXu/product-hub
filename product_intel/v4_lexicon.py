@@ -45,6 +45,7 @@ _LATIN_THEN_CJK_RE = re.compile(
 )
 _HAS_LATIN_LETTER_RE = re.compile(r"[A-Za-z\u00c0-\u024f]")
 _HAS_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_R63_CONNECTOR_GUARD_RE = re.compile(r"^(?:[&×+]|(?:x|de|by|par|of|pour)\s)", re.IGNORECASE)
 
 ENV_LEXICON_DIR = "PRODUCT_INTEL_V4_LEXICON_DIR"
 
@@ -450,6 +451,9 @@ class V4PublicLexicon:
 
         brand_scoped_map: dict[tuple[str, str, str], dict[str, tuple[str, ...]]] = {}
         brand_scoped_by_attr_nk: dict[tuple[str, str], set[str]] = defaultdict(set)
+        active_series_brand_keys_mut: dict[str, set[str]] = defaultdict(set)
+        active_series_unscoped_keys_mut: set[str] = set()
+        active_series_global_keys_mut: set[str] = set()
 
         for item in concepts_doc.get("concepts") or []:
             if not isinstance(item, Mapping):
@@ -538,11 +542,26 @@ class V4PublicLexicon:
                             for cat in cats_to_index:
                                 self._exact_index.setdefault((attr, cat, b_cid, nk), cid)
                                 self._brand_series_surfaces[(b_cid, cat)].append((nk, surf, cid))
+                            if attr == "series":
+                                active_series_brand_keys_mut[b_cid].add(nk)
                         for cat in cats_to_index:
                             brand_scoped_map.setdefault((attr, cat, nk), {})[cid] = brand_scopes
                     else:
                         for cat in cats_to_index:
                             self._exact_index.setdefault((attr, cat, None, nk), cid)
+                        if attr == "series":
+                            active_series_unscoped_keys_mut.add(nk)
+                            active_series_global_keys_mut.add(nk)
+
+                if attr == "series":
+                    lbl_nk = self.normalize(label, attr_code="series")
+                    if lbl_nk:
+                        if brand_scopes:
+                            for b_cid in brand_scopes:
+                                active_series_brand_keys_mut[b_cid].add(lbl_nk)
+                        else:
+                            active_series_unscoped_keys_mut.add(lbl_nk)
+                            active_series_global_keys_mut.add(lbl_nk)
 
         # Build global unique-series export index & colliding keys
         for (attr, cat, nk), cid_map in brand_scoped_map.items():
@@ -554,10 +573,18 @@ class V4PublicLexicon:
                 only_entry = self.concepts[only_cid]
                 if only_entry.export_global_key and not only_entry.requires_brand_scope:
                     self._unique_brand_global[(attr, cat, nk)] = (only_cid, cid_map[only_cid])
+                    if attr == "series":
+                        active_series_global_keys_mut.add(nk)
                 else:
                     self._colliding_brand_keys.add((attr, cat, nk))
             else:
                 self._colliding_brand_keys.add((attr, cat, nk))
+
+        self._active_series_brand_keys: dict[str, frozenset[str]] = {
+            k: frozenset(v) for k, v in active_series_brand_keys_mut.items()
+        }
+        self._active_series_unscoped_keys: frozenset[str] = frozenset(active_series_unscoped_keys_mut)
+        self._active_series_global_keys: frozenset[str] = frozenset(active_series_global_keys_mut)
 
         # Deduplicate & sort brand series scan tables longest-first
         for bkey, rows in list(self._brand_series_surfaces.items()):
@@ -857,11 +884,17 @@ class V4PublicLexicon:
         """Pure-CPU R6.5 non-series check using ONLY lexicon R6.5 params (zero hardcoded domain terms).
 
         1. Returns `(False, "")` immediately when this lexicon has no R6.5 rule (e.g. 3.0.7 / 3.0.8).
-        2. Cleans candidate per R6.2 (deprecation markers, slash category prefix, generic/category suffixes)
-           and R6.3 (own-brand leading prefix with ASCII word-boundary protection).
-        3. Strips R6.5 `descriptor_words` iteratively (whole-word/boundary aware).
-        4. Rejects ONLY on exact whole-word match against empty string, global/brand `logo_marks`,
-           or `pattern_words` — formal series like `<logo_mark> <distinguisher>` pass cleanly.
+        2. Protects any candidate whose whole-word surface matches an active (non-retired) series concept
+           (including synonym surfaces) in this lexicon.
+        3. Cleans candidate per R6.2 (deprecation markers, slash category prefix, generic/category suffixes)
+           and R6.3 (own-brand leading prefix with ALL R6.3 protections: no intra-word split, no stripping
+           to empty, own brand itself, single char, pure digits, preposition/collab connector, or non-R6.5
+           protected generic remainder).
+        4. Strips R6.5 `descriptor_words` iteratively (whole-word/boundary aware) while preserving R6.3
+           protections.
+        5. Rejects ONLY when remaining text becomes empty after descriptor stripping, or exact whole-word
+           matches global/brand `logo_marks` or `pattern_words` — formal series like `<logo_mark> <distinguisher>`
+           and repeated-brand series pass cleanly.
         """
         if not self.has_r65:
             return False, ""
@@ -874,7 +907,7 @@ class V4PublicLexicon:
         s = fold_fn(raw) if fold_fn is not None else self.fold_trad_to_simp(raw)
         s = s.strip(" \"'“”‘’「」『』")
         if not s:
-            return True, "r65_empty"
+            return False, ""
 
         # Collect brand IDs and own-brand surfaces from lexicon (zero hardcoded brand words)
         b_ids_list: list[str] = []
@@ -886,6 +919,26 @@ class V4PublicLexicon:
                 if bs and bs not in b_ids_list:
                     b_ids_list.append(bs)
         brand_ids = tuple(b_ids_list)
+
+        def _is_active_series_exact_match(text_in: str) -> bool:
+            if not text_in:
+                return False
+            nk = self.normalize(text_in, attr_code="series")
+            if not nk:
+                return False
+            if brand_ids:
+                if nk in self._active_series_unscoped_keys:
+                    return True
+                for bid in brand_ids:
+                    bset = self._active_series_brand_keys.get(bid)
+                    if bset and nk in bset:
+                        return True
+                return False
+            return nk in self._active_series_global_keys
+
+        # Whole-word active (non-retired) series concept protection (before any stripping!)
+        if _is_active_series_exact_match(raw) or (s != raw and _is_active_series_exact_match(s)):
+            return False, ""
 
         brand_surfs_raw: list[str] = []
         for bid in brand_ids:
@@ -906,6 +959,23 @@ class V4PublicLexicon:
         brand_surfs_norm = sorted(
             {nk for nk in (self.normalize(p, attr_code="series") for p in brand_surfs_folded) if len(nk) >= 2},
             key=lambda x: (-len(x), x),
+        )
+        brand_norm_set = frozenset(brand_surfs_norm)
+
+        # R6.3 protected generic remainders (excluding tokens that are themselves R6.5 logo/pattern words)
+        raw_prot_rem: set[str] = set()
+        if compiled_parse is not None and getattr(compiled_parse, "parent_strip_protected_remainders", None):
+            for x in compiled_parse.parent_strip_protected_remainders:
+                nx = self.normalize(str(x), attr_code="series")
+                if nx:
+                    raw_prot_rem.add(nx)
+        elif parse_cfg and parse_cfg.get("parentStripProtectedRemainders"):
+            for x in parse_cfg.get("parentStripProtectedRemainders") or []:
+                nx = self.normalize(str(x), attr_code="series")
+                if nx:
+                    raw_prot_rem.add(nx)
+        protected_rem_non_r65 = frozenset(
+            x for x in raw_prot_rem if self._r65_match_exact_token(x, brand_ids) is None
         )
 
         # Step 1 (R6.2): Strip deprecation markers, slash category prefix, and generic/category suffixes
@@ -928,10 +998,12 @@ class V4PublicLexicon:
                         changed = True
                         break
         if not s:
-            return True, "r65_empty"
+            return False, ""
+        if _is_active_series_exact_match(s):
+            return False, ""
 
         # R6.2 slash category prefix ("Category/Core" -> "Core", preserving numeric ratios like "24/24"
-        # and multi-word formal series containing "/" like "Aurora/VV")
+        # and active series containing "/")
         if "/" in s or "／" in s:
             segs = [seg.strip() for seg in re.split(r"\s*[/／]\s*", s) if seg.strip()]
             if len(segs) >= 2 and not all(seg.isdigit() for seg in segs):
@@ -949,8 +1021,11 @@ class V4PublicLexicon:
                 while segs and self.normalize(segs[-1]) in rej_set:
                     segs.pop()
                 if not segs:
-                    return True, "r65_empty"
+                    # Pure category/placeholder segments -> R6.1/R3.2, NOT R6.5!
+                    return False, ""
                 s = "/".join(segs).strip()
+                if _is_active_series_exact_match(s):
+                    return False, ""
 
         # R6.2 trailing generic/category/style suffixes
         if compiled_parse is not None and getattr(compiled_parse, "strip_suffixes_with_lexicon", None):
@@ -967,6 +1042,8 @@ class V4PublicLexicon:
             cur = text_in
             changed_sf = True
             while changed_sf and cur:
+                if _is_active_series_exact_match(cur):
+                    break
                 changed_sf = False
                 cur_low = cur.casefold()
                 c_len = len(cur)
@@ -984,55 +1061,88 @@ class V4PublicLexicon:
                             break
             return cur
 
+        def _r63_remainder_allowed(rem: str) -> bool:
+            """Enforce ALL R6.3 guards: never strip to empty, 1-char, digits, own-brand, connector, or protected generic."""
+            if not rem or len(rem) < 2:
+                return False
+            if rem.isdigit():
+                return False
+            if _R63_CONNECTOR_GUARD_RE.match(rem):
+                return False
+            rem_nk = self.normalize(rem, attr_code="series")
+            if not rem_nk or len(rem_nk) < 2:
+                return False
+            if rem_nk.isdigit():
+                return False
+            if rem_nk in brand_norm_set:
+                return False
+            if rem_nk in protected_rem_non_r65:
+                return False
+            return True
+
         def _strip_r63_brand_prefix_raw(text_in: str) -> str:
             cur = text_in
-            if not cur or not brand_surfs_folded:
+            if not cur or not brand_surfs_folded or _is_active_series_exact_match(cur):
                 return cur
             cur_low = cur.casefold()
             for pfx in brand_surfs_folded:
                 p_low = pfx.casefold()
-                if len(cur) < len(pfx) or not cur_low.startswith(p_low):
+                if len(cur) <= len(pfx) or not cur_low.startswith(p_low):
                     continue
-                if len(cur) == len(pfx):
-                    return ""
                 rest = cur[len(pfx) :]
                 if not rest:
-                    return ""
+                    continue
                 # Strictly forbid splitting inside an ASCII alphanumeric word (e.g. "Velmontia")
                 if pfx[-1].isascii() and pfx[-1].isalnum() and rest[0].isascii() and rest[0].isalnum():
                     continue
                 rem = rest.lstrip(" -_·/()（）:：\"'“”‘’「」『』").strip()
+                if not _r63_remainder_allowed(rem):
+                    continue
                 return rem
             return cur
 
         def _strip_r63_brand_prefix_norm(norm_in: str) -> str:
-            if not norm_in or not brand_surfs_norm:
+            if not norm_in or not brand_surfs_norm or _is_active_series_exact_match(norm_in):
                 return norm_in
             for bp in brand_surfs_norm:
-                if len(norm_in) < len(bp) or not norm_in.startswith(bp):
+                if len(norm_in) <= len(bp) or not norm_in.startswith(bp):
                     continue
-                if len(norm_in) == len(bp):
-                    return ""
                 rest = norm_in[len(bp) :]
+                if not rest:
+                    continue
                 if bp[-1].isascii() and bp[-1].isalnum() and rest[0].isascii() and rest[0].isalnum():
                     continue
-                return rest.lstrip(" -_·/()（）:：").strip()
+                rem = rest.lstrip(" -_·/()（）:：").strip()
+                if not _r63_remainder_allowed(rem):
+                    continue
+                return rem
             return norm_in
 
         s = _strip_r62_suffixes(s)
+        if _is_active_series_exact_match(s):
+            return False, ""
         s = _strip_r63_brand_prefix_raw(s)
+        if _is_active_series_exact_match(s):
+            return False, ""
         s = _strip_r62_suffixes(s)
+        if _is_active_series_exact_match(s):
+            return False, ""
 
         norm_cur = self.normalize(s, attr_code="series").strip(" ,.;:()[]\"'-·/+*")
         norm_cur = self.normalize(norm_cur, attr_code="series")
+        if not norm_cur:
+            return False, ""
+        if _is_active_series_exact_match(norm_cur):
+            return False, ""
 
         # Check exact whole-word R6.5 match BEFORE descriptor stripping (protects multi-word pattern/logo containing a descriptor)
         pre_hit = self._r65_match_exact_token(norm_cur, brand_ids)
         if pre_hit is not None:
             return True, pre_hit
 
-        # Step 2: Iteratively strip R6.5 descriptor_words (plus any newly exposed brand prefix)
+        # Step 2: Iteratively strip R6.5 descriptor_words (plus any newly exposed brand prefix honoring R6.3)
         cur = norm_cur
+        stripped_any_descriptor = False
         if self.r65_descriptor_words_norm and cur:
             for _ in range(len(cur) + 2):
                 before = cur
@@ -1042,6 +1152,7 @@ class V4PublicLexicon:
                     if dw in cur:
                         nxt = self._strip_single_descriptor_norm(cur, dw)
                         if nxt != cur:
+                            stripped_any_descriptor = True
                             cur = self.normalize(nxt.strip(" ,.;:()[]\"'-·/+*"), attr_code="series")
                 if cur:
                     b_stripped = _strip_r63_brand_prefix_norm(cur)
@@ -1050,6 +1161,10 @@ class V4PublicLexicon:
                 if cur == before or not cur:
                     break
 
+        if not cur:
+            return (True, "r65_empty") if stripped_any_descriptor else (False, "")
+        if _is_active_series_exact_match(cur):
+            return False, ""
         post_hit = self._r65_match_exact_token(cur, brand_ids)
         if post_hit is not None:
             return True, post_hit

@@ -16,11 +16,12 @@ Tables:
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import queue
 import sqlite3
 import threading
 import time
@@ -89,6 +90,19 @@ def _mask_secret(raw: str | None) -> str:
     return f"{val[:3]}***{val[-4:]}"
 
 
+_SQLITE_ASCII_LOWER_TRANS = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+
+
+def alias_differs_from_canon(raw_alias: str, normalized_alias: str, canonical_name: str) -> int:
+    """Return 0 iff raw_alias and normalized_alias are both ASCII-case-equivalent to canonical_name (SQLite lower())."""
+    c_low = str(canonical_name or "").translate(_SQLITE_ASCII_LOWER_TRANS)
+    r_low = str(raw_alias or "").translate(_SQLITE_ASCII_LOWER_TRANS)
+    return 0 if (r_low == c_low and str(normalized_alias or "") == c_low) else 1
+
+
 def _json_dumps(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, default=str)
 
@@ -118,10 +132,27 @@ class ProductIntelStore:
         self._v4_wal_checkpoint_interval_chunks: int = 6
         self._v4_wal_checkpoint_bytes: int = 256 * 1024 * 1024
         self._v4_synchronous: str = "FULL"
+        self._ro_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=8)
+        self._v4_search_indexes_ready: bool = False
         self._init_schema()
+
+    def _drain_ro_pool(self) -> None:
+        pool = getattr(self, "_ro_pool", None)
+        if pool is None:
+            return
+        while True:
+            try:
+                c = pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                c.close()
+            except Exception:
+                pass
 
     def __del__(self) -> None:
         try:
+            self._drain_ro_pool()
             conn = getattr(self, "_v4_writer_conn", None)
             if conn is not None:
                 self._v4_writer_conn = None
@@ -219,6 +250,8 @@ class ProductIntelStore:
         if clean_mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
             raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
         with self._lock:
+            if clean_mode in ("FULL", "RESTART", "TRUNCATE"):
+                self._drain_ro_pool()
             wal_before = self.get_wal_size_bytes()
             t_wall0 = time.perf_counter()
             t_cpu0 = time.process_time()
@@ -253,10 +286,36 @@ class ProductIntelStore:
                 "wallMs": wall_ms,
             }
 
-    def maybe_checkpoint_wal(self, *, force: bool = False, mode: str = "PASSIVE") -> dict[str, Any] | None:
-        """Advance chunk counter and trigger an explicit bounded WAL checkpoint when cadence/size hits."""
+    def record_v4_chunk_committed(self) -> bool:
+        """Advance the committed chunk counter without running a WAL checkpoint yet.
+
+        Returns True when a periodic checkpoint is due (by chunk interval or WAL size).
+        """
         with self._lock:
             self._v4_chunks_since_checkpoint += 1
+            hit_interval = (
+                self._v4_wal_checkpoint_interval_chunks > 0
+                and self._v4_chunks_since_checkpoint >= self._v4_wal_checkpoint_interval_chunks
+            )
+            wal_bytes = self.get_wal_size_bytes() if self._v4_wal_checkpoint_bytes > 0 else 0
+            hit_bytes = (
+                self._v4_wal_checkpoint_bytes > 0
+                and wal_bytes >= self._v4_wal_checkpoint_bytes
+                and self._v4_chunks_since_checkpoint >= 6
+            )
+            return bool(hit_interval or hit_bytes)
+
+    def maybe_checkpoint_wal(
+        self,
+        *,
+        force: bool = False,
+        mode: str = "PASSIVE",
+        advance_counter: bool = True,
+    ) -> dict[str, Any] | None:
+        """Trigger an explicit bounded WAL checkpoint when cadence/size hits."""
+        with self._lock:
+            if advance_counter:
+                self._v4_chunks_since_checkpoint += 1
             hit_interval = (
                 self._v4_wal_checkpoint_interval_chunks > 0
                 and self._v4_chunks_since_checkpoint >= self._v4_wal_checkpoint_interval_chunks
@@ -278,6 +337,7 @@ class ProductIntelStore:
     def close_v4_writer(self, *, checkpoint_truncate: bool = False) -> dict[str, Any] | None:
         """Close the cached V4 write connection, optionally running a final TRUNCATE checkpoint."""
         with self._lock:
+            self._drain_ro_pool()
             cp_stats: dict[str, Any] | None = None
             if checkpoint_truncate:
                 cp_stats = self.checkpoint_wal(mode="TRUNCATE")
@@ -292,6 +352,7 @@ class ProductIntelStore:
             return cp_stats
 
     def close(self) -> None:
+        self._drain_ro_pool()
         self.close_v4_writer(checkpoint_truncate=False)
 
     def _open_readonly_conn(self) -> sqlite3.Connection:
@@ -310,6 +371,56 @@ class ProductIntelStore:
         conn.execute("PRAGMA mmap_size=4294967296")
         conn.execute("PRAGMA temp_store=MEMORY")
         return conn
+
+    @contextmanager
+    def _borrow_readonly_conn(self):
+        """Borrow a reusable read-only WAL connection from the pool to retain SQLite page cache."""
+        if "_open_readonly_conn" in self.__dict__:
+            # Preserve test monkeypatches on `store._open_readonly_conn`
+            conn = self._open_readonly_conn()
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
+        conn: sqlite3.Connection | None = None
+        while True:
+            try:
+                cand = self._ro_pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if cand.in_transaction:
+                    cand.execute("ROLLBACK")
+                conn = cand
+                break
+            except sqlite3.Error:
+                try:
+                    cand.close()
+                except Exception:
+                    pass
+        if conn is None:
+            conn = self._open_readonly_conn()
+        healthy = True
+        try:
+            yield conn
+        except Exception:
+            healthy = False
+            raise
+        finally:
+            if healthy:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    self._ro_pool.put_nowait(conn)
+                    conn = None
+                except (queue.Full, sqlite3.Error):
+                    pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def set_change_callback(self, cb: ChangeCallback | None) -> None:
         self._change_cb = cb
@@ -418,6 +529,7 @@ class ProductIntelStore:
                     value_type TEXT,
                     target_concept_id TEXT,
                     declared_in_release_id TEXT,
+                    has_extra_alias INTEGER NOT NULL DEFAULT 1,
                     version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -440,11 +552,10 @@ class ProductIntelStore:
                     rule_id TEXT,
                     rule_kind TEXT,
                     declared_in_release_id TEXT,
+                    differs_from_canon INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     UNIQUE (profile_id, attr_code, scope_key, normalized_alias)
                 );
-                CREATE INDEX IF NOT EXISTS idx_pi_aliases_group
-                    ON pi_attr_aliases (group_id);
 
                 CREATE TABLE IF NOT EXISTS pi_value_cache (
                     id TEXT PRIMARY KEY,
@@ -920,6 +1031,9 @@ class ProductIntelStore:
         ):
             if col_name not in grp_cols:
                 conn.execute(f"ALTER TABLE pi_attr_groups ADD COLUMN {col_name} {col_ddl}")
+        need_backfill_has_extra = "has_extra_alias" not in grp_cols
+        if need_backfill_has_extra:
+            conn.execute("ALTER TABLE pi_attr_groups ADD COLUMN has_extra_alias INTEGER NOT NULL DEFAULT 1")
 
         alias_cols = self._table_columns(conn, "pi_attr_aliases")
         for col_name, col_ddl in (
@@ -929,6 +1043,32 @@ class ProductIntelStore:
         ):
             if col_name not in alias_cols:
                 conn.execute(f"ALTER TABLE pi_attr_aliases ADD COLUMN {col_name} {col_ddl}")
+        if "differs_from_canon" not in alias_cols:
+            conn.execute("ALTER TABLE pi_attr_aliases ADD COLUMN differs_from_canon INTEGER NOT NULL DEFAULT 1")
+            conn.execute(
+                """
+                UPDATE pi_attr_aliases
+                SET differs_from_canon = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM pi_attr_groups g
+                        WHERE g.id = pi_attr_aliases.group_id
+                          AND lower(pi_attr_aliases.raw_alias) = lower(g.canonical_name)
+                          AND pi_attr_aliases.normalized_alias = lower(g.canonical_name)
+                    ) THEN 0 ELSE 1 END
+                """
+            )
+            need_backfill_has_extra = True
+        if need_backfill_has_extra:
+            conn.execute(
+                """
+                UPDATE pi_attr_groups
+                SET has_extra_alias = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM pi_attr_aliases a
+                        WHERE a.group_id = pi_attr_groups.id AND a.differs_from_canon = 1
+                    ) THEN 1 ELSE 0 END
+                """
+            )
 
         # 5b. Migrate pi_item_observations to WITHOUT ROWID (verifying row count & FK integrity) and drop idx_pi_obs_scope
         obs_sql_row = conn.execute(
@@ -1013,13 +1153,16 @@ class ProductIntelStore:
                 WHERE status = 'active'
             """
         )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_pi_groups_page_not_merged
-                ON pi_attr_groups (profile_id, attr_code, scope_key, group_code, id, status)
-                WHERE status != 'merged'
-            """
-        )
+        pnm_cols = [str(r["name"]) for r in conn.execute("PRAGMA index_info(idx_pi_groups_page_not_merged)").fetchall()]
+        if pnm_cols != ["profile_id", "attr_code", "scope_key", "group_code", "id", "status", "canonical_name", "has_extra_alias"]:
+            conn.execute("DROP INDEX IF EXISTS idx_pi_groups_page_not_merged")
+            conn.execute(
+                """
+                CREATE INDEX idx_pi_groups_page_not_merged
+                    ON pi_attr_groups (profile_id, attr_code, scope_key, group_code, id, status, canonical_name, has_extra_alias)
+                    WHERE status != 'merged'
+                """
+            )
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_pi_groups_page_pending
@@ -1059,13 +1202,29 @@ class ProductIntelStore:
                 ON pi_value_cache (group_id)
             """
         )
+        conn.execute("DROP INDEX IF EXISTS idx_pi_groups_search_text")
+        sc_cols = [str(r["name"]) for r in conn.execute("PRAGMA index_info(idx_pi_groups_search_canon)").fetchall()]
+        if sc_cols != ["profile_id", "attr_code", "canonical_name", "id", "status", "has_extra_alias"]:
+            conn.execute("DROP INDEX IF EXISTS idx_pi_groups_search_canon")
+            conn.execute(
+                """
+                CREATE INDEX idx_pi_groups_search_canon
+                    ON pi_attr_groups (profile_id, attr_code, canonical_name, id, status, has_extra_alias)
+                    WHERE status != 'merged'
+                """
+            )
         conn.execute(
             """
-            CREATE INDEX IF NOT EXISTS idx_pi_groups_search_text
-                ON pi_attr_groups (profile_id, canonical_name, group_code, id, status)
-                WHERE status != 'merged'
+            CREATE INDEX IF NOT EXISTS idx_pi_groups_nonhex_code
+                ON pi_attr_groups (profile_id, attr_code, group_code, id, status)
+                WHERE status != 'merged' AND (length(group_code) != 64 OR group_code GLOB '*[^0-9a-f]*')
             """
         )
+        conn.execute("DROP INDEX IF EXISTS idx_pi_aliases_group")
+        conn.execute("DROP INDEX IF EXISTS idx_pi_aliases_group_raw")
+        conn.execute("DROP INDEX IF EXISTS idx_pi_aliases_search_text")
+        conn.execute("DROP INDEX IF EXISTS idx_pi_aliases_search_raw")
+        conn.execute("DROP INDEX IF EXISTS idx_pi_aliases_search_norm_diff")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_pi_aliases_group_order
@@ -1074,10 +1233,80 @@ class ProductIntelStore:
         )
         conn.execute(
             """
-            CREATE INDEX IF NOT EXISTS idx_pi_aliases_search_text
-                ON pi_attr_aliases (profile_id, raw_alias, normalized_alias, group_id)
+            CREATE INDEX IF NOT EXISTS idx_pi_aliases_extra_search
+                ON pi_attr_aliases (profile_id, attr_code, raw_alias, normalized_alias, group_id)
+                WHERE differs_from_canon = 1
             """
         )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_aliases_group_extra
+                ON pi_attr_aliases (group_id, raw_alias, normalized_alias)
+                WHERE differs_from_canon = 1
+            """
+        )
+        conn.execute("DROP TRIGGER IF EXISTS trg_pi_groups_canon_upd")
+        conn.execute(
+            """
+            CREATE TRIGGER trg_pi_groups_canon_upd
+            AFTER UPDATE OF canonical_name ON pi_attr_groups
+            WHEN NEW.canonical_name != OLD.canonical_name
+            BEGIN
+                UPDATE pi_attr_aliases
+                SET differs_from_canon = CASE
+                    WHEN lower(raw_alias) = lower(NEW.canonical_name)
+                     AND normalized_alias = lower(NEW.canonical_name)
+                    THEN 0 ELSE 1 END
+                WHERE group_id = NEW.id;
+                UPDATE pi_attr_groups
+                SET has_extra_alias = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM pi_attr_aliases a
+                        WHERE a.group_id = NEW.id AND a.differs_from_canon = 1
+                    ) THEN 1 ELSE 0 END
+                WHERE id = NEW.id;
+            END
+            """
+        )
+        conn.execute("DROP TRIGGER IF EXISTS trg_pi_aliases_extra_ins")
+        conn.execute(
+            """
+            CREATE TRIGGER trg_pi_aliases_extra_ins
+            AFTER INSERT ON pi_attr_aliases
+            WHEN NEW.differs_from_canon = 1
+            BEGIN
+                UPDATE pi_attr_groups
+                SET has_extra_alias = 1
+                WHERE id = NEW.group_id AND has_extra_alias = 0;
+            END
+            """
+        )
+        conn.execute("DROP TRIGGER IF EXISTS trg_pi_aliases_diff_upd")
+        conn.execute(
+            """
+            CREATE TRIGGER trg_pi_aliases_diff_upd
+            AFTER UPDATE OF group_id, raw_alias, normalized_alias ON pi_attr_aliases
+            WHEN NEW.group_id != OLD.group_id
+              OR NEW.raw_alias != OLD.raw_alias
+              OR NEW.normalized_alias != OLD.normalized_alias
+            BEGIN
+                UPDATE pi_attr_aliases
+                SET differs_from_canon = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM pi_attr_groups g
+                        WHERE g.id = NEW.group_id
+                          AND lower(NEW.raw_alias) = lower(g.canonical_name)
+                          AND NEW.normalized_alias = lower(g.canonical_name)
+                    ) THEN 0 ELSE 1 END
+                WHERE id = NEW.id;
+                UPDATE pi_attr_groups
+                SET has_extra_alias = 1
+                WHERE id = NEW.group_id AND has_extra_alias = 0
+                  AND EXISTS (SELECT 1 FROM pi_attr_aliases WHERE id = NEW.id AND differs_from_canon = 1);
+            END
+            """
+        )
+        self._v4_search_indexes_ready = True
         # 5d. V4 M2 Phase C review candidate table & indexes (idempotent for older DBs)
         conn.execute(
             """
@@ -2412,6 +2641,68 @@ class ProductIntelStore:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return where, params
 
+    def _fetch_attr_totals_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        attr_code: str | None = None,
+        status: str | None = None,
+        exclude_merged: bool = False,
+    ) -> list[tuple[str, int]] | None:
+        """Return ordered `(attr_code, count)` buckets from `pi_v4_group_totals`, or None if unseeded."""
+        has_totals = conn.execute(
+            "SELECT 1 FROM pi_v4_group_totals WHERE profile_id = ? LIMIT 1",
+            (profile_id,),
+        ).fetchone()
+        if has_totals is None:
+            return None
+        t_clauses = ["profile_id = ?"]
+        t_params: list[Any] = [profile_id]
+        if attr_code:
+            t_clauses.append("attr_code = ?")
+            t_params.append(attr_code)
+        if status and status != "all":
+            t_clauses.append("status = ?")
+            t_params.append(status)
+        elif exclude_merged:
+            t_clauses.append("status != 'merged'")
+        rows = conn.execute(
+            f"SELECT attr_code, COALESCE(SUM(group_count), 0) AS cnt "
+            f"FROM pi_v4_group_totals WHERE {' AND '.join(t_clauses)} "
+            "GROUP BY attr_code ORDER BY attr_code ASC",
+            t_params,
+        ).fetchall()
+        return [(str(r["attr_code"]), int(r["cnt"])) for r in rows if int(r["cnt"]) > 0]
+
+    @staticmethod
+    def _build_pk_group_filter(
+        *,
+        profile_id: str | None,
+        attr_code: str | None,
+        scope_key: str | None,
+        status: str | None,
+        exclude_merged: bool,
+    ) -> tuple[str, list[Any]]:
+        """Build unary-`+` predicates so `WHERE g.id IN (...)` ALWAYS seeks via PRIMARY KEY (id)."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if profile_id:
+            clauses.append("+g.profile_id = ?")
+            params.append(profile_id)
+        if attr_code:
+            clauses.append("+g.attr_code = ?")
+            params.append(attr_code)
+        if scope_key is not None:
+            clauses.append("+g.scope_key = ?")
+            params.append(scope_key)
+        if status and status != "all":
+            clauses.append("+g.status = ?")
+            params.append(status)
+        elif exclude_merged:
+            clauses.append("+g.status != 'merged'")
+        return (" AND ".join(clauses), params)
+
     def _count_groups_conn(
         self,
         conn: sqlite3.Connection,
@@ -2426,29 +2717,18 @@ class ProductIntelStore:
         q = query.strip()
         # Fast O(1) materialized total for single-profile queries without scopeKey or q
         if profile_id and scope_key is None and not q:
-            has_totals = conn.execute(
-                "SELECT 1 FROM pi_v4_group_totals WHERE profile_id = ? LIMIT 1",
-                (profile_id,),
-            ).fetchone()
-            if has_totals is not None:
-                t_clauses = ["profile_id = ?"]
-                t_params: list[Any] = [profile_id]
-                if attr_code:
-                    t_clauses.append("attr_code = ?")
-                    t_params.append(attr_code)
-                if status and status != "all":
-                    t_clauses.append("status = ?")
-                    t_params.append(status)
-                elif exclude_merged:
-                    t_clauses.append("status != 'merged'")
-                row = conn.execute(
-                    f"SELECT COALESCE(SUM(group_count), 0) AS cnt FROM pi_v4_group_totals WHERE {' AND '.join(t_clauses)}",
-                    t_params,
-                ).fetchone()
-                return int(row["cnt"]) if row is not None else 0
+            buckets = self._fetch_attr_totals_conn(
+                conn,
+                profile_id=profile_id,
+                attr_code=attr_code,
+                status=status,
+                exclude_merged=exclude_merged,
+            )
+            if buckets is not None:
+                return sum(cnt for _, cnt in buckets)
 
         if q:
-            matched_ids = self._find_query_matched_group_ids_conn(
+            total, _ = self._search_groups_page_conn(
                 conn,
                 profile_id=profile_id,
                 attr_code=attr_code,
@@ -2456,8 +2736,11 @@ class ProductIntelStore:
                 status=status,
                 exclude_merged=exclude_merged,
                 q=q,
+                eff_limit=None,
+                eff_offset=0,
+                need_page=False,
             )
-            return len(matched_ids)
+            return total
 
         where, params = self._build_group_list_where(
             profile_id=profile_id,
@@ -2470,6 +2753,547 @@ class ProductIntelStore:
         row = conn.execute(f"SELECT COUNT(*) AS cnt FROM pi_attr_groups g {where}", params).fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    def _search_groups_page_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str | None,
+        attr_code: str | None,
+        scope_key: str | None,
+        status: str | None,
+        exclude_merged: bool,
+        q: str,
+        eff_limit: int | None,
+        eff_offset: int,
+        need_page: bool = True,
+    ) -> tuple[int, list[str]]:
+        """Adaptive exact substring search (`LIKE '%q%'`) without any inverted index.
+
+        Preserves exact SQLite LIKE semantics, exact total, and exact sort order across:
+        - small filtered subsets (scope_key / small attr_code / pending),
+        - zero-hit / low-hit / mid-hit queries (narrow covering scans + PK validation),
+        - high-hit queries including single-char hex hits (~199k / 200k) via C-side covering
+          COUNT(*) + bidirectional early-stop pagination.
+        """
+        like = f"%{q}%"
+        base_where, base_params = self._build_group_list_where(
+            profile_id=profile_id,
+            attr_code=attr_code,
+            scope_key=scope_key,
+            status=status,
+            exclude_merged=exclude_merged,
+            query="",
+        )
+        and_or_where = f"{base_where} AND " if base_where else "WHERE "
+        pk_pred, pk_params = self._build_pk_group_filter(
+            profile_id=profile_id,
+            attr_code=attr_code,
+            scope_key=scope_key,
+            status=status,
+            exclude_merged=exclude_merged,
+        )
+        pk_and = f" AND {pk_pred}" if pk_pred else ""
+
+        def _extra_alias_exists_sql() -> str:
+            if self._v4_search_indexes_ready:
+                return (
+                    "(g.has_extra_alias = 1 AND EXISTS (SELECT 1 FROM pi_attr_aliases a INDEXED BY idx_pi_aliases_group_extra "
+                    "WHERE a.group_id = g.id AND a.differs_from_canon = 1 "
+                    "AND (a.raw_alias LIKE ? OR a.normalized_alias LIKE ?)))"
+                )
+            return (
+                "EXISTS (SELECT 1 FROM pi_attr_aliases a "
+                "WHERE a.group_id = g.id AND (a.raw_alias LIKE ? OR a.normalized_alias LIKE ?))"
+            )
+
+        def _fetch_bidirectional_exists_page(
+            *,
+            total: int,
+            code_first: bool,
+            index_hint: str = "",
+        ) -> list[str]:
+            if not need_page or total <= 0 or eff_offset >= total:
+                return []
+            if eff_limit is not None:
+                take = min(eff_limit, total - eff_offset)
+                rev_off = total - eff_offset - take
+                use_reverse = rev_off < eff_offset
+                scan_off = rev_off if use_reverse else eff_offset
+                limit_sql = " LIMIT ? OFFSET ?"
+                limit_params: list[Any] = [take, scan_off]
+            else:
+                use_reverse = False
+                limit_sql = ""
+                limit_params = []
+            direction = "DESC" if use_reverse else "ASC"
+            order_sql = f"ORDER BY g.attr_code {direction}, g.scope_key {direction}, g.group_code {direction}, g.id {direction}"
+            direct_sql = "(g.group_code LIKE ? OR g.canonical_name LIKE ?)" if code_first else "(g.canonical_name LIKE ? OR g.group_code LIKE ?)"
+            alias_sql = _extra_alias_exists_sql()
+            rows = conn.execute(
+                f"SELECT g.id FROM pi_attr_groups g {index_hint}{and_or_where}({direct_sql} OR {alias_sql}) "
+                f"{order_sql}{limit_sql}",
+                [*base_params, like, like, like, like, *limit_params],
+            ).fetchall()
+            page_ids = [str(r[0]) for r in rows]
+            if use_reverse:
+                page_ids.reverse()
+            return page_ids
+
+        # Branch A: cheaply detectable small filtered base (<= 15,000 rows) -> direct C-side EXISTS
+        status_not_merged = bool(
+            (status and status not in ("all", "merged")) or (not status and exclude_merged)
+        )
+        small_base_count: int | None = None
+        scope_idx_hint = ""
+        if profile_id and scope_key is None:
+            buckets = self._fetch_attr_totals_conn(
+                conn,
+                profile_id=profile_id,
+                attr_code=attr_code,
+                status=status,
+                exclude_merged=exclude_merged,
+            )
+            if buckets is not None:
+                tot_base = sum(cnt for _, cnt in buckets)
+                if tot_base <= 15000:
+                    small_base_count = tot_base
+        elif profile_id and scope_key is not None and scope_key != "":
+            if status_not_merged and self._v4_search_indexes_ready and (not status or status == "all"):
+                scope_idx_hint = "INDEXED BY idx_pi_groups_scope_page_not_merged "
+            row_cnt = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM pi_attr_groups g {scope_idx_hint}{base_where}",
+                base_params,
+            ).fetchone()
+            tot_base = int(row_cnt["cnt"]) if row_cnt is not None else 0
+            if tot_base <= 15000:
+                small_base_count = tot_base
+
+        if small_base_count is not None:
+            if small_base_count == 0:
+                return 0, []
+            is_single_hex_a = len(q) == 1 and q in "0123456789abcdefABCDEF"
+            alias_sql_a = _extra_alias_exists_sql()
+            row_t = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM pi_attr_groups g {scope_idx_hint}{and_or_where}"
+                f"(g.canonical_name LIKE ? OR g.group_code LIKE ? OR {alias_sql_a})",
+                [*base_params, like, like, like, like],
+            ).fetchone()
+            total = int(row_t["cnt"]) if row_t is not None else 0
+            page_ids = _fetch_bidirectional_exists_page(
+                total=total,
+                code_first=is_single_hex_a,
+                index_hint=scope_idx_hint,
+            )
+            return total, page_ids
+
+        # Branch B: large single-profile non-merged DB with V4 covering/partial search indexes
+        use_not_merged_idx = bool(
+            profile_id
+            and scope_key is None
+            and status_not_merged
+            and self._v4_search_indexes_ready
+        )
+
+        if use_not_merged_idx:
+            assert profile_id is not None
+            raw_cur = conn.cursor()
+            raw_cur.row_factory = None
+            can_match_hex = all(ch in "0123456789abcdefABCDEF%_" for ch in q)
+            is_short_hex = len(q) in (1, 2) and all(ch in "0123456789abcdefABCDEF" for ch in q)
+            is_single_hex = len(q) == 1 and is_short_hex
+            attr_and = " AND g.attr_code = ?" if attr_code else ""
+            extra_status_and = " AND g.status = ?" if (status and status not in ("all", "merged")) else ""
+            g_filter_params: list[Any] = [profile_id]
+            if attr_code:
+                g_filter_params.append(attr_code)
+            if status and status not in ("all", "merged"):
+                g_filter_params.append(status)
+
+            a_attr_and = " AND attr_code = ?" if attr_code else ""
+            a_filter_params: list[Any] = [profile_id]
+            if attr_code:
+                a_filter_params.append(attr_code)
+
+            direct_cap = 50000 if can_match_hex else 4000
+            alias_cap = 20000
+
+            # B1: stream direct group matches up to direct_cap using raw tuples (zero sqlite3.Row GC churn).
+            # 1-2 char hex queries match 22%-98.4% of 64-char hex V4 group_codes, so skip B1 straight to B3!
+            # For 3+ char hex queries, idx_pi_groups_page_not_merged already yields exact final sort order,
+            # eliminating ANY second scan for first/middle/tail pages!
+            direct_ids: set[str] = set()
+            direct_ordered: list[str] | None = None
+            direct_overflow = is_short_hex
+            if not direct_overflow:
+                if can_match_hex:
+                    rows_d = raw_cur.execute(
+                        f"SELECT g.id FROM pi_attr_groups g INDEXED BY idx_pi_groups_page_not_merged "
+                        f"WHERE g.profile_id = ?{attr_and} AND g.status != 'merged'{extra_status_and} "
+                        f"AND (g.canonical_name LIKE ? OR g.group_code LIKE ?) "
+                        f"ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC, g.id ASC LIMIT {direct_cap + 1}",
+                        [*g_filter_params, like, like],
+                    ).fetchall()
+                else:
+                    rows_d = raw_cur.execute(
+                        f"SELECT g.id FROM pi_attr_groups g INDEXED BY idx_pi_groups_search_canon "
+                        f"WHERE g.profile_id = ?{attr_and} AND g.status != 'merged'{extra_status_and} "
+                        f"AND g.canonical_name LIKE ? LIMIT {direct_cap + 1}",
+                        [*g_filter_params, like],
+                    ).fetchall()
+                if len(rows_d) > direct_cap:
+                    direct_overflow = True
+                elif can_match_hex:
+                    direct_ordered = [str(r[0]) for r in rows_d]
+                    direct_ids = set(direct_ordered)
+                else:
+                    direct_ids = {str(r[0]) for r in rows_d}
+
+            if not direct_overflow and not can_match_hex:
+                for r in raw_cur.execute(
+                    f"SELECT g.id FROM pi_attr_groups g INDEXED BY idx_pi_groups_nonhex_code "
+                    f"WHERE g.profile_id = ?{attr_and} AND g.status != 'merged' "
+                    "AND (length(g.group_code) != 64 OR g.group_code GLOB '*[^0-9a-f]*')"
+                    f"{extra_status_and} AND g.group_code LIKE ?",
+                    [*g_filter_params, like],
+                ).fetchall():
+                    direct_ids.add(str(r[0]))
+                if len(direct_ids) > direct_cap:
+                    direct_overflow = True
+
+            # B2: if direct matches stayed under cap, scan ONLY the tiny partial index of non-canonical aliases!
+            alias_overflow = False
+            if not direct_overflow:
+                alias_gids: set[str] = set()
+                raw_cur.execute(
+                    f"SELECT group_id FROM pi_attr_aliases INDEXED BY idx_pi_aliases_extra_search "
+                    f"WHERE profile_id = ?{a_attr_and} AND differs_from_canon = 1 "
+                    "AND (raw_alias LIKE ? OR normalized_alias LIKE ?)",
+                    [*a_filter_params, like, like],
+                )
+                while True:
+                    batch = raw_cur.fetchmany(4096)
+                    if not batch:
+                        break
+                    for r in batch:
+                        alias_gids.add(str(r[0]))
+                    if len(alias_gids) > alias_cap:
+                        alias_overflow = True
+                        break
+
+                if not alias_overflow:
+                    extra_alias_ids = alias_gids - direct_ids
+                    valid_extra: set[str] = set()
+                    if extra_alias_ids:
+                        extra_list = list(extra_alias_ids)
+                        for off in range(0, len(extra_list), 900):
+                            sl = extra_list[off : off + 900]
+                            ph = ",".join("?" for _ in sl)
+                            for r in raw_cur.execute(
+                                f"SELECT g.id FROM pi_attr_groups g WHERE g.id IN ({ph}){pk_and}",
+                                [*sl, *pk_params],
+                            ).fetchall():
+                                valid_extra.add(str(r[0]))
+                    matched_ids = direct_ids | valid_extra
+                    total = len(matched_ids)
+                    if not need_page or total == 0 or eff_offset >= total:
+                        raw_cur.close()
+                        return total, []
+                    if direct_ordered is not None:
+                        if not valid_extra:
+                            raw_cur.close()
+                            sliced_ids = (
+                                direct_ordered[eff_offset : eff_offset + eff_limit]
+                                if eff_limit is not None
+                                else direct_ordered[eff_offset:]
+                            )
+                            return total, sliced_ids
+                        if len(valid_extra) <= 250:
+                            # Merge small valid_extra into already-sorted direct_ordered via O(|extra| log N) PK bisect!
+                            extra_keys: list[tuple[str, str, str, str]] = []
+                            vx_list = list(valid_extra)
+                            ph_vx = ",".join("?" for _ in vx_list)
+                            for r in raw_cur.execute(
+                                f"SELECT attr_code, scope_key, group_code, id FROM pi_attr_groups WHERE id IN ({ph_vx})",
+                                vx_list,
+                            ).fetchall():
+                                extra_keys.append((str(r[0]), str(r[1]), str(r[2]), str(r[3])))
+                            extra_keys.sort()
+                            key_cache: dict[str, tuple[str, str, str, str]] = {}
+
+                            def _sort_key_of(gid_k: str) -> tuple[str, str, str, str]:
+                                cached = key_cache.get(gid_k)
+                                if cached is not None:
+                                    return cached
+                                rk = raw_cur.execute(
+                                    "SELECT attr_code, scope_key, group_code, id FROM pi_attr_groups WHERE id = ?",
+                                    (gid_k,),
+                                ).fetchone()
+                                kv = (str(rk[0]), str(rk[1]), str(rk[2]), str(rk[3]))
+                                key_cache[gid_k] = kv
+                                return kv
+
+                            insertions: list[tuple[int, str]] = []
+                            n_dir = len(direct_ordered)
+                            prev_lo = 0
+                            for ek in extra_keys:
+                                lo, hi = prev_lo, n_dir
+                                while lo < hi:
+                                    mid = (lo + hi) >> 1
+                                    if _sort_key_of(direct_ordered[mid]) < ek:
+                                        lo = mid + 1
+                                    else:
+                                        hi = mid
+                                insertions.append((lo, ek[3]))
+                                prev_lo = lo
+                            raw_cur.close()
+                            merged_ordered: list[str] = []
+                            cur_i = 0
+                            for pos_i, egid in insertions:
+                                if pos_i > cur_i:
+                                    merged_ordered.extend(direct_ordered[cur_i:pos_i])
+                                    cur_i = pos_i
+                                merged_ordered.append(egid)
+                            if cur_i < n_dir:
+                                merged_ordered.extend(direct_ordered[cur_i:])
+                            sliced_ids = (
+                                merged_ordered[eff_offset : eff_offset + eff_limit]
+                                if eff_limit is not None
+                                else merged_ordered[eff_offset:]
+                            )
+                            return total, sliced_ids
+                    raw_cur.close()
+                    if eff_limit is None or total <= 4000:
+                        sort_rows: list[tuple[str, str, str, str]] = []
+                        m_list = list(matched_ids)
+                        scur = conn.cursor()
+                        scur.row_factory = None
+                        try:
+                            for off in range(0, len(m_list), 900):
+                                sl = m_list[off : off + 900]
+                                ph = ",".join("?" for _ in sl)
+                                for r in scur.execute(
+                                    f"SELECT attr_code, scope_key, group_code, id FROM pi_attr_groups WHERE id IN ({ph})",
+                                    sl,
+                                ).fetchall():
+                                    sort_rows.append((str(r[0]), str(r[1]), str(r[2]), str(r[3])))
+                        finally:
+                            scur.close()
+                        sort_rows.sort()
+                        sliced = (
+                            sort_rows[eff_offset : eff_offset + eff_limit]
+                            if eff_limit is not None
+                            else sort_rows[eff_offset:]
+                        )
+                        return total, [t[3] for t in sliced]
+                    # 2k < total <= 35k: bidirectional early-stop scan over covering sort index (zero PK sort!)
+                    take = min(eff_limit, total - eff_offset)
+                    rev_off = total - eff_offset - take
+                    use_reverse = rev_off < eff_offset
+                    scan_off = rev_off if use_reverse else eff_offset
+                    direction = "DESC" if use_reverse else "ASC"
+                    target_end = scan_off + take
+                    page_ids: list[str] = []
+                    seen_matches = 0
+                    cur_p = conn.cursor()
+                    cur_p.row_factory = None
+                    try:
+                        cur_p.execute(
+                            f"SELECT g.id FROM pi_attr_groups g INDEXED BY idx_pi_groups_page_not_merged "
+                            f"WHERE g.profile_id = ?{attr_and} AND g.status != 'merged'{extra_status_and} "
+                            f"ORDER BY g.attr_code {direction}, g.scope_key {direction}, g.group_code {direction}, g.id {direction}",
+                            g_filter_params,
+                        )
+                        while seen_matches < target_end:
+                            batch = cur_p.fetchmany(2048)
+                            if not batch:
+                                break
+                            for r in batch:
+                                gid = str(r[0])
+                                if gid in matched_ids:
+                                    if seen_matches >= scan_off:
+                                        page_ids.append(gid)
+                                    seen_matches += 1
+                                    if seen_matches >= target_end:
+                                        break
+                    finally:
+                        cur_p.close()
+                    if use_reverse:
+                        page_ids.reverse()
+                    return total, page_ids
+
+            # B3: High-hit C-side per-attr_code covering COUNT(*) (ZERO temp B-tree because leading index cols
+            # are `(profile_id, attr_code)`) + covering attr-bucket jump bidirectional early-stop page fetch!
+            # Probe the tiny non-canonical alias partial index first: when sparse (<= 1,500), skip EXISTS entirely!
+            sparse_extra_alias_ids: set[str] | None = None
+            if direct_overflow and not is_single_hex:
+                a_probe = raw_cur.execute(
+                    f"SELECT group_id FROM pi_attr_aliases INDEXED BY idx_pi_aliases_extra_search "
+                    f"WHERE profile_id = ?{a_attr_and} AND differs_from_canon = 1 "
+                    "AND (raw_alias LIKE ? OR normalized_alias LIKE ?) LIMIT 1501",
+                    [*a_filter_params, like, like],
+                ).fetchall()
+                if len(a_probe) <= 1500:
+                    sparse_extra_alias_ids = {str(r[0]) for r in a_probe}
+
+            direct_pred_hex = "(g.group_code LIKE ? OR g.canonical_name LIKE ?)" if is_single_hex else "(g.canonical_name LIKE ? OR g.group_code LIKE ?)"
+            alias_exists_extra = (
+                "(g.has_extra_alias = 1 AND EXISTS (SELECT 1 FROM pi_attr_aliases a INDEXED BY idx_pi_aliases_group_extra "
+                "WHERE a.group_id = g.id AND a.differs_from_canon = 1 "
+                "AND (a.raw_alias LIKE ? OR a.normalized_alias LIKE ?)))"
+            )
+
+            bucket_counts: dict[str, int] = {}
+            if sparse_extra_alias_ids is not None:
+                if can_match_hex:
+                    main_rows = raw_cur.execute(
+                        f"SELECT g.attr_code, COUNT(*) FROM pi_attr_groups g INDEXED BY idx_pi_groups_page_not_merged "
+                        f"WHERE g.profile_id = ?{attr_and} AND g.status != 'merged'{extra_status_and} "
+                        f"AND {direct_pred_hex} "
+                        "GROUP BY g.attr_code ORDER BY g.attr_code ASC",
+                        [*g_filter_params, like, like],
+                    ).fetchall()
+                else:
+                    main_rows = raw_cur.execute(
+                        f"SELECT g.attr_code, COUNT(*) FROM pi_attr_groups g INDEXED BY idx_pi_groups_search_canon "
+                        f"WHERE g.profile_id = ?{attr_and} AND g.status != 'merged'{extra_status_and} "
+                        "AND g.canonical_name LIKE ? "
+                        "GROUP BY g.attr_code ORDER BY g.attr_code ASC",
+                        [*g_filter_params, like],
+                    ).fetchall()
+            elif can_match_hex:
+                main_rows = raw_cur.execute(
+                    f"SELECT g.attr_code, COUNT(*) FROM pi_attr_groups g INDEXED BY idx_pi_groups_page_not_merged "
+                    f"WHERE g.profile_id = ?{attr_and} AND g.status != 'merged'{extra_status_and} "
+                    f"AND ({direct_pred_hex} OR {alias_exists_extra}) "
+                    "GROUP BY g.attr_code ORDER BY g.attr_code ASC",
+                    [*g_filter_params, like, like, like, like],
+                ).fetchall()
+            else:
+                main_rows = raw_cur.execute(
+                    f"SELECT g.attr_code, COUNT(*) FROM pi_attr_groups g INDEXED BY idx_pi_groups_search_canon "
+                    f"WHERE g.profile_id = ?{attr_and} AND g.status != 'merged'{extra_status_and} "
+                    f"AND (g.canonical_name LIKE ? OR {alias_exists_extra}) "
+                    "GROUP BY g.attr_code ORDER BY g.attr_code ASC",
+                    [*g_filter_params, like, like, like],
+                ).fetchall()
+            for r in main_rows:
+                cnt_r = int(r[1])
+                if cnt_r > 0:
+                    bucket_counts[str(r[0])] = cnt_r
+
+            extra_cand_ids: set[str] = set()
+            if sparse_extra_alias_ids:
+                extra_cand_ids.update(sparse_extra_alias_ids)
+            if not can_match_hex:
+                for r in raw_cur.execute(
+                    f"SELECT g.id FROM pi_attr_groups g INDEXED BY idx_pi_groups_nonhex_code "
+                    f"WHERE g.profile_id = ?{attr_and} AND g.status != 'merged' "
+                    "AND (length(g.group_code) != 64 OR g.group_code GLOB '*[^0-9a-f]*')"
+                    f"{extra_status_and} AND g.group_code LIKE ?",
+                    [*g_filter_params, like],
+                ).fetchall():
+                    extra_cand_ids.add(str(r[0]))
+
+            if extra_cand_ids:
+                ex_list = list(extra_cand_ids)
+                for off in range(0, len(ex_list), 900):
+                    sl = ex_list[off : off + 900]
+                    ph = ",".join("?" for _ in sl)
+                    if sparse_extra_alias_ids is not None:
+                        if can_match_hex:
+                            ex_rows = raw_cur.execute(
+                                f"SELECT g.attr_code, COUNT(*) FROM pi_attr_groups g WHERE g.id IN ({ph}){pk_and} "
+                                "AND NOT (g.canonical_name LIKE ? OR g.group_code LIKE ?) GROUP BY g.attr_code",
+                                [*sl, *pk_params, like, like],
+                            ).fetchall()
+                        else:
+                            ex_rows = raw_cur.execute(
+                                f"SELECT g.attr_code, COUNT(*) FROM pi_attr_groups g WHERE g.id IN ({ph}){pk_and} "
+                                "AND NOT (g.canonical_name LIKE ?) GROUP BY g.attr_code",
+                                [*sl, *pk_params, like],
+                            ).fetchall()
+                    else:
+                        ex_rows = raw_cur.execute(
+                            f"SELECT g.attr_code, COUNT(*) FROM pi_attr_groups g WHERE g.id IN ({ph}){pk_and} "
+                            f"AND NOT (g.canonical_name LIKE ? OR {alias_exists_extra}) GROUP BY g.attr_code",
+                            [*sl, *pk_params, like, like, like],
+                        ).fetchall()
+                    for r in ex_rows:
+                        ac_r = str(r[0])
+                        bucket_counts[ac_r] = bucket_counts.get(ac_r, 0) + int(r[1])
+
+            sorted_buckets = sorted((ac, cnt) for ac, cnt in bucket_counts.items() if cnt > 0)
+            total = sum(cnt for _, cnt in sorted_buckets)
+            if not need_page or total == 0 or eff_offset >= total:
+                raw_cur.close()
+                return total, []
+
+            # Jump directly to overlapping attr_code bucket(s) and run 100% COVERING bidirectional scan!
+            take_total = min(eff_limit, total - eff_offset) if eff_limit is not None else (total - eff_offset)
+            page_direct_sql = (
+                "(g.group_code LIKE ? OR g.canonical_name LIKE ?)"
+                if is_single_hex
+                else "(g.canonical_name LIKE ? OR g.group_code LIKE ?)"
+            )
+            no_extra_alias_hits = sparse_extra_alias_ids is not None and len(sparse_extra_alias_ids) == 0
+            if no_extra_alias_hits:
+                page_pred_sql = page_direct_sql
+                q_params = [like, like]
+            else:
+                page_pred_sql = f"({page_direct_sql} OR {alias_exists_extra})"
+                q_params = [like, like, like, like]
+
+            page_ids = []
+            cum = 0
+            try:
+                for b_attr, b_cnt in sorted_buckets:
+                    b_end = cum + b_cnt
+                    if b_end <= eff_offset:
+                        cum = b_end
+                        continue
+                    if len(page_ids) >= take_total:
+                        break
+                    local_off = max(0, eff_offset - cum)
+                    local_take = min(b_cnt - local_off, take_total - len(page_ids))
+                    rev_off = b_cnt - local_off - local_take
+                    use_reverse = rev_off < local_off
+                    scan_off = rev_off if use_reverse else local_off
+                    direction = "DESC" if use_reverse else "ASC"
+                    b_params: list[Any] = [profile_id, b_attr]
+                    if status and status not in ("all", "merged"):
+                        b_params.append(status)
+                    b_rows = raw_cur.execute(
+                        f"SELECT g.id FROM pi_attr_groups g INDEXED BY idx_pi_groups_page_not_merged "
+                        f"WHERE g.profile_id = ? AND g.attr_code = ? AND g.status != 'merged'{extra_status_and} "
+                        f"AND {page_pred_sql} "
+                        f"ORDER BY g.attr_code {direction}, g.scope_key {direction}, g.group_code {direction}, g.id {direction} "
+                        "LIMIT ? OFFSET ?",
+                        [*b_params, *q_params, local_take, scan_off],
+                    ).fetchall()
+                    b_ids = [str(r[0]) for r in b_rows]
+                    if use_reverse:
+                        b_ids.reverse()
+                    page_ids.extend(b_ids)
+                    cum = b_end
+            finally:
+                raw_cur.close()
+            return total, page_ids
+
+        # Branch C: general fallback (profile_id=None, status='merged', exclude_merged=False, or large scope_key='')
+        is_single_hex_c = len(q) == 1 and q in "0123456789abcdefABCDEF"
+        alias_sql_c = _extra_alias_exists_sql()
+        row_c = conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM pi_attr_groups g {and_or_where}"
+            f"(g.canonical_name LIKE ? OR g.group_code LIKE ? OR {alias_sql_c})",
+            [*base_params, like, like, like, like],
+        ).fetchone()
+        total = int(row_c["cnt"]) if row_c is not None else 0
+        page_ids = _fetch_bidirectional_exists_page(
+            total=total,
+            code_first=is_single_hex_c,
+        )
+        return total, page_ids
+
     def _find_query_matched_group_ids_conn(
         self,
         conn: sqlite3.Connection,
@@ -2481,7 +3305,7 @@ class ProductIntelStore:
         exclude_merged: bool,
         q: str,
     ) -> set[str]:
-        """Find exact set of group IDs matching substring `q` using covering scans (no correlated EXISTS)."""
+        """Find exact set of group IDs matching substring `q` using covering scans."""
         like = f"%{q}%"
         base_where, base_params = self._build_group_list_where(
             profile_id=profile_id,
@@ -2494,10 +3318,8 @@ class ProductIntelStore:
         and_or_where = f"{base_where} AND " if base_where else "WHERE "
         direct_and_or_where = and_or_where
         if status and status not in ("all", "merged") and scope_key is None:
-            # Hint SQLite to use idx_pi_groups_search_text (WHERE status != 'merged')
             direct_and_or_where = f"{and_or_where}g.status != 'merged' AND "
 
-        # 1. Direct match on pi_attr_groups (canonical_name or group_code) via covering index
         direct_ids: set[str] = {
             str(r[0])
             for r in conn.execute(
@@ -2506,9 +3328,6 @@ class ProductIntelStore:
             ).fetchall()
         }
 
-        # 2. Alias match on pi_attr_aliases (raw_alias or normalized_alias) via covering index.
-        #    Note: NEVER filter aliases by scope_key, because brand-scoped aliases may target
-        #    parentless shared style groups (group.scope_key == ""). Filter scope_key on pi_attr_groups below!
         a_clauses: list[str] = []
         a_params: list[Any] = []
         if profile_id:
@@ -2531,15 +3350,22 @@ class ProductIntelStore:
         if not extra_alias_ids:
             return direct_ids
 
-        # Validate that alias-matched groups also satisfy profile/attr/scope/status filters on pi_attr_groups
+        pk_pred, pk_params = self._build_pk_group_filter(
+            profile_id=profile_id,
+            attr_code=attr_code,
+            scope_key=scope_key,
+            status=status,
+            exclude_merged=exclude_merged,
+        )
+        pk_and = f" AND {pk_pred}" if pk_pred else ""
         valid_extra: set[str] = set()
         extra_list = list(extra_alias_ids)
         for off in range(0, len(extra_list), 900):
             sl = extra_list[off : off + 900]
             ph = ",".join("?" for _ in sl)
             for r in conn.execute(
-                f"SELECT g.id FROM pi_attr_groups g {and_or_where}g.id IN ({ph})",
-                [*base_params, *sl],
+                f"SELECT g.id FROM pi_attr_groups g WHERE g.id IN ({ph}){pk_and}",
+                [*sl, *pk_params],
             ).fetchall():
                 valid_extra.add(str(r[0]))
         return direct_ids | valid_extra
@@ -2710,12 +3536,12 @@ class ProductIntelStore:
         eff_offset = max(0, int(offset))
         q = query.strip()
 
-        with closing(self._open_readonly_conn()) as conn:
+        with self._borrow_readonly_conn() as conn:
             conn.execute("BEGIN")
             try:
                 self._check_profile_maintenance_conn(conn, profile_id)
                 if q:
-                    matched_ids = self._find_query_matched_group_ids_conn(
+                    total, page_ids = self._search_groups_page_conn(
                         conn,
                         profile_id=profile_id,
                         attr_code=attr_code,
@@ -2723,55 +3549,11 @@ class ProductIntelStore:
                         status=status,
                         exclude_merged=exclude_merged,
                         q=q,
+                        eff_limit=eff_limit,
+                        eff_offset=eff_offset,
+                        need_page=True,
                     )
-                    total = len(matched_ids)
-                    if total == 0 or eff_offset >= total:
-                        page_ids: list[str] = []
-                    elif eff_limit is None or total <= 25000:
-                        sort_rows: list[tuple[str, str, str, str]] = []
-                        m_list = list(matched_ids)
-                        for off in range(0, len(m_list), 900):
-                            sl = m_list[off : off + 900]
-                            ph = ",".join("?" for _ in sl)
-                            for r in conn.execute(
-                                f"SELECT attr_code, scope_key, group_code, id FROM pi_attr_groups WHERE id IN ({ph})",
-                                sl,
-                            ).fetchall():
-                                sort_rows.append((str(r[0]), str(r[1]), str(r[2]), str(r[3])))
-                        sort_rows.sort()
-                        sliced = (
-                            sort_rows[eff_offset : eff_offset + eff_limit]
-                            if eff_limit is not None
-                            else sort_rows[eff_offset:]
-                        )
-                        page_ids = [t[3] for t in sliced]
-                    else:
-                        # High-frequency q (>25k hits): stream covering index in exact sort order and stop at offset+limit!
-                        base_where, base_params = self._build_group_list_where(
-                            profile_id=profile_id,
-                            attr_code=attr_code,
-                            scope_key=scope_key,
-                            status=status,
-                            exclude_merged=exclude_merged,
-                            query="",
-                        )
-                        page_ids = []
-                        seen_matches = 0
-                        target_end = eff_offset + eff_limit
-                        cur = conn.execute(
-                            f"SELECT g.id FROM pi_attr_groups g {base_where} "
-                            "ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC, g.id ASC",
-                            base_params,
-                        )
-                        for row in cur:
-                            gid = str(row[0])
-                            if gid in matched_ids:
-                                if seen_matches >= eff_offset:
-                                    page_ids.append(gid)
-                                seen_matches += 1
-                                if seen_matches >= target_end:
-                                    break
-                else:
+                elif eff_limit is None:
                     where, params = self._build_group_list_where(
                         profile_id=profile_id,
                         attr_code=attr_code,
@@ -2780,19 +3562,88 @@ class ProductIntelStore:
                         exclude_merged=exclude_merged,
                         query="",
                     )
-                    limit_sql = ""
-                    exec_params = list(params)
-                    if eff_limit is not None:
-                        limit_sql = " LIMIT ? OFFSET ?"
-                        exec_params.extend([eff_limit, eff_offset])
-                    # Two-step deferred join: pure covering index scan fetches ONLY page IDs (zero wide table lookups during OFFSET!)
                     id_rows = conn.execute(
                         f"SELECT g.id FROM pi_attr_groups g {where} "
-                        f"ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC, g.id ASC{limit_sql}",
-                        exec_params,
+                        "ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC, g.id ASC",
+                        params,
                     ).fetchall()
                     page_ids = [str(r[0]) for r in id_rows]
-                    if eff_limit is not None:
+                    total = len(page_ids)
+                else:
+                    attr_buckets = (
+                        self._fetch_attr_totals_conn(
+                            conn,
+                            profile_id=profile_id,
+                            attr_code=attr_code,
+                            status=status,
+                            exclude_merged=exclude_merged,
+                        )
+                        if (profile_id and scope_key is None)
+                        else None
+                    )
+                    if attr_buckets is not None:
+                        total = sum(cnt for _, cnt in attr_buckets)
+                        if total == 0 or eff_offset >= total:
+                            page_ids = []
+                        elif total <= 4000:
+                            where, params = self._build_group_list_where(
+                                profile_id=profile_id,
+                                attr_code=attr_code,
+                                scope_key=scope_key,
+                                status=status,
+                                exclude_merged=exclude_merged,
+                                query="",
+                            )
+                            id_rows = conn.execute(
+                                f"SELECT g.id FROM pi_attr_groups g {where} "
+                                "ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC, g.id ASC LIMIT ? OFFSET ?",
+                                [*params, eff_limit, eff_offset],
+                            ).fetchall()
+                            page_ids = [str(r[0]) for r in id_rows]
+                        else:
+                            # Attr-bucket jump + bidirectional covering index scan:
+                            # jumps straight to overlapping attr_code bucket(s) and scans from the closer end!
+                            take_total = min(eff_limit, total - eff_offset)
+                            page_ids = []
+                            cum = 0
+                            for b_attr, b_cnt in attr_buckets:
+                                b_end = cum + b_cnt
+                                if b_end <= eff_offset:
+                                    cum = b_end
+                                    continue
+                                if len(page_ids) >= take_total:
+                                    break
+                                local_off = max(0, eff_offset - cum)
+                                local_take = min(b_cnt - local_off, take_total - len(page_ids))
+                                rev_off = b_cnt - local_off - local_take
+                                b_where, b_params = self._build_group_list_where(
+                                    profile_id=profile_id,
+                                    attr_code=b_attr,
+                                    scope_key=None,
+                                    status=status,
+                                    exclude_merged=exclude_merged,
+                                    query="",
+                                )
+                                if rev_off < local_off:
+                                    b_rows = conn.execute(
+                                        f"SELECT g.id FROM pi_attr_groups g {b_where} "
+                                        "ORDER BY g.attr_code DESC, g.scope_key DESC, g.group_code DESC, g.id DESC "
+                                        "LIMIT ? OFFSET ?",
+                                        [*b_params, local_take, rev_off],
+                                    ).fetchall()
+                                    b_ids = [str(r[0]) for r in b_rows]
+                                    b_ids.reverse()
+                                else:
+                                    b_rows = conn.execute(
+                                        f"SELECT g.id FROM pi_attr_groups g {b_where} "
+                                        "ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC, g.id ASC "
+                                        "LIMIT ? OFFSET ?",
+                                        [*b_params, local_take, local_off],
+                                    ).fetchall()
+                                    b_ids = [str(r[0]) for r in b_rows]
+                                page_ids.extend(b_ids)
+                                cum = b_end
+                    else:
                         total = self._count_groups_conn(
                             conn,
                             profile_id=profile_id,
@@ -2802,8 +3653,36 @@ class ProductIntelStore:
                             exclude_merged=exclude_merged,
                             query="",
                         )
-                    else:
-                        total = len(page_ids)
+                        if total == 0 or eff_offset >= total:
+                            page_ids = []
+                        else:
+                            where, params = self._build_group_list_where(
+                                profile_id=profile_id,
+                                attr_code=attr_code,
+                                scope_key=scope_key,
+                                status=status,
+                                exclude_merged=exclude_merged,
+                                query="",
+                            )
+                            take = min(eff_limit, total - eff_offset)
+                            rev_off = total - eff_offset - take
+                            if eff_offset > 2000 and rev_off < eff_offset:
+                                id_rows = conn.execute(
+                                    f"SELECT g.id FROM pi_attr_groups g {where} "
+                                    "ORDER BY g.attr_code DESC, g.scope_key DESC, g.group_code DESC, g.id DESC "
+                                    "LIMIT ? OFFSET ?",
+                                    [*params, take, rev_off],
+                                ).fetchall()
+                                page_ids = [str(r[0]) for r in id_rows]
+                                page_ids.reverse()
+                            else:
+                                id_rows = conn.execute(
+                                    f"SELECT g.id FROM pi_attr_groups g {where} "
+                                    "ORDER BY g.attr_code ASC, g.scope_key ASC, g.group_code ASC, g.id ASC "
+                                    "LIMIT ? OFFSET ?",
+                                    [*params, eff_limit, eff_offset],
+                                ).fetchall()
+                                page_ids = [str(r[0]) for r in id_rows]
 
                 groups = self._hydrate_group_page_conn(
                     conn,
@@ -2859,7 +3738,7 @@ class ProductIntelStore:
         exclude_merged: bool = False,
         query: str = "",
     ) -> int:
-        with closing(self._open_readonly_conn()) as conn:
+        with self._borrow_readonly_conn() as conn:
             conn.execute("BEGIN")
             try:
                 return self._count_groups_conn(

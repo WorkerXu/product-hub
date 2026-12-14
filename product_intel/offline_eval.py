@@ -1741,6 +1741,7 @@ async def run_offline_eval_v4(
                         seed_declared_groups=(chunk_idx == 0 and compiled_m2 is not None and preseeded_work_dir is None),
                         max_chunk_size=chunk_sz,
                         capture_m1_semantic_digest=check_replay_parity,
+                        defer_wal_checkpoint=True,
                     )
 
                     items_chunk = batch_out["items"]
@@ -1826,6 +1827,14 @@ async def run_offline_eval_v4(
                     chunk_records.append(chunk_entry)
                     export_stream_wall_sec += time.perf_counter() - t_exp_w0
                     export_stream_cpu_sec += time.process_time() - t_exp_c0
+
+                    # Run periodic PASSIVE WAL checkpoints strictly BETWEEN chunks (outside chunk timers,
+                    # while still counted honestly inside S4 total CPU/wall).
+                    if persist_result:
+                        cp_between = store.maybe_checkpoint_wal(mode="PASSIVE", advance_counter=False)
+                        if cp_between is not None:
+                            periodic_checkpoints.append(cp_between)
+                            chunk_entry["hadBetweenChunkWalCheckpoint"] = True
 
                     if progress_interval_chunks > 0 and (chunk_idx + 1) % progress_interval_chunks == 0:
                         elapsed_w = time.perf_counter() - t_wall0
@@ -1958,6 +1967,7 @@ async def run_offline_eval_v4(
             + m1_extract_cpu_sec
             + m2_group_cpu_sec
             + m2_ledger_cpu_sec
+            + periodic_cp_cpu_sec
             + final_cp_cpu_sec
         )
         driver_export_cpu_sec = round(max(0.0, s4_total_cpu_sec - accounted_cpu), 3)
@@ -2000,7 +2010,8 @@ async def run_offline_eval_v4(
                 "m1Extract": m1_extract_cpu_sec,
                 "m2Grouping": m2_group_cpu_sec,
                 "m2LedgerCommit": m2_ledger_cpu_sec,
-                "m2LedgerPeriodicCheckpointsIncluded": periodic_cp_cpu_sec,
+                "m2LedgerPeriodicCheckpointsBetweenChunks": periodic_cp_cpu_sec,
+                "m2LedgerPeriodicCheckpointsIncluded": 0.0,
                 "driverAndExport": driver_export_cpu_sec,
                 "exportStreamExplicit": round(export_stream_cpu_sec + gi_export_cpu_sec, 3),
                 "finalWalCheckpoint": final_cp_cpu_sec,
@@ -2010,7 +2021,8 @@ async def run_offline_eval_v4(
                 "inputReadAndPrep": round(input_prep_wall_sec, 3),
                 "m1Extract": m1_extract_wall_sec,
                 "m2LedgerCommit": m2_ledger_wall_sec,
-                "m2LedgerPeriodicCheckpointsIncluded": periodic_cp_wall_sec,
+                "m2LedgerPeriodicCheckpointsBetweenChunks": periodic_cp_wall_sec,
+                "m2LedgerPeriodicCheckpointsIncluded": 0.0,
                 "exportStreamExplicit": round(export_stream_wall_sec + gi_export_wall_sec, 3),
                 "finalWalCheckpoint": final_cp_wall_sec,
             },

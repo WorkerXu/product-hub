@@ -29,7 +29,7 @@ from typing import Any, Callable, Mapping
 import uuid
 
 from geefox_actuator.models.events import utc_now_iso
-from product_intel.store import ProductIntelStore
+from product_intel.store import ProductIntelStore, alias_differs_from_canon
 from product_intel.v4_m2_release import CompiledM2Release
 
 
@@ -303,6 +303,7 @@ def _commit_single_chunk(
     seed_declared_groups: bool,
     inject_error_hook: Callable[[sqlite3.Connection], None] | None = None,
     allow_maintenance_job_id: str | None = None,
+    defer_wal_checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Commit ONE chunk (≤ 32 items) inside a single `BEGIN IMMEDIATE` transaction."""
     t_wall0 = time.perf_counter()
@@ -445,7 +446,7 @@ def _commit_single_chunk(
                         ph_g = ",".join("?" for _ in g_slice)
                         for grow in conn.execute(
                             f"""
-                            SELECT id, attr_code, scope_key, group_code, status, natural_key_json, declared_in_release_id
+                            SELECT id, attr_code, scope_key, group_code, canonical_name, status, natural_key_json, declared_in_release_id
                             FROM pi_attr_groups
                             WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND group_code IN ({ph_g})
                             """,
@@ -465,6 +466,7 @@ def _commit_single_chunk(
                                 group_meta_by_id[gid] = {
                                     "attr_code": str(grow["attr_code"]),
                                     "scope_key": str(grow["scope_key"]),
+                                    "canonical_name": str(grow["canonical_name"] or ""),
                                     "status": str(grow["status"]),
                                     "declared_in_release_id": grow["declared_in_release_id"],
                                 }
@@ -480,6 +482,7 @@ def _commit_single_chunk(
                     else:
                         g_status = str(gd.get("status") or "active")
                     decl_rel = gd.get("declaredInReleaseId")
+                    g_canon = str(gd.get("canonicalName") or gk[2])
                     new_group_rows.append(
                         (
                             gid,
@@ -487,7 +490,7 @@ def _commit_single_chunk(
                             gk[0],
                             gk[1],
                             gk[2],
-                            str(gd.get("canonicalName") or gk[2]),
+                            g_canon,
                             g_status,
                             str(gd.get("naturalKeyJson") or ""),
                             str(gd.get("valueType") or ""),
@@ -501,6 +504,7 @@ def _commit_single_chunk(
                     group_meta_by_id[gid] = {
                         "attr_code": gk[0],
                         "scope_key": gk[1],
+                        "canonical_name": g_canon,
                         "status": g_status,
                         "declared_in_release_id": decl_rel,
                     }
@@ -513,8 +517,8 @@ def _commit_single_chunk(
                         INSERT INTO pi_attr_groups (
                             id, profile_id, attr_code, scope_key, group_code, canonical_name,
                             status, hit_count, natural_key_json, value_type, target_concept_id,
-                            declared_in_release_id, version, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, ?, ?)
+                            declared_in_release_id, has_extra_alias, version, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, 1, ?, ?)
                         """,
                         new_group_rows,
                     )
@@ -619,6 +623,13 @@ def _commit_single_chunk(
                         if "aliasDeclaredInReleaseId" in gd
                         else gd.get("declaredInReleaseId")
                     )
+                    raw_al = str(gd.get("rawAlias") or ak[2])
+                    gmeta_a = group_meta_by_id.get(target_gid)
+                    diff_flag = (
+                        alias_differs_from_canon(raw_al, ak[2], str(gmeta_a["canonical_name"]))
+                        if gmeta_a is not None and gmeta_a.get("canonical_name") is not None
+                        else 1
+                    )
                     new_alias_rows.append(
                         (
                             aid,
@@ -626,13 +637,14 @@ def _commit_single_chunk(
                             ak[0],
                             ak[1],
                             target_gid,
-                            str(gd.get("rawAlias") or ak[2]),
+                            raw_al,
                             ak[2],
                             str(gd.get("ruleKind") or "v4_m2"),
                             now,
                             gd.get("ruleId"),
                             gd.get("ruleKind"),
                             want_al_decl,
+                            diff_flag,
                             now,
                         )
                     )
@@ -645,8 +657,8 @@ def _commit_single_chunk(
                         INSERT INTO pi_attr_aliases (
                             id, profile_id, attr_code, scope_key, group_id,
                             raw_alias, normalized_alias, source, hit_count, last_hit_at,
-                            rule_id, rule_kind, declared_in_release_id, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                            rule_id, rule_kind, declared_in_release_id, differs_from_canon, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                         """,
                         new_alias_rows,
                     )
@@ -1078,7 +1090,7 @@ def _commit_single_chunk(
                 inject_error_hook(conn)
 
             conn.execute("COMMIT")
-            wal_checkpoint_info = store.maybe_checkpoint_wal(mode="PASSIVE")
+            store.record_v4_chunk_committed()
         except Exception:
             try:
                 conn.execute("ROLLBACK")
@@ -1089,6 +1101,16 @@ def _commit_single_chunk(
                 store._v4_ensured_releases.discard((profile_id, m2_release.release_id))
             raise
 
+    ledger_wall_ms = round((time.perf_counter() - t_wall0) * 1000.0, 3)
+    ledger_cpu_ms = round((time.process_time() - t_cpu0) * 1000.0, 3)
+
+    # Periodic PASSIVE WAL checkpoints run strictly OUTSIDE write-chunk timing (or deferred between chunks).
+    wal_checkpoint_info = (
+        None
+        if defer_wal_checkpoint
+        else store.maybe_checkpoint_wal(mode="PASSIVE", advance_counter=False)
+    )
+
     out_stats: dict[str, Any] = {
         "committedItems": len(chunk_items),
         "newGroupsCreated": new_groups_created,
@@ -1096,8 +1118,8 @@ def _commit_single_chunk(
         "cleanedDynamicGroups": cleaned_dynamic_groups,
         "observationsAdded": obs_added_count,
         "observationsRemoved": obs_removed_count,
-        "ledgerCommitWallMs": round((time.perf_counter() - t_wall0) * 1000.0, 3),
-        "ledgerCommitCpuMs": round((time.process_time() - t_cpu0) * 1000.0, 3),
+        "ledgerCommitWallMs": ledger_wall_ms,
+        "ledgerCommitCpuMs": ledger_cpu_ms,
     }
     if wal_checkpoint_info is not None:
         out_stats["walCheckpoint"] = wal_checkpoint_info
@@ -1116,6 +1138,7 @@ def commit_v4_chunk(
     max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
     inject_error_hook: Callable[[sqlite3.Connection], None] | None = None,
     allow_maintenance_job_id: str | None = None,
+    defer_wal_checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Commit V4 grouped items to SQLite in atomic chunks of at most `max_chunk_size` (default 32).
 
@@ -1153,6 +1176,7 @@ def commit_v4_chunk(
             seed_declared_groups=seed_declared_groups,
             inject_error_hook=inject_error_hook,
             allow_maintenance_job_id=allow_maintenance_job_id,
+            defer_wal_checkpoint=defer_wal_checkpoint,
         )
 
     agg = {
@@ -1179,6 +1203,7 @@ def commit_v4_chunk(
             seed_declared_groups=(seed_declared_groups and first),
             inject_error_hook=inject_error_hook,
             allow_maintenance_job_id=allow_maintenance_job_id,
+            defer_wal_checkpoint=defer_wal_checkpoint,
         )
         first = False
         for k in (
