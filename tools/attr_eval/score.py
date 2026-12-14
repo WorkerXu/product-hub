@@ -1005,6 +1005,59 @@ def _fold_cid(cid: str | None, eq_map: Mapping[str, str]) -> str | None:
     return eq_map.get(cid, cid)
 
 
+A6GroupSignature = tuple[str, tuple[str, ...], tuple[str, ...]]
+
+
+def _a6_group_signature(entry: Mapping[str, Any]) -> A6GroupSignature:
+    """Build canonical (attr_code, sorted record_ids, sorted true_concepts) key for A6 baseline diffing."""
+    attr_code = entry.get("attr_code")
+    if not isinstance(attr_code, str) or not attr_code.strip():
+        raise ValueError(f"A6 wrong_merge_details entry missing valid attr_code: {entry!r}")
+    if "record_ids" not in entry or not isinstance(entry["record_ids"], (list, tuple, set, frozenset)):
+        raise ValueError(
+            "A6 baseline wrong_merge_details entry is missing 'record_ids'; "
+            "regenerate baseline report with the current scorer before using --a6-baseline."
+        )
+    if "true_concepts" not in entry or not isinstance(entry["true_concepts"], (list, tuple, set, frozenset)):
+        raise ValueError(f"A6 wrong_merge_details entry missing valid true_concepts: {entry!r}")
+    return (
+        attr_code.strip(),
+        tuple(sorted({str(r) for r in entry["record_ids"]})),
+        tuple(sorted({str(c) for c in entry["true_concepts"]})),
+    )
+
+
+def _extract_a6_baseline_signatures(a6_baseline: Any) -> set[A6GroupSignature] | None:
+    """Extract canonical mixed-group signatures from a baseline scoring report, A6 dict, or detail list."""
+    if a6_baseline is None:
+        return None
+    if isinstance(a6_baseline, (set, frozenset)):
+        return set(a6_baseline)
+    details: Any
+    if isinstance(a6_baseline, Mapping):
+        if "wrong_merge_details" in a6_baseline:
+            details = a6_baseline["wrong_merge_details"]
+        elif isinstance(a6_baseline.get("metrics"), Mapping) and isinstance(
+            a6_baseline["metrics"].get("A6"), Mapping
+        ):
+            a6_sec = a6_baseline["metrics"]["A6"]
+            if "wrong_merge_details" not in a6_sec:
+                raise ValueError("A6 baseline report metrics.A6 is missing 'wrong_merge_details'.")
+            details = a6_sec["wrong_merge_details"]
+        else:
+            raise ValueError(
+                "Unsupported --a6-baseline JSON structure: expected metrics.A6.wrong_merge_details "
+                "or top-level wrong_merge_details."
+            )
+    elif isinstance(a6_baseline, (list, tuple)):
+        details = a6_baseline
+    else:
+        raise ValueError(f"Unsupported a6_baseline type: {type(a6_baseline).__name__}")
+    if not isinstance(details, list):
+        raise ValueError("A6 baseline wrong_merge_details must be a list.")
+    return {_a6_group_signature(item) for item in details}
+
+
 def score_a6_a7(
     gold_records: list[GoldRecord],
     predictions: Mapping[str, PredictionRecord],
@@ -1012,15 +1065,25 @@ def score_a6_a7(
     *,
     pending: PendingReviewCollector | None = None,
     equivalence: EquivalenceTable | Mapping[str, str] | None = None,
+    a6_baseline: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Score A6 & A7 globally per attribute across all categories.
 
     Equivalence ID folding (3.0.8+) is applied strictly inside `score_a6_a7` after
     lexicon lookup / resolution, preserving raw IDs in diagnostics while keeping
     `load_gold_jsonl` and A2/A3/A5 completely invariant.
+
+    Per the 2026-12-14 A6 ruling, A6 gates only on:
+    - grouping-caused wrong merges (`true_grouping_wrong_merge`), including
+      multi-value attributes with >= 2 gold concepts collapsed onto a single scalar group;
+    - spillover-shaped mixed groups newly introduced relative to `a6_baseline`
+      (`release_introduced`), when `a6_baseline` is provided.
+    Baseline/ungated upstream extraction misprediction spillovers are reported
+    separately without failing A6.
     """
     target_cats = lexicon.target_category_ids()
     eq_map = _resolve_equiv_map(equivalence)
+    baseline_sigs = _extract_a6_baseline_signatures(a6_baseline)
 
     # A6 structures: attr -> group_id -> ...
     group_true_concepts: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
@@ -1028,6 +1091,7 @@ def score_a6_a7(
     group_pred_concepts: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     group_categories: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     group_member_records: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    group_scalar_collapse: dict[str, set[str]] = defaultdict(set)
 
     # A7 structures: attr -> true_concept_id -> record_id -> set of group_ids
     # Deduplicated by (record_id, attr, atomic_concept_id) so each item contributes
@@ -1089,6 +1153,7 @@ def score_a6_a7(
                             group_true_concepts[attr][collapsed_gid].add(gc)
                         group_categories[attr][collapsed_gid].add(cat_label)
                         group_member_records[attr][collapsed_gid].add(g.record_id)
+                        group_scalar_collapse[attr].add(collapsed_gid)
 
                 pairs = pred.paired_multivalue.get(attr, ())
                 seen_item_concept_group: set[tuple[str, str]] = set()
@@ -1170,10 +1235,15 @@ def score_a6_a7(
     wrong_merge_details: list[dict[str, Any]] = []
     per_attr_a6: dict[str, dict[str, int]] = {}
     true_grouping_merges = 0
+    scalar_collapse_wrong_merges = 0
     upstream_spillover_merges = 0
+    release_introduced_merges = 0
 
     for attr, grp_map in sorted(group_true_concepts.items()):
         wm_cnt = 0
+        attr_gated_cnt = 0
+        attr_spillover_cnt = 0
+        attr_release_intro_cnt = 0
         for gid, cset in sorted(grp_map.items()):
             if len(cset) >= 2:
                 wm_cnt += 1
@@ -1181,46 +1251,89 @@ def score_a6_a7(
                 raw_sorted_cs = sorted(group_raw_true_concepts[attr].get(gid, set()))
                 pred_cs = sorted(group_pred_concepts[attr].get(gid, set()))
                 cats = sorted(group_categories[attr].get(gid, set()))
+                member_rids = sorted(group_member_records[attr].get(gid, set()))
                 has_hierarchy = any(
                     lexicon.are_hierarchically_related(sorted_cs[i], sorted_cs[j])
                     for i in range(len(sorted_cs))
                     for j in range(i + 1, len(sorted_cs))
                 )
                 is_cross_cat = len(cats) >= 2
-                if len(pred_cs) <= 1:
-                    attribution = "upstream_extraction_misprediction_spillover"
-                    upstream_spillover_merges += 1
-                else:
+                has_scalar_collapse = gid in group_scalar_collapse[attr]
+                if has_scalar_collapse or len(pred_cs) >= 2:
                     attribution = "true_grouping_wrong_merge"
+                    is_gated = True
                     true_grouping_merges += 1
+                    attr_gated_cnt += 1
+                    if has_scalar_collapse:
+                        scalar_collapse_wrong_merges += 1
+                else:
+                    sig = (attr, tuple(member_rids), tuple(sorted_cs))
+                    if baseline_sigs is not None and sig not in baseline_sigs:
+                        attribution = "release_introduced"
+                        is_gated = True
+                        release_introduced_merges += 1
+                        attr_release_intro_cnt += 1
+                        attr_gated_cnt += 1
+                    else:
+                        attribution = "upstream_extraction_misprediction_spillover"
+                        is_gated = False
+                        upstream_spillover_merges += 1
+                        attr_spillover_cnt += 1
                 wrong_merge_details.append(
                     {
                         "attr_code": attr,
                         "group_id": gid,
+                        "record_ids": member_rids,
                         "true_concepts": sorted_cs,
                         "raw_true_concepts": raw_sorted_cs,
                         "predicted_concepts": pred_cs,
                         "categories": cats,
-                        "record_count": len(group_member_records[attr].get(gid, set())),
+                        "record_count": len(member_rids),
                         "has_hierarchy_collapse": has_hierarchy,
+                        "has_scalar_collapse": has_scalar_collapse,
                         "is_cross_category": is_cross_cat,
+                        "is_gated": is_gated,
                         "attribution": attribution,
                     }
                 )
-        per_attr_a6[attr] = {"total_groups": len(grp_map), "wrong_merge_groups": wm_cnt}
+        per_attr_a6[attr] = {
+            "total_groups": len(grp_map),
+            "wrong_merge_groups": wm_cnt,
+            "gated_wrong_merge_groups": attr_gated_cnt,
+            "upstream_spillover_groups": attr_spillover_cnt,
+            "release_introduced_groups": attr_release_intro_cnt,
+        }
 
     wrong_merge_total = len(wrong_merge_details)
+    gated_wrong_merge_total = true_grouping_merges + release_introduced_merges
+    baseline_compared = baseline_sigs is not None
+    if baseline_sigs is not None:
+        gate_basis = (
+            "grouping_wrong_merge + scalar_collapse + release_introduced_vs_baseline "
+            f"(baseline_groups={len(baseline_sigs)})"
+        )
+    else:
+        gate_basis = (
+            "grouping_wrong_merge + scalar_collapse "
+            "(no --a6-baseline supplied; release_introduced check not performed)"
+        )
+
     if total_grouped_members == 0 and not scalar_collapse_events:
         a6_status = "unverifiable"
         a6_passed: bool | None = None
     else:
-        a6_passed = wrong_merge_total == 0
+        a6_passed = gated_wrong_merge_total == 0
         a6_status = "pass" if a6_passed else "fail"
 
     a6_report = {
         "metric": "A6",
         "status": a6_status,
         "wrong_merge_groups": wrong_merge_total,
+        "gated_wrong_merge_groups": gated_wrong_merge_total,
+        "upstream_spillover_groups": upstream_spillover_merges,
+        "release_introduced_groups": release_introduced_merges,
+        "baseline_compared": baseline_compared,
+        "gate_basis": gate_basis,
         "total_grouped_members": total_grouped_members,
         "threshold": "= 0",
         "passed": a6_passed,
@@ -1228,7 +1341,11 @@ def score_a6_a7(
         "wrong_merge_details": wrong_merge_details,
         "diagnostics": {
             "true_grouping_wrong_merges": true_grouping_merges,
+            "scalar_collapse_wrong_merges": scalar_collapse_wrong_merges,
             "upstream_misprediction_spillover_merges": upstream_spillover_merges,
+            "release_introduced_merges": release_introduced_merges,
+            "baseline_compared": baseline_compared,
+            "baseline_group_count": len(baseline_sigs) if baseline_sigs is not None else None,
             "ungrouped_members": ungrouped_members,
             "oov_grouped_members": oov_grouped_members,
             "extra_lexicon_grouped_members": extra_lexicon_grouped_members,
@@ -2497,6 +2614,7 @@ def evaluate_suite(
     equivalence: EquivalenceTable | Mapping[str, str] | None = None,
     a12_cases: A12CaseSuite | None = None,
     group_index: GroupIndex | None = None,
+    a6_baseline: Any = None,
 ) -> dict[str, Any]:
     """Run all provided A1–A12 evaluations and emit one canonical decision table."""
     pending = PendingReviewCollector(lexicon)
@@ -2507,7 +2625,14 @@ def evaluate_suite(
         a1 = score_a1(gold_records, predictions, lexicon, pending=pending)
         a2, a3, a5 = score_a2_a3_a5(gold_records, predictions, lexicon, pending=pending, min_support=min_support)
         a4 = score_a4(gold_records, predictions, lexicon, pending=pending)
-        a6, a7 = score_a6_a7(gold_records, predictions, lexicon, pending=pending, equivalence=equivalence)
+        a6, a7 = score_a6_a7(
+            gold_records,
+            predictions,
+            lexicon,
+            pending=pending,
+            equivalence=equivalence,
+            a6_baseline=a6_baseline,
+        )
 
         metrics.update({"A1": a1, "A2": a2, "A3": a3, "A4": a4, "A5": a5, "A6": a6, "A7": a7})
 
@@ -2553,12 +2678,18 @@ def evaluate_suite(
                 f"gated={a5['gated_cells']}, failed={len(a5['failed_cells'])}, no_pred={len(a5['no_prediction_cells'])}",
             )
         )
+        a6_baseline_note = "baseline_compared=yes" if a6["baseline_compared"] else "baseline_compared=no"
         gates.append(
             _gate_entry(
                 "A6",
-                "= 0 wrong merges",
+                "= 0 gated wrong merges",
                 a6["status"],
-                f"wrong_merges={a6['wrong_merge_groups']}, members={a6['total_grouped_members']}",
+                f"gated={a6['gated_wrong_merge_groups']} "
+                f"(grouping={a6['diagnostics']['true_grouping_wrong_merges']}, "
+                f"release_introduced={a6['release_introduced_groups']}), "
+                f"spillover={a6['upstream_spillover_groups']}, "
+                f"total_mixed={a6['wrong_merge_groups']}, "
+                f"members={a6['total_grouped_members']}, {a6_baseline_note}",
             )
         )
         gates.append(
@@ -2576,7 +2707,7 @@ def evaluate_suite(
             ("A3", ">= 90% per (cat x attr), support >= 10"),
             ("A4", ">= 98% hard params"),
             ("A5", ">= 90% visual per (cat x attr), support >= 10"),
-            ("A6", "= 0 wrong merges"),
+            ("A6", "= 0 gated wrong merges"),
             ("A7", "<= 5% synonym split pairs"),
         ):
             gates.append(_gate_entry(m, th, "not_evaluated", "gold/predictions not supplied"))

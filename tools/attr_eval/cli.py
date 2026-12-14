@@ -64,6 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--fault-manifest", help="Path to A11 fault injection manifest JSON.")
     p_score.add_argument("--fault-predictions", help="Optional predictions JSONL specifically for A11.")
     p_score.add_argument("--equivalence", help="Path to 3.0.8+ equivalence.json (applied ONLY inside A6/A7/A12).")
+    p_score.add_argument(
+        "--a6-baseline",
+        help="Path to base release scoring JSON report for A6 release_introduced spillover comparison.",
+    )
     p_score.add_argument("--a12-cases", help="Path to sealed A12 cases JSON.")
     p_score.add_argument("--group-index", help="Path to exported group-index JSON for A12 verification.")
     p_score.add_argument("--min-support", type=int, default=10)
@@ -174,6 +178,11 @@ def main(argv: list[str] | None = None) -> int:
         faults = load_fault_manifest(args.fault_manifest) if args.fault_manifest else None
         fault_preds = load_predictions_jsonl(args.fault_predictions, lexicon=lex) if args.fault_predictions else None
         equiv = load_equivalence_table(args.equivalence, lexicon=lex) if args.equivalence else None
+        a6_baseline = (
+            json.loads(Path(args.a6_baseline).expanduser().resolve().read_text(encoding="utf-8"))
+            if args.a6_baseline
+            else None
+        )
         a12_cases = load_a12_cases(args.a12_cases, lexicon=lex) if args.a12_cases else None
         group_index = load_group_index(args.group_index) if args.group_index else None
 
@@ -190,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
             equivalence=equiv,
             a12_cases=a12_cases,
             group_index=group_index,
+            a6_baseline=a6_baseline,
         )
         md = render_markdown_report(report)
 
