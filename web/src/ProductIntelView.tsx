@@ -5,6 +5,7 @@ import {
   Ban,
   Check,
   CheckCircle2,
+  ClipboardCheck,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -31,6 +32,11 @@ import { StudioButton } from "@/components/ui/StudioButton";
 import { StudioPagination } from "@/components/ui/StudioPagination";
 import { StudioSelect } from "@/components/ui/StudioSelect";
 import { DesktopPageHeading } from "./DesktopPageHeading";
+import { ProductIntelReviewView } from "./ProductIntelReviewView";
+import { useReviewSession } from "./useReviewSession";
+import { reviewPath, useReviewRequest } from "./productIntelReviewApi";
+import type { Release } from "./productIntelReviewTypes";
+import { apiJson } from "./productIntelApiClient";
 import type { OperationNotice } from "./DesktopNotice";
 import type {
   PiAlias,
@@ -53,9 +59,7 @@ import type {
   PiValueType,
 } from "./productIntelTypes";
 
-type PiSubTab = "profiles" | "groups" | "discoveries" | "debug";
-
-const API_BASE = "/api/actuator/desktop/product-intel";
+type PiSubTab = "profiles" | "groups" | "review" | "discoveries" | "debug";
 
 const VALUE_TYPE_LABELS: Record<PiValueType, string> = {
   text: "文本",
@@ -452,22 +456,6 @@ function buildAttributePayload(draft: AttrFormDraft): Record<string, unknown> {
   };
 }
 
-async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${API_BASE}${path}`, {
-    cache: "no-store",
-    ...init,
-    headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(init?.headers || {}),
-    },
-  });
-  const body = await resp.json().catch(() => null);
-  if (!resp.ok) {
-    throw new Error(body?.detail || `请求失败（HTTP ${resp.status}）`);
-  }
-  return body as T;
-}
-
 function formatVal(val: unknown): string {
   if (val === null || val === undefined || val === "") return "—";
   if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") return String(val);
@@ -651,14 +639,41 @@ export function ProductIntelView({
     [profiles],
   );
 
+  const profilesRequest = useRef(0);
   const fetchProfiles = useCallback(async () => {
+    const seq = ++profilesRequest.current;
     const res = await apiJson<{ profiles: PiProfile[] }>("/profiles");
+    if (seq !== profilesRequest.current) return;
     setProfiles(res.profiles);
     setSelectedProfileId((prev) => {
       if (prev && res.profiles.some((p) => p.id === prev)) return prev;
       return res.profiles[0]?.id ?? "";
     });
   }, []);
+
+  const review = useReviewSession(selectedProfile?.id ?? "", subTab === "review", selectedProfile?.maintenanceJobId, fetchProfiles);
+  const [progressRequest, setProgressRequest] = useState(0);
+  const tabsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const revealTab = () => {
+      const tab = tabsRef.current?.querySelector(".is-active");
+      if (tab && tabsRef.current && tabsRef.current.scrollWidth > tabsRef.current.clientWidth) {
+        tab.scrollIntoView({ block: "nearest", inline: "center" });
+      }
+    };
+    revealTab();
+    window.addEventListener("resize", revealTab);
+    return () => window.removeEventListener("resize", revealTab);
+  }, [subTab]);
+  const locked = review.locked;
+  const activeId = selectedProfile?.activeReleaseId;
+  const release = useReviewRequest<Release>(subTab === "groups" && selectedProfile && activeId
+    ? reviewPath("releases/" + encodeURIComponent(activeId), selectedProfile.id) : null);
+  const customGroups = useMemo(() => {
+    const snapshot = release.data?.snapshot;
+    const concepts = new Set(snapshot?.profileConcepts?.map(c => c.conceptId));
+    return new Set(snapshot?.declaredGroups.filter(group => concepts.has(group.targetConceptId)).map(group => group.groupCode));
+  }, [release.data]);
 
   const fetchProfileTree = useCallback(
     async (pid: string) => {
@@ -777,24 +792,24 @@ export function ProductIntelView({
 
   useEffect(() => {
     const pid = selectedProfile?.id ?? "";
-    void fetchProfileTree(pid);
-    if (subTab === "groups") void fetchGroups(pid);
+    if (subTab !== "review") void fetchProfileTree(pid);
+    if (subTab === "groups" && !locked) void fetchGroups(pid);
     if (subTab === "discoveries") void fetchDiscoveries(pid);
     if (subTab === "debug") void fetchDebugPanelData();
-  }, [subTab, selectedProfile?.id, fetchProfileTree, fetchGroups, fetchDiscoveries, fetchDebugPanelData]);
+  }, [subTab, locked, selectedProfile?.id, fetchProfileTree, fetchGroups, fetchDiscoveries, fetchDebugPanelData]);
 
   useEffect(() => {
     const onChanged = () => {
       void fetchProfiles();
       const pid = selectedProfile?.id ?? "";
-      if (pid) void fetchProfileTree(pid);
-      if (subTab === "groups") void fetchGroups(pid);
+      if (pid && subTab !== "review") void fetchProfileTree(pid);
+      if (subTab === "groups" && !locked) void fetchGroups(pid);
       if (subTab === "discoveries") void fetchDiscoveries(pid);
       if (subTab === "debug") void fetchDebugPanelData();
     };
     window.addEventListener("product-hub:product-intel-changed", onChanged);
     return () => window.removeEventListener("product-hub:product-intel-changed", onChanged);
-  }, [fetchProfiles, fetchProfileTree, fetchGroups, fetchDiscoveries, fetchDebugPanelData, subTab, selectedProfile?.id]);
+  }, [fetchProfiles, fetchProfileTree, fetchGroups, fetchDiscoveries, fetchDebugPanelData, subTab, locked, selectedProfile?.id]);
 
   // Cleanup in-flight aborts on unmount
   useEffect(() => {
@@ -1853,11 +1868,11 @@ export function ProductIntelView({
   }, [datasetImageSuggestions, datasetFieldOptions, bindingImageFields]);
 
   return (
-    <section className="desktop-page-view pi-page" aria-label="属性中心">
+    <section className="desktop-page-view pi-page" data-subtab={subTab} aria-label="属性中心">
       <div className="desktop-data-header-row">
         <DesktopPageHeading
           title="属性中心"
-          description="配置商品属性提取方案、归组别名词典、新属性发现与批跑调试。"
+          description="管理属性方案、归组与别名，审核候选并发布新版。"
         />
         <div className="pi-heading-actions">
           {profiles.length > 0 && (
@@ -1884,6 +1899,7 @@ export function ProductIntelView({
           )}
           <StudioButton
             className="studio-button primary-button"
+            disabled={locked}
             onClick={() =>
               setProfileModal({
                 mode: "create",
@@ -1896,14 +1912,19 @@ export function ProductIntelView({
             <Plus size={13} aria-hidden="true" />
             <span>新建方案</span>
           </StudioButton>
-          <StudioButton className="studio-button" disabled={loading} onClick={() => void refreshAll()}>
+          <StudioButton className="studio-button" disabled={loading} onClick={() => {
+            if (subTab === "review") {
+              review.refresh();
+              void fetchProfiles().catch(error => onNotice({ state: "error", title: error.message }));
+            } else void refreshAll();
+          }}>
             <RefreshCw size={14} className={loading ? "animate-spin" : undefined} aria-hidden="true" />
             <span>刷新</span>
           </StudioButton>
         </div>
       </div>
 
-      {!loading && selectedProfile && (
+      {!loading && selectedProfile && subTab !== "review" && (
         <div className="desktop-surface-card cf-summary-strip" data-cols="4" role="region" aria-label="当前方案概览">
           <button
             type="button"
@@ -1966,11 +1987,12 @@ export function ProductIntelView({
         </div>
       )}
 
-      <div className="pi-subtabs" role="tablist" aria-label="属性中心功能区">
+      <div ref={tabsRef} className="pi-subtabs" role="tablist" aria-label="属性中心功能区">
         {(
           [
             { id: "profiles", label: "方案与字段", Icon: Layers },
             { id: "groups", label: "属性组与别名", Icon: Tag },
+            { id: "review", label: "批量审核与发布", Icon: ClipboardCheck },
             { id: "discoveries", label: "新属性发现", Icon: Sparkles, badge: totalOpenDiscoveries },
             { id: "debug", label: "试跑与批跑", Icon: Play },
           ] as const
@@ -1993,6 +2015,15 @@ export function ProductIntelView({
         })}
       </div>
 
+      {locked && (
+        <div className={`review-warning review-line ${review.job?.status === "failed" ? "is-error" : ""}`} role="status" data-testid="review-maintenance">
+          {review.job?.status === "failed" ? "执行失败，当前方案保持只读" : "当前方案维护中，暂时只读"}
+          <StudioButton className="studio-button" onClick={() => {
+            setSubTab("review");
+            setProgressRequest(n => n + 1);
+          }}>{review.job?.status === "failed" ? "查看详情" : "查看进度"}</StudioButton>
+        </div>
+      )}
       {loading ? (
         <div className="pi-empty-state" role="status">
           <Loader2 size={18} className="desktop-studio-spin" aria-hidden="true" />
@@ -2000,6 +2031,11 @@ export function ProductIntelView({
         </div>
       ) : (
         <div className="pi-content">
+          {subTab === "review" && (selectedProfile
+            ? <ProductIntelReviewView key={selectedProfile.id} profileId={selectedProfile.id}
+                session={review} onNotice={onNotice} progressRequest={progressRequest} activeReleaseId={activeId} />
+            : <div className="pi-empty-state">请先新建方案</div>)}
+          <fieldset className="pi-legacy-content" disabled={locked} hidden={subTab === "review"}>
           {/* ============================================================
               TAB 1: PROFILES & RECURSIVE ROUTING TREE ATTRIBUTES
              ============================================================ */}
@@ -2759,6 +2795,7 @@ export function ProductIntelView({
                               <td className="pi-col-canonical">
                                 <div className="pi-cell-title">
                                   <strong>{g.canonicalName}</strong>
+                                  {customGroups.has(g.groupCode) && <span className="review-badge">方案自定义</span>}
                                   <span className="pi-code-quiet">{g.groupCode}</span>
                                 </div>
                                 {g.status === "merged" && g.mergedIntoGroupCode && (
@@ -3732,13 +3769,14 @@ export function ProductIntelView({
               )}
             </div>
           )}
+          </fieldset>
         </div>
       )}
 
       {/* ============================================================
           MODAL: CREATE / EDIT PROFILE
          ============================================================ */}
-      {profileModal && (
+      {!locked && profileModal && (
         <Modal
           visible
           alignCenter
@@ -3792,7 +3830,7 @@ export function ProductIntelView({
       {/* ============================================================
           MODAL: CREATE / EDIT / ADOPT ATTRIBUTE (V2 3-Strategy Form)
          ============================================================ */}
-      {attrModal && (
+      {!locked && attrModal && (
         <Modal
           visible
           alignCenter
@@ -4372,7 +4410,7 @@ export function ProductIntelView({
       {/* ============================================================
           MODAL: CREATE / EDIT TREE BRANCH NODE
          ============================================================ */}
-      {branchModal && (
+      {!locked && branchModal && (
         <Modal
           visible
           alignCenter
@@ -4597,7 +4635,7 @@ export function ProductIntelView({
       {/* ============================================================
           MODAL: DELETE TREE BRANCH NODE CONFIRM
          ============================================================ */}
-      {deleteNodeModal && (
+      {!locked && deleteNodeModal && (
         <Modal
           visible
           alignCenter
@@ -4638,7 +4676,7 @@ export function ProductIntelView({
       {/* ============================================================
           MODAL: PROMOTE ALIAS TO CANONICAL CONFIRM
          ============================================================ */}
-      {promoteAliasModal && (
+      {!locked && promoteAliasModal && (
         <Modal
           visible
           alignCenter
@@ -4685,7 +4723,7 @@ export function ProductIntelView({
       {/* ============================================================
           MODAL: CREATE GROUP
          ============================================================ */}
-      {newGroupModal && (
+      {!locked && newGroupModal && (
         <Modal
           visible
           alignCenter
@@ -4760,7 +4798,7 @@ export function ProductIntelView({
       {/* ============================================================
           MODAL: EDIT GROUP CANONICAL NAME & CODE
          ============================================================ */}
-      {editGroupModal && (
+      {!locked && editGroupModal && (
         <Modal
           visible
           alignCenter
@@ -4862,7 +4900,7 @@ export function ProductIntelView({
       {/* ============================================================
           MODAL: DELETE GROUP(S) CONFIRM
          ============================================================ */}
-      {deleteGroupsModal && (
+      {!locked && deleteGroupsModal && (
         <Modal
           visible
           alignCenter
@@ -4919,7 +4957,7 @@ export function ProductIntelView({
       {/* ============================================================
           MODAL: MERGE GROUPS
          ============================================================ */}
-      {mergeModal && (
+      {!locked && mergeModal && (
         <Modal
           visible
           alignCenter
