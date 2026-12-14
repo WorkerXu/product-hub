@@ -24,13 +24,13 @@ from product_intel.v4_profile import import_v4_bundle_to_store
 from tools.attr_eval.adapter_product_intel import export_ledger_snapshot_from_sqlite
 from tools.attr_eval.score import score_a10
 
+from .evidence import DEBT_QUERY, RETRY_ROUNDS
 from .source import DATASETS, LimitedSource, TimedSource, ids_hash, read, save
 from .trace import Trace, observe, size
 from .visual import run_visual
 
 RELEASE = "9198399ff76d3c65aae29520fa2a78c8687ba7e6caaa8fc26454dcd143608f5e"
 MODELS = {"9B": "tencent/WeMM-Ecom-9B-FP8", "4B": "Qwen/Qwen3-VL-4B-Instruct-FP8"}
-RETRY_ROUNDS = 2
 
 
 class Paused(Exception):
@@ -333,7 +333,7 @@ class Segment:
     def controlled_source(self, local):
         ds = self.rows[0]["ds"]
         self.scopes = [s for s in self.scopes if s["datasetName"] == ds]
-        self.svc.desktop_store = self.source = TimedSource(local, self.log)
+        self.svc.desktop_store = self.source = TimedSource(local, self.log, self.source.version_bindings)
 
     async def cycle(self):
         # Only the isolated SQLite copy changes. Changing rule identity under a wildcard
@@ -544,6 +544,8 @@ class Segment:
         self.pid = bootstrap(self.svc, self.args, MODELS)
         self.profile, _, self.config, _ = self.scheduler.context(self.pid)
         bindings = self.config["bindings"]
+        if self.args.source_image_versions:
+            self.source.version_bindings = bindings
         self.scopes = [auto_scope(b, bindings) for b in bindings if b["autoTrigger"]]
         bundle = ReplayBundle.open_for_record(self.path)
         log.observe_bundle(bundle)
@@ -576,6 +578,8 @@ class Segment:
             debt = self.query(
                 "SELECT COUNT(DISTINCT record_id) n,MIN(created_at) oldest FROM pi_v4_inbox WHERE kind='debt'"
             )[0]
+            if debt["n"] and self.name != "scan":
+                debt["items"] = self.query(DEBT_QUERY)
             if self.name == "interrupt":
                 leaves = [r for r in self.leaves() if not r["automatic"]]
                 chain = self.store.get_job(leaves[0]["id"])["resumeCursor"]

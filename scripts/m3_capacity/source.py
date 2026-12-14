@@ -15,6 +15,9 @@ from types import SimpleNamespace
 
 from backend.store import DesktopStore
 from product_intel.service import extract_text_and_images_from_record
+from product_intel.v4_dispatch import select_binding
+from product_intel.v4_engine import v4_input
+from product_intel.v4_jobs import digest
 
 ALLOWED_SHA = "695d4ac7a09668fe130aff0de209ff240f7bb166a9d95a560af17ba3d7974a2b"
 SEED = 20261214
@@ -188,10 +191,25 @@ class LimitedSource(DesktopStore):
         return Reader(self)
 
 
+def source_image_versions(row, bindings):
+    """Model source edits only. Never claim these are image byte hashes."""
+    binding = select_binding(bindings, row["datasetName"], row.get("ruleId"))
+    if not binding:
+        return
+    images = v4_input(row, binding)["images"]
+    if images:
+        refs = row.get("cacheRefs") or []
+        versions = row.setdefault("imageVersions", {})
+        for i, url in enumerate(images):
+            if not (versions.get(str(i)) or versions.get(i)):
+                versions[str(i)] = "source:" + digest([url, refs], ordered=True)
+
+
 class TimedSource:
-    def __init__(self, source, log):
+    def __init__(self, source, log, version_bindings=None):
         self.source = source
         self.log = log
+        self.version_bindings = version_bindings
 
     def __getattr__(self, name):
         method = getattr(self.source, name)
@@ -206,6 +224,9 @@ class TimedSource:
                 rows = result["records"]
             elif name == "emitted_window":
                 rows = []
+            if self.version_bindings:
+                for row in rows:
+                    source_image_versions(row, self.version_bindings)
             self.log(
                 "read",
                 operation=name,

@@ -1,6 +1,7 @@
 """M3 capacity regressions with fictional inputs and no external services."""
 
 import json
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
@@ -14,10 +15,91 @@ from product_intel.v4_profile import load_v4_bundle_from_dir
 from product_intel.v4_visual import build_visual_request, extract_visual
 from scripts.m3_capacity import source
 from scripts.m3_capacity.__main__ import repair_directory
-from scripts.m3_capacity.bill import summarize
+from scripts.m3_capacity.bill import demand, pair_calendar, summarize
 from scripts.m3_capacity.driver import MODELS
+from scripts.m3_capacity.evidence import exhausted_failures, visual_demand, visual_slots
+from scripts.m3_capacity.smoke import check_budget
 from scripts.m3_capacity.visual import probe_slots
 from scripts.verify_m3_cold import LEX
+
+
+def test_source_image_versions_follow_order_and_cache_refs():
+    bindings = [dict(datasetName="test", enabled=True, ruleId=None, imageFields=["photos"])]
+    urls = ["https://fixture/a", "https://fixture/b"]
+
+    def versions(photos, key):
+        row = dict(datasetName="test", id="r", payload=dict(photos=photos), cacheRefs=[dict(key=key)])
+        source.source_image_versions(row, bindings)
+        assert "expectedImageSha256ByIndex" not in row
+        return row["imageVersions"]
+
+    original = versions(urls, "v1")
+    assert original == versions(urls, "v1")
+    assert original != versions(urls[::-1], "v1")
+    assert original != versions(urls, "v2")
+    assert original["0"] == versions(urls[:1], "v1")["0"]
+
+
+def test_visual_trigger_merges_inherited_and_branch_slots_once(tmp_path):
+    path = tmp_path / "profile.json"
+    attrs = [dict(code=k, imagePolicy="on_missing") for k in ("a", "b", "c", "d")]
+    attrs[3]["parseConfig"] = dict(textOnly=True)
+    branch = dict(name="sample", routeAttrCode="category", attributes=attrs[1:], disabledAttrCodes=["c"])
+    source.save(path, dict(rootAttributes=attrs[:1], branches=[branch]))
+    allowed = visual_slots(path, source.sha(path))
+    assert allowed == {"sample": {"a", "b"}}
+    with pytest.raises(ValueError, match="profile digest"):
+        visual_slots(path, "different")
+
+    rows = [dict(id=i, image=i != 1, layer="x" if i < 3 else "y") for i in range(4)]
+    result = dict(status="ok", category="sample", slots=list("abcd"), missing=["a"], absent=["b"])
+    service = {0: result, 1: result, 2: dict(result, missing=["c", "d"], absent=[]), 3: dict(status="failed")}
+    layers = defaultdict(Counter, x=Counter(n=3), y=Counter(n=1))
+    v = visual_demand(dict(records=rows), service, layers, allowed, None)
+    assert v["merged"] == 1 and v["unknown"] == 1 and v["upper_rate"] == 0.5
+    assert v["categories"]["sample"]["attributes"]["b"]["rate"] == 1 / 3
+    sample = dict(
+        layers=layers, slow=2, good=3,
+        requests=dict(types={}, gpu_busy_seconds={"9B": 3, "4B": 2}, overlap=2),
+    )
+    load = demand(sample, {"x": 9, "y": 1}, visual=1, rate=2)
+    assert load["p"]["V"] == load["extra_v"] == 0.4
+    assert load["b"] == 2.4 and load["d9"] == 0.2
+    assert demand(sample, {"x": 9}, visual=None, rate=None)["b"] is None
+    layers["x"]["V_reserved"] = 0
+    assert demand(sample, {"x": 9}, visual=1, rate=2)["b"] == 2
+
+
+def test_exhaustion_requires_same_input_and_matching_debt(tmp_path):
+    item = dict(id="x", reason="failed", input_digest="a")
+    finish = dict(failed=[dict(id="x")], debt=dict(n=1, items=[item]))
+    failure = dict(inputDigest="a", errorType="truncation")
+
+    def pending(rounds, last):
+        calls = {"x": [failure, failure, last]}
+        return exhausted_failures(tmp_path, finish, {"x": rounds}, calls)["pending"]
+
+    assert not pending({1, 2}, failure)
+    assert pending({1}, failure)
+    assert pending({1, 2}, dict(failure, inputDigest="b"))
+    for change in (dict(id="y"), dict(reason="unknown_uncommitted"), dict(input_digest="b")):
+        finish["debt"]["items"] = [dict(item, **change)]
+        assert pending({1, 2}, failure)
+    del finish["debt"]["items"]
+    assert pending({1, 2}, failure)
+
+
+def test_recorded_a100_counts_once_and_spec_is_conditional():
+    card = dict(id="one", type="A100", service="log", start=1, end=3601, exclusive=True, price=2)
+    sessions = [dict(id="a", ready=10, **{"9B": card, "4B": card})]
+    second = dict(card, start=4001, end=7601)
+    sessions.append(dict(id="b", ready=4010, **{"9B": second, "4B": second}))
+    spans = [dict(session=s["id"], start=s["ready"], end=s["ready"] + 10) for s in sessions]
+    errors = []
+    calendar = pair_calendar(dict(sessions=sessions), dict(stock=dict(spans=spans)), errors)
+    assert not errors and calendar["topology"] == "shared_a100"
+    assert calendar["hours"] == {"one": 2} and calendar["total_charge"] == 4
+    check_budget()
 
 
 def test_freeze_pk_ranges_match_original_plan(tmp_path, monkeypatch):

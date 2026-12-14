@@ -27,6 +27,10 @@ def parser():
     p.add_argument("--work-dir", required=True, type=Path)
     p.add_argument("--m2-release", type=Path)
     p.add_argument("--profile-json", type=Path)
+    p.add_argument(
+        "--source-image-versions", action="store_true",
+        help="New trials only: version bound image URLs and cache references in the capacity source adapter",
+    )
     p.add_argument("--allowed-ids", type=Path, default=Path("/root/attr-dev/allowed_ids_v1.json"))
     p.add_argument("--primary-url", default=os.getenv("M3_PRIMARY_URL", "http://127.0.0.1:18000/v1"))
     p.add_argument("--secondary-url", default=os.getenv("M3_SECONDARY_URL", "http://127.0.0.1:18001/v1"))
@@ -172,6 +176,8 @@ def record(args):
         arrival_seconds=args.arrival_seconds,
         maintenance=args.maintenance,
     )
+    if args.source_image_versions:
+        identity["source_image_versions"] = True
     path = root / "plan.json"
     args.revision = identity["commit"]
     if args.repair and (args.action != "run" or not path.exists() or "scan" in names):
@@ -224,12 +230,12 @@ def record(args):
                 asyncio.run(segment.run())
             except Paused as exc:
                 print(f"PAUSED {name}: {exc}. Restore endpoints and rerun without --rerun.", flush=True)
-                report(root, args.calendar)
+                report(root, args.calendar, args.profile_json)
                 raise SystemExit(75) from exc
             save(done, dict(concurrency=n, revision=args.revision, events_sha256=sha(folder / "events.jsonl")))
         if name == "consistency":
             score(folder, args)
-    report(root, args.calendar)
+    report(root, args.calendar, args.profile_json)
 
 
 def main():
@@ -248,7 +254,7 @@ def main():
         elif args.action == "bill":
             from .bill import report
 
-            report(root, args.calendar)
+            report(root, args.calendar, args.profile_json)
         elif args.action == "replay":
             from .offline import replay
 
