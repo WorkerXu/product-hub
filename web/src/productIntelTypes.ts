@@ -117,6 +117,8 @@ export interface PiProfileTree {
 }
 
 export interface PiProfile {
+  activeReleaseId?: string | null;
+  maintenanceJobId?: string | null;
   id: string;
   rootNodeId?: string | null;
   name: string;

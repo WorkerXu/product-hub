@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -211,10 +212,15 @@ def _make_mock_model_handler(state: dict[str, Any]):
     return handler
 
 
-def _build_app(svc: ProductIntelService) -> FastAPI:
+@asynccontextmanager
+async def _client(svc: ProductIntelService):
     app = FastAPI()
     app.include_router(create_product_intel_router(svc, desktop_store=svc.desktop_store))
-    return app
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        token = await client.get("/desktop/product-intel/csrf-token")
+        token.raise_for_status()
+        client.headers["X-Product-Hub-CSRF"] = token.json()["csrfToken"]
+        yield client
 
 
 async def test_record_filter_skips_before_cache_and_routes_to_stream(tmp_path: Path):
@@ -247,8 +253,7 @@ async def test_record_filter_skips_before_cache_and_routes_to_stream(tmp_path: P
 
     svc.store.find_cached_item = spy_find_cached  # type: ignore[method-assign]
 
-    app = _build_app(svc)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with _client(svc) as client:
         # Invalid op must be rejected by Pydantic validation (422)
         bad_resp = await client.post(
             "/desktop/product-intel/jobs/run-dataset",
@@ -320,8 +325,7 @@ async def test_pause_on_pre_chunk_outage_and_resume_from_cursor(tmp_path: Path):
     )
     prof = _setup_simple_profile(svc.store, engine_mode="v3", advanced_enabled=True)
 
-    app = _build_app(svc)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with _client(svc) as client:
         r1 = await client.post(
             "/desktop/product-intel/jobs/run-dataset",
             json={
@@ -520,8 +524,7 @@ async def test_cancel_at_chunk_boundary_and_resume_preserves_filter(tmp_path: Pa
 
     svc.process_batch_v3 = gated_process_batch_v3  # type: ignore[method-assign]
 
-    app = _build_app(svc)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with _client(svc) as client:
         start_resp = await client.post(
             "/desktop/product-intel/jobs/run-dataset",
             json={
@@ -586,9 +589,7 @@ async def test_resume_from_failed_job_and_control_error_cases(tmp_path: Path):
         transport=httpx.MockTransport(_make_mock_model_handler(state)),
     )
     prof = _setup_simple_profile(svc.store, engine_mode="v3")
-    app = _build_app(svc)
-
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with _client(svc) as client:
         r_fail = await client.post(
             "/desktop/product-intel/jobs/run-dataset",
             json={

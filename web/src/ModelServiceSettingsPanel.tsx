@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Switch } from "@arco-design/web-react";
 import { Check, CheckCircle2, ChevronDown, ChevronRight, Eye, LoaderCircle, RefreshCw, XCircle } from "lucide-react";
 import { StudioButton } from "@/components/ui/StudioButton";
+import { apiJson } from "./productIntelApiClient";
 import type { OperationNotice } from "./DesktopNotice";
 import type { PiModelSettings } from "./productIntelTypes";
 
-const API_BASE = "/desktop/product-intel";
 const TIMEOUT_MIN_SEC = 5;
 const TIMEOUT_MAX_SEC = 600;
 const DEFAULT_TIMEOUTS: Record<TestTarget, number> = {
@@ -32,31 +32,6 @@ function parseTimeoutInput(
     return { ok: false, error: `${label}超时时间需在 ${TIMEOUT_MIN_SEC}–${TIMEOUT_MAX_SEC} 秒之间` };
   }
   return { ok: true, value: num };
-}
-
-async function piApiJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  const text = await res.text();
-  let data: unknown = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = { detail: text };
-  }
-  if (!res.ok) {
-    const detail =
-      data && typeof data === "object" && "detail" in data
-        ? String((data as { detail: unknown }).detail ?? "")
-        : "";
-    throw new Error(detail || `请求失败 (${res.status})`);
-  }
-  return data as T;
 }
 
 type TestTarget = "default" | "advanced" | "embedding";
@@ -105,7 +80,7 @@ export function ModelServiceSettingsPanel({
     setLoading(true);
     setLoadError(null);
     try {
-      const data = await piApiJson<PiModelSettings>("/settings", { signal: ctrl.signal });
+      const data = await apiJson<PiModelSettings>("/settings", { signal: ctrl.signal });
       if (seq !== loadSeqRef.current) return;
       setSettings(data);
       syncTimeoutInputs(data);
@@ -163,7 +138,7 @@ export function ModelServiceSettingsPanel({
 
     setSaving(true);
     try {
-      const updated = await piApiJson<PiModelSettings>("/settings", {
+      const updated = await apiJson<PiModelSettings>("/settings", {
         method: "PUT",
         body: JSON.stringify({
           defaultModel: {
@@ -290,7 +265,7 @@ export function ModelServiceSettingsPanel({
                 timeoutSeconds: timeoutRes.value,
                 ...(embApiKeyInput.trim() ? { apiKey: embApiKeyInput.trim() } : {}),
               };
-      const res = await piApiJson<{ ok: boolean; message: string }>("/settings/test", {
+      const res = await apiJson<{ ok: boolean; message: string }>("/settings/test", {
         method: "POST",
         body: JSON.stringify({ target, override }),
       });
