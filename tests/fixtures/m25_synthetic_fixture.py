@@ -17,7 +17,6 @@ from backend.server import create_desktop_app
 from product_intel import v4_review_release as releases
 from scripts.build_m25_perf_db import samples, vote
 from test_product_intel_v4_m25_review import setup
-from test_product_intel_v4_m25_nginx import SECRET
 
 
 def seed(work):
@@ -84,8 +83,7 @@ def serve(work, mode):
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     app = create_desktop_app(work / "store", ROOT / "dist-web", listen_host="127.0.0.1",
-                             auth_mode="proxy_authenticated" if mode == "proxy" else "local_unauthenticated",
-                             proxy_secret=SECRET if mode == "proxy" else None)
+                             auth_mode="proxy_authenticated" if mode == "proxy" else "local_unauthenticated")
     service = app.state.product_intel_service
     if functional:
         service.store.update_settings({"defaultModel": {"baseUrl": f"http://127.0.0.1:{port}/fixture/v1",

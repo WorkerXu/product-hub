@@ -4,6 +4,7 @@ import base64
 import hashlib
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import sys
@@ -70,10 +71,12 @@ def server(work, mode="review", db=None):
         (work / "store").mkdir()
         shutil.copyfile(db, work / "store/product_intel.db")
     entry = ROOT / "tests/fixtures/m25_synthetic_fixture.py"
+    proxy_secret = secrets.token_hex(32) if mode == "proxy" else ""
     start = time.perf_counter()
     with ExitStack() as stack:
         proc = stack.enter_context(process(
-            [sys.executable, entry, work, mode], work, PRODUCT_HUB_REVIEWERS="alice,bob",
+            [sys.executable, entry, work, mode], work, PRODUCT_HUB_PROXY_SECRET=proxy_secret,
+            PRODUCT_HUB_REVIEWERS="alice,bob",
             PRODUCT_HUB_RELEASERS="alice", PRODUCT_HUB_REVIEW_VIEWERS="alice,bob", PRODUCT_HUB_AI_OPERATORS="bot"))
         ready = work / "port"
         while not ready.exists() or not ready.stat().st_size:
@@ -88,7 +91,7 @@ def server(work, mode="review", db=None):
             digest = base64.b64encode(hashlib.sha1(b"fiction").digest()).decode()
             (work / "users").write_text("".join(f"{user}:{{SHA}}{digest}\n" for user in ("alice", "bob")))
             config = work / "nginx.conf"
-            config.write_text(nginx_config(work, proxy, port))
+            config.write_text(nginx_config(work, proxy, port, proxy_secret))
             nginx = stack.enter_context(process(
                 ["/usr/sbin/nginx", "-c", config, "-p", work, "-g", "daemon off;"], work))
             while not (work / "nginx.pid").exists():
