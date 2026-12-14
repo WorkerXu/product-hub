@@ -1,0 +1,257 @@
+"""V4 service resources. Request receipts wrap the existing strict M1 parsers."""
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from time import monotonic
+
+import httpx
+
+from . import v4_attempts as attempts, v4_jobs as jobs
+from .image_prep import acquire_and_prepare_image
+from .model_client import ModelClient
+from .replay_errors import ModelClientError, ReplayError
+from .v4_engine import _extract_single_v4_m1, v4_input
+from .v4_fault_injection import fault_record_scope
+from .v4_review_vote import DEFAULT_MODEL_4B, DEFAULT_MODEL_9B
+
+
+def select_binding(bindings, dataset, rule, *, automatic=False):
+    matches = [b for b in bindings if b["datasetName"] == dataset and b["enabled"]
+               and (not automatic or b["autoTrigger"])]
+    specific = [b for b in matches if b["ruleId"] and b["ruleId"] == rule]
+    choices = specific or [b for b in matches if not b["ruleId"]]
+    if len(choices) > 1 or (not rule and not choices and matches):
+        raise jobs.Conflict("Ambiguous dataset binding")
+    return choices[0] if choices else None
+
+
+def auto_scope(binding, bindings):
+    scope = jobs.scope_for(binding["profileId"], binding["datasetName"], binding=binding)
+    if not scope["ruleId"]:
+        rules = sorted(b["ruleId"] for b in bindings if b["enabled"] and b["autoTrigger"]
+                       and b["profileId"] == binding["profileId"]
+                       and b["datasetName"] == binding["datasetName"] and b["ruleId"])
+        if rules:
+            scope["excludeRules"] = rules
+    return scope
+
+
+def scoped_profile(profile, scope):
+    """Substitute the effective binding in both M1 and its precompiled route index."""
+    ds = scope["datasetName"]
+    original = profile.bindings_by_dataset.get(ds, {})
+    if "textFields" not in scope:
+        return profile
+    text, images = scope["textFields"], scope["imageFields"]
+    binding = dict(original, datasetName=ds, textFields=text, imageFields=images, ruleId=scope["ruleId"])
+    if original == binding:
+        return profile
+    route = profile.compiled_route
+    if route and ds in route.bindings_meta:
+        meta = replace(route.bindings_meta[ds], text_fields=tuple(text), image_fields=tuple(images),
+                       image_fields_set=frozenset(images))
+        route = replace(route, bindings_meta={**route.bindings_meta, ds: meta})
+    return replace(profile, bindings_by_dataset={**profile.bindings_by_dataset, ds: binding}, compiled_route=route)
+
+
+def model_contract(settings):
+    primary, secondary = settings["defaultModel"], settings["advancedModel"]
+    for role, name in ((primary, DEFAULT_MODEL_9B), (secondary, DEFAULT_MODEL_4B)):
+        if role["model"].split("/")[-1] != name or not role["baseUrl"].strip():
+            raise ValueError(f"V4 requires {name}")
+    if not secondary["enabled"] or secondary["enableThinking"]:
+        raise ValueError("V4 requires the non-thinking secondary model")
+    return {k: {key: settings[k].get(key) for key in
+                ("model", "enabled", "enableThinking", "enablePrefixCacheOrdering", "samplingOverride")}
+            for k in ("defaultModel", "advancedModel")}
+
+
+class BlockSlots:
+    """Bound the global window, rotating between incremental and bulk work."""
+    def __init__(self):
+        self.waiters = [deque(), deque()]
+        self.active = self.peak = self.streak = 0
+        self.max_wait = [0., 0.]
+
+    def _grant(self):
+        bulk, fast = self.waiters
+        while self.active < 4 and (bulk or fast):
+            priority = int(bool(fast) and (not bulk or self.streak < 3))
+            ready = self.waiters[priority].popleft()
+            if ready.cancelled():
+                continue
+            self.streak = self.streak + 1 if priority else 0
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            ready.set_result(None)
+
+    @asynccontextmanager
+    async def take(self, incremental):
+        start = monotonic()
+        ready = asyncio.get_running_loop().create_future()
+        self.waiters[incremental].append(ready)
+        self._grant()
+        try:
+            await ready
+            self.max_wait[incremental] = max(self.max_wait[incremental], monotonic() - start)
+            yield
+        finally:
+            if not ready.cancelled():
+                self.active -= 1
+            self._grant()
+
+
+class Resources:
+    def __init__(self, service):
+        self.service = service
+        self.primary = asyncio.Semaphore(8)
+        self.secondary = asyncio.Semaphore(8)
+        self.image_slots = asyncio.Semaphore(16)
+        self.blocks = BlockSlots()
+        self.images = None
+        self.model = None
+        self.retired = []
+        self.probing = asyncio.Lock()
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.outage = None
+        self.generation = 0
+        self.fault_controller = None
+        self.pending_probes = 0
+        self.probes = 0
+        self.probe_seconds = 0.
+
+    def client(self, settings):
+        if self.model is None or self.model.settings != settings:
+            if self.model:
+                self.retired.append(self.model)
+            self.model = ModelClient(settings, transport=self.service._transport, pool_transport=True)
+        if self.images is None:
+            self.images = httpx.AsyncClient(transport=self.service._transport, follow_redirects=True, trust_env=False)
+        return self.model
+
+    async def close(self):
+        for client in [*self.retired, self.model, self.images]:
+            if client:
+                await client.aclose()
+
+    def interrupt(self, reason):
+        if not self.outage:
+            self.outage = reason
+            self.generation += 1
+
+    async def probe(self, client, *, retry=False):
+        if retry:
+            self.pending_probes += 1
+            self.gate.clear()
+        async with self.probing:
+            try:
+                for n in range(3 if retry else 1):
+                    if n:
+                        await asyncio.sleep(.1 * n)
+                    start = monotonic()
+                    with fault_record_scope("", None):
+                        healthy, _ = await client.check_endpoints_health(verify_models=True)
+                    self.probe_seconds += monotonic() - start
+                    self.probes += 1
+                    if healthy:
+                        return True
+                self.interrupt("unhealthy_endpoint")
+                return False
+            finally:
+                if retry:
+                    self.pending_probes -= 1
+                if not self.pending_probes:
+                    self.gate.set()
+
+    async def extract(self, profile, raw, client, *, run=None, pos=None, generation=None):
+        ds = raw.get("datasetName") or ""
+        binding = profile.bindings_by_dataset.get(ds, {})
+        record = v4_input(raw, binding)
+        record["sourceDataset"] = ds
+        item_client = ItemClient(self, client, run, pos, generation)
+        entry = await _extract_single_v4_m1(
+            compiled=profile, record=record, model_client=item_client, http_client=self.images,
+            sem_primary=self.primary, sem_secondary=self.secondary, strict_image_faults=True,
+            job_id=run.job_id if run else None, fault_controller=self.fault_controller,
+        )
+        if pos:
+            entry["inputDigest"] = pos.input_digest
+        if entry["result"]["status"] == "failed":
+            result = entry["result"]
+            result["errorMessage"] = result["trace"]["errorMessage"] = result["errorType"]
+        return entry
+
+
+class ItemClient:
+    """One record's attempt identity, sharing the service's physical pools."""
+    def __init__(self, resources, client, run, pos, generation):
+        self.pool = resources
+        self.client = client
+        self.run, self.pos = run, pos
+        self.generation = generation
+        self.store = resources.service.store
+        self.replay_bundle = client.replay_bundle
+
+    def has_secondary_model(self):
+        return self.client.has_secondary_model()
+
+    def register(self, step, role, request_digest, origin="model"):
+        if self.pool.outage or self.generation != self.pool.generation:
+            raise jobs.Conflict("Endpoint interrupted")
+        if self.run:
+            p = self.pos
+            return attempts.register(self.store, self.run, position=p.after, step=step, ordinal=1,
+                                     item_key=p.key, revision=p.revision, input_digest=p.input_digest,
+                                     role=role, request_digest=request_digest, origin=origin, record_id=p.rid)
+
+    def finish(self, receipt, tier, *, code=None, error=None, reason=None):
+        if receipt:
+            attempts.finish(self.store, self.run, receipt, status="failed" if error else "ok",
+                            http_status=code, tier=tier, error_type=error,
+                            transport=self.client.replay_mode if self.client.replay_mode != "off" else "http",
+                            pause_reason=reason)
+
+    async def chat_completion(self, **kwargs):
+        await self.pool.gate.wait()
+        tier = kwargs["tier"]
+        step = "route" if tier == "advanced" else "text_extract"
+        receipt = None
+
+        def before_send(request_digest):
+            nonlocal receipt
+            receipt = self.register(step, "4B" if tier == "advanced" else "9B", request_digest)
+
+        try:
+            result = await self.client.chat_completion(**kwargs, before_send=before_send)
+        except ReplayError:
+            raise
+        except ModelClientError as exc:
+            code = getattr(exc, "status_code", None)
+            probe = exc.error_type in ("timeout", "transport_error") or (code or 0) >= 500
+            if code == 503:
+                self.pool.interrupt("model_503")
+            self.finish(receipt, tier, code=code, error=exc.error_type)
+            if probe and not self.pool.outage:
+                await self.pool.probe(self.client, retry=True)
+            raise
+        self.finish(receipt, tier, code=200)
+        return result
+
+    async def acquire_image(self, ref, **kwargs):
+        async with self.pool.image_slots:
+            await self.pool.gate.wait()
+            receipt = self.register("image_fetch", "image", jobs.digest(ref), "image")
+            try:
+                result = await acquire_and_prepare_image(ref, **kwargs)
+            except ReplayError:
+                raise
+            except Exception:
+                self.finish(receipt, "image", error="image_fetch_failed")
+                raise
+            error = "image_fetch_failed" if result.branch == "failed" else None
+            self.finish(receipt, "image", code=result.httpStatus, error=error)
+            return result

@@ -262,6 +262,8 @@ class DiscoveryAdoptRequest(BaseModel):
 
 
 class BatchRunItemInput(BaseModel):
+    ruleId: str | None = None
+    expectedImageSha256ByIndex: dict[str, str] | None = None
     recordId: str | None = None
     sourceDataset: str | None = None
     text: str = ""
@@ -270,6 +272,8 @@ class BatchRunItemInput(BaseModel):
 
 
 class RunBatchRequest(BaseModel):
+    engine: Literal["auto", "v3", "v4"] = "auto"
+    bypassCache: bool = False
     profileId: str = Field(min_length=1)
     items: list[BatchRunItemInput] = Field(min_length=1, max_length=2000)
     concurrency: int = Field(default=16, ge=1, le=64)
@@ -286,6 +290,8 @@ class RunSingleRequest(BaseModel):
     bypassCache: bool = False
     sourceDataset: str | None = None
     sourceRecordId: str | None = None
+    ruleId: str | None = None
+    expectedImageSha256ByIndex: dict[str, str] | None = None
     engine: Literal["auto", "v2", "v3", "v4"] = "auto"
 
 
@@ -323,6 +329,8 @@ class ResumeJobRequest(BaseModel):
 
 
 class BatchRunDatasetRequest(BaseModel):
+    engine: Literal["auto", "v2", "v3", "v4"] = "auto"
+    concurrency: int = Field(default=16, ge=1, le=64)
     profileId: str = Field(min_length=1)
     datasetName: str = Field(min_length=1)
     ruleId: str | None = None

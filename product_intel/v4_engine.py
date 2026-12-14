@@ -75,6 +75,48 @@ def _first_non_empty_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str:
     return ""
 
 
+def v4_input(norm, binding, *, use_images=True) -> dict[str, Any]:
+    ds = norm["datasetName"]
+    payload = norm["payload"]
+    from product_intel.service import extract_text_and_images_from_record
+    txt, imgs = extract_text_and_images_from_record(
+        payload,
+        text_fields=binding.get("textFields") or None,
+        image_fields=binding.get("imageFields") or None,
+    )
+    if not txt and norm.get("text"):
+        txt = str(norm["text"])
+    explicit_imgs = norm.get("images") or []
+    merged_imgs: list[str] = []
+    for im in [*explicit_imgs, *imgs]:
+        if im and im not in merged_imgs:
+            merged_imgs.append(im)
+    v4_rec_in: dict[str, Any] = {
+        "recordId": norm["id"],
+        "sourceDataset": ds or "offline",
+        "text": txt,
+        "item": payload if isinstance(payload, dict) else None,
+        "images": merged_imgs if use_images else [],
+    }
+    if "expectedImageSha256ByIndex" in norm:
+        v4_rec_in["expectedImageSha256ByIndex"] = norm["expectedImageSha256ByIndex"]
+    return v4_rec_in
+
+
+def prepare_fields(compiled, record, binding, bmeta):
+    field_texts, nested_kv, images = extract_record_fields(record, binding, binding_meta=bmeta)
+    raw_item = record.get("item") if isinstance(record.get("item"), dict) else None
+    content_hash = compute_content_hash(
+        profile_id=compiled.profile_id,
+        profile_version=compiled.profile_version,
+        text="\n".join(f"{k}: {v}" for k, v in field_texts.items()),
+        images=images,
+        item=raw_item,
+    )
+
+    return field_texts, nested_kv, images, content_hash
+
+
 async def _extract_single_v4_m1(
     *,
     compiled: CompiledV4Profile,
@@ -108,7 +150,9 @@ async def _extract_single_v4_m1(
     binding = compiled.bindings_by_dataset.get(source_dataset) if source_dataset else None
     bmeta = compiled.compiled_route.bindings_meta.get(source_dataset) if (compiled.compiled_route is not None and source_dataset) else None
 
-    field_texts, nested_kv, images = extract_record_fields(record, binding, binding_meta=bmeta)
+    field_texts, nested_kv, images, content_hash = prepare_fields(
+        compiled, record, binding, bmeta
+    )
     raw_item = record.get("item") if isinstance(record.get("item"), dict) else None
     raw_exp_img_shas = record.get("expectedImageSha256ByIndex")
     if raw_exp_img_shas is None:
@@ -122,14 +166,6 @@ async def _extract_single_v4_m1(
         if isinstance(raw_exp_img_shas, dict)
         else None
     )
-    content_hash = compute_content_hash(
-        profile_id=compiled.profile_id,
-        profile_version=compiled.profile_version,
-        text="\n".join(f"{k}: {v}" for k, v in field_texts.items()),
-        images=images,
-        item=raw_item,
-    )
-
     calls_4b = 0
     calls_4b_text = 0
     calls_4b_image = 0

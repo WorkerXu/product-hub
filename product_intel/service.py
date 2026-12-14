@@ -181,10 +181,13 @@ class ProductIntelService:
         self._cache_lock = RLock()
         self._profile_cache = OrderedDict()
         self._release_cache = OrderedDict()
-        self.set_change_callback(None)
-        from .v4_review_release import recover_review_jobs
+        from .v4_scheduler import Scheduler
 
-        recover_review_jobs(self.store)
+        self.v4 = Scheduler(self)
+        self.set_change_callback(None)
+        if desktop_store is None:
+            from .v4_review_release import recover_review_jobs
+            recover_review_jobs(self.store)
 
     def warm_review_caches(self) -> None:
         """Preload only the most recently used queues that fit the profile cache."""
@@ -212,8 +215,8 @@ class ProductIntelService:
             _brand_labels.cache_clear()
             _TARGET_INDEX_CACHE.clear()
 
-    def review_context(self, conn, profile_id, *, cached_only=False):
-        """For queue reads and decisions only. Publication always recompiles in its transaction."""
+    def review_context(self, conn, profile_id, *, cached_only=False, contract=None):
+        """Read-only compilation. Publication always recompiles in its transaction."""
         from .v4_lexicon import load_v4_public_lexicon
         from .v4_review_decisions import release_from_conn, ReviewNotFoundError
         from .v4_profile import load_v4_profile_from_store
@@ -227,9 +230,9 @@ class ProductIntelService:
         if not row:
             raise ReviewNotFoundError(profile_id)
         with self._cache_lock:
-            prefix = (profile_id, row[0], row[1])
+            prefix = (profile_id, row[0], row[1], contract)
             for k, profile in self._profile_cache.items():
-                if k[:3] == prefix and load_v4_public_lexicon(profile.lexicon.bundle_dir) is profile.lexicon:
+                if k[:4] == prefix and load_v4_public_lexicon(profile.lexicon.bundle_dir) is profile.lexicon:
                     self._profile_cache.move_to_end(k)
                     break
             else:
@@ -267,6 +270,8 @@ class ProductIntelService:
                 with self._cache_lock:
                     self._profile_cache.clear()
                     self._release_cache.clear()
+            if action.startswith(("release_", "binding_")) and self.v4.monitor:
+                self.v4.notify()
             if cb:
                 cb(topic, action, entity_id, meta)
 
@@ -350,15 +355,27 @@ class ProductIntelService:
         source_dataset: str | None = None,
         source_record_id: str | None = None,
         engine: str = "auto",
+        rule_id: str | None = None,
+        expected_image_sha256_by_index=None,
     ) -> dict[str, Any]:
-        """Execute recursive tree extraction pipeline on one product item (v2 or v3)."""
+        """Select the engine before looking up any cached item."""
         profile = self.store.get_profile(profile_id)
         settings = self.store.get_settings(include_secrets=True)
         resolved_engine = (
             engine
-            if engine in ("v2", "v3")
+            if engine in ("v2", "v3", "v4")
             else str(settings.get("engineMode") or "v2")
         )
+
+        if resolved_engine == "v4":
+            result = await self.v4.explicit(profile_id, [
+                dict(recordId=source_record_id, sourceDataset=source_dataset, text=text,
+                     item=item, images=images, ruleId=rule_id,
+                     expectedImageSha256ByIndex=expected_image_sha256_by_index)
+            ], persist=persist_result, bypass_cache=bypass_cache, concurrency=1)
+            if not result["items"]:
+                return result
+            return dict(result["items"][0], jobId=result.get("jobId"))
 
         final_text = str(text or "").strip()
         final_images = [str(r).strip() for r in (images or []) if str(r or "").strip()]
@@ -494,6 +511,17 @@ class ProductIntelService:
             "discoveredAttributes": discovered,
             "trace": full_trace,
         }
+
+    async def process_batch(self, *, engine="auto", bypass_cache=False, **kwargs):
+        if engine == "auto":
+            engine = self.store.get_settings()["engineMode"]
+        if engine != "v4":
+            return await self.process_batch_v3(**kwargs)
+        if not kwargs.get("use_secondary", True):
+            raise ValueError("V4 requires the secondary route model")
+        return await self.v4.explicit(kwargs["profile_id"], kwargs["items"],
+                                      persist=kwargs.get("persist_result", True),
+                                      concurrency=kwargs.get("concurrency", 16), bypass_cache=bypass_cache)
 
     async def process_batch_v3(
         self,
@@ -774,6 +802,14 @@ class ProductIntelService:
             return job
         if status in ("completed", "failed"):
             raise ValueError(f"Job '{job_id}' cannot be cancelled in status '{status}'.")
+        if job.get("v4Kind"):
+            if job.get("waitingMaintenance"):
+                state = self.store.get_profile_maintenance_state(job["profileId"])
+                if state["maintenanceJobId"]:
+                    raise ProfileMaintenanceError(job["profileId"], state["maintenanceJobId"])
+            from .v4_jobs import request_cancel
+            request_cancel(self.store, job_id)
+            return self.store.get_job(job_id)
         self._cancelled_jobs.add(job_id)
         if status == "paused" or job_id not in self._active_jobs:
             return self.store.update_job(
@@ -792,7 +828,7 @@ class ProductIntelService:
     ) -> dict[str, Any]:
         old_job = self.store.get_job(job_id)
         if old_job.get("v4Kind"):
-            raise ValueError("Use the V4 scheduler to resume this job")
+            return await self.v4.resume(old_job, wait_for_completion)
         status = str(old_job.get("status") or "")
         if status not in ("paused", "cancelled", "failed"):
             raise ValueError(
@@ -1179,6 +1215,9 @@ class ProductIntelService:
         binding_id: str | None = None,
         resumed_from: str | None = None,
         force_stream: bool = False,
+        engine: str = "auto",
+        concurrency: int = 16,
+        baseline: bool = False,
     ) -> dict[str, Any]:
         self.store.get_profile(profile_id)
         if self.desktop_store is None:
@@ -1186,6 +1225,15 @@ class ProductIntelService:
 
         normalized_filter = _normalize_record_filter(record_filter)
         settings = self.store.get_settings(include_secrets=True)
+        if engine == "auto":
+            engine = str(settings.get("engineMode") or "v2")
+        if engine == "v4" and not resumed_from:
+            lower = [after_emitted_at, after_record_index, after_record_id]
+            return await self.v4.dataset(
+                profile_id, dataset_name, rule_id, text_fields, image_fields, wait_for_completion,
+                record_filter=normalized_filter, offset=offset, limit=limit, bypass_cache=bypass_cache,
+                lower=lower if any(v is not None for v in lower) else None,
+                concurrency=concurrency, baseline=baseline)
         has_cursor_query = hasattr(self.desktop_store, "query_emitted_records_cursor")
         if (force_stream or normalized_filter) and not has_cursor_query:
             raise RuntimeError("Data Center store does not support cursor pagination.")
@@ -1290,7 +1338,13 @@ class ProductIntelService:
         Checks active `autoTrigger` bindings and schedules async batch jobs cleanly
         without ever blocking `output.emit`.
         """
-        if not items or not dataset_name:
+        if not dataset_name or (not items and not record_ids):
+            return []
+        if self.store.get_settings()["engineMode"] == "v4":
+            bindings = self.store.list_bindings(dataset_name=dataset_name)
+            return self.v4.receive(dataset_name, rule_id, record_ids, items,
+                                   [b for b in bindings if b["enabled"] and b["autoTrigger"]])
+        if not items:
             return []
         bindings = self.store.find_auto_trigger_bindings(dataset_name, rule_id=rule_id)
         if not bindings:
@@ -1346,12 +1400,14 @@ class ProductIntelService:
         return job_ids
 
     async def wait_background_jobs(self, timeout: float = 10.0) -> None:
-        if not self._bg_tasks:
-            return
-        tasks = list(self._bg_tasks)
-        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=timeout)
+        async def wait():
+            if self._bg_tasks:
+                await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            await self.v4.drain()
+        await asyncio.wait_for(wait(), timeout=timeout)
 
     async def close(self) -> None:
+        await self.v4.close()
         tasks = list(self._bg_tasks)
         for task in tasks:
             if not task.done():

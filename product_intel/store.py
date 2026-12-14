@@ -1492,6 +1492,8 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
             for column, spec in additions.items():
                 if column not in columns:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_v4_config_aliases
+                      ON pi_attr_aliases(profile_id,group_id,id) WHERE source='config'""")
         conn.execute("""CREATE INDEX IF NOT EXISTS idx_v4_active_jobs ON pi_jobs(status,created_at,id)
                       WHERE v4_kind IS NOT NULL AND status IN ('queued','running')""")
         conn.execute("""CREATE TABLE IF NOT EXISTS pi_v4_inbox(
@@ -1539,7 +1541,11 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
 
     def get_settings(self, *, include_secrets: bool = False) -> dict[str, Any]:
         with self._lock, closing(self._connect()) as conn:
-            row = conn.execute("SELECT config_json, updated_at FROM pi_settings WHERE id = 'default'").fetchone()
+            return self.settings_from_conn(conn, include_secrets=include_secrets)
+
+    @staticmethod
+    def settings_from_conn(conn, *, include_secrets: bool = False) -> dict[str, Any]:
+        row = conn.execute("SELECT config_json, updated_at FROM pi_settings WHERE id = 'default'").fetchone()
         merged = deepcopy(DEFAULT_MODEL_SETTINGS)
         updated_at = None
         if row is not None:
@@ -5377,10 +5383,25 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         with self._lock, closing(self._connect()) as conn:
+            conn.execute("BEGIN")
             row = conn.execute("SELECT * FROM pi_jobs WHERE id = ?", (job_id,)).fetchone()
             if row is None:
-                raise KeyError(f"Job not found: {job_id}")
-            return self._row_to_job(row)
+                ticket = conn.execute("""SELECT profile_id,binding_id,payload_json,created_at FROM pi_v4_inbox
+                    WHERE ticket_id=? AND part_no=0 AND kind='queued'""", (job_id,)).fetchone()
+                if ticket is None:
+                    raise KeyError(f"Job not found: {job_id}")
+                meta = json.loads(ticket["payload_json"])["meta"]
+                result = dict(id=job_id, profileId=ticket["profile_id"], bindingId=ticket["binding_id"],
+                              datasetName=meta["scope"]["datasetName"], status="queued", v4Kind="manifest",
+                              total=meta["count"], processed=0, createdAt=ticket["created_at"])
+            else:
+                result = self._row_to_job(row)
+            if result.get("v4Kind"):
+                locked = conn.execute("SELECT maintenance_job_id FROM pi_profiles WHERE id=?",
+                                      (result["profileId"],)).fetchone()
+                if locked and locked[0] and result["status"] in ("queued", "running"):
+                    result["waitingMaintenance"] = True
+            return result
 
     # ------------------------------------------------------------------
     # Signed Semantic Edge Cache, Concept Cards, Subtype DAG & Ledger

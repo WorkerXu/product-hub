@@ -85,11 +85,45 @@ def check_scope(conn, scope, *, automatic=False):
         raise Conflict("Binding unavailable")
     current = scope_for(scope["profileId"], scope["datasetName"], rule_id=scope["ruleId"],
                         binding=ProductIntelStore._row_to_binding(row))
+    if "excludeRules" in scope:
+        rules = conn.execute("""SELECT rule_id FROM pi_dataset_bindings WHERE profile_id=?
+            AND dataset_name=? AND enabled AND auto_trigger AND rule_id IS NOT NULL ORDER BY rule_id""",
+            (scope["profileId"], scope["datasetName"]))
+        current["excludeRules"] = [r[0] for r in rules if r[0]]
     if current != scope:
         raise Conflict("Binding changed")
 
 
+def bindings_for(conn, profile_id):
+    rows = conn.execute("""SELECT * FROM pi_dataset_bindings WHERE profile_id=? AND enabled ORDER BY id""",
+                        (profile_id,))
+    return [{k: v for k, v in ProductIntelStore._row_to_binding(row).items() if k not in ("createdAt", "updatedAt")}
+            for row in rows]
+
+
+def anchor_digest(conn, profile_id):
+    """Manual changes to route anchors and config aliases can bypass profile.version."""
+    routes = conn.execute("""SELECT n.id,g.id,g.canonical_name,g.group_code,g.status FROM pi_tree_nodes n
+        JOIN pi_attr_groups g ON g.id=n.route_group_id WHERE n.profile_id=? ORDER BY n.id""", (profile_id,))
+    # Route labels come from tree anchors above. Their redundant zero-hit
+    # aliases can be cleaned by publication without changing M1.
+    aliases = conn.execute("""SELECT a.id,a.raw_alias,g.attr_code,g.scope_key,g.canonical_name,g.group_code,g.status
+        FROM pi_attr_aliases a JOIN pi_attr_groups g ON g.id=a.group_id
+        WHERE a.profile_id=? AND a.source='config' AND NOT EXISTS (
+            SELECT 1 FROM pi_tree_nodes n WHERE n.profile_id=a.profile_id AND n.route_group_id=g.id
+        ) ORDER BY a.group_id,a.id""", (profile_id,))
+    return digest([[tuple(r) for r in routes], [tuple(r) for r in aliases]])
+
+
 def release_state(conn, profile_id, config):
+    if "bindings" in config:
+        from .v4_dispatch import model_contract
+        if anchor_digest(conn, profile_id) != config["anchors"]:
+            raise Conflict("Route anchors changed")
+        if bindings_for(conn, profile_id) != config["bindings"]:
+            raise Conflict("Binding configuration changed")
+        if model_contract(ProductIntelStore.settings_from_conn(conn)) != config["models"]:
+            raise Conflict("Model configuration changed")
     row = conn.execute("""SELECT p.version, r.release_id, r.release_digest FROM pi_profiles p
         JOIN pi_v4_release r ON r.profile_id=p.id AND r.release_id=p.active_release_id
         WHERE p.id=?""", (profile_id,)).fetchone()
@@ -180,6 +214,17 @@ def initial_cursor(after=None, limit=0):
     return dict(after=after, block=0, remaining=limit or None, **dict.fromkeys(COUNTERS, 0))
 
 
+def pause_unclaimed(store, job_id, reason):
+    """A queued job whose frozen configuration disappeared still owns its window."""
+    with write(store) as conn:
+        row = load_job(conn, job_id)
+        ProductIntelStore._check_profile_maintenance_conn(conn, row["profile_id"])
+        conn.execute("""UPDATE pi_jobs SET status='paused',error_message=?,finished_at=?,
+            resume_cursor_json=json_set(resume_cursor_json,'$.reason',?)
+            WHERE id=? AND status='queued' AND v4_run_token IS NULL""",
+            (reason, utc_now_iso(), reason, job_id))
+
+
 def claim(store, job_id, config):
     with write(store) as conn:
         row = load_job(conn, job_id)
@@ -200,7 +245,7 @@ def claim(store, job_id, config):
 
 
 def enqueue(conn, scope, records, *, automatic, round_id=None, config=None, bypass_cache=False, now=None,
-            differences=None):
+            differences=None, concurrency=16):
     """Automatic input consists solely of source IDs. Keep explicit field order intact."""
     ticket = new_id()
     now = now or utc_now_iso()
@@ -210,7 +255,7 @@ def enqueue(conn, scope, records, *, automatic, round_id=None, config=None, bypa
         values = records[offset:offset + PAGE]
         parts.append(dict(values=values, digest=digest(values, ordered=True)))
     meta = dict(scope=scope, kind="manifest", automatic=automatic, roundId=round_id, streamKey=stream,
-                count=len(records), parts=len(parts), bypassCache=bypass_cache, limit=0,
+                count=len(records), parts=len(parts), bypassCache=bypass_cache, limit=0, concurrency=concurrency,
                 inputDigest=digest([part["digest"] for part in parts]))
     parts[0]["meta"] = meta
     conn.executemany("""INSERT INTO pi_v4_inbox(ticket_id,part_no,profile_id,binding_id,kind,
@@ -228,9 +273,10 @@ def enqueue(conn, scope, records, *, automatic, round_id=None, config=None, bypa
     return ticket
 
 
-def freeze_manifest(store, scope, records, config, *, bypass_cache=False):
+def freeze_manifest(store, scope, records, config, *, bypass_cache=False, concurrency=16):
     with write(store) as conn:
-        return enqueue(conn, scope, records, automatic=False, config=config, bypass_cache=bypass_cache)
+        return enqueue(conn, scope, records, automatic=False, config=config, bypass_cache=bypass_cache,
+                       concurrency=concurrency)
 
 
 def receive(store, scope, ids):

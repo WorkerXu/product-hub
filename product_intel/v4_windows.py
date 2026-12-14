@@ -19,11 +19,12 @@ def _stream(conn, key):
 
 
 def start_window(store, source, scope, config, *, kind="backfill", limit=0, offset=0, lower=None,
-                 record_filter=None, baseline=False, bypass_cache=False, force=False):
+                 record_filter=None, baseline=False, bypass_cache=False, force=False,
+                 scan_bound=None, concurrency=16):
     """Claim a bounded window. Never hold the writer across a source query."""
     from product_intel.service import _normalize_record_filter
 
-    if kind not in ("backfill", "catchup", "scan") or limit < 0 or offset < 0:
+    if kind not in ("backfill", "catchup", "scan") or limit < 0 or offset < 0 or not 1 <= concurrency <= 64:
         raise ValueError("Invalid window")
     automatic = baseline or kind != "backfill"
     if automatic and (offset or lower or record_filter or limit or not scope["bindingId"]):
@@ -49,8 +50,13 @@ def start_window(store, source, scope, config, *, kind="backfill", limit=0, offs
                 return None
             else:
                 lower = json.loads(previous["committed_after_json"])
-    window = source.emitted_window(dataset_name=scope["datasetName"], rule_id=scope["ruleId"],
-                                   lower=lower, offset=offset, by_id=kind == "scan")
+    if kind == "scan" and scan_bound is not None:
+        start, window = scan_bound
+    else:
+        window = source.emitted_window(
+            dataset_name=scope["datasetName"], rule_id=scope["ruleId"], lower=lower, offset=offset,
+            by_id=kind == "scan", **_exclusions(scope),
+        )
     high = window["high"]
     if high is None and kind == "catchup":
         return None
@@ -58,7 +64,7 @@ def start_window(store, source, scope, config, *, kind="backfill", limit=0, offs
     params = dict(kind=kind, scope=scope, config=config, streamKey=key, automatic=automatic,
                   started=start, high=high, limit=limit, offset=offset, lower=lower,
                   recordFilter=_normalize_record_filter(record_filter), bypassCache=bypass_cache,
-                  baseline=baseline)
+                  baseline=baseline, concurrency=concurrency)
     with write(store) as conn:
         if automatic:
             current = _stream(conn, key)
@@ -92,6 +98,16 @@ def wake_scan(store, scope):
         conn.execute("UPDATE pi_v4_streams SET wake_at=? WHERE stream_key=?", (utc_now_iso(), digest(scope)))
 
 
+def _exclusions(scope):
+    return {"excluded_rules": scope["excludeRules"]} if scope.get("excludeRules") else {}
+
+
+def belongs(scope, row):
+    return (row["datasetName"] == scope["datasetName"]
+            and (not scope["ruleId"] or row["ruleId"] == scope["ruleId"])
+            and row["ruleId"] not in scope.get("excludeRules", ()))
+
+
 def validate_source(scope, records, ids):
     if any(rid not in records for rid in ids):
         raise Conflict("Missing source ID")
@@ -99,7 +115,7 @@ def validate_source(scope, records, ids):
         r = records[rid]
         if r["id"] != rid or r["datasetName"] != scope["datasetName"]:
             raise Conflict("Source identity changed")
-        if scope["ruleId"] and r["ruleId"] != scope["ruleId"]:
+        if not belongs(scope, r):
             raise Conflict("Source binding changed")
 
 
@@ -127,7 +143,7 @@ def read_page(store, source, run):
     high = params["high"]
     if high is None or after == high:
         return []
-    args = dict(dataset_name=scope["datasetName"], rule_id=scope["ruleId"], high=high)
+    args = dict(dataset_name=scope["datasetName"], rule_id=scope["ruleId"], high=high, **_exclusions(scope))
     if kind == "scan":
         return source.scan_emitted_ids(**args, after=after)
     ts, index, rid = after or (None, None, None)
@@ -239,6 +255,15 @@ def watermarks(store, scope, *, until=None):
             return result
         finally:
             conn.rollback()
+
+
+def close_day(store, observed):
+    """Freeze at the first real poll across UTC midnight, retaining the actual observation time."""
+    with store._borrow_readonly_conn() as conn:
+        scopes = [json.loads(r[0]) for r in conn.execute("SELECT contract_json FROM pi_v4_streams")]
+    for scope in scopes:
+        freeze_watermarks(store, scope, observed)
+
 
 def freeze_watermarks(store, scope, until):
     """Keep the original close-of-day evidence even after subsequent rounds settle."""

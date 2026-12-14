@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, Depends, Request
 from backend.review_auth import ReviewAuth, authorize
 from backend.review_routes import IntelRoute, register_review_routes, job_details
 
+from product_intel.v4_jobs import Conflict
 from product_intel.schemas import (
     AliasCreateRequest,
     AttributeUpdateRequest,
@@ -458,7 +459,13 @@ def create_product_intel_router(
                 source_dataset=req.sourceDataset,
                 source_record_id=req.sourceRecordId,
                 engine=req.engine,
+                rule_id=req.ruleId,
+                expected_image_sha256_by_index=req.expectedImageSha256ByIndex,
             )
+        except Conflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ProfileMaintenanceError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
@@ -472,13 +479,19 @@ def create_product_intel_router(
             mstate = store.get_profile_maintenance_state(req.profileId)
             if mstate.get("maintenanceJobId"):
                 raise ProfileMaintenanceError(req.profileId, str(mstate["maintenanceJobId"]))
-            return await pi_service.process_batch_v3(
+            return await pi_service.process_batch(
+                engine=req.engine,
+                bypass_cache=req.bypassCache,
                 profile_id=req.profileId,
                 items=[it.model_dump() for it in req.items],
                 concurrency=req.concurrency,
                 persist_result=req.persistResult,
                 use_secondary=req.useSecondary,
             )
+        except Conflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ProfileMaintenanceError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
@@ -637,8 +650,14 @@ def create_product_intel_router(
                 bypass_cache=req.bypassCache,
                 wait_for_completion=req.waitForCompletion,
                 trigger_source=req.triggerSource,
+                engine=req.engine,
+                concurrency=req.concurrency,
             )
             return {"job": job}
+        except Conflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -651,6 +670,10 @@ def create_product_intel_router(
         try:
             job = pi_service.cancel_job(job_id)
             return {"job": job}
+        except Conflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "找不到指定任务。"}) from exc
         except ValueError as exc:
@@ -666,6 +689,10 @@ def create_product_intel_router(
             wait_flag = bool(waitForCompletion or (req.waitForCompletion if req is not None else False))
             job = await pi_service.resume_job(job_id, wait_for_completion=wait_flag)
             return {"job": job}
+        except Conflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

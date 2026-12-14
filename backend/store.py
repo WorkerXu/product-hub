@@ -4915,9 +4915,16 @@ class DesktopStore:
         }
 
     @staticmethod
-    def _emitted_scope(dataset_name, rule_id):
-        clauses = ["dataset_name = ?"]
-        params = [dataset_name.strip()]
+    def _emitted_scope(dataset_name, rule_id, excluded_rules=()):
+        if isinstance(dataset_name, tuple):
+            clauses = [f"dataset_name IN ({','.join('?' for _ in dataset_name)})"]
+            params = list(dataset_name)
+        else:
+            clauses = ["dataset_name = ?"]
+            params = [dataset_name.strip()]
+        if excluded_rules:
+            clauses.append(f"rule_id NOT IN ({','.join('?' for _ in excluded_rules)})")
+            params.extend(excluded_rules)
         if rule_id and rule_id.strip():
             clauses.append("rule_id = ?")
             params.append(rule_id.strip())
@@ -4947,11 +4954,11 @@ class DesktopStore:
         params.extend([ts, ts, int(index), rid])
         return [ts, int(index), rid]
 
-    def emitted_window(self, *, dataset_name: str, rule_id: str | None = None,
-                       lower=None, offset: int = 0, by_id: bool = False) -> dict[str, Any]:
+    def emitted_window(self, *, dataset_name: str | tuple[str, ...], rule_id: str | None = None,
+                       lower=None, offset: int = 0, by_id: bool = False, excluded_rules=()) -> dict[str, Any]:
         """Freeze H/J and locate the one-off offset in source collation order."""
         table = self._db.t("emitted_records")
-        clauses, params = self._emitted_scope(dataset_name, rule_id)
+        clauses, params = self._emitted_scope(dataset_name, rule_id, excluded_rules)
         with self._lock, closing(self._connect()) as conn:
             if by_id:
                 if self._db.engine == "mysql":
@@ -4983,9 +4990,10 @@ class DesktopStore:
         offset: int = 0,
         limit: int = 256,
         high: list | None = None,
+        excluded_rules=(),
     ) -> dict[str, Any]:
         table = self._db.t("emitted_records")
-        clauses, params = self._emitted_scope(dataset_name, rule_id)
+        clauses, params = self._emitted_scope(dataset_name, rule_id, excluded_rules)
         page_size = max(1, min(1000, int(limit)))
         with self._lock, closing(self._connect()) as conn:
             after = self._emitted_lower(conn, clauses, params, after_emitted_at, after_record_index, after_id)
@@ -5005,8 +5013,8 @@ class DesktopStore:
                           afterRecordId=last["id"])
         return {"records": records, "nextCursor": cursor, "hasMore": len(records) >= page_size}
 
-    def scan_emitted_ids(self, *, dataset_name: str, rule_id: str | None, after: str | None,
-                         high: str | None) -> list[dict[str, Any]]:
+    def scan_emitted_ids(self, *, dataset_name: str | tuple[str, ...], rule_id: str | None,
+                         after: str | None, high: str | None, excluded_rules=()) -> list[dict[str, Any]]:
         if high is None:
             return []
         table = self._db.t("emitted_records")
@@ -5014,7 +5022,7 @@ class DesktopStore:
             table += " FORCE INDEX (PRIMARY)"
         elif self._db.engine == "sqlite":
             table += " INDEXED BY sqlite_autoindex_" + table + "_1"
-        clauses, params = self._emitted_scope(dataset_name, rule_id)
+        clauses, params = self._emitted_scope(dataset_name, rule_id, excluded_rules)
         if after is not None:
             clauses.append("id > ?")
             params.append(after)

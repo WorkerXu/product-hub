@@ -56,7 +56,7 @@ from product_intel.schemas import DEFAULT_MODEL_SETTINGS
 from product_intel.service import ProductIntelService, extract_text_and_images_from_record
 from product_intel.store import ProductIntelStore
 from product_intel.v3_engine import run_batch_v3
-from product_intel.v4_engine import _compact_v4_semantic_result, run_batch_v4
+from product_intel.v4_engine import _compact_v4_semantic_result, run_batch_v4, v4_input
 from product_intel.v4_export import (
     export_v4_group_index_from_sqlite,
     export_v4_predictions_jsonl,
@@ -1506,31 +1506,8 @@ async def run_offline_eval_v4(
             preseed_cpu_offset = time.process_time() - t_ps_c0
 
         def _norm_to_v4_input(norm: dict[str, Any]) -> dict[str, Any]:
-            ds = norm["datasetName"]
-            payload = norm["payload"]
-            binding = compiled.bindings_by_dataset.get(ds) or {}
-            txt, imgs = extract_text_and_images_from_record(
-                payload,
-                text_fields=binding.get("textFields") or None,
-                image_fields=binding.get("imageFields") or None,
-            )
-            if not txt and norm.get("text"):
-                txt = str(norm["text"])
-            explicit_imgs = norm.get("images") or []
-            merged_imgs: list[str] = []
-            for im in [*explicit_imgs, *imgs]:
-                if im and im not in merged_imgs:
-                    merged_imgs.append(im)
-            v4_rec_in: dict[str, Any] = {
-                "recordId": norm["id"],
-                "sourceDataset": ds or "offline",
-                "text": txt,
-                "item": payload if isinstance(payload, dict) else None,
-                "images": merged_imgs if use_images else [],
-            }
-            if "expectedImageSha256ByIndex" in norm:
-                v4_rec_in["expectedImageSha256ByIndex"] = norm["expectedImageSha256ByIndex"]
-            return v4_rec_in
+            binding = compiled.bindings_by_dataset.get(norm["datasetName"]) or {}
+            return v4_input(norm, binding, use_images=use_images)
 
         def _make_chunk_iterator() -> Iterator[list[dict[str, Any]]]:
             if records_jsonl is not None:
