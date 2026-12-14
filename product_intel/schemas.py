@@ -332,3 +332,35 @@ class BatchRunDatasetRequest(BaseModel):
     bypassCache: bool = False
     waitForCompletion: bool = False
     triggerSource: str = "manual"
+
+
+class ReviewDecisionBatchRequest(BaseModel):
+    profileId: str = Field(min_length=1)
+    candidateIds: list[str] = Field(min_length=1, max_length=2000)
+    action: Literal["approve", "reject", "assign"]
+    targetConceptId: str | None = None
+    ruleKind: Literal["official", "synonym", "nickname"] | None = None
+    applicableCategories: list[str] = Field(default_factory=list)
+    allowedFields: list[str] = Field(default_factory=list)
+    baseReleaseId: str | None = None
+    operator: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1, max_length=1000)
+    idempotencyKey: str = Field(min_length=1, max_length=160)
+
+
+class ReviewReleasePublishRequest(BaseModel):
+    profileId: str = Field(min_length=1)
+    baseReleaseId: str | None = None
+    releaseId: str | None = None
+    candidateIds: list[str] | None = None
+    releaseSnapshot: dict[str, Any] | None = None
+    operator: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1, max_length=1000)
+    maxChunkSize: int = Field(default=32, ge=1, le=256)
+
+
+class ReviewReleaseRollbackRequest(BaseModel):
+    profileId: str = Field(min_length=1)
+    operator: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1, max_length=1000)
+    maxChunkSize: int = Field(default=32, ge=1, le=256)

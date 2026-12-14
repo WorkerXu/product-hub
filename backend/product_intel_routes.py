@@ -25,12 +25,24 @@ from product_intel.schemas import (
     ProfileCreateRequest,
     ProfileUpdateRequest,
     ResumeJobRequest,
+    ReviewDecisionBatchRequest,
+    ReviewReleasePublishRequest,
+    ReviewReleaseRollbackRequest,
     RunBatchRequest,
     RunSingleRequest,
     TreeNodeCreateRequest,
     TreeNodeUpdateRequest,
 )
 from product_intel.service import ProductIntelService
+from product_intel.store import ProfileMaintenanceError
+from product_intel.v4_review_release import (
+    ReviewConflictError,
+    ReviewNotFoundError,
+    ReviewValidationError,
+    publish_review_release,
+    rollback_review_release,
+    submit_review_decisions,
+)
 
 _IMAGE_FIELD_NAME_RE = re.compile(
     r"(?:^|_|-)(?:image|images|img|imgs|pic|pics|photo|photos|thumb|thumbnail|cover|gallery|banner|avatar|poster)(?:$|_|s\b|\d|url|urls)",
@@ -242,19 +254,30 @@ def create_product_intel_router(
         limit: int | None = Query(default=None, ge=1, le=5000),
         offset: int = Query(default=0, ge=0),
     ) -> Response:
-        payload_bytes = await asyncio.to_thread(
-            store.list_groups_page_json,
-            profile_id=profileId,
-            attr_code=attrCode,
-            scope_key=scopeKey,
-            status=status,
-            exclude_merged=excludeMerged,
-            query=q,
-            include_aliases=True,
-            limit=limit,
-            offset=offset,
-        )
-        return Response(content=payload_bytes, media_type="application/json")
+        try:
+            payload_bytes = await asyncio.to_thread(
+                store.list_groups_page_json,
+                profile_id=profileId,
+                attr_code=attrCode,
+                scope_key=scopeKey,
+                status=status,
+                exclude_merged=excludeMerged,
+                query=q,
+                include_aliases=True,
+                limit=limit,
+                offset=offset,
+            )
+            return Response(content=payload_bytes, media_type="application/json")
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "profile_maintenance",
+                    "profileId": exc.profile_id,
+                    "maintenanceJobId": exc.maintenance_job_id,
+                    "message": str(exc),
+                },
+            ) from exc
 
     @router.post("/groups", status_code=201)
     async def create_group(req: GroupCreateRequest) -> dict[str, Any]:
@@ -269,6 +292,8 @@ def create_product_intel_router(
                 aliases=req.aliases,
                 alias_source="manual",
             )
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -279,6 +304,8 @@ def create_product_intel_router(
             sources.insert(0, req.sourceGroupId)
         try:
             return store.merge_groups(sources, req.targetGroupId)
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -286,8 +313,11 @@ def create_product_intel_router(
 
     @router.post("/groups/batch-delete")
     async def batch_delete_groups(req: GroupBatchDeleteRequest) -> dict[str, Any]:
-        deleted_ids = store.delete_groups(req.groupIds)
-        return {"deleted": deleted_ids, "deletedCount": len(deleted_ids)}
+        try:
+            deleted_ids = store.delete_groups(req.groupIds)
+            return {"deleted": deleted_ids, "deletedCount": len(deleted_ids)}
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.put("/groups/{group_id}")
     async def update_group(group_id: str, req: GroupUpdateRequest) -> dict[str, Any]:
@@ -298,6 +328,8 @@ def create_product_intel_router(
                 group_code=req.groupCode,
                 status=req.status,
             )
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -307,6 +339,8 @@ def create_product_intel_router(
     async def approve_group(group_id: str) -> dict[str, Any]:
         try:
             return store.approve_group(group_id)
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -314,6 +348,8 @@ def create_product_intel_router(
     async def promote_alias(group_id: str, alias_id: str) -> dict[str, Any]:
         try:
             return store.promote_alias_to_canonical(group_id, alias_id)
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -321,9 +357,12 @@ def create_product_intel_router(
 
     @router.delete("/groups/{group_id}")
     async def delete_group(group_id: str) -> dict[str, Any]:
-        if not store.delete_group(group_id):
-            raise HTTPException(status_code=404, detail="找不到要删除的属性组。")
-        return {"deleted": group_id}
+        try:
+            if not store.delete_group(group_id):
+                raise HTTPException(status_code=404, detail="找不到要删除的属性组。")
+            return {"deleted": group_id}
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.get("/groups/{group_id}/aliases")
     async def list_aliases(group_id: str) -> dict[str, Any]:
@@ -333,6 +372,8 @@ def create_product_intel_router(
     async def add_alias(group_id: str, req: AliasCreateRequest) -> dict[str, Any]:
         try:
             return store.add_alias(group_id, req.rawAlias, source=req.source)
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -340,9 +381,12 @@ def create_product_intel_router(
 
     @router.delete("/aliases/{alias_id}")
     async def delete_alias(alias_id: str) -> dict[str, Any]:
-        if not store.delete_alias(alias_id):
-            raise HTTPException(status_code=404, detail="找不到要删除的别名。")
-        return {"deleted": alias_id}
+        try:
+            if not store.delete_alias(alias_id):
+                raise HTTPException(status_code=404, detail="找不到要删除的别名。")
+            return {"deleted": alias_id}
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------
     # Open-Schema Discovery Inbox
@@ -379,6 +423,9 @@ def create_product_intel_router(
     @router.post("/run-single")
     async def run_single(req: RunSingleRequest) -> dict[str, Any]:
         try:
+            mstate = store.get_profile_maintenance_state(req.profileId)
+            if mstate.get("maintenanceJobId"):
+                raise ProfileMaintenanceError(req.profileId, str(mstate["maintenanceJobId"]))
             return await pi_service.process_single(
                 profile_id=req.profileId,
                 text=req.text,
@@ -390,6 +437,8 @@ def create_product_intel_router(
                 source_record_id=req.sourceRecordId,
                 engine=req.engine,
             )
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -398,6 +447,9 @@ def create_product_intel_router(
     @router.post("/run-batch")
     async def run_batch(req: RunBatchRequest) -> dict[str, Any]:
         try:
+            mstate = store.get_profile_maintenance_state(req.profileId)
+            if mstate.get("maintenanceJobId"):
+                raise ProfileMaintenanceError(req.profileId, str(mstate["maintenanceJobId"]))
             return await pi_service.process_batch_v3(
                 profile_id=req.profileId,
                 items=[it.model_dump() for it in req.items],
@@ -405,6 +457,8 @@ def create_product_intel_router(
                 persist_result=req.persistResult,
                 use_secondary=req.useSecondary,
             )
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -418,13 +472,22 @@ def create_product_intel_router(
         limit: int = Query(default=50, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        return store.list_items(
-            profile_id=profileId,
-            dataset_name=datasetName,
-            query=q,
-            limit=limit,
-            offset=offset,
-        )
+        try:
+            if profileId:
+                mstate = store.get_profile_maintenance_state(profileId)
+                if mstate.get("maintenanceJobId"):
+                    raise ProfileMaintenanceError(profileId, str(mstate["maintenanceJobId"]))
+            return store.list_items(
+                profile_id=profileId,
+                dataset_name=datasetName,
+                query=q,
+                limit=limit,
+                offset=offset,
+            )
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/items/{item_id}")
     async def get_item(item_id: str) -> dict[str, Any]:
@@ -586,5 +649,148 @@ def create_product_intel_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"恢复数据集批跑失败：{exc}") from exc
+
+    # ------------------------------------------------------------------
+    # V4 M2 Offline Review, Releases & Rollback (Design §6.2)
+    # ------------------------------------------------------------------
+
+    @router.get("/review/candidates")
+    async def list_review_candidates(
+        profileId: str = Query(..., min_length=1),
+        batchId: str | None = None,
+        attrCode: str | None = None,
+        brandScope: str | None = None,
+        voteStatus: str | None = None,
+        reviewStatus: str | None = "pending",
+        candidateKind: str | None = None,
+        limit: int = Query(default=50, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                store.list_review_candidates,
+                profile_id=profileId,
+                batch_id=batchId,
+                attr_code=attrCode,
+                brand_scope=brandScope,
+                vote_status=voteStatus,
+                review_status=reviewStatus,
+                candidate_kind=candidateKind,
+                limit=limit,
+                offset=offset,
+            )
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "profile_maintenance",
+                    "profileId": exc.profile_id,
+                    "maintenanceJobId": exc.maintenance_job_id,
+                    "message": str(exc),
+                },
+            ) from exc
+
+    @router.post("/review/decisions")
+    async def create_review_decisions(req: ReviewDecisionBatchRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                submit_review_decisions,
+                store,
+                profile_id=req.profileId,
+                candidate_ids=req.candidateIds,
+                action=req.action,
+                target_concept_id=req.targetConceptId,
+                rule_kind=req.ruleKind,
+                applicable_categories=req.applicableCategories,
+                allowed_fields=req.allowedFields,
+                base_release_id=req.baseReleaseId,
+                operator=req.operator,
+                reason=req.reason,
+                idempotency_key=req.idempotencyKey,
+            )
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "profile_maintenance",
+                    "profileId": exc.profile_id,
+                    "maintenanceJobId": exc.maintenance_job_id,
+                    "message": str(exc),
+                },
+            ) from exc
+        except ReviewNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ReviewConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ReviewValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/review/releases")
+    async def create_review_release(req: ReviewReleasePublishRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                publish_review_release,
+                store,
+                profile_id=req.profileId,
+                base_release_id=req.baseReleaseId,
+                release_id=req.releaseId,
+                candidate_ids=req.candidateIds,
+                release_snapshot=req.releaseSnapshot,
+                operator=req.operator,
+                reason=req.reason,
+                max_chunk_size=req.maxChunkSize,
+            )
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "profile_maintenance",
+                    "profileId": exc.profile_id,
+                    "maintenanceJobId": exc.maintenance_job_id,
+                    "message": str(exc),
+                },
+            ) from exc
+        except ReviewNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ReviewConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ReviewValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"发布重算失败：{exc}") from exc
+
+    @router.post("/review/releases/{release_id}/rollback")
+    async def rollback_release_endpoint(
+        release_id: str,
+        req: ReviewReleaseRollbackRequest,
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                rollback_review_release,
+                store,
+                profile_id=req.profileId,
+                target_release_id=release_id,
+                operator=req.operator,
+                reason=req.reason,
+                max_chunk_size=req.maxChunkSize,
+            )
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "profile_maintenance",
+                    "profileId": exc.profile_id,
+                    "maintenanceJobId": exc.maintenance_job_id,
+                    "message": str(exc),
+                },
+            ) from exc
+        except ReviewNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ReviewConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ReviewValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"回滚重算失败：{exc}") from exc
 
     return router

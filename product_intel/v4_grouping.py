@@ -291,6 +291,7 @@ def _build_concept_group_entry(
     rule_id: str | None = None,
     rule_kind: str = "official",
     declared_in_release_id: str | None = None,
+    alias_declared_in_release_id: str | None = None,
     atom_value: str | None = None,
 ) -> dict[str, Any]:
     val_type = "coarse" if granularity == "coarse" else "concept"
@@ -317,6 +318,7 @@ def _build_concept_group_entry(
         "ruleId": rule_id,
         "ruleKind": rule_kind,
         "declaredInReleaseId": declared_in_release_id,
+        "aliasDeclaredInReleaseId": alias_declared_in_release_id if alias_declared_in_release_id is not None else declared_in_release_id,
     }
     if atom_value is not None:
         entry["value"] = atom_value
@@ -573,6 +575,106 @@ def _scan_approved_rules_in_fields(
     return best_rule, best_fk, best_verbatim, best_span_cp
 
 
+def restore_m1_base_attributes(persisted_attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """Losslessly reverse M2 grouping mutations on persisted `pi_items.attributes_json` back to M1 base slots."""
+    restored: dict[str, Any] = {}
+    if not isinstance(persisted_attrs, Mapping):
+        return restored
+    for code, slot in persisted_attrs.items():
+        if not isinstance(slot, Mapping):
+            continue
+        if "_m1OriginalSlot" in slot:
+            orig = slot.get("_m1OriginalSlot")
+            if isinstance(orig, Mapping):
+                restored[str(code)] = deepcopy(dict(orig))
+            # If orig is None, slot did not exist in M1 before M2 filled it -> omit
+            continue
+        if slot.get("m2RuleFilled"):
+            # Legacy fallback when `_m1OriginalSlot` was not captured
+            restored[str(code)] = {
+                "code": str(code),
+                "status": "missing",
+                "rawValue": None,
+                "value": None,
+                "values": [],
+                "parsedValue": None,
+                "source": "none",
+                "sourceField": "",
+                "span": "",
+            }
+            continue
+        restored[str(code)] = deepcopy(dict(slot))
+    return restored
+
+
+def _surface_violates_brand_only(
+    *,
+    attr_code: str,
+    slot: Mapping[str, Any],
+    rep_cid: str,
+    rep_ent: Any,
+    brand_rep_cid: str | None,
+    brand_conflicted: bool,
+    m2_release: CompiledM2Release,
+) -> tuple[bool, str]:
+    """Return `(violates, reason)` if an M1 matched surface is restricted by `brandOnlySurfaces`."""
+    if not m2_release.brand_only_allowed_brands:
+        return False, ""
+    lex = m2_release.lexicon
+    raw_v = str(slot.get("rawValue") or "").strip()
+    span_v = str(slot.get("span") or "").strip()
+    val_v = str(slot.get("value") or "").strip()
+
+    norm_raw = lex.normalize(raw_v, attr_code=attr_code) if raw_v else ""
+    norm_span = lex.normalize(span_v, attr_code=attr_code) if span_v else ""
+    norm_val = lex.normalize(val_v, attr_code=attr_code) if val_v else ""
+
+    matched_allowed_brands: frozenset[str] | None = None
+    # 1. Exact check on rawValue / span first
+    for cand_norm in (norm_raw, norm_span):
+        if cand_norm and m2_release.is_surface_brand_only(attr_code, cand_norm):
+            matched_allowed_brands = m2_release.brand_only_brands_for(attr_code, cand_norm)
+            break
+
+    # 2. Check concept's brand-only surfaces when canonical itself is brand-only or phrase only matched a brand-only surface
+    if matched_allowed_brands is None:
+        concept_bo_surfs = (
+            m2_release.brand_only_surfaces_by_concept.get((attr_code, rep_cid), frozenset())
+            if m2_release.brand_only_surfaces_by_concept
+            else frozenset()
+        )
+        if concept_bo_surfs:
+            # Determine if raw/span explicitly matched a non-brand-only official surface of this concept
+            matched_official_non_bo = False
+            probe_texts = [t for t in (norm_raw, norm_span) if t]
+            if probe_texts:
+                for sf in getattr(rep_ent, "surfaces", ()):
+                    sf_norm = lex.normalize(sf, attr_code=attr_code)
+                    if not sf_norm or sf_norm in concept_bo_surfs or m2_release.is_surface_brand_only(attr_code, sf_norm):
+                        continue
+                    if any(pt == sf_norm or (len(sf_norm) >= 2 and sf_norm in pt) for pt in probe_texts):
+                        matched_official_non_bo = True
+                        break
+            if not matched_official_non_bo:
+                if norm_val and norm_val in concept_bo_surfs:
+                    matched_allowed_brands = m2_release.brand_only_brands_for(attr_code, norm_val)
+                elif probe_texts:
+                    for bo_sf in concept_bo_surfs:
+                        if any(bo_sf in pt for pt in probe_texts):
+                            matched_allowed_brands = m2_release.brand_only_brands_for(attr_code, bo_sf)
+                            break
+
+    if matched_allowed_brands is None:
+        return False, ""
+    if brand_conflicted:
+        return True, "m2_brand_conflict_scope_invalidated"
+    if not brand_rep_cid:
+        return True, "m2_brand_only_surface_without_verified_brand"
+    if matched_allowed_brands and brand_rep_cid not in matched_allowed_brands:
+        return True, "m2_cross_brand_scope_invalidated"
+    return False, ""
+
+
 def apply_v4_m2_grouping(
     *,
     compiled: CompiledV4Profile,
@@ -634,13 +736,20 @@ def apply_v4_m2_grouping(
     def _collect_scan_fields(attr: dict[str, Any]) -> list[str]:
         fields: list[str] = []
         seen: set[str] = set()
+        extra_contract_fields: list[str] = []
+        if str(attr.get("code") or "") == "series":
+            extra_contract_fields.extend(str(f) for f in (contracts.get("seriesFields") or []) if str(f))
         for f in (
             *(attr.get("sourceFieldHints") or []),
+            *extra_contract_fields,
             *desc_fields,
             "title",
             "name",
             "sku_name",
             "series_name",
+            "series_other_name",
+            "alias_name",
+            "sub_name",
         ):
             fs = str(f or "").strip()
             if fs and fs not in seen and fs in field_texts:
@@ -784,22 +893,24 @@ def apply_v4_m2_grouping(
                         seen_atom_keys.add(matched_rule.target_concept_id)
                         kept_values.append(matched_rule.target_canonical_name)
                         m2_filled_atoms.append(matched_rule.target_canonical_name)
-                        active_entries.append(
-                            _build_concept_group_entry(
-                                attr_code=code,
-                                granularity=gran,
-                                ordered_parents=matched_rule.target_ordered_parents,
-                                rep_concept_id=matched_rule.target_concept_id,
-                                canonical_name=matched_rule.target_canonical_name,
-                                alias_scope_key=matched_rule.alias_scope_key,
-                                raw_alias=matched_rule.surface,
-                                normalized_alias=matched_rule.normalized_surface,
-                                rule_id=matched_rule.rule_id,
-                                rule_kind=matched_rule.rule_kind,
-                                declared_in_release_id=m2_release.release_id,
-                                atom_value=matched_rule.target_canonical_name,
-                            )
+                        _g_ent_mv = _build_concept_group_entry(
+                            attr_code=code,
+                            granularity=gran,
+                            ordered_parents=matched_rule.target_ordered_parents,
+                            rep_concept_id=matched_rule.target_concept_id,
+                            canonical_name=matched_rule.target_canonical_name,
+                            alias_scope_key=matched_rule.alias_scope_key,
+                            raw_alias=matched_rule.surface,
+                            normalized_alias=matched_rule.normalized_surface,
+                            rule_id=matched_rule.rule_id,
+                            rule_kind=matched_rule.rule_kind,
+                            declared_in_release_id=None,
+                            alias_declared_in_release_id=m2_release.release_id,
+                            atom_value=matched_rule.target_canonical_name,
                         )
+                        if m2_release.is_declared_group(code, _g_ent_mv["scopeKey"], _g_ent_mv["groupCode"]):
+                            _g_ent_mv["declaredInReleaseId"] = m2_release.release_id
+                        active_entries.append(_g_ent_mv)
                     continue
 
                 # Reviewer Directive #2: suppress pending alias if narrowed approved rule owns this key
@@ -827,6 +938,7 @@ def apply_v4_m2_grouping(
                     )
 
             if m2_filled_atoms:
+                orig_mv_slot = deepcopy(raw_attrs.get(code)) if isinstance(raw_attrs.get(code), Mapping) else None
                 if code not in attrs_out or attrs_out[code].get("status") != "ok":
                     first_ev = oov_by_attr.get(code, [{}])[0]
                     attrs_out[code] = {
@@ -843,11 +955,13 @@ def apply_v4_m2_grouping(
                         "m2RuleFilled": True,
                         "m2RuleFilledAtoms": m2_filled_atoms,
                         "m2Source": "approved_rule",
+                        "_m1OriginalSlot": orig_mv_slot,
                     }
                 else:
                     attrs_out[code]["value"] = kept_values
                     attrs_out[code]["values"] = kept_values
                     attrs_out[code]["m2RuleFilledAtoms"] = m2_filled_atoms
+                    attrs_out[code]["_m1OriginalSlot"] = orig_mv_slot
                 m2_rule_filled_attrs.append(code)
             elif slot_status == "ok" and isinstance(slot, dict) and kept_values != atom_values:
                 attrs_out[code]["value"] = kept_values
@@ -862,6 +976,7 @@ def apply_v4_m2_grouping(
         # ------------------------------------------------------------------
         # Case 2: Scalar slot already `ok` in M1 (preserve 3.0.7 attribute value!)
         # ------------------------------------------------------------------
+        invalidated_orig_slot: dict[str, Any] | None = None
         if slot_status == "ok" and isinstance(slot, dict):
             val_str = str(slot.get("value") or "").strip()
             if not val_str:
@@ -918,102 +1033,108 @@ def apply_v4_m2_grouping(
             if rep_cid is None or rep_ent is None:
                 continue
 
-            # Re-verify brand scope under release lexicon (e.g. 3.0.8 fixing global export_global_key leak!)
+            # Re-verify brand scope & per-surface brand_only restrictions under release snapshot
             target_brands = tuple(
                 m2_release.resolve_representative_concept_id(b) or b for b in rep_ent.brand_scopes
             )
-            eff_parents = ordered_parents
-            if target_brands:
-                if brand_conflicted:
-                    # Brand is explicitly conflicting -> cannot emit brand-scoped series group
-                    if lexicon_changed:
-                        attrs_out[code] = {
-                            "code": code,
-                            "status": "missing",
-                            "rawValue": None,
-                            "value": None,
-                            "values": [],
-                            "parsedValue": None,
-                            "source": "none",
-                            "sourceField": "",
-                            "span": "",
-                            "abstainReason": "m2_brand_conflict_scope_invalidated",
-                        }
-                    continue
-                if brand_rep_cid:
-                    if brand_rep_cid not in target_brands:
-                        # Cross-brand scope violation!
-                        if lexicon_changed:
-                            attrs_out[code] = {
-                                "code": code,
-                                "status": "missing",
-                                "rawValue": None,
-                                "value": None,
-                                "values": [],
-                                "parsedValue": None,
-                                "source": "none",
-                                "sourceField": "",
-                                "span": "",
-                                "abstainReason": "m2_cross_brand_scope_invalidated",
-                            }
-                        continue
-                    eff_parents = (("brand", brand_rep_cid),)
-                else:
-                    # Brand missing: only legal if release lexicon explicitly allows global export
-                    if rep_ent.requires_brand_scope or not rep_ent.export_global_key or len(target_brands) != 1:
-                        if lexicon_changed:
-                            attrs_out[code] = {
-                                "code": code,
-                                "status": "missing",
-                                "rawValue": None,
-                                "value": None,
-                                "values": [],
-                                "parsedValue": None,
-                                "source": "none",
-                                "sourceField": "",
-                                "span": "",
-                                "abstainReason": "m2_missing_brand_scope_invalidated",
-                            }
-                        continue
-                    eff_parents = (("brand", target_brands[0]),)
-            elif is_brand_scoped:
-                if not parents_complete:
-                    continue
-                eff_parents = ordered_parents
-            else:
-                eff_parents = ()
-
-            eff_scope_key = format_scope_key(eff_parents)
-            # Record exact approved lexicon surface if rawValue directly matches this concept
-            # (never pollute pi_attr_aliases with raw titles, sentences, or formatting variants).
-            raw_surf_clean = val_str
-            norm_surf = lex.normalize(val_str, attr_code=code) or lex.normalize(rep_ent.canonical_label, attr_code=code)
-            raw_v_orig = slot.get("rawValue")
-            if isinstance(raw_v_orig, str) and raw_v_orig.strip() and raw_v_orig.strip() != val_str:
-                raw_v_clean = nfkc_clean(raw_v_orig)
-                if raw_v_clean and raw_v_clean != val_str:
-                    raw_lk = lex.lookup(code, raw_v_clean, category=category, brand_concept_id=brand_rep_cid)
-                    if raw_lk.matched and raw_lk.concept_id:
-                        raw_lk_rep = m2_release.resolve_representative_concept_id(raw_lk.concept_id)
-                        if raw_lk_rep == rep_cid and raw_lk.normalized_key:
-                            raw_surf_clean = raw_v_clean
-                            norm_surf = raw_lk.normalized_key
-            g_ent = _build_concept_group_entry(
+            bo_violates, bo_reason = _surface_violates_brand_only(
                 attr_code=code,
-                granularity=gran,
-                ordered_parents=eff_parents,
-                rep_concept_id=rep_cid,
-                canonical_name=rep_ent.canonical_label,
-                alias_scope_key=eff_scope_key,
-                raw_alias=raw_surf_clean,
-                normalized_alias=norm_surf,
-                rule_kind="official",
+                slot=slot,
+                rep_cid=rep_cid,
+                rep_ent=rep_ent,
+                brand_rep_cid=brand_rep_cid,
+                brand_conflicted=brand_conflicted,
+                m2_release=m2_release,
             )
-            groups_out[code] = g_ent
-            resolved_parent_ids[code] = rep_cid
-            if code == "brand":
-                brand_rep_cid = rep_cid
-            continue
+
+            def _invalidate_slot(reason_str: str) -> None:
+                nonlocal invalidated_orig_slot
+                invalidated_orig_slot = deepcopy(slot)
+                attrs_out[code] = {
+                    "code": code,
+                    "status": "missing",
+                    "rawValue": None,
+                    "value": None,
+                    "values": [],
+                    "parsedValue": None,
+                    "source": "none",
+                    "sourceField": "",
+                    "span": "",
+                    "abstainReason": reason_str,
+                    "_m1OriginalSlot": invalidated_orig_slot,
+                }
+
+            if bo_violates:
+                _invalidate_slot(bo_reason)
+                if not brand_rep_cid or brand_conflicted:
+                    continue
+                # Verified brand present: fall through to Case 4 so this brand's own rule/lexicon can resolve!
+                slot_status = "missing"
+            else:
+                eff_parents = ordered_parents
+                scope_failed = False
+                if target_brands:
+                    if brand_conflicted:
+                        if lexicon_changed or m2_release.brand_only_allowed_brands:
+                            _invalidate_slot("m2_brand_conflict_scope_invalidated")
+                        continue
+                    if brand_rep_cid:
+                        if brand_rep_cid not in target_brands:
+                            if lexicon_changed or m2_release.brand_only_allowed_brands or has_any_approved_rules:
+                                _invalidate_slot("m2_cross_brand_scope_invalidated")
+                                scope_failed = True
+                            else:
+                                continue
+                        else:
+                            eff_parents = (("brand", brand_rep_cid),)
+                    else:
+                        if rep_ent.requires_brand_scope or not rep_ent.export_global_key or len(target_brands) != 1:
+                            if lexicon_changed or m2_release.brand_only_allowed_brands:
+                                _invalidate_slot("m2_missing_brand_scope_invalidated")
+                            continue
+                        eff_parents = (("brand", target_brands[0]),)
+                elif is_brand_scoped:
+                    if not parents_complete:
+                        continue
+                    eff_parents = ordered_parents
+                else:
+                    eff_parents = ()
+
+                if scope_failed:
+                    # Cross-brand M1 leak invalidated under verified brand -> fall through to Case 4!
+                    slot_status = "missing"
+                else:
+                    eff_scope_key = format_scope_key(eff_parents)
+                    raw_surf_clean = val_str
+                    norm_surf = lex.normalize(val_str, attr_code=code) or lex.normalize(rep_ent.canonical_label, attr_code=code)
+                    raw_v_orig = slot.get("rawValue")
+                    if isinstance(raw_v_orig, str) and raw_v_orig.strip() and raw_v_orig.strip() != val_str:
+                        raw_v_clean = nfkc_clean(raw_v_orig)
+                        if raw_v_clean and raw_v_clean != val_str:
+                            raw_lk = lex.lookup(code, raw_v_clean, category=category, brand_concept_id=brand_rep_cid)
+                            if raw_lk.matched and raw_lk.concept_id:
+                                raw_lk_rep = m2_release.resolve_representative_concept_id(raw_lk.concept_id)
+                                if raw_lk_rep == rep_cid and raw_lk.normalized_key:
+                                    raw_surf_clean = raw_v_clean
+                                    norm_surf = raw_lk.normalized_key
+                    g_ent = _build_concept_group_entry(
+                        attr_code=code,
+                        granularity=gran,
+                        ordered_parents=eff_parents,
+                        rep_concept_id=rep_cid,
+                        canonical_name=rep_ent.canonical_label,
+                        alias_scope_key=eff_scope_key,
+                        raw_alias=raw_surf_clean,
+                        normalized_alias=norm_surf,
+                        rule_kind="official",
+                    )
+                    if m2_release.is_declared_group(code, g_ent["scopeKey"], g_ent["groupCode"]):
+                        g_ent["declaredInReleaseId"] = m2_release.release_id
+                    groups_out[code] = g_ent
+                    resolved_parent_ids[code] = rep_cid
+                    if code == "brand":
+                        brand_rep_cid = rep_cid
+                    continue
 
         # ------------------------------------------------------------------
         # Case 3: Scalar slot is `unverifiable` -> never fill via nickname!
@@ -1107,6 +1228,11 @@ def apply_v4_m2_grouping(
                     matched_source = "text"
 
         if matched_rule is not None:
+            orig_scalar_slot = (
+                invalidated_orig_slot
+                if invalidated_orig_slot is not None
+                else (deepcopy(raw_attrs.get(code)) if isinstance(raw_attrs.get(code), Mapping) else None)
+            )
             # Fill slot via M2 approved rule and mark explicitly for A2 regression breakdown! (Reviewer #1)
             attrs_out[code] = {
                 "code": code,
@@ -1123,6 +1249,7 @@ def apply_v4_m2_grouping(
                 "m2RuleId": matched_rule.rule_id,
                 "m2RuleKind": matched_rule.rule_kind,
                 "m2Source": "approved_rule",
+                "_m1OriginalSlot": orig_scalar_slot,
             }
             m2_rule_filled_attrs.append(code)
             g_ent = _build_concept_group_entry(
@@ -1136,13 +1263,65 @@ def apply_v4_m2_grouping(
                 normalized_alias=matched_rule.normalized_surface,
                 rule_id=matched_rule.rule_id,
                 rule_kind=matched_rule.rule_kind,
-                declared_in_release_id=m2_release.release_id,
+                declared_in_release_id=None,
+                alias_declared_in_release_id=m2_release.release_id,
             )
+            if m2_release.is_declared_group(code, g_ent["scopeKey"], g_ent["groupCode"]):
+                g_ent["declaredInReleaseId"] = m2_release.release_id
             groups_out[code] = g_ent
             resolved_parent_ids[code] = matched_rule.target_concept_id
             if code == "brand":
                 brand_rep_cid = matched_rule.target_concept_id
             continue
+
+        # 4b2. If an M1 cross-brand leak was invalidated under a verified brand, re-check release lexicon under that verified brand
+        if invalidated_orig_slot is not None and can_apply_brand_scoped and brand_rep_cid:
+            orig_raw_v = str(invalidated_orig_slot.get("rawValue") or invalidated_orig_slot.get("span") or "").strip()
+            if orig_raw_v:
+                re_lk = lex.lookup(code, orig_raw_v, category=category, brand_concept_id=brand_rep_cid)
+                if re_lk.matched and re_lk.concept_id:
+                    re_rep_cid = m2_release.resolve_representative_concept_id(re_lk.concept_id)
+                    re_ent = lex.concepts.get(re_rep_cid) if re_rep_cid else None
+                    if re_rep_cid and re_ent and code in re_ent.attributes:
+                        re_brands = tuple(
+                            m2_release.resolve_representative_concept_id(b) or b for b in re_ent.brand_scopes
+                        )
+                        if not re_brands or brand_rep_cid in re_brands:
+                            re_parents = (("brand", brand_rep_cid),) if (re_brands or is_brand_scoped) else ()
+                            re_scope = format_scope_key(re_parents)
+                            re_norm = re_lk.normalized_key or lex.normalize(orig_raw_v, attr_code=code)
+                            attrs_out[code] = {
+                                "code": code,
+                                "status": "ok",
+                                "rawValue": orig_raw_v,
+                                "value": re_ent.canonical_label,
+                                "values": [re_ent.canonical_label],
+                                "conceptId": re_rep_cid,
+                                "parsedValue": re_ent.canonical_label,
+                                "source": str(invalidated_orig_slot.get("source") or "text"),
+                                "sourceField": str(invalidated_orig_slot.get("sourceField") or ""),
+                                "span": str(invalidated_orig_slot.get("span") or orig_raw_v),
+                                "m2RuleFilled": True,
+                                "m2Source": "lexicon_brand_rescope",
+                                "_m1OriginalSlot": invalidated_orig_slot,
+                            }
+                            m2_rule_filled_attrs.append(code)
+                            g_ent = _build_concept_group_entry(
+                                attr_code=code,
+                                granularity=gran,
+                                ordered_parents=re_parents,
+                                rep_concept_id=re_rep_cid,
+                                canonical_name=re_ent.canonical_label,
+                                alias_scope_key=re_scope,
+                                raw_alias=orig_raw_v,
+                                normalized_alias=re_norm,
+                                rule_kind="official",
+                            )
+                            if m2_release.is_declared_group(code, g_ent["scopeKey"], g_ent["groupCode"]):
+                                g_ent["declaredInReleaseId"] = m2_release.release_id
+                            groups_out[code] = g_ent
+                            resolved_parent_ids[code] = re_rep_cid
+                            continue
 
         # 4c. Still missing -> evaluate unapproved OOV for internal pending group
         if attr_oovs and (not is_brand_scoped or (can_apply_brand_scoped and parents_complete)):

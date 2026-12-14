@@ -125,6 +125,11 @@ class CompiledM2Release:
     rules_first_char_index: Mapping[tuple[str, str], Mapping[str, tuple[tuple[int, CompiledApprovedRule], ...]]]
     declared_groups: tuple[CompiledDeclaredGroup, ...]
     protected_feature_res: Mapping[str, tuple[re.Pattern[str], ...]]
+    brand_only_allowed_brands: Mapping[tuple[str, str], frozenset[str]] = None  # type: ignore[assignment]
+    brand_only_surfaces_by_concept: Mapping[tuple[str, str], frozenset[str]] = None  # type: ignore[assignment]
+    declared_group_keys: frozenset[tuple[str, str, str]] = frozenset()
+    allowed_equivalence_exceptions: tuple[tuple[str, str], ...] = ()
+    cross_attr_collisions: tuple[Mapping[str, Any], ...] = ()
 
     def resolve_representative_concept_id(self, concept_id: str | None) -> str | None:
         if not concept_id:
@@ -133,6 +138,19 @@ class CompiledM2Release:
         if not cid:
             return None
         return self.equivalence_map.get(cid, cid)
+
+    def is_surface_brand_only(self, attr_code: str, normalized_surface: str) -> bool:
+        if not normalized_surface or not self.brand_only_allowed_brands:
+            return False
+        return (attr_code, normalized_surface) in self.brand_only_allowed_brands
+
+    def brand_only_brands_for(self, attr_code: str, normalized_surface: str) -> frozenset[str]:
+        if not normalized_surface or not self.brand_only_allowed_brands:
+            return frozenset()
+        return self.brand_only_allowed_brands.get((attr_code, normalized_surface), frozenset())
+
+    def is_declared_group(self, attr_code: str, scope_key: str, group_code: str) -> bool:
+        return (attr_code, scope_key, group_code) in self.declared_group_keys
 
     def lookup_approved_rule(
         self,
@@ -495,9 +513,16 @@ def compile_m2_release(
         eq_file_obj = json.loads(raw_bytes.decode("utf-8"))
         raw_eq_pairs.extend(_extract_raw_equivalence_pairs(eq_file_obj))
 
+    eq_inline_sha_exp = str(
+        release_doc.get("equivalenceTableInlineSha256") or release_doc.get("equivalence_table_inline_sha256") or ""
+    ).strip()
     if eq_inline is not None:
         inline_sha = _sha256_json(eq_inline)
-        if eq_sha_exp and eq_file_sha is None and inline_sha != eq_sha_exp:
+        if eq_inline_sha_exp and inline_sha != eq_inline_sha_exp:
+            raise V4M2ReleaseError(
+                f"Inline equivalence table SHA-256 mismatch: expected {eq_inline_sha_exp}, got {inline_sha}."
+            )
+        if eq_sha_exp and eq_file_sha is None and not eq_inline_sha_exp and inline_sha != eq_sha_exp:
             raise V4M2ReleaseError(
                 f"Inline equivalence table SHA-256 mismatch: expected {eq_sha_exp}, got {inline_sha}."
             )
@@ -521,7 +546,8 @@ def compile_m2_release(
         lexicon=lex,
         allowed_hierarchy_exceptions=frozenset(allowed_hier_exc),
     )
-    equivalence_table_sha256 = eq_file_sha or _sha256_json(equivalence_map)
+    eq_map_inline_sha = _sha256_json(equivalence_map)
+    equivalence_table_sha256 = eq_file_sha or (eq_sha_exp if eq_inline_sha_exp else eq_map_inline_sha)
 
     # 3. Validate parent dependency DAG if profile is supplied
     profile_scope_map = _validate_profile_parent_dag(profile)
@@ -755,12 +781,107 @@ def compile_m2_release(
     # 6. Optional config-driven protected feature regexes (zero hardcoded domain terms)
     raw_pf = release_doc.get("protectedFeaturePatterns") or release_doc.get("protected_feature_patterns") or {}
     protected_feature_res: dict[str, tuple[re.Pattern[str], ...]] = {}
+    protected_feature_raw_out: dict[str, list[str]] = {}
     if isinstance(raw_pf, Mapping):
         for ac, pats in raw_pf.items():
             if isinstance(pats, list):
-                protected_feature_res[str(ac)] = tuple(
-                    re.compile(str(p), re.IGNORECASE) for p in pats if str(p).strip()
-                )
+                cleaned_p = [str(p) for p in pats if str(p).strip()]
+                if cleaned_p:
+                    protected_feature_res[str(ac)] = tuple(re.compile(p, re.IGNORECASE) for p in cleaned_p)
+                    protected_feature_raw_out[str(ac)] = cleaned_p
+
+    # 6b. Compile per-surface brand-only restrictions (zero hardcoded domain terms)
+    raw_brand_only = release_doc.get("brandOnlySurfaces")
+    if raw_brand_only is None:
+        raw_brand_only = release_doc.get("brand_only_surfaces") or []
+    if not isinstance(raw_brand_only, list):
+        raise V4M2ReleaseError("'brandOnlySurfaces' must be a JSON list.")
+
+    brand_only_allowed_mut: dict[tuple[str, str], set[str]] = defaultdict(set)
+    brand_only_by_concept_mut: dict[tuple[str, str], set[str]] = defaultdict(set)
+    canonical_brand_only_list: list[dict[str, Any]] = []
+    seen_bo_entries: set[tuple[str, str, str, str]] = set()
+    for idx, bo in enumerate(raw_brand_only):
+        if not isinstance(bo, Mapping):
+            raise V4M2ReleaseError(f"brandOnlySurfaces[{idx}] must be an object.")
+        bo_attr = str(bo.get("attrCode") or bo.get("attr_code") or "").strip()
+        bo_surface = str(bo.get("surface") or "").strip()
+        bo_norm = str(bo.get("normalizedSurface") or bo.get("normalized_surface") or "").strip()
+        if not bo_attr or (not bo_surface and not bo_norm):
+            raise V4M2ReleaseError(f"brandOnlySurfaces[{idx}] missing required attrCode or surface.")
+        computed_norm = lex.normalize(bo_surface or bo_norm, attr_code=bo_attr)
+        if bo_norm and bo_surface and bo_norm != computed_norm:
+            raise V4M2ReleaseError(
+                f"brandOnlySurfaces[{idx}] normalizedSurface {bo_norm!r} != computed {computed_norm!r}."
+            )
+        eff_norm = computed_norm or bo_norm
+        if not eff_norm:
+            continue
+        raw_bs = bo.get("brandScope")
+        if raw_bs is None:
+            raw_bs = bo.get("brand_scope")
+        if isinstance(raw_bs, list):
+            bs_list = [str(b).strip() for b in raw_bs if str(b).strip()]
+        elif isinstance(raw_bs, str) and raw_bs.strip():
+            bs_list = [raw_bs.strip()]
+        else:
+            bs_list = []
+        raw_bo_cid = str(
+            bo.get("targetConceptId") or bo.get("target_concept_id") or bo.get("conceptId") or bo.get("concept_id") or ""
+        ).strip()
+        bo_cid = equivalence_map.get(raw_bo_cid, raw_bo_cid) if raw_bo_cid else ""
+        if bo_cid and bo_cid not in lex.concepts:
+            raise V4M2ReleaseError(
+                f"brandOnlySurfaces[{idx}] references unknown concept '{raw_bo_cid}' (resolved '{bo_cid}')."
+            )
+        rep_bs_list: list[str] = []
+        for b_raw in bs_list:
+            b_rep = equivalence_map.get(b_raw, b_raw)
+            b_ent = lex.concepts.get(b_rep)
+            if b_ent is None:
+                raise V4M2ReleaseError(f"brandOnlySurfaces[{idx}] references unknown brandScope '{b_raw}'.")
+            rep_bs_list.append(b_rep)
+            brand_only_allowed_mut[(bo_attr, eff_norm)].add(b_rep)
+        if not rep_bs_list:
+            # Ensure key exists even if allowed brands set is empty (blocks all brandless lookups)
+            brand_only_allowed_mut.setdefault((bo_attr, eff_norm), set())
+        if bo_cid:
+            brand_only_by_concept_mut[(bo_attr, bo_cid)].add(eff_norm)
+        for b_key in (rep_bs_list or [""]):
+            ek = (bo_attr, b_key, bo_cid, eff_norm)
+            if ek in seen_bo_entries:
+                continue
+            seen_bo_entries.add(ek)
+            canonical_brand_only_list.append(
+                {
+                    "attrCode": bo_attr,
+                    "surface": bo_surface or eff_norm,
+                    "normalizedSurface": eff_norm,
+                    "brandScope": b_key,
+                    "targetConceptId": bo_cid or None,
+                }
+            )
+
+    canonical_brand_only_list.sort(
+        key=lambda x: (x["attrCode"], x["brandScope"], x["normalizedSurface"], x["targetConceptId"] or "")
+    )
+    brand_only_allowed_brands: dict[tuple[str, str], frozenset[str]] = {
+        k: frozenset(v) for k, v in brand_only_allowed_mut.items()
+    }
+    brand_only_surfaces_by_concept: dict[tuple[str, str], frozenset[str]] = {
+        k: frozenset(v) for k, v in brand_only_by_concept_mut.items()
+    }
+    declared_group_keys = frozenset((g.attr_code, g.scope_key, g.group_code) for g in declared_groups)
+    allowed_exc_sorted = tuple(sorted(tuple(sorted(pair)) for pair in allowed_hier_exc))
+
+    raw_cross_attr = release_doc.get("crossAttrCollisions")
+    if raw_cross_attr is None:
+        raw_cross_attr = release_doc.get("cross_attr_non_series_collisions") or []
+    cross_attr_collisions: tuple[Mapping[str, Any], ...] = (
+        tuple(dict(item) for item in raw_cross_attr if isinstance(item, Mapping))
+        if isinstance(raw_cross_attr, list)
+        else ()
+    )
 
     # 7. Canonical snapshot + deterministic release digest
     canonical_snapshot: dict[str, Any] = {
@@ -771,6 +892,7 @@ def compile_m2_release(
         "lexiconVersion": lex.version,
         "lexiconManifestSha256": lex.manifest_sha256,
         "equivalenceTableSha256": equivalence_table_sha256,
+        "equivalenceTableInlineSha256": eq_map_inline_sha,
         "equivalenceTable": dict(sorted(equivalence_map.items())),
         "approvedBatchId": approved_batch_id,
         "approvedRules": [
@@ -806,6 +928,16 @@ def compile_m2_release(
             for g in declared_groups
         ],
     }
+    if lex_dir_raw:
+        canonical_snapshot["lexiconDir"] = str(lex_dir_raw)
+    if allowed_exc_sorted:
+        canonical_snapshot["allowedEquivalenceExceptions"] = [list(p) for p in allowed_exc_sorted]
+    if canonical_brand_only_list:
+        canonical_snapshot["brandOnlySurfaces"] = canonical_brand_only_list
+    if protected_feature_raw_out:
+        canonical_snapshot["protectedFeaturePatterns"] = protected_feature_raw_out
+    if cross_attr_collisions:
+        canonical_snapshot["crossAttrCollisions"] = list(cross_attr_collisions)
     release_digest = _sha256_json(canonical_snapshot)
 
     return CompiledM2Release(
@@ -825,6 +957,11 @@ def compile_m2_release(
         rules_first_char_index=rules_first_char_index,
         declared_groups=tuple(declared_groups),
         protected_feature_res=protected_feature_res,
+        brand_only_allowed_brands=brand_only_allowed_brands,
+        brand_only_surfaces_by_concept=brand_only_surfaces_by_concept,
+        declared_group_keys=declared_group_keys,
+        allowed_equivalence_exceptions=allowed_exc_sorted,
+        cross_attr_collisions=cross_attr_collisions,
     )
 
 

@@ -36,6 +36,17 @@ ChangeCallback = Callable[[str, str, str | None, dict[str, Any] | None], Any]
 MAX_TREE_DEPTH = 12
 
 
+class ProfileMaintenanceError(RuntimeError):
+    """Raised when a V4 profile is paused for an in-place release or rollback maintenance window."""
+
+    def __init__(self, profile_id: str, maintenance_job_id: str, message: str | None = None) -> None:
+        self.profile_id = str(profile_id)
+        self.maintenance_job_id = str(maintenance_job_id)
+        super().__init__(
+            message or f"Profile '{self.profile_id}' is in maintenance window (job={self.maintenance_job_id})."
+        )
+
+
 def strategy_to_legacy_grouping_mode(strategy: str | None) -> str:
     s = str(strategy or "").strip().lower()
     if s == "exact_code":
@@ -623,6 +634,48 @@ class ProductIntelStore:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (profile_id, attr_code, status)
                 ) WITHOUT ROWID;
+
+                CREATE TABLE IF NOT EXISTS pi_v4_review_candidate (
+                    id TEXT PRIMARY KEY,
+                    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                    batch_id TEXT NOT NULL,
+                    attr_code TEXT NOT NULL,
+                    brand_scope TEXT NOT NULL DEFAULT '',
+                    normalized_surface TEXT NOT NULL,
+                    raw_surface TEXT NOT NULL,
+                    candidate_kind TEXT NOT NULL DEFAULT 'oov',
+                    distinct_item_count INTEGER NOT NULL DEFAULT 0,
+                    representative_samples_json TEXT NOT NULL DEFAULT '[]',
+                    suggested_action TEXT,
+                    suggested_target_concept_id TEXT,
+                    suggested_target_name TEXT,
+                    suggested_rule_kind TEXT NOT NULL DEFAULT 'nickname',
+                    vote_9b_json TEXT,
+                    vote_4b_json TEXT,
+                    vote_status TEXT NOT NULL DEFAULT 'pending',
+                    vote_detail_json TEXT NOT NULL DEFAULT '{}',
+                    review_status TEXT NOT NULL DEFAULT 'pending',
+                    target_concept_id TEXT,
+                    target_canonical_name TEXT,
+                    rule_kind TEXT,
+                    applicable_categories_json TEXT NOT NULL DEFAULT '[]',
+                    allowed_fields_json TEXT NOT NULL DEFAULT '[]',
+                    decision_operator TEXT,
+                    decision_reason TEXT,
+                    decision_idempotency_key TEXT,
+                    decision_base_release_id TEXT,
+                    decided_at TEXT,
+                    decided_release_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (batch_id, attr_code, brand_scope, normalized_surface)
+                );
+                CREATE INDEX IF NOT EXISTS idx_pi_v4_cand_query
+                    ON pi_v4_review_candidate (profile_id, review_status, distinct_item_count DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_pi_v4_cand_batch
+                    ON pi_v4_review_candidate (batch_id, attr_code, brand_scope);
+                CREATE INDEX IF NOT EXISTS idx_pi_v4_cand_vote
+                    ON pi_v4_review_candidate (profile_id, vote_status, review_status, distinct_item_count DESC, id ASC);
                 """
             )
             self._migrate_schema_conn(conn)
@@ -1025,6 +1078,64 @@ class ProductIntelStore:
                 ON pi_attr_aliases (profile_id, raw_alias, normalized_alias, group_id)
             """
         )
+        # 5d. V4 M2 Phase C review candidate table & indexes (idempotent for older DBs)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pi_v4_review_candidate (
+                id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+                batch_id TEXT NOT NULL,
+                attr_code TEXT NOT NULL,
+                brand_scope TEXT NOT NULL DEFAULT '',
+                normalized_surface TEXT NOT NULL,
+                raw_surface TEXT NOT NULL,
+                candidate_kind TEXT NOT NULL DEFAULT 'oov',
+                distinct_item_count INTEGER NOT NULL DEFAULT 0,
+                representative_samples_json TEXT NOT NULL DEFAULT '[]',
+                suggested_action TEXT,
+                suggested_target_concept_id TEXT,
+                suggested_target_name TEXT,
+                suggested_rule_kind TEXT NOT NULL DEFAULT 'nickname',
+                vote_9b_json TEXT,
+                vote_4b_json TEXT,
+                vote_status TEXT NOT NULL DEFAULT 'pending',
+                vote_detail_json TEXT NOT NULL DEFAULT '{}',
+                review_status TEXT NOT NULL DEFAULT 'pending',
+                target_concept_id TEXT,
+                target_canonical_name TEXT,
+                rule_kind TEXT,
+                applicable_categories_json TEXT NOT NULL DEFAULT '[]',
+                allowed_fields_json TEXT NOT NULL DEFAULT '[]',
+                decision_operator TEXT,
+                decision_reason TEXT,
+                decision_idempotency_key TEXT,
+                decision_base_release_id TEXT,
+                decided_at TEXT,
+                decided_release_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (batch_id, attr_code, brand_scope, normalized_surface)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_v4_cand_query
+                ON pi_v4_review_candidate (profile_id, review_status, distinct_item_count DESC, id ASC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_v4_cand_batch
+                ON pi_v4_review_candidate (batch_id, attr_code, brand_scope)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_v4_cand_vote
+                ON pi_v4_review_candidate (profile_id, vote_status, review_status, distinct_item_count DESC, id ASC)
+            """
+        )
 
     # ------------------------------------------------------------------
     # Settings
@@ -1201,6 +1312,7 @@ class ProductIntelStore:
             """,
             (pid, pid, pid, pid, pid, pid),
         ).fetchone()
+        row_keys = row.keys()
         data: dict[str, Any] = {
             "id": pid,
             "rootNodeId": root_row["id"] if root_row else None,
@@ -1209,6 +1321,8 @@ class ProductIntelStore:
             "parentProfileId": row["parent_profile_id"],
             "discoverUndiscovered": bool(row["discover_undiscovered"]),
             "ignoredDiscoveryKeys": _json_loads(row["ignored_discovery_keys_json"], []),
+            "activeReleaseId": row["active_release_id"] if "active_release_id" in row_keys else None,
+            "maintenanceJobId": row["maintenance_job_id"] if "maintenance_job_id" in row_keys else None,
             "version": int(row["version"]),
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
@@ -2584,6 +2698,7 @@ class ProductIntelStore:
         with closing(self._open_readonly_conn()) as conn:
             conn.execute("BEGIN")
             try:
+                self._check_profile_maintenance_conn(conn, profile_id)
                 if q:
                     matched_ids = self._find_query_matched_group_ids_conn(
                         conn,
@@ -2793,6 +2908,7 @@ class ProductIntelStore:
         now = utc_now_iso()
         gid = f"grp_{uuid.uuid4().hex[:10]}"
         with self._lock, closing(self._connect()) as conn, conn:
+            self._check_profile_maintenance_conn(conn, profile_id)
             code = (group_code or "").strip() or self._generate_group_code(conn, profile_id, attr_code, scope_key)
             conn.execute(
                 """
@@ -3080,6 +3196,7 @@ class ProductIntelStore:
             grp = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (group_id,)).fetchone()
             if grp is None:
                 raise KeyError(f"Group not found: {group_id}")
+            self._check_profile_maintenance_conn(conn, str(grp["profile_id"]))
             if grp["status"] == "merged":
                 raise ValueError("已合并重定向的属性组不可切换标准词。")
 
@@ -3234,6 +3351,7 @@ class ProductIntelStore:
             row = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (group_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Group not found: {group_id}")
+            self._check_profile_maintenance_conn(conn, str(row["profile_id"]))
             next_name = canonical_name.strip() if canonical_name is not None else row["canonical_name"]
             if not next_name:
                 raise ValueError("canonicalName cannot be empty.")
@@ -3312,6 +3430,7 @@ class ProductIntelStore:
             target_raw = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (target_group_id,)).fetchone()
             if target_raw is None:
                 raise KeyError(f"Target group not found: {target_group_id}")
+            self._check_profile_maintenance_conn(conn, str(target_raw["profile_id"]))
             target = self._resolve_group_row_conn(conn, target_group_id)
             assert target is not None
             final_target_id = target["id"]
@@ -3444,6 +3563,8 @@ class ProductIntelStore:
                 "SELECT profile_id, attr_code, status FROM pi_attr_groups WHERE id = ?",
                 (group_id,),
             ).fetchone()
+            if row is not None:
+                self._check_profile_maintenance_conn(conn, str(row["profile_id"]))
             cur = conn.execute("DELETE FROM pi_attr_groups WHERE id = ?", (group_id,))
             deleted = cur.rowcount > 0
             if deleted and row is not None:
@@ -3473,6 +3594,8 @@ class ProductIntelStore:
                     f"SELECT id, profile_id, attr_code, status FROM pi_attr_groups WHERE id IN ({placeholders})",
                     chunk,
                 ).fetchall()
+                for pid_chk in {str(r["profile_id"]) for r in rows}:
+                    self._check_profile_maintenance_conn(conn, pid_chk)
                 found = [str(r["id"]) for r in rows]
                 if found:
                     del_ph = ",".join("?" for _ in found)
@@ -3510,6 +3633,7 @@ class ProductIntelStore:
             grp = conn.execute("SELECT * FROM pi_attr_groups WHERE id = ?", (group_id,)).fetchone()
             if grp is None:
                 raise KeyError(f"Group not found: {group_id}")
+            self._check_profile_maintenance_conn(conn, str(grp["profile_id"]))
             resolved = self._resolve_group_row_conn(conn, group_id)
             assert resolved is not None
             try:
@@ -3542,6 +3666,9 @@ class ProductIntelStore:
 
     def delete_alias(self, alias_id: str) -> bool:
         with self._lock, closing(self._connect()) as conn, conn:
+            arow = conn.execute("SELECT profile_id FROM pi_attr_aliases WHERE id = ?", (alias_id,)).fetchone()
+            if arow is not None:
+                self._check_profile_maintenance_conn(conn, str(arow["profile_id"]))
             cur = conn.execute("DELETE FROM pi_attr_aliases WHERE id = ?", (alias_id,))
             deleted = cur.rowcount > 0
         if deleted:
@@ -5210,3 +5337,177 @@ class ProductIntelStore:
                 params,
             ).fetchall()
             return {(str(r["attr_code"]), str(r["status"])): int(r["group_count"]) for r in rows}
+
+    # ------------------------------------------------------------------
+    # V4 M2 Maintenance Window & Review Candidates
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _check_profile_maintenance_conn(
+        conn: sqlite3.Connection,
+        profile_id: str | None,
+        *,
+        allow_job_id: str | None = None,
+    ) -> None:
+        """Raise ProfileMaintenanceError if the target profile (or any profile when None) is in maintenance."""
+        if profile_id:
+            row = conn.execute(
+                "SELECT maintenance_job_id FROM pi_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+            if row is not None:
+                mid = row["maintenance_job_id"]
+                if mid and str(mid) != str(allow_job_id or ""):
+                    raise ProfileMaintenanceError(profile_id, str(mid))
+            return
+        row = conn.execute(
+            "SELECT id, maintenance_job_id FROM pi_profiles WHERE maintenance_job_id IS NOT NULL LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            mid = str(row["maintenance_job_id"])
+            if mid and mid != str(allow_job_id or ""):
+                raise ProfileMaintenanceError(str(row["id"]), mid)
+
+    def get_profile_maintenance_state(self, profile_id: str) -> dict[str, Any]:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT id, active_release_id, maintenance_job_id FROM pi_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Profile not found: {profile_id}")
+            mjob_id = row["maintenance_job_id"]
+            mjob = None
+            if mjob_id:
+                jrow = conn.execute("SELECT * FROM pi_jobs WHERE id = ?", (mjob_id,)).fetchone()
+                if jrow is not None:
+                    mjob = self._row_to_job(jrow)
+            return {
+                "profileId": str(row["id"]),
+                "activeReleaseId": row["active_release_id"],
+                "maintenanceJobId": mjob_id,
+                "maintenanceJob": mjob,
+            }
+
+    @staticmethod
+    def _row_to_review_candidate(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "profileId": str(row["profile_id"]),
+            "batchId": str(row["batch_id"]),
+            "attrCode": str(row["attr_code"]),
+            "brandScope": str(row["brand_scope"] or ""),
+            "normalizedSurface": str(row["normalized_surface"]),
+            "rawSurface": str(row["raw_surface"]),
+            "candidateKind": str(row["candidate_kind"] or "oov"),
+            "distinctItemCount": int(row["distinct_item_count"] or 0),
+            "representativeSamples": _json_loads(row["representative_samples_json"], []),
+            "suggestedAction": row["suggested_action"],
+            "suggestedTargetConceptId": row["suggested_target_concept_id"],
+            "suggestedTargetName": row["suggested_target_name"],
+            "suggestedRuleKind": str(row["suggested_rule_kind"] or "nickname"),
+            "vote9b": _json_loads(row["vote_9b_json"], None) if row["vote_9b_json"] else None,
+            "vote4b": _json_loads(row["vote_4b_json"], None) if row["vote_4b_json"] else None,
+            "voteStatus": str(row["vote_status"] or "pending"),
+            "voteDetail": _json_loads(row["vote_detail_json"], {}),
+            "reviewStatus": str(row["review_status"] or "pending"),
+            "targetConceptId": row["target_concept_id"],
+            "targetCanonicalName": row["target_canonical_name"],
+            "ruleKind": row["rule_kind"],
+            "applicableCategories": _json_loads(row["applicable_categories_json"], []),
+            "allowedFields": _json_loads(row["allowed_fields_json"], []),
+            "decisionOperator": row["decision_operator"],
+            "decisionReason": row["decision_reason"],
+            "decisionIdempotencyKey": row["decision_idempotency_key"],
+            "decisionBaseReleaseId": row["decision_base_release_id"],
+            "decidedAt": row["decided_at"],
+            "decidedReleaseId": row["decided_release_id"],
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def list_review_candidates(
+        self,
+        *,
+        profile_id: str,
+        batch_id: str | None = None,
+        attr_code: str | None = None,
+        brand_scope: str | None = None,
+        vote_status: str | None = None,
+        review_status: str | None = "pending",
+        candidate_kind: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        eff_limit = max(1, min(int(limit), 1000))
+        eff_offset = max(0, int(offset))
+        clauses = ["profile_id = ?"]
+        params: list[Any] = [profile_id]
+        if batch_id:
+            clauses.append("batch_id = ?")
+            params.append(batch_id)
+        if attr_code:
+            clauses.append("attr_code = ?")
+            params.append(attr_code)
+        if brand_scope is not None:
+            clauses.append("brand_scope = ?")
+            params.append(brand_scope)
+        if vote_status and vote_status != "all":
+            clauses.append("vote_status = ?")
+            params.append(vote_status)
+        if review_status and review_status != "all":
+            clauses.append("review_status = ?")
+            params.append(review_status)
+        if candidate_kind and candidate_kind != "all":
+            clauses.append("candidate_kind = ?")
+            params.append(candidate_kind)
+        where = "WHERE " + " AND ".join(clauses)
+
+        with closing(self._open_readonly_conn()) as conn:
+            conn.execute("BEGIN")
+            try:
+                self._check_profile_maintenance_conn(conn, profile_id)
+                total = int(
+                    conn.execute(f"SELECT COUNT(*) FROM pi_v4_review_candidate {where}", params).fetchone()[0]
+                )
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM pi_v4_review_candidate
+                    {where}
+                    ORDER BY distinct_item_count DESC, id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*params, eff_limit, eff_offset],
+                ).fetchall()
+                by_vote_rows = conn.execute(
+                    f"SELECT vote_status, COUNT(*) AS cnt FROM pi_v4_review_candidate {where} GROUP BY vote_status",
+                    params,
+                ).fetchall()
+                by_review_rows = conn.execute(
+                    f"SELECT review_status, COUNT(*) AS cnt FROM pi_v4_review_candidate {where} GROUP BY review_status",
+                    params,
+                ).fetchall()
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+
+        return {
+            "candidates": [self._row_to_review_candidate(r) for r in rows],
+            "total": total,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "summary": {
+                "byVoteStatus": {str(r["vote_status"]): int(r["cnt"]) for r in by_vote_rows},
+                "byReviewStatus": {str(r["review_status"]): int(r["cnt"]) for r in by_review_rows},
+            },
+        }
+
+    def get_review_candidate(self, candidate_id: str) -> dict[str, Any] | None:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM pi_v4_review_candidate WHERE id = ?",
+                (candidate_id,),
+            ).fetchone()
+            return self._row_to_review_candidate(row) if row is not None else None

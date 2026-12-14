@@ -175,6 +175,14 @@ def _ensure_release_and_declared_groups_conn(
         (m2_release.release_id,),
     ).fetchone()
     if existing_rel is None:
+        eff_parent_id = m2_release.parent_release_id
+        if eff_parent_id:
+            parent_exists = conn.execute(
+                "SELECT 1 FROM pi_v4_release WHERE release_id = ?",
+                (eff_parent_id,),
+            ).fetchone()
+            if parent_exists is None:
+                eff_parent_id = None
         conn.execute(
             """
             INSERT INTO pi_v4_release (
@@ -186,7 +194,7 @@ def _ensure_release_and_declared_groups_conn(
             (
                 m2_release.release_id,
                 profile_id,
-                m2_release.parent_release_id,
+                eff_parent_id,
                 m2_release.release_digest,
                 m2_release.key_encoding_version,
                 m2_release.lexicon_version,
@@ -273,6 +281,7 @@ def _commit_single_chunk(
     compact_trace: bool,
     seed_declared_groups: bool,
     inject_error_hook: Callable[[sqlite3.Connection], None] | None = None,
+    allow_maintenance_job_id: str | None = None,
 ) -> dict[str, Any]:
     """Commit ONE chunk (≤ 32 items) inside a single `BEGIN IMMEDIATE` transaction."""
     t_wall0 = time.perf_counter()
@@ -302,6 +311,7 @@ def _commit_single_chunk(
         conn = store.get_v4_writer_conn()
         conn.execute("BEGIN IMMEDIATE")
         try:
+            store._check_profile_maintenance_conn(conn, profile_id, allow_job_id=allow_maintenance_job_id)
             group_total_deltas: dict[tuple[str, str], int] = defaultdict(int)
 
             # Seed pi_v4_group_totals once per profile from any pre-existing groups (e.g. route anchors / imported vocab)
@@ -529,7 +539,7 @@ def _commit_single_chunk(
                         ph_a = ",".join("?" for _ in a_slice)
                         for arow in conn.execute(
                             f"""
-                            SELECT id, attr_code, scope_key, normalized_alias, group_id, rule_id, rule_kind
+                            SELECT id, attr_code, scope_key, normalized_alias, group_id, rule_id, rule_kind, declared_in_release_id
                             FROM pi_attr_aliases
                             WHERE profile_id = ? AND attr_code = ? AND scope_key = ? AND normalized_alias IN ({ph_a})
                             """,
@@ -540,14 +550,24 @@ def _commit_single_chunk(
                                 continue
                             want_gid, gd = needed_aliases[ak]
                             aid = str(arow["id"])
-                            if str(arow["group_id"]) != want_gid:
-                                # Repoint existing alias to new target group (e.g. approved rule promotion / redirect)
+                            want_al_decl = (
+                                gd.get("aliasDeclaredInReleaseId")
+                                if "aliasDeclaredInReleaseId" in gd
+                                else gd.get("declaredInReleaseId")
+                            )
+                            if (
+                                str(arow["group_id"]) != want_gid
+                                or arow["rule_id"] != gd.get("ruleId")
+                                or arow["rule_kind"] != gd.get("ruleKind")
+                                or arow["declared_in_release_id"] != want_al_decl
+                            ):
+                                # Repoint existing alias to new target group or update rule metadata
                                 repoint_alias_rows.append(
                                     (
                                         want_gid,
                                         gd.get("ruleId"),
                                         gd.get("ruleKind"),
-                                        gd.get("declaredInReleaseId"),
+                                        want_al_decl,
                                         now,
                                         aid,
                                     )
@@ -569,6 +589,11 @@ def _commit_single_chunk(
                     if ak in alias_id_by_key:
                         continue
                     aid = f"als_{uuid.uuid4().hex[:12]}"
+                    want_al_decl = (
+                        gd.get("aliasDeclaredInReleaseId")
+                        if "aliasDeclaredInReleaseId" in gd
+                        else gd.get("declaredInReleaseId")
+                    )
                     new_alias_rows.append(
                         (
                             aid,
@@ -582,7 +607,7 @@ def _commit_single_chunk(
                             now,
                             gd.get("ruleId"),
                             gd.get("ruleKind"),
-                            gd.get("declaredInReleaseId"),
+                            want_al_decl,
                             now,
                         )
                     )
@@ -1065,6 +1090,7 @@ def commit_v4_chunk(
     seed_declared_groups: bool = False,
     max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
     inject_error_hook: Callable[[sqlite3.Connection], None] | None = None,
+    allow_maintenance_job_id: str | None = None,
 ) -> dict[str, Any]:
     """Commit V4 grouped items to SQLite in atomic chunks of at most `max_chunk_size` (default 32).
 
@@ -1101,6 +1127,7 @@ def commit_v4_chunk(
             compact_trace=compact_trace,
             seed_declared_groups=seed_declared_groups,
             inject_error_hook=inject_error_hook,
+            allow_maintenance_job_id=allow_maintenance_job_id,
         )
 
     agg = {
@@ -1126,6 +1153,7 @@ def commit_v4_chunk(
             compact_trace=compact_trace,
             seed_declared_groups=(seed_declared_groups and first),
             inject_error_hook=inject_error_hook,
+            allow_maintenance_job_id=allow_maintenance_job_id,
         )
         first = False
         for k in (

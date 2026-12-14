@@ -2275,9 +2275,10 @@ async def extract_branch_attributes_v4(
     field_texts: dict[str, str],
     nested_kv: dict[str, str],
     binding: dict[str, Any] | None,
-    model_client: ModelClient,
+    model_client: ModelClient | None,
     sem_primary: asyncio.Semaphore | None = None,
     call_tracker: dict[str, int] | None = None,
+    skip_llm: bool = False,
 ) -> dict[str, Any]:
     """Run V4 structured direct read + optional single 9B pure-text joint extraction + CPU audit."""
     if branch.terminal or not branch.effective_attrs:
@@ -2302,8 +2303,15 @@ async def extract_branch_attributes_v4(
     ]
 
     route_hints = [str(h) for h in (compiled.route_attr.get("sourceFieldHints") or []) if str(h)]
-    unconsumed = bool(pending_attrs) and _has_unconsumed_text(
-        field_texts, candidates, consumed_fields, rejected_struct_fields, branch, binding, route_hints
+    unconsumed = (
+        False
+        if (skip_llm or model_client is None)
+        else (
+            bool(pending_attrs)
+            and _has_unconsumed_text(
+                field_texts, candidates, consumed_fields, rejected_struct_fields, branch, binding, route_hints
+            )
+        )
     )
 
     span_stats: dict[str, Any] = {
