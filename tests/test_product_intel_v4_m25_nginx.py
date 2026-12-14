@@ -3,6 +3,7 @@
 import base64
 import hashlib
 from pathlib import Path
+import secrets
 import socket
 import subprocess
 import threading
@@ -12,13 +13,12 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import Request, WebSocket
+from fastapi.testclient import TestClient
 from websockets.sync.client import connect
 from websockets.exceptions import InvalidStatus
 
 from backend.server import create_desktop_app
 from test_product_intel_v4_m25_review import setup, batch, ROOT, API, ok
-
-SECRET = "ab" * 32
 
 
 def free_port():
@@ -27,7 +27,7 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def nginx_config(root, port, up):
+def nginx_config(root, port, up, secret):
     def proxy(location, **kw):
         user = "$remote_user" if location == "/" else ""
         internal = location == "= /_internal/auth/ws-cookie"
@@ -35,7 +35,7 @@ def nginx_config(root, port, up):
         trusted = internal or ws or location == "/"
         config = kw.get("config", "")
         headers = {
-            "X-Product-Hub-Proxy-Secret": SECRET if trusted else "",
+            "X-Product-Hub-Proxy-Secret": secret if trusted else "",
             "X-Product-Hub-Remote-User": user,
             "X-Product-Hub-Auth-Enabled": "1" if internal else "",
             "Host": "$http_host",
@@ -87,6 +87,40 @@ def test_auth_modes(tmp_path):
             create_desktop_app(tmp_path, auth_mode=mode, proxy_secret=secret, listen_host=host)
 
 
+@pytest.mark.parametrize(
+    "secret",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param("", id="empty"),
+        pytest.param("a" * 32, id="32-hex"),
+        pytest.param("a" * 33, id="33-hex"),
+        pytest.param("a" * 62, id="31-bytes"),
+        pytest.param("a" * 63, id="63-hex"),
+        pytest.param("a" * 65, id="odd-above-minimum"),
+        pytest.param("a" * 63 + "g", id="64-non-hex"),
+        pytest.param("a" * 64 + "  ", id="whitespace"),
+    ],
+)
+def test_invalid_proxy_secret_rejects_startup(tmp_path, monkeypatch, secret):
+    monkeypatch.setenv("PRODUCT_HUB_AUTH_MODE", "proxy_authenticated")
+    if secret is None:
+        monkeypatch.delenv("PRODUCT_HUB_PROXY_SECRET", raising=False)
+    else:
+        monkeypatch.setenv("PRODUCT_HUB_PROXY_SECRET", secret)
+    with pytest.raises(ValueError, match="PRODUCT_HUB_PROXY_SECRET"):
+        create_desktop_app(tmp_path)
+
+
+@pytest.mark.parametrize("byte_count", [32, 64], ids=["64-hex", "128-hex"])
+def test_valid_proxy_secret_accepts_startup(tmp_path, monkeypatch, byte_count):
+    secret = secrets.token_hex(byte_count).upper()
+    monkeypatch.setenv("PRODUCT_HUB_AUTH_MODE", "proxy_authenticated")
+    monkeypatch.setenv("PRODUCT_HUB_PROXY_SECRET", secret)
+    with TestClient(create_desktop_app(tmp_path)) as client:
+        headers = {"X-Product-Hub-Proxy-Secret": secret, "X-Product-Hub-Auth-Enabled": "0"}
+        assert client.get("/_internal/auth/ws-cookie", headers=headers).status_code == 204
+
+
 def test_nginx_auth_chain(tmp_path, monkeypatch):
     nginx = Path("/usr/sbin/nginx")
     assert nginx.is_file()
@@ -101,7 +135,8 @@ def test_nginx_auth_chain(tmp_path, monkeypatch):
     dist = tmp_path / "dist"
     dist.mkdir()
     (dist / "favicon.ico").write_bytes(b"icon")
-    app = create_desktop_app(store.data_dir, dist, auth_mode="proxy_authenticated", proxy_secret=SECRET)
+    secret = secrets.token_hex(32)
+    app = create_desktop_app(store.data_dir, dist, auth_mode="proxy_authenticated", proxy_secret=secret)
 
     @app.get("/_test/peer")
     def peer(request: Request):
@@ -129,7 +164,7 @@ def test_nginx_auth_chain(tmp_path, monkeypatch):
     digest = base64.b64encode(hashlib.sha1(b"fiction").digest()).decode()
     (tmp_path / "users").write_text("".join(f"{name}:{{SHA}}{digest}\n" for name in ("alice", "bob", "bot", "viewer")))
     cfg = tmp_path / "nginx.conf"
-    cfg.write_text(nginx_config(tmp_path, port, up))
+    cfg.write_text(nginx_config(tmp_path, port, up, secret))
     thread.start()
     proc = subprocess.Popen([str(nginx), "-c", str(cfg), "-p", str(tmp_path), "-g", "daemon off;"])
     url = f"http://127.0.0.1:{port}"

@@ -30,6 +30,8 @@ out=$(mktemp -d /tmp/m25-perf.XXXXXXXX)
 
 每例由独立 Uvicorn 子进程通过真实 create_desktop_app 托管 dist-web。浏览器连接 127.0.0.1，proxy_headers=False。功能夹具复用阶段 1 虚构词表与 85 件商品，覆盖 3 个 32 条块。模型设置与试跑使用进程内的回环测试端点。性能库拷贝到临时目录后才启动服务。原库只读，构建脚本拒绝覆盖已有文件。
 
+在 `proxy_authenticated` 模式下，`PRODUCT_HUB_PROXY_SECRET` 必须是偶数长度的随机十六进制串，至少 64 个字符，解码后至少 32 字节。缺失或格式、长度不合要求时，服务启动报错退出。手动配置时用 `openssl rand -hex 32` 生成一次，将同一串原文填入后端环境变量和 nginx 的 `X-Product-Hub-Proxy-Secret` 请求头（含 `/_internal/auth/ws-cookie` 子请求）。自动化夹具用 `secrets.token_hex(32)` 生成并传给两端。
+
 ## 规格对照
 
 下表测试名位于 tests/e2e/test_m25_review_e2e.py，旧页面与会话在 test_product_intel_csrf_regression_e2e.py，速度在 test_m25_review_perf.py。

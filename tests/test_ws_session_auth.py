@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import secrets
 import time
 
 from fastapi.testclient import TestClient
@@ -55,7 +56,7 @@ def test_is_same_origin_blocks_cswsh() -> None:
 
 
 def test_server_issues_ws_cookie_and_validates_auth_request_endpoint(tmp_path: Path) -> None:
-    secret = "ab" * 32
+    secret = secrets.token_hex(32)
     app = create_desktop_app(data_dir=tmp_path, auth_mode="proxy_authenticated", proxy_secret=secret)
     with TestClient(app, headers={"X-Product-Hub-Proxy-Secret": secret}) as client:
         # 1. Request without trusted remote-user header never sets cookie

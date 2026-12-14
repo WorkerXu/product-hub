@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import binascii
 import hashlib
 import hmac
 import os
@@ -62,16 +63,24 @@ def _same_origin(value, scheme, host, referer=False):
 class ReviewAuth:
     def __init__(self, data_dir, mode=None, secret=None, host=None):
         self.mode = mode if mode is not None else os.getenv("PRODUCT_HUB_AUTH_MODE", LOCAL)
-        self.secret = (secret if secret is not None else os.getenv("PRODUCT_HUB_PROXY_SECRET", "")).encode()
+        secret_hex = secret if secret is not None else os.getenv("PRODUCT_HUB_PROXY_SECRET", "")
         if self.mode == PROXY:
-            if len(self.secret) < 32 or not re.fullmatch(rb"[a-fA-F0-9]+", self.secret):
-                raise ValueError("PRODUCT_HUB_PROXY_SECRET must be a random hex string of at least 32 bytes")
+            try:
+                decoded = binascii.unhexlify(secret_hex)
+            except ValueError:
+                decoded = b""
+            if len(decoded) < 32:
+                raise ValueError(
+                    "PRODUCT_HUB_PROXY_SECRET must be an even-length random hex string "
+                    "of at least 64 hex characters (32 decoded bytes)"
+                )
         elif self.mode != LOCAL or (host or os.getenv("PRODUCT_HUB_HOST", "127.0.0.1")) not in (
             "127.0.0.1",
             "::1",
             "localhost",
         ):
             raise ValueError("local_unauthenticated requires loopback, or configure proxy_authenticated")
+        self.secret = secret_hex.encode()
         self.ws = WsSessionCookieManager(data_dir)
         self.key = self.ws.derive_csrf_key()
 
