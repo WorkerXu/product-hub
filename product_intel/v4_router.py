@@ -14,6 +14,8 @@ from typing import Any
 
 import httpx
 
+from product_intel.store import ProfileMaintenanceError
+from product_intel.v4_jobs import Conflict
 from product_intel.image_prep import (
     acquire_and_prepare_image,
     decode_rgb_image,
@@ -1259,7 +1261,8 @@ async def route_record_v4(
             max_px = int(compiled.pixel_params.get("maxModelPixels") or (256 * 28 * 28))
             min_short = int(compiled.pixel_params.get("minOriginalShortEdgePx") or 100)
             try:
-                acq = await acquire_and_prepare_image(
+                acquire = getattr(model_client, "acquire_image", acquire_and_prepare_image)
+                acq = await acquire(
                     images[0],
                     image_index=0,
                     http_client=http_client,
@@ -1298,11 +1301,10 @@ async def route_record_v4(
                         raise ModelClientError(
                             f"Image fetch failed ({acq.status}): {acq.errorMessage or acq.status}",
                             error_type="image_fetch_failed",
-                            http_status=acq.httpStatus,
                         )
                     image_note = f"image_load_error({acq.errorMessage or acq.status})"
                     user_content = f"Product listing:\n{_build_listing(base_hide_source_cat)}"
-            except (ReplayError, ModelReplayMissError, ModelClientError):
+            except (ReplayError, ModelReplayMissError, ModelClientError, ProfileMaintenanceError, Conflict):
                 raise
             except Exception as exc:
                 if eff_strict_image_faults:

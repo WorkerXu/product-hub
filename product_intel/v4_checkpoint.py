@@ -25,6 +25,7 @@ class Position:
     after: Any
     skip: str | None = None
     cached: bool = False
+    reproject: bool = False
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class Checkpoint:
     positions: tuple[Position, ...]
     source: Any = None
     observed_at: str | None = None
+    scan_through: str | None = None  # last shared page ID, including other bindings
 
     @property
     def needed(self):
@@ -69,7 +71,16 @@ def input_digest(params, record):
     # Canonicalize the contract, but never reorder a source object's effective field sequence.
     raw = {k: record[k] for k in ("payload", "item", "text", "fieldTexts", "images",
                                  "expectedImageSha256ByIndex", "imageVersions", "ruleId") if k in record}
-    return digest([digest(params["config"]), digest(params["scope"]), raw], ordered=True)
+    scope = params["scope"]
+    if "bindings" in params["config"]:
+        # Identical source evidence may arrive by explicit ID, window or callback.
+        # Scope ownership does not change the input to M1.
+        if params["kind"] == "manifest" and not params["automatic"]:
+            from .v4_dispatch import select_binding
+            scope = select_binding(params["config"]["bindings"], record["datasetName"], record.get("ruleId")) or {}
+        scope = {key: scope.get(key) or [] for key in ("textFields", "imageFields")}
+        raw = {k: v for k, v in raw.items() if k not in ("images", "text") or v}
+    return digest([digest(params["config"]), digest(scope), raw], ordered=True)
 
 
 def versions(conn, profile_id, keys):
@@ -90,7 +101,7 @@ def _position(params, record, key, row, after, release):
     rev = record.get("sourceRevision")
     value = input_digest(params, record)
     skip = None
-    cached = False
+    cached = reproject = False
     trusted = params["config"].get("revisionType")
     if trusted and (trusted not in ("integer", "string") or
                     type(rev) is not (int if trusted == "integer" else str)):
@@ -119,11 +130,13 @@ def _position(params, record, key, row, after, release):
             versions_by_index = record.get("expectedImageSha256ByIndex") or record.get("imageVersions") or {}
             mutable = any(not (versions_by_index.get(str(i)) or versions_by_index.get(i))
                           for i in range(len(images)))
-        cached = bool(not skip and not mutable and not params["bypassCache"]
+        evidence = bool(not skip and not mutable and not params["bypassCache"]
                       and row["status"] == row["last_attempt_status"] == "completed"
                       and row["v4_input_digest"] == row["v4_seen_digest"] == value
-                      and seen == encode(rev) and row["last_success_release_id"] == release[0])
-    return Position(key, rid, dataset, rev, value, tuple(row) if row else None, after, skip, cached)
+                      and seen == encode(rev))
+        cached = evidence and row["last_success_release_id"] == release[0]
+        reproject = evidence and not cached
+    return Position(key, rid, dataset, rev, value, tuple(row) if row else None, after, skip, cached, reproject)
 
 
 def prepare_block(store, run, records, *, source=None):
@@ -168,7 +181,7 @@ def prepare_block(store, run, records, *, source=None):
 
 
 def _receipt_key(checkpoint):
-    return digest([checkpoint.run.token, checkpoint.run.block, checkpoint.run.cursor["after"],
+    return digest([checkpoint.run.token, checkpoint.run.block, checkpoint.run.cursor["after"], checkpoint.scan_through,
                    [(p.after, p.key, p.input_digest, p.revision) for p in checkpoint.positions]])
 
 
@@ -285,10 +298,12 @@ def advance(conn, checkpoint, state, items, now):
         cursor[name] += delta
     if positions:
         cursor["after"] = positions[-1].after
+    if kind == "scan" and checkpoint.scan_through is not None:
+        cursor["after"] = checkpoint.scan_through
     high = params["count"] if kind == "manifest" else params["high"]
     if kind == "manifest" and (cursor["after"] > high or (not positions and cursor["after"] != high)):
         raise Conflict("Manifest cursor mismatch")
-    eof = not positions or cursor["after"] == high or cursor["remaining"] == 0
+    eof = (not positions and checkpoint.scan_through is None) or cursor["after"] == high or cursor["remaining"] == 0
     cursor.update(eof=eof, block=run.block, release=release, outcomes=outcomes, receipt=_receipt_key(checkpoint))
     discarded = {p.key for p in positions if p.skip}
     attempts.archive(conn, params, current, committed=True, discarded=discarded)

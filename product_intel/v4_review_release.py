@@ -1507,6 +1507,7 @@ def _execute_in_place_recompute(
                         pass
                     raise
 
+            store._notify("release_activated", target_release.release_id, {"profileId": profile_id})
             return result_payload
 
         except ReviewEquivalenceError:
@@ -1718,7 +1719,8 @@ def _prepare(conn, store, pid, mode, base, target, candidate_ids, snapshot, *, l
     return compiled, prior, dest, cands, audit, _safe_json_loads(params, {})
 
 
-def _regroup(row, compiled, release):
+def restore_m1_entry(row, binding):
+    """Use the stored M1 evidence, including original slots displaced by M2."""
     fields = _safe_json_loads(row["bound_fields_json"], None)
     if not isinstance(fields, dict) or (not fields and str(row["input_text"] or "").strip()):
         raise ReviewValidationError("missing_bound_fields", "Missing bound_fields_json for " + row["item_key"])
@@ -1736,12 +1738,20 @@ def _regroup(row, compiled, release):
         contentHash=row["content_hash"] or "",
         trace=_safe_json_loads(row["trace_json"], {}),
     )
+    return dict(result=data, fieldTexts=fields, binding=binding,
+                images=_safe_json_loads(row["input_images_json"], []))
+
+
+def _regroup(row, compiled, release):
+    entry = restore_m1_entry(row, compiled.bindings_by_dataset.get(row["source_dataset"]))
+    fields = entry["fieldTexts"]
+    persisted = _safe_json_loads(row["attributes_json"], {})
     result = apply_v4_m2_grouping(
         compiled=compiled,
         m2_release=release,
-        item_result=data,
+        item_result=entry["result"],
         field_texts=fields,
-        binding=compiled.bindings_by_dataset.get(ds),
+        binding=entry["binding"],
     )
 
     def groups(obj):

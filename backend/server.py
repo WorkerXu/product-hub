@@ -3633,6 +3633,7 @@ def create_desktop_app(
             )
             store.recover_interrupted_tasks()
             pi_service.bind_event_loop(asyncio.get_running_loop())
+            pi_service.v4.start()
             await asyncio.to_thread(pi_service.warm_review_caches)
             async with mcp_server.session_manager.run():
                 async with core_lifespan(app):

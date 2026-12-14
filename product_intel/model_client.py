@@ -583,6 +583,7 @@ class ModelClient:
         temperature_override: float | None = None,
         strict_mode: bool = False,
         required_json_keys: list[str] | None = None,
+        before_send=None,
     ) -> ChatCompletionResult:
         cfg, resolved_tier = self._resolve_chat_endpoint(tier, override=endpoint_override)
         model = str(cfg.get("model") or "").strip()
@@ -624,6 +625,7 @@ class ModelClient:
         started = time.perf_counter()
         retried = False
         attempt_tokens = base_max_tokens
+        status_code = None
         active_response_format = response_format
         last_error: Exception | None = None
 
@@ -786,6 +788,8 @@ class ModelClient:
                     temperature_override=temperature_override,
                 )
 
+                if before_send is not None:
+                    before_send(compute_chat_request_hash(payload)[0])
                 status_code, resp_text = await _dispatch_chat_http(payload)
 
                 # Graceful fallback if backend rejects json_schema response_format (DISABLED in strict_mode!)
@@ -884,6 +888,10 @@ class ModelClient:
                         attempt_tokens = min(max(attempt_tokens * 2, attempt_tokens + 2048), 32768)
                         continue
                     raise
+        except ModelClientError as exc:
+            if before_send is not None and status_code is not None:
+                exc.status_code = status_code
+            raise
         finally:
             if should_close and client is not None:
                 await client.aclose()
@@ -969,7 +977,7 @@ class ModelClient:
             endpoints.append(("advanced", adv_url, adv_key))
         return endpoints
 
-    async def check_endpoints_health(self, *, timeout: float = 5.0) -> tuple[bool, str | None]:
+    async def check_endpoints_health(self, *, timeout: float = 5.0, verify_models: bool = False) -> tuple[bool, str | None]:
         """Probe configured model endpoints with GET {baseUrl}/models.
 
         Returns (True, None) if all required endpoints respond 2xx, else (False, reason).
@@ -984,7 +992,7 @@ class ModelClient:
                 if not base_url:
                     return False, f"Model endpoint ({tier}) baseUrl is not configured."
                 dedup_key = (base_url, api_key)
-                if dedup_key in seen:
+                if dedup_key in seen and not verify_models:
                     continue
                 seen.add(dedup_key)
                 url = f"{base_url}/models"
@@ -995,6 +1003,13 @@ class ModelClient:
                     return False, f"Model endpoint ({tier}) unreachable at {url}: {exc}"
                 if resp.status_code < 200 or resp.status_code >= 300:
                     return False, f"Model endpoint ({tier}) unhealthy at {url}: HTTP {resp.status_code}"
+                if verify_models:
+                    expected = self._settings[tier + "Model"]["model"]
+                    try:
+                        if expected not in {item["id"] for item in resp.json()["data"]}:
+                            return False, f"Unexpected model for {tier}"
+                    except (ValueError, KeyError, TypeError):
+                        return False, f"Invalid model list for {tier}"
         return True, None
 
     async def test_connection(

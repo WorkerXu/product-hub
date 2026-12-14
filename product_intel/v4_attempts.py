@@ -30,7 +30,7 @@ def _new(run):
 
 
 def register(store, run: Run, *, position, step, ordinal, item_key, revision, input_digest,
-             role, request_digest, origin="model"):
+             role, request_digest, origin="model", record_id=None):
     """Wait for this commit before dispatch. A receipt identifies exactly one call."""
     with write(store) as conn:
         row = running(conn, run)
@@ -48,7 +48,7 @@ def register(store, run: Run, *, position, step, ordinal, item_key, revision, in
         if key in data["calls"]:
             raise Conflict("Request already registered")
         call = dict(status="in_flight", position=position, step=step, ordinal=ordinal,
-                    itemKey=item_key, sourceRevision=revision, inputDigest=input_digest,
+                    itemKey=item_key, recordId=record_id, sourceRevision=revision, inputDigest=input_digest,
                     role=role, requestDigest=request_digest, origin=origin, registeredAt=utc_now_iso())
         previous = params.get("redo", {}).get(key)
         if previous:
@@ -167,3 +167,14 @@ def stop(store, run, reason, *, orphan=False, status="paused", retry_block=False
                         job_params_json=?,resume_cursor_json=? WHERE id=? AND v4_run_token=?""",
                      (status, utc_now_iso(), reason, encode(params), encode(cursor), run.job_id, run.token))
         return status
+
+
+def failure_prediction(call, *, attribute=None):
+    """Export one confirmed failure, independently of any later item result."""
+    from .v4_export import result_to_prediction_record
+
+    if call["status"] != "failed" or not call.get("recordId"):
+        return None
+    attrs = {attribute: {"status": "failed"}} if attribute else {}
+    return result_to_prediction_record(dict(recordId=call["recordId"], status="failed",
+                                             category="FAILED", attributes=attrs, groups={}))
