@@ -4914,6 +4914,64 @@ class DesktopStore:
             "datasetOptions": summary["datasetOptions"],
         }
 
+    @staticmethod
+    def _emitted_scope(dataset_name, rule_id):
+        clauses = ["dataset_name = ?"]
+        params = [dataset_name.strip()]
+        if rule_id and rule_id.strip():
+            clauses.append("rule_id = ?")
+            params.append(rule_id.strip())
+        return clauses, params
+
+    def _emitted_lower(self, conn, clauses, params, ts, index, rid):
+        """Resolve legacy time + ID once. Never order an ID ahead of record_index."""
+        if ts is None:
+            if rid or index is not None:
+                raise ValueError("afterEmittedAt is required with a record cursor")
+            return None
+        if not rid:
+            if index is not None:
+                raise ValueError("afterRecordId is required with afterRecordIndex")
+            clauses.append("emitted_at > ?")
+            params.append(ts)
+            return [ts, None, None]
+        if index is None:
+            rows = conn.execute(
+                f"SELECT record_index FROM {self._db.t('emitted_records')} WHERE {' AND '.join(clauses)} "
+                "AND emitted_at = ? AND id = ? LIMIT 2", [*params, ts, rid],
+            ).fetchall()
+            if len(rows) != 1:
+                raise ValueError("Cannot resolve legacy cursor to a unique record")
+            index = rows[0]["record_index"]
+        clauses.append("emitted_at >= ? AND (emitted_at,record_index,id) > (?,?,?)")
+        params.extend([ts, ts, int(index), rid])
+        return [ts, int(index), rid]
+
+    def emitted_window(self, *, dataset_name: str, rule_id: str | None = None,
+                       lower=None, offset: int = 0, by_id: bool = False) -> dict[str, Any]:
+        """Freeze H/J and locate the one-off offset in source collation order."""
+        table = self._db.t("emitted_records")
+        clauses, params = self._emitted_scope(dataset_name, rule_id)
+        with self._lock, closing(self._connect()) as conn:
+            if by_id:
+                if self._db.engine == "mysql":
+                    table += " FORCE INDEX (PRIMARY)"
+                row = conn.execute(
+                    f"SELECT id FROM {table} WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT 1", params,
+                ).fetchone()
+                return {"after": None, "high": row["id"] if row else None}
+            after = self._emitted_lower(conn, clauses, params, *(lower or (None, None, None)))
+            sql = f"SELECT emitted_at,record_index,id FROM {table} WHERE {' AND '.join(clauses)} "
+            row = conn.execute(sql + "ORDER BY emitted_at DESC,record_index DESC,id DESC LIMIT 1", params).fetchone()
+            high = [row["emitted_at"], row["record_index"], row["id"]] if row else None
+            if high and offset > 0:
+                row = conn.execute(
+                    sql + "AND (emitted_at,record_index,id) <= (?,?,?) "
+                    "ORDER BY emitted_at,record_index,id LIMIT 1 OFFSET ?", [*params, *high, offset - 1],
+                ).fetchone()
+                after = [row["emitted_at"], row["record_index"], row["id"]] if row else high
+            return {"after": after, "high": high}
+
     def query_emitted_records_cursor(
         self,
         *,
@@ -4924,65 +4982,62 @@ class DesktopStore:
         after_id: str | None = None,
         offset: int = 0,
         limit: int = 256,
+        high: list | None = None,
     ) -> dict[str, Any]:
-        """Cursor/keyset-paginated forward scan of `emitted_records` aligned with `idx_emitted_records_ds_time`."""
-        t_rec = self._db.t("emitted_records")
-        clauses = ["dataset_name = ?"]
-        params: list[Any] = [dataset_name.strip()]
-        if rule_id and str(rule_id).strip():
-            clauses.append("rule_id = ?")
-            params.append(str(rule_id).strip())
-
-        has_cursor = bool(after_emitted_at and str(after_emitted_at).strip())
-        if has_cursor:
-            ts = str(after_emitted_at).strip()
-            aid = str(after_id or "").strip()
-            clauses.append("emitted_at >= ?")
-            params.append(ts)
-            if after_record_index is not None and aid:
-                ridx = int(after_record_index)
-                clauses.append("(emitted_at > ? OR (emitted_at = ? AND (record_index > ? OR (record_index = ? AND id > ?))))")
-                params.extend([ts, ts, ridx, ridx, aid])
-            elif aid:
-                clauses.append("(emitted_at > ? OR (emitted_at = ? AND id > ?))")
-                params.extend([ts, ts, aid])
-            else:
-                clauses.append("emitted_at > ?")
-                params.append(ts)
-
-        where = f"WHERE {' AND '.join(clauses)}"
+        table = self._db.t("emitted_records")
+        clauses, params = self._emitted_scope(dataset_name, rule_id)
         page_size = max(1, min(1000, int(limit)))
         with self._lock, closing(self._connect()) as conn:
-            if has_cursor:
-                rows = conn.execute(
-                    f"""
-                    SELECT * FROM {t_rec}
-                    {where}
-                    ORDER BY emitted_at ASC, record_index ASC, id ASC
-                    LIMIT ?
-                    """,
-                    [*params, page_size],
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"""
-                    SELECT * FROM {t_rec}
-                    {where}
-                    ORDER BY emitted_at ASC, record_index ASC, id ASC
-                    LIMIT ? OFFSET ?
-                    """,
-                    [*params, page_size, max(0, int(offset))],
-                ).fetchall()
-            records = [self._row_to_emitted_record(r, include_payload=True) for r in rows]
-            next_cursor = None
-            if records:
-                last = records[-1]
-                next_cursor = {
-                    "afterEmittedAt": last.get("emittedAt"),
-                    "afterRecordIndex": int(last.get("recordIndex") or 0),
-                    "afterRecordId": last.get("id"),
-                }
-        return {"records": records, "nextCursor": next_cursor, "hasMore": len(records) >= page_size}
+            after = self._emitted_lower(conn, clauses, params, after_emitted_at, after_record_index, after_id)
+            if high is not None:
+                clauses.append("(emitted_at,record_index,id) <= (?,?,?)")
+                params.extend(high)
+            rows = conn.execute(
+                f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} "
+                "ORDER BY emitted_at,record_index,id LIMIT ? OFFSET ?",
+                [*params, page_size, 0 if after else max(0, int(offset))],
+            ).fetchall()
+            records = [self._row_to_emitted_record(r) for r in rows]
+        cursor = None
+        if records:
+            last = records[-1]
+            cursor = dict(afterEmittedAt=last["emittedAt"], afterRecordIndex=last["recordIndex"],
+                          afterRecordId=last["id"])
+        return {"records": records, "nextCursor": cursor, "hasMore": len(records) >= page_size}
+
+    def scan_emitted_ids(self, *, dataset_name: str, rule_id: str | None, after: str | None,
+                         high: str | None) -> list[dict[str, Any]]:
+        if high is None:
+            return []
+        table = self._db.t("emitted_records")
+        if self._db.engine == "mysql":
+            table += " FORCE INDEX (PRIMARY)"
+        elif self._db.engine == "sqlite":
+            table += " INDEXED BY sqlite_autoindex_" + table + "_1"
+        clauses, params = self._emitted_scope(dataset_name, rule_id)
+        if after is not None:
+            clauses.append("id > ?")
+            params.append(after)
+        clauses.append("id <= ?")
+        params.append(high)
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} ORDER BY id LIMIT 256", params,
+            ).fetchall()
+            return [self._row_to_emitted_record(r) for r in rows]
+
+    def read_emitted_ids(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        """One fresh view for source validation, including records that moved out of scope."""
+        if not ids:
+            return {}
+        if len(ids) > 256:
+            raise ValueError("Read at most one page of IDs")
+        table = self._db.t("emitted_records")
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM {table} WHERE id IN ({','.join('?' for _ in ids)})", ids,
+            ).fetchall()
+            return {r["id"]: self._row_to_emitted_record(r) for r in rows}
 
     def get_emitted_record(self, record_id: str) -> dict[str, Any]:
         t_rec = self._db.t("emitted_records")

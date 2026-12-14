@@ -2509,6 +2509,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--preseed-target-groups", type=int, default=0, help="Top up independent benchmark DB to N actual groups before S3/S5 (v4).")
     p.add_argument("--preseed-seed", type=int, default=20261213, help="Fixed deterministic RNG seed for pre-seeded scale DB top-up (default: 20261213).")
     p.add_argument("--s3-tier-benchmark", action="store_true", help="Run §7.3 S3 4-tier (10k/50k/100k/200k) x 4-workload benchmark (+ 200k S5) and exit (v4).")
+    p.add_argument("--s3-m3-checkpoints", action="store_true", help="Use conditional M3 commits in the S3 tier benchmark.")
     p.add_argument("--s3-tiers", default="10000,50000,100000,200000", help="Comma-separated target group tiers for --s3-tier-benchmark.")
     p.add_argument("--s3-chunks-per-workload", type=int, default=20, help="Full 32-item chunks per workload per tier in --s3-tier-benchmark (default: 20).")
     p.add_argument("--s5-benchmark-only", action="store_true", help="Run S5 real FastAPI serialized pagination benchmark against --preseeded-work-dir / --work-dir (optionally topping up with --preseed-target-groups) and exit (v4).")
@@ -2539,6 +2540,7 @@ def main(argv: list[str] | None = None) -> int:
                 profile_bundle=prof_snap,
                 m2_release_path=args.m2_release,
                 tiers=tier_vals,
+                m3_checkpoints=args.s3_m3_checkpoints,
                 chunks_per_workload=args.s3_chunks_per_workload,
                 chunk_size=args.chunk_size,
                 seed=args.preseed_seed,

@@ -1,0 +1,328 @@
+"""Durable V4 jobs. Only the managed scheduler may decide a runner is orphaned."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+from typing import Any
+from uuid import uuid4
+
+from geefox_actuator.models.events import utc_now_iso
+from product_intel.store import ProductIntelStore
+
+PAGE = 256
+BLOCK = 32
+COUNTERS = ("scanned", "processed", "succeeded", "failed", "skipped", "cacheHits", "differences", "handoffs")
+
+
+class Conflict(RuntimeError):
+    """Re-read the durable boundary before retrying."""
+
+
+def encode(value, *, ordered=False):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=not ordered, allow_nan=False)
+
+
+def digest(value, *, ordered=False):
+    return hashlib.sha256(encode(value, ordered=ordered).encode()).hexdigest()
+
+
+def new_id():
+    return "job_" + uuid4().hex
+
+
+@contextmanager
+def write(store):
+    with store._lock:
+        conn = store.get_v4_writer_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+
+
+def scope_for(profile_id, dataset, *, rule_id=None, binding=None):
+    result = dict(profileId=profile_id, datasetName=dataset, ruleId=rule_id, bindingId=None)
+    if binding:
+        if binding["profileId"] != profile_id or binding["datasetName"] != dataset:
+            raise Conflict("Binding scope mismatch")
+        if binding.get("ruleId") and rule_id and binding["ruleId"] != rule_id:
+            raise Conflict("Rule mismatch")
+        result.update(bindingId=binding["id"], ruleId=rule_id or binding.get("ruleId"),
+                      bindingRule=binding.get("ruleId"), textFields=binding["textFields"],
+                      imageFields=binding["imageFields"])
+    return result
+
+
+def extraction_config(compiled, *, models, request, images):
+    """Pass the effective public request options, never connections or credentials."""
+    def public_options(value):
+        if isinstance(value, dict):
+            return {k: public_options(v) for k, v in value.items()
+                    if k.lower().replace("_", "") not in ("baseurl", "endpoint", "apikey", "token", "headers",
+                                                         "authorization", "password", "secret")}
+        if isinstance(value, list):
+            return [public_options(v) for v in value]
+        return value
+
+    return dict(profileVersion=compiled.profile_version, digests=compiled.digests,
+                engine=compiled.schema_version, models=public_options(models),
+                request=public_options(request), images=images)
+
+
+def check_scope(conn, scope, *, automatic=False):
+    if not scope["bindingId"]:
+        if automatic:
+            raise Conflict("An automatic stream requires a binding")
+        return
+    row = conn.execute("SELECT * FROM pi_dataset_bindings WHERE id=?", (scope["bindingId"],)).fetchone()
+    if not row or not row["enabled"] or (automatic and not row["auto_trigger"]):
+        raise Conflict("Binding unavailable")
+    current = scope_for(scope["profileId"], scope["datasetName"], rule_id=scope["ruleId"],
+                        binding=ProductIntelStore._row_to_binding(row))
+    if current != scope:
+        raise Conflict("Binding changed")
+
+
+def release_state(conn, profile_id, config):
+    row = conn.execute("""SELECT p.version, r.release_id, r.release_digest FROM pi_profiles p
+        JOIN pi_v4_release r ON r.profile_id=p.id AND r.release_id=p.active_release_id
+        WHERE p.id=?""", (profile_id,)).fetchone()
+    if not row or row["version"] != config["profileVersion"] or not row["release_digest"]:
+        raise Conflict("Missing active release or extraction configuration changed")
+    return [row["release_id"], row["release_digest"]]
+
+
+def load_job(conn, job_id):
+    row = conn.execute("SELECT * FROM pi_jobs WHERE id=? AND v4_kind IS NOT NULL", (job_id,)).fetchone()
+    if not row:
+        raise KeyError(job_id)
+    return row
+
+
+@dataclass(frozen=True)
+class Run:
+    job_id: str
+    token: str
+    params: dict[str, Any]
+    cursor: dict[str, Any]
+
+    @property
+    def profile_id(self):
+        return self.params["scope"]["profileId"]
+
+    @property
+    def block(self):
+        return self.cursor["block"] + 1
+
+
+def active_jobs(store):
+    """Read-only enumeration. Opening a store never steals a running job."""
+    with store._borrow_readonly_conn() as conn:
+        return [dict(row) for row in conn.execute("""SELECT id,profile_id,v4_kind,status FROM pi_jobs
+            WHERE v4_kind IS NOT NULL AND status IN ('queued','running') ORDER BY status,created_at,id""")]
+
+
+def read_run(store, job_id):
+    with store._borrow_readonly_conn() as conn:
+        row = load_job(conn, job_id)
+        if row["status"] != "running" or not row["v4_run_token"]:
+            raise Conflict("No active runner")
+        return Run(job_id, row["v4_run_token"], json.loads(row["job_params_json"]),
+                   json.loads(row["resume_cursor_json"]))
+
+
+def verify_owner(conn, job_id, params, cursor):
+    kind = params["kind"]
+    if kind not in ("catchup", "scan"):
+        return
+    stream = conn.execute("SELECT * FROM pi_v4_streams WHERE stream_key=?", (params["streamKey"],)).fetchone()
+    if not stream or stream["contract_json"] != encode(params["scope"]):
+        raise Conflict("Stream scope changed")
+    if kind == "scan":
+        if stream["scan_owner_id"] != job_id:
+            raise Conflict("Scan owner changed")
+    elif stream["owner_job_id"] != job_id or json.loads(stream["committed_after_json"]) != cursor["after"]:
+        raise Conflict("Stream cursor changed")
+
+
+def running(conn, run, *, allow_cancel=False):
+    row = load_job(conn, run.job_id)
+    if (row["status"] != "running" or row["v4_run_token"] != run.token or not run.token
+            or row["profile_id"] != run.profile_id):
+        raise Conflict("Stale runner")
+    if row["cancel_requested"] and not allow_cancel:
+        raise Conflict("Cancelled")
+    return row
+
+
+def insert_job(conn, job_id, params, cursor, *, parent=None):
+    scope = params["scope"]
+    pid = scope["profileId"]
+    ProductIntelStore._check_profile_maintenance_conn(conn, pid)
+    check_scope(conn, scope, automatic=params.get("automatic", False))
+    release = release_state(conn, pid, params["config"])
+    if not parent:
+        params.update(protocol=1, rootJobId=job_id, initialRelease=release, attemptCount=0, failures=0)
+    conn.execute("""INSERT INTO pi_jobs(id,profile_id,dataset_name,rule_id,binding_id,trigger_source,
+        v4_kind,total,job_params_json,resume_cursor_json,resumed_from,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (job_id, pid, scope["datasetName"], scope["ruleId"], scope["bindingId"], "v4_" + params["kind"],
+         params["kind"], cursor["remaining"] or 0, encode(params), encode(cursor), parent, utc_now_iso()))
+
+
+def initial_cursor(after=None, limit=0):
+    return dict(after=after, block=0, remaining=limit or None, **dict.fromkeys(COUNTERS, 0))
+
+
+def claim(store, job_id, config):
+    with write(store) as conn:
+        row = load_job(conn, job_id)
+        params = json.loads(row["job_params_json"])
+        cursor = json.loads(row["resume_cursor_json"])
+        if params["config"] != config:
+            raise Conflict("Extraction configuration changed")
+        ProductIntelStore._check_profile_maintenance_conn(conn, row["profile_id"])
+        check_scope(conn, params["scope"], automatic=params.get("automatic", False))
+        release_state(conn, row["profile_id"], config)
+        verify_owner(conn, job_id, params, cursor)
+        token = uuid4().hex
+        if conn.execute("""UPDATE pi_jobs SET status='running',v4_run_token=?,started_at=?
+                          WHERE id=? AND status='queued' AND cancel_requested=0 AND v4_run_token IS NULL""",
+                        (token, utc_now_iso(), job_id)).rowcount != 1:
+            raise Conflict("Job already claimed")
+        return Run(job_id, token, params, cursor)
+
+
+def enqueue(conn, scope, records, *, automatic, round_id=None, config=None, bypass_cache=False, now=None,
+            differences=None):
+    """Automatic input consists solely of source IDs. Keep explicit field order intact."""
+    ticket = new_id()
+    now = now or utc_now_iso()
+    stream = digest(scope) if scope["bindingId"] else None
+    parts = []
+    for offset in range(0, max(len(records), 1), PAGE):
+        values = records[offset:offset + PAGE]
+        parts.append(dict(values=values, digest=digest(values, ordered=True)))
+    meta = dict(scope=scope, kind="manifest", automatic=automatic, roundId=round_id, streamKey=stream,
+                count=len(records), parts=len(parts), bypassCache=bypass_cache, limit=0,
+                inputDigest=digest([part["digest"] for part in parts]))
+    parts[0]["meta"] = meta
+    conn.executemany("""INSERT INTO pi_v4_inbox(ticket_id,part_no,profile_id,binding_id,kind,
+        created_at,payload_json,stream_key,round_id) VALUES(?,?,?,?,?,?,?,?,?)""",
+        [(ticket, i, scope["profileId"], scope["bindingId"], "queued" if automatic else "input",
+          now, encode(part, ordered=True), stream, round_id) for i, part in enumerate(parts)])
+    if automatic:
+        for rid in dict.fromkeys(records):
+            pos = differences.get(rid) if differences else None
+            add_debt(conn, scope, rid, ticket, now, round_id=round_id,
+                     input_digest=pos.input_digest if pos else None,
+                     reason=(pos.skip or "difference") if pos else "arrival")
+    else:
+        insert_job(conn, ticket, dict(meta, config=config), initial_cursor(0))
+    return ticket
+
+
+def freeze_manifest(store, scope, records, config, *, bypass_cache=False):
+    with write(store) as conn:
+        return enqueue(conn, scope, records, automatic=False, config=config, bypass_cache=bypass_cache)
+
+
+def receive(store, scope, ids):
+    if not scope["bindingId"] or not ids or any(not isinstance(i, str) or not i.strip() for i in ids):
+        raise ValueError("Automatic intake needs a binding and persistent IDs")
+    with write(store) as conn:
+        return enqueue(conn, scope, ids, automatic=True)
+
+
+def add_debt(conn, scope, rid, ticket, now, *, round_id=None, input_digest=None, reason="arrival"):
+    conn.execute("""INSERT INTO pi_v4_inbox(ticket_id,part_no,profile_id,binding_id,kind,created_at,
+        payload_json,stream_key,record_id,round_id,job_id) VALUES(?,0,?,?,'debt',?,?,?,?,?,?)""",
+        (new_id(), scope["profileId"], scope["bindingId"], now,
+         encode(dict(inputDigest=input_digest, reason=reason)), digest(scope), rid, round_id, ticket))
+
+
+def check_manifest(conn, ticket, kind):
+    hashes = []
+    meta = None
+    count = 0
+    for i, row in enumerate(conn.execute("""SELECT part_no,payload_json FROM pi_v4_inbox
+        WHERE ticket_id=? AND kind=? ORDER BY part_no""", (ticket, kind))):
+        part = json.loads(row["payload_json"])
+        if i == 0:
+            meta = part["meta"]
+        if row["part_no"] != i or digest(part["values"], ordered=True) != part["digest"]:
+            raise Conflict("Damaged manifest part")
+        hashes.append(part["digest"])
+        count += len(part["values"])
+    if not meta or len(hashes) != meta["parts"] or count != meta["count"] or digest(hashes) != meta["inputDigest"]:
+        raise Conflict("Incomplete manifest")
+    return meta
+
+
+def admit_next(store, profile_id, config):
+    with write(store) as conn:
+        ProductIntelStore._check_profile_maintenance_conn(conn, profile_id)
+        row = conn.execute("""SELECT ticket_id FROM pi_v4_inbox WHERE profile_id=? AND kind='queued'
+            AND part_no=0 ORDER BY created_at,ticket_id LIMIT 1""", (profile_id,)).fetchone()
+        if row is None:
+            return None
+        ticket = row["ticket_id"]
+        meta = check_manifest(conn, ticket, "queued")
+        if meta["scope"]["profileId"] != profile_id or digest(meta["scope"]) != meta["streamKey"]:
+            raise Conflict("Inbox scope mismatch")
+        insert_job(conn, ticket, dict(meta, config=config), initial_cursor(0))
+        conn.execute("UPDATE pi_v4_inbox SET kind='input' WHERE ticket_id=?", (ticket,))
+        return ticket
+
+
+def successor(conn, job_id, config):
+    row = load_job(conn, job_id)
+    if row["v4_next_job_id"]:
+        return row["v4_next_job_id"]
+    params = json.loads(row["job_params_json"])
+    cursor = json.loads(row["resume_cursor_json"])
+    if row["status"] not in ("paused", "cancelled", "failed") or row["v4_run_token"] or cursor.get("eof"):
+        raise Conflict("Not resumable")
+    if params["config"] != config:
+        raise Conflict("Extraction configuration changed")
+    if conn.execute("SELECT 1 FROM pi_v4_inbox WHERE job_id=? AND kind='execution'", (job_id,)).fetchone():
+        raise Conflict("Unarchived attempts")
+    if params["kind"] == "manifest":
+        meta = check_manifest(conn, params["rootJobId"], "input")
+        if any(params[k] != v for k, v in meta.items()):
+            raise Conflict("Manifest changed")
+    verify_owner(conn, job_id, params, cursor)
+    next_id = new_id()
+    params.pop("attempts", None)
+    params.update(attemptCount=0, failures=0)
+    cursor.pop("reason", None)
+    insert_job(conn, next_id, params, cursor, parent=job_id)
+    if conn.execute("UPDATE pi_jobs SET v4_next_job_id=? WHERE id=? AND v4_next_job_id IS NULL",
+                    (next_id, job_id)).rowcount != 1:
+        raise Conflict("Successor already exists")
+    if params["kind"] in ("catchup", "scan"):
+        column = "scan_owner_id" if params["kind"] == "scan" else "owner_job_id"
+        conn.execute(f"UPDATE pi_v4_streams SET {column}=? WHERE stream_key=?", (next_id, params["streamKey"]))
+    return next_id
+
+
+def resume(store, job_id, config):
+    with write(store) as conn:
+        return successor(conn, job_id, config)
+
+
+def request_cancel(store, job_id):
+    with write(store) as conn:
+        row = load_job(conn, job_id)
+        ProductIntelStore._check_profile_maintenance_conn(conn, row["profile_id"])
+        if row["v4_next_job_id"] or row["status"] not in ("queued", "running", "paused"):
+            raise Conflict("Not cancellable")
+        conn.execute("""UPDATE pi_jobs SET cancel_requested=1,
+            status=CASE WHEN status='running' THEN status ELSE 'cancelled' END,
+            finished_at=CASE WHEN status='running' THEN NULL ELSE ? END WHERE id=?""", (utc_now_iso(), job_id))

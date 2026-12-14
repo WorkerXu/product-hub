@@ -333,6 +333,7 @@ class BatchRunDatasetRequest(BaseModel):
     offset: int = Field(default=0, ge=0)
     afterEmittedAt: str | None = None
     afterRecordId: str | None = None
+    afterRecordIndex: int | None = None
     bypassCache: bool = False
     waitForCompletion: bool = False
     triggerSource: str = "manual"

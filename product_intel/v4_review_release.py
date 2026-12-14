@@ -1265,7 +1265,6 @@ def _execute_in_place_recompute(
                     ).fetchall()
 
                 chunk_entries: list[dict[str, Any]] = []
-                preserve_failed_attempts: list[tuple[str, str | None, str | None, str]] = []
 
                 for irow in item_rows:
                     ik = str(irow["item_key"])
@@ -1283,16 +1282,6 @@ def _execute_in_place_recompute(
                             "itemKey": ik,
                         }
                     )
-                    if str(irow["last_attempt_status"] or "").lower() == "failed":
-                        preserve_failed_attempts.append(
-                            (
-                                str(irow["last_attempt_status"]),
-                                irow["last_attempt_error"],
-                                irow["last_attempt_at"],
-                                str(irow["id"]),
-                            )
-                        )
-
                 hook_fn = (
                     (lambda c, _idx=chunk_idx: inject_chunk_error_hook(_idx, c))
                     if inject_chunk_error_hook is not None
@@ -1314,28 +1303,6 @@ def _execute_in_place_recompute(
                 progress("recompute")
                 for k in ledger_agg:
                     ledger_agg[k] += int(c_stats.get(k) or 0)
-
-                # Restore failed-after-success last_attempt metadata if any recomputed item previously had one
-                if preserve_failed_attempts:
-                    with store._lock:
-                        wconn = store.get_v4_writer_conn()
-                        wconn.execute("BEGIN IMMEDIATE")
-                        try:
-                            wconn.executemany(
-                                """
-                                UPDATE pi_items
-                                SET last_attempt_status = ?, last_attempt_error = ?, last_attempt_at = ?
-                                WHERE id = ?
-                                """,
-                                preserve_failed_attempts,
-                            )
-                            wconn.execute("COMMIT")
-                        except Exception:
-                            try:
-                                wconn.execute("ROLLBACK")
-                            except Exception:
-                                pass
-                            raise
 
             # ------------------------------------------------------------------
             # Finalize: Reconcile directory, verify A10=0, mandatory full-rebuild equivalence check,

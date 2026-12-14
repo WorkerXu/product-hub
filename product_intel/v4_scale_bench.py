@@ -1270,6 +1270,7 @@ async def run_s3_tier_benchmark_v4(
     wal_synchronous: str = "FULL",
     checkpoint_interval_chunks: int = 6,
     run_s5_at_final_tier: bool = True,
+    m3_checkpoints: bool = False,
     s5_page_size: int = 50,
     s5_trials: int = 10,
     include_chunks: bool = False,
@@ -1441,7 +1442,22 @@ async def run_s3_tier_benchmark_v4(
                             hot_target=hot_target,
                             rewrite_keys=rw_key_chunks[c_idx] if wl == "rewrite" else None,
                         )
+                        checkpoint = None
+                        if m3_checkpoints:
+                            from product_intel.v4_checkpoint import prepare_block
+                            from product_intel.v4_jobs import claim, extraction_config, freeze_manifest, scope_for
+
+                            records = [dict(id=e["result"]["recordId"], fieldTexts=e["fieldTexts"],
+                                            sourceRevision=e["sourceRevision"]) for e in entries]
+                            scope = scope_for(profile_id, entries[0]["result"]["sourceDataset"])
+                            config = extraction_config(compiled, models={}, request={}, images=False)
+                            ticket = freeze_manifest(store, scope, records, config, bypass_cache=True)
+                            run = claim(store, ticket, config)
+                            checkpoint = prepare_block(store, run, records)
+                            for pos, entry in zip(checkpoint.positions, entries, strict=True):
+                                entry["inputDigest"] = pos.input_digest
                         _, st = finalize_and_persist_v4_chunk(
+                            checkpoint=checkpoint,
                             compiled=compiled,
                             extracted_entries=entries,
                             m2_release=compiled_m2,
@@ -1452,6 +1468,8 @@ async def run_s3_tier_benchmark_v4(
                             max_chunk_size=c_size,
                             defer_wal_checkpoint=True,
                         )
+                        if m3_checkpoints:
+                            assert st["cursor"]["processed"] == c_size and st["cursor"]["eof"]
                         cp_between = store.maybe_checkpoint_wal(mode="PASSIVE", advance_counter=False)
                         c_ms = float(st["groupingAndLedgerCpuMs"])
                         w_ms = float(st["groupingAndLedgerWallMs"])
@@ -1575,7 +1593,7 @@ async def run_s3_tier_benchmark_v4(
         report: dict[str, Any] = {
             "meta": {
                 "timestampUtc": utc_now_iso(),
-                "benchmark": "v4_m2_s3_tiers",
+                "benchmark": "v4_m3_s3_tiers" if m3_checkpoints else "v4_m2_s3_tiers",
                 "profileId": profile_id,
                 "profileDigests": compiled.digests,
                 "m2ReleaseId": compiled_m2.release_id,

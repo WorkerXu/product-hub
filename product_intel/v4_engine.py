@@ -24,6 +24,7 @@ from product_intel.replay_bundle import (
     sha256_json,
 )
 from product_intel.store import ProductIntelStore
+from product_intel.v4_checkpoint import Checkpoint
 from product_intel.v4_extractor import extract_branch_attributes_v4
 from product_intel.v4_fault_injection import V4FaultController, fault_record_scope
 from product_intel.v4_grouping import apply_v4_m2_grouping
@@ -362,6 +363,7 @@ def finalize_and_persist_v4_chunk(
     seed_declared_groups: bool = False,
     max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
     defer_wal_checkpoint: bool = False,
+    checkpoint: Checkpoint | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Unified M2 grouping + chunked SQLite ledger write entrypoint.
 
@@ -369,6 +371,11 @@ def finalize_and_persist_v4_chunk(
     and dry-run (`persist_result=False`, which computes the exact same logical group codes
     without writing to SQLite).
     """
+    if checkpoint is not None:
+        if not persist_result or store is None:
+            raise ValueError("A checkpoint requires durable persistence")
+        if compiled.digests != checkpoint.run.params["config"]["digests"]:
+            raise ValueError("Extraction contract changed")
     t_gl_wall0 = time.perf_counter()
     t_gl_cpu0 = time.process_time()
 
@@ -399,6 +406,7 @@ def finalize_and_persist_v4_chunk(
                 "fieldTexts": ent["fieldTexts"],
                 "images": ent["images"],
                 "sourceRevision": ent.get("sourceRevision"),
+                "inputDigest": ent.get("inputDigest"),
                 "itemKey": ik,
             }
         )
@@ -426,6 +434,7 @@ def finalize_and_persist_v4_chunk(
             seed_declared_groups=seed_declared_groups,
             max_chunk_size=max_chunk_size,
             defer_wal_checkpoint=True,
+            checkpoint=checkpoint,
         )
 
     gl_wall_ms = round((time.perf_counter() - t_gl_wall0) * 1000.0, 3)
