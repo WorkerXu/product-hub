@@ -8,6 +8,7 @@ from math import ceil, isfinite
 from statistics import median
 from zoneinfo import ZoneInfo
 
+from .evidence import exhausted_failures, visual_demand, visual_slots
 from .source import SIZES, read, save, sha
 
 DAY = 86400
@@ -161,7 +162,7 @@ def requests(rows, n):
     )
 
 
-def summarize(folder, planned):
+def summarize(folder, planned, *, allowed=None, record_db=None):
     counts = Counter()
     waits = defaultdict(list)
     begin = previous = finish = inject = None
@@ -176,7 +177,8 @@ def summarize(folder, planned):
     offset = 0
     timing = Counter()
     retry_start = None
-    retried = set()
+    retried = defaultdict(set)
+    failures = defaultdict(list)
     rounds = Counter()
     outcomes = {}
     active_start = None
@@ -216,10 +218,16 @@ def summarize(folder, planned):
         if kind == "start":
             attempts[e["id"]] += 1
         if kind == "retry":
-            retried.update(e["ids"])
-            rounds[e.get("round", 1)] = len(e["ids"])
+            number = e.get("round", 1)
+            for rid in e["ids"]:
+                retried[rid].add(number)
+            rounds[number] = len(e["ids"])
             if retry_start is None:
                 retry_start = elapsed
+        if kind == "archive":
+            call = e["call"]
+            if call["status"] == "failed" and call.get("committed"):
+                failures[call["recordId"]].append(call)
         if kind in ("retry_end", "end") and retry_start is not None:
             # Old trials had no retry_end. The active clock excludes inter-session gaps.
             timing["retry"] += elapsed - retry_start
@@ -336,15 +344,20 @@ def summarize(folder, planned):
             seen.update(newly)
             last = timestamp
     good = total - len(finish["failed"])
-    remaining = retried.intersection(r["id"] for r in finish["failed"])
+    remaining = retried.keys() & {r["id"] for r in finish["failed"]}
     if retry_start is not None:
         timing["retry"] += elapsed - retry_start
     if probes:
-        good = sum(e["status"] == "ok" for e in {r["id"]: r for r in probes}.values())
+        final_probes = {r["id"]: r for r in probes}
+        total = len(final_probes)
+        good = sum(e["status"] == "ok" for e in final_probes.values())
     steady = windows(commits, active_start or 0)
     raw = sha(folder / "events.jsonl")
     if (folder / "done.json").exists() and read(folder / "done.json")["events_sha256"] != raw:
         raise ValueError(f"Timing digest mismatch in {folder}")
+    triggers = None
+    if service and planned["records"]:
+        triggers = visual_demand(planned, service, layers, allowed or {}, folder / record_db if record_db else None)
     return dict(
         complete=True,
         path=str(folder / "events.jsonl"),
@@ -359,10 +372,12 @@ def summarize(folder, planned):
         unique=total,
         failed=finish["failed"],
         debt=finish["debt"],
+        resolution=exhausted_failures(folder, finish, retried, failures),
+        visual_triggers=triggers,
         retries=dict(
             rounds=rounds,
             unique=len(retried),
-            recovered=len(retried - remaining),
+            recovered=len(retried.keys() - remaining),
             failed=len(remaining),
             active=timing["retry"],
         ),
@@ -395,17 +410,25 @@ def summarize(folder, planned):
 
 
 def pair_calendar(data, stages, errors):
-    """Epoch seconds are measured on india. A session is the intersection, not the sum."""
+    """Co-resident models share one physical clock and one card-hour bill."""
     cards = defaultdict(list)
     periods = {}
     pricing = {}
+    topology = data.get("topology")
+    if topology not in (None, "shared_a100", "a100_l4"):
+        raise ValueError("Unknown recorded topology")
     for row in data.get("sessions", []):
         if not valid_session(row):
             errors.append("会话卡型、时间或身份字段缺失")
             continue
         session = row["id"]
+        shared = row["9B"]["id"] == row["4B"]["id"]
+        actual = "shared_a100" if shared else "a100_l4"
+        if topology and topology != actual:
+            errors.append(f"{session} 录制卡型与其他会话或声明不一致")
+        topology = topology or actual
         bounds = []
-        for role, target in [("9B", "A100"), ("4B", "L4")]:
+        for role, target in [("9B", "A100"), ("4B", "A100" if shared else "L4")]:
             c = row[role]
             a, b = c["start"], c["end"]
             if not c["id"] or c["type"] != target or not 0 < a < b or not isfinite(b):
@@ -416,8 +439,6 @@ def pair_calendar(data, stages, errors):
             if "price" in c:
                 pricing[c["id"]] = c["price"]
             bounds.append((a, b))
-        if row["9B"]["id"] == row["4B"]["id"]:
-            errors.append(f"{session} 两模型共卡")
         a, b = max(v[0] for v in bounds), min(v[1] for v in bounds)
         if session in periods or not a <= row["ready"] < b or session == "unknown":
             errors.append(f"{session} 会话身份或就绪时刻无效")
@@ -445,6 +466,7 @@ def pair_calendar(data, stages, errors):
     hours = {key: seconds(v) / 3600 for key, v in cards.items()}
     charges = {k: pricing[k] * v for k, v in hours.items() if k in pricing}
     return dict(
+        topology=topology or "unknown",
         hours=hours,
         charges=charges,
         total_charge=sum(charges.values()) if charges and charges.keys() == hours.keys() else None,
@@ -471,45 +493,67 @@ def demand(sample, weights, visual, rate, stress=False):
     """Compare reweighted endpoint demand with the slow direct contiguous window."""
     types = sample["requests"]["types"]
     costs = {k: 1 / v["q"] for k, v in types.items() if v["q"]}
-    costs["V"] = 1 / rate if rate else 0
+    costs["V"] = 1 / rate if rate else None
     probs = Counter()
     support = 0
     allocated = 0
     for layer, n in weights.items():
         r = sample["layers"].get(layer)
-        if r:
+        if r and r["n"]:
             support += n
             allocated += n * r["allocated_s"] / r["n"]
             for key in ("R_text", "R_image", "T"):
                 probs[key] += n * r[key] / r["n"]
+            probs["V"] += n * r.get("V_reserved", r["n"]) / r.get("V_population", r["n"])
     if not support:
         return None
     probs = {k: v / support for k, v in probs.items()}
+    population = sum(weights.values())
+    # Unrepresented strata cannot be assumed to need zero visual work.
+    probs["V"] = (probs["V"] * support + (population - support)) / population
     d4 = sum(probs[k] * costs.get(k, 0) for k in ("R_text", "R_image"))
     d9 = probs["T"] * costs.get("T", 0)
     if stress:
         d4 = max(costs.get("R_text", 0), costs.get("R_image", 0))
         d9 = costs.get("T", 0)
+        probs["V"] = 1
     if not sample["slow"]:
         return None
     weighted = allocated / support
+    direct = max(sample["slow"], weighted)
+    extra_v = probs["V"] * visual if visual is not None else None
+    endpoint_v = probs["V"] / rate if rate else None
+    # At most the measured union of in-flight requests is parallelizable.
+    # Keep the slow-window premium and all time outside this union serial.
+    requests = sample["requests"]
+    union = sum(requests["gpu_busy_seconds"].values()) - requests["overlap"]
+    parallel = min(direct, union / sample["good"])
+    b = spec_b = None
+    if extra_v is not None and endpoint_v is not None:
+        parallel += min(extra_v, endpoint_v)
+        b = max(direct + extra_v, d4, d9 + endpoint_v)
+        spec_b = max(direct + extra_v - parallel / 2, d4 / 2, (d9 + endpoint_v) / 2)
     return dict(
         d4=d4,
         d9_text=d9,
-        d9=d9 + costs["V"] if rate else None,
+        d9=d9 + endpoint_v if rate else None,
         p=probs,
-        coverage=support / sum(weights.values()),
+        coverage=support / population,
         cost=costs,
         slow=sample["slow"],
-        extra_v=visual,
+        extra_v=extra_v,
         reweighted=weighted,
         overlap_loss=sample["slow"] - max(d4, d9),
-        b=max(max(sample["slow"], weighted) + visual, d4, d9 + costs["V"]) if visual and rate else None,
+        parallel_seconds=parallel,
+        b=b,
+        spec_b=spec_b,
     )
 
 
 def schedule(parts, limit, calendar, redo, errors, latency=None):
-    raw = sum(parts.values()) if all(v is not None for v in parts.values()) else None
+    missing = [k for k, v in parts.items() if v is None]
+    subtotal = sum(v for v in parts.values() if v is not None)
+    raw = None if missing else subtotal
     sensitivity = {}
     if calendar["usable"] and calendar["gap"] and raw is not None:
         for key in ("normal", "short"):
@@ -518,11 +562,15 @@ def schedule(parts, limit, calendar, redo, errors, latency=None):
             errors.append("短会话不足以重做未交块")
     short = sensitivity.get("short")
     wall = short["wall"] if short else raw
-    if wall is None:
-        errors.append("工作量或视觉增量无实测值")
+    if missing:
+        errors.append("未计入工时 " + ",".join(missing))
     over = (latency is not None and latency > DAY) or (wall is not None and wall > limit)
     return dict(
         parts=parts,
+        subtotal=subtotal,
+        subtotal_over_budget=subtotal > limit,
+        remaining_before_missing=limit - subtotal,
+        missing_parts=missing,
         base=raw,
         sensitivity=sensitivity,
         wall=wall,
@@ -549,8 +597,12 @@ def calculate(plan, stages, calendar):
     missing = [k for k in SIZES if k not in stages]
     if missing:
         errors.append("缺录制段 " + ",".join(missing))
+    manual = {}
     for key, s in stages.items():
-        if s["failed"] or (s["debt"]["n"] and key != "scan"):
+        resolution = s.get("resolution", {})
+        if resolution.get("manual"):
+            manual[key] = resolution["manual"]
+        if key != "scan" and resolution.get("pending", s["failed"] or s["debt"]["n"]):
             errors.append(key + " 有未结失败或欠账")
         if s["counts"]["over_calls"]:
             errors.append(key + " 逐件请求次数超限")
@@ -574,7 +626,7 @@ def calculate(plan, stages, calendar):
         errors.append("缺跨会话换址与未提交重做")
     scan = stages.get("scan", {})
     rounds = scan.get("scans", [])
-    if not rounds or any(r["n"] < plan["eligible"] for r in rounds):
+    if len(rounds) < plan["identity"].get("rounds", 2) or any(r["n"] < plan["eligible"] for r in rounds):
         errors.append("缺开发域完整核漏")
     if not scan.get("counts", {}).get("examined") or scan["counts"]["missing_plan_rows"]:
         errors.append("缺 PK 实查行数")
@@ -583,10 +635,10 @@ def calculate(plan, stages, calendar):
     if not calendar.get("layers") or sum(weights.values()) != population or not calendar.get("census_source"):
         errors.append("缺当期同范围分层，使用允许集权重和约 60 万基数")
     if not calendar.get("scan_basis"):
-        errors.append("缺全规模扫描与图片复验外推依据")
-    # A cold ledger hands off everything. Keep this measured backlog separate from
-    # the post-baseline revalidation estimate, never silently count it as zero.
-    mutable = ceil(population * plan["image_count"] / plan["eligible"])
+        errors.append("缺全规模扫描与差异交接外推依据")
+    versioned = plan["identity"].get("source_image_versions", False)
+    if not versioned:
+        errors.append("按源图引用复用仅为提案，现有录制未验证有基线核漏")
     v = stages.get("visual", {})
     bounds = v.get("visual", {})
     rate = v.get("requests", {}).get("types", {}).get("V", {}).get("q")
@@ -610,30 +662,39 @@ def calculate(plan, stages, calendar):
         if name not in stages:
             continue
         mass = weights if name == "stock" else plan["segments"][name]["layers"]
-        load = demand(stages[name], mass, visual, rate, stress=name == "stress")
+        load = demand(stages[name], mass, visual, rate)
         if not load:
             errors.append(name + " 缺有效完成")
             continue
         if load["coverage"] < 1:
             errors.append(name + " 分层缺口")
+        triggers = stages[name].get("visual_triggers")
+        if not triggers or triggers.get("missing_profile") or triggers.get("image_from_plan"):
+            errors.append(name + " 缺视觉触发证据")
         loads[name] = load
+        if name == "stress":
+            loads["high"] = demand(stages[name], mass, visual, rate, stress=True)
     shared = dict(
         sessions=pair,
         loads=loads,
         population=population,
         weights=weights,
         history=HISTORY,
-        assumed_visual_frequency=1,
-        revalidation_per_round=mutable,
+        visual_seconds_per_request=visual,
+        visual_basis="有主图且白名单槽在结构化与文本抽取后仍缺失，每件合并一次。按通过图像质量筛选前的上界预留。",
+        manual_review=manual,
+        retry_policy="同键同摘要两轮重做耗尽后转人工，不再自动重排。原 failed 和水位欠账保留。跨轮限次须另行验证。",
+        image_policy=dict(
+            recorded_source_versions=versioned,
+            proposed="有成功基线时按有序 URL 和源 cacheRefs 判版，新增或变更的输入在增量中只计一次",
+            limitation="源引用未变的外部换图不可发现。冷库差异另报，不能视作已建立基线。",
+        ),
+        revalidation_per_round=0,
         observed_gap_s=seconds(gap for s in stages.values() for gap in s["gaps"]),
         second_pair_contribution=0,
         calendar=calendar,
     )
 
-    def b(name):
-        return loads.get(name, {}).get("b")
-
-    bs, bd, stress = b("stock"), b("daily"), b("stress")
     worst = {}
     for name in ("stock", "daily", "stress", "insert", "burst"):
         for kind, stats in stages.get(name, {}).get("requests", {}).get("types", {}).items():
@@ -641,41 +702,91 @@ def calculate(plan, stages, calendar):
                 worst[kind] = max(worst.get(kind, 0), 1 / stats["q"])
     if not all(worst.get(k) for k in ("R_image", "R_text", "T")):
         errors.append("缺 R 纯文、带图或 T 的持续速率")
-    if stress and rate:
-        stress = max(stress, worst.get("R_text", 0), worst.get("R_image", 0), worst.get("T", 0) + 1 / rate)
-    shared.update(worst=worst, b_stock=bs, b_stress=stress)
+    shared["worst"] = worst
+    interval = plan["identity"].get("scan_interval", 0)
+    shared["rounds_per_day"] = max(2, ceil(DAY / interval)) if interval else 2
+    shared["redo_seconds_per_interruption"] = inter.get("repeated", 0) * (inter.get("slow") or 0)
+    if not calendar.get("backlog_source") or "carry" not in calendar or "extra_seconds" not in calendar:
+        errors.append("缺期初欠账与窗口外开销凭据")
+    if "stock" in stages:
+        disk = stages["stock"]["disk"]
+        n = max(1, stages["stock"]["unique"])
+        db = ceil(disk["growth"] * population / n)
+        images = ceil(disk["bundle"] * population / n)
+        backlog = ceil(scan.get("disk", {}).get("growth", 0) * population / plan["eligible"])
+        required = 2 * db + images + disk["wal_peak"] + backlog
+        shared["disk"] = dict(
+            db=db, rebuild=db, images=images, wal=disk["wal_peak"], backlog=backlog,
+            total=required, margin=disk["free"] - required,
+        )
+    measured = scenario(plan, stages, shared, errors, extrapolate=False)
+    shared.update(measured.pop("unit_costs"))
+    # Keep the previous policy visible as a counterfactual, with the corrected
+    # stock unit price. The 2nd cold scan is not a steady-state delta count.
+    mutable = ceil(population * plan["image_count"] / plan["eligible"])
+    daily = mutable * shared["rounds_per_day"] * shared["b_stock"] if shared["b_stock"] else None
+    shared["image_policy"]["legacy"] = dict(
+        items_per_round=mutable, S1_seconds=7 * daily if daily is not None else None, S2_seconds=daily,
+    )
+    spec = scenario(plan, stages, shared, errors, extrapolate=True)
+    spec["cards"] = dict(A100=2, L4=2)
+    spec["assumptions"] = [
+        "两组 9B/A100 + 4B/L4 同时可用，每组至少维持录制组吞吐，按商品均分，无额外 L4 加速。",
+        "仅将两端请求在途区间并集与 V 服务秒数折半，图床、单写等共享资源须能承载双流。",
+        "慢窗溢价、非请求耗时、扫描、重启、窗口外开销和已观测时延下限不折半。沿用同一会话交集假设。",
+    ]
+    return dict(inputs=shared, **measured, spec=spec)
+
+
+def scenario(plan, stages, inputs, errors, *, extrapolate):
+    errors = errors.copy()
+    if extrapolate:
+        errors.append("2 A100 + 2 L4 为条件外推，待用户裁定")
+    calendar = inputs["calendar"]
+    population = inputs["population"]
+    pair = inputs["sessions"]
+    scan = stages.get("scan", {})
+    rounds = scan.get("scans", [])
+    redo = inputs["redo_seconds_per_interruption"]
+    rounds_per_day = inputs["rounds_per_day"]
+    worst = inputs["worst"]
+    unit = "spec_b" if extrapolate else "b"
+
+    def b(name):
+        return inputs["loads"].get(name, {}).get(unit)
+
+    bs, bd, stress = b("stock"), b("daily"), b("high")
+    if stress:
+        service_v = inputs["loads"]["high"]["cost"]["V"]
+        peak = max(worst.get("R_text", 0), worst.get("R_image", 0), worst.get("T", 0) + service_v)
+        stress = max(stress, peak / 2 if extrapolate else peak)
     if all(x is not None for x in (bd, b("insert"), b("burst"))):
         bd = max(bd, b("insert"), b("burst"))
-    shared.update(b_daily=bd)
     F = max((r["F"] for r in rounds), default=None)
     projected = max((r["F"] * max(1, population / r["n"]) for r in rounds if r["n"]), default=None)
     P = max((r2["s"] - r1["s"] for r1, r2 in pairwise(rounds)), default=None)
-    base = pair["startup"]
-    redo = inter.get("repeated", 0) * (inter.get("slow") or 0)
     carry = calendar.get("carry", 0)
     extras = calendar.get("extra_seconds", {})
-    if not calendar.get("backlog_source"):
-        errors.append("缺期初欠账与窗口外开销凭据")
-    active_start = base or 0
     # Calibration trials already include their own inbox, retries, maintenance and WAL.
     # Only out-of-window overhead can appear here.
     cost = dict(
-        startup=active_start,
+        startup=pair["startup"] or 0,
         **{key: extras.get(key, 0) for key in ("maintenance", "retry", "blocking", "catchup", "close")},
     )
     interval = plan["identity"].get("scan_interval", 0)
-    rounds_per_day = max(2, ceil(DAY / interval)) if interval else 2
-    shared.update(rounds_per_day=rounds_per_day, redo_seconds_per_interruption=redo)
 
     def daily_parts(volume, per_item):
         return dict(
             **cost,
             full_scans=rounds_per_day * projected if projected else None,
             arrivals=(volume + carry) * per_item if per_item else None,
-            image_rechecks=rounds_per_day * mutable * bs if bs else None,
+            image_rechecks=0,
         )
 
     s2_errors = errors.copy()
+    for key in ("daily", "burst", "insert", "cycle"):
+        if key in inputs["manual_review"]:
+            s2_errors.append(key + " 终态失败待人工处理，逐条成功入账时限未证实")
     if not P or not projected or not interval or projected > P:
         s2_errors.append("缺可执行的相邻全扫周期，短间隔连扫不能证明时延上界")
     cycle = stages.get("cycle", {})
@@ -691,8 +802,8 @@ def calculate(plan, stages, calendar):
     def daily_schedule(volume, per_item):
         gaps = s2_errors.copy()
         T = None
-        if per_item and bs:
-            T = max(T0, retry_bound, (volume + carry) * per_item + mutable * bs) + sum(cost.values())
+        if per_item:
+            T = max(T0, retry_bound, (volume + carry) * per_item) + sum(cost.values())
             if pair["usable"] and pair["gap"]:
                 adjusted = session_wall(T, pair, redo, short=True)
                 if adjusted:
@@ -719,9 +830,9 @@ def calculate(plan, stages, calendar):
         controlled=observed,
         controlled_max_latency=observed_bound,
         cold_unsettled=scan.get("debt", {}).get("n"),
-        cold_replay_s=scan.get("debt", {}).get("n", 0) * bs if bs else None,
+        cold_replay_s=scan["debt"]["n"] * bs if scan and bs else None,
         unknown_since=rounds[-1]["s"] if rounds else None,
-        actual=daily_schedule(plan["segments"]["daily"]["count"], bd),
+        actual=daily_schedule(plan["segments"]["daily"]["count"], b("daily")),
         high=daily_schedule(1000, stress),
     )
     if projected and T and rounds:
@@ -744,7 +855,7 @@ def calculate(plan, stages, calendar):
         backfill=backfill,
         arrivals=(7000 + carry) * bd if bd else None,
         full_scans=7 * rounds_per_day * projected if projected else None,
-        image_rechecks=7 * rounds_per_day * mutable * bs if bs else None,
+        image_rechecks=0,
     )
     s1 = schedule(parallel, WEEK, pair, redo, errors.copy())
     s1.update(
@@ -761,42 +872,48 @@ def calculate(plan, stages, calendar):
             errors.copy(),
         ),
     )
-    if "stock" in stages:
-        disk = stages["stock"]["disk"]
-        n = max(1, stages["stock"]["unique"])
-        db = ceil(disk["growth"] * population / n)
-        images = ceil(disk["bundle"] * population / n)
-        backlog = ceil(scan.get("disk", {}).get("growth", 0) * population / plan["eligible"])
-        required = 2 * db + images + disk["wal_peak"] + backlog
-        shared["disk"] = dict(
-            db=db,
-            rebuild=db,
-            images=images,
-            wal=disk["wal_peak"],
-            backlog=backlog,
-            total=required,
-            margin=disk["free"] - required,
-        )
-    for scenario in (s1, s2):
-        scenario["wall_hours"] = scenario["wall"] / 3600 if scenario["wall"] is not None else None
-        scenario["basis"] = (
-            "、".join(scenario["evidence_gaps"])
-            if scenario["evidence_gaps"]
+    for result in (s1, s2):
+        result["wall_hours"] = result["wall"] / 3600 if result["wall"] is not None else None
+        result["basis"] = (
+            "、".join(result["evidence_gaps"])
+            if result["evidence_gaps"]
             else "按短会话保守墙钟与预算比对，S2 同时核 P + F + T"
         )
-    return dict(inputs=shared, S1=s1, S2=s2)
+    estimate = calendar.get("scan_estimate")
+    if not rounds and estimate:
+        # An operator-supplied cold round can illustrate the scale, never fill
+        # measured P/F, calendar gaps or the acceptance wall clock.
+        for field in ("rows", "seconds"):
+            value = estimate.get(field)
+            if type(value) not in (int, float) or not isfinite(value) or value <= 0:
+                raise ValueError("Invalid cold scan estimate")
+        cold_f = estimate["seconds"] * max(1, population / estimate["rows"])
+        for result, days in ((s1, 7), (s2, 1)):
+            if result["missing_parts"] == ["full_scans"]:
+                scans = days * rounds_per_day * cold_f
+                work = result["subtotal"] + scans
+                result["illustration"] = dict(
+                    F=cold_f, full_scans=scans, work=work, remaining=result["budget"] - work,
+                )
+        if "illustration" in s2 and interval and T:
+            latency = interval + cold_f + T
+            s2["illustration"].update(planned_P=interval, latency=latency, latency_margin=DAY - latency)
+    return dict(unit_costs=dict(b_stock=bs, b_daily=bd, b_stress=stress), S1=s1, S2=s2)
 
 
-def report(root, calendar_path):
+def report(root, calendar_path, profile_path=None):
     if sha(root / "plan.json") != (root / "plan.sha256").read_text().strip():
         raise ValueError("Timing plan digest mismatch")
     plan = read(root / "plan.json")
+    allowed = visual_slots(profile_path or root / "profile.json", plan["identity"]["profile"])
     calendar = read(calendar_path) if calendar_path else {}
     stages = {}
     for name in SIZES:
         folder = latest(root, name)
         if folder and (folder / "done.json").exists():
-            stages[name] = summarize(folder, plan["segments"][name])
+            stages[name] = summarize(
+                folder, plan["segments"][name], allowed=allowed, record_db=plan["identity"]["record_db"]
+            )
     output = calculate(plan, stages, calendar)
     output.update(
         stages=stages,
@@ -804,15 +921,19 @@ def report(root, calendar_path):
         formulas=dict(
             q="successful parsed requests / union(send, end) per class, input/output/pixel bins 512/128/50000",
             d="sum(layer weight * calls/item / q), d4=R_text+R_image, d9=T+V",
-            b="max(max(slowest 256+ success window, active/good, reweighted) + V batch seconds/good, d4, d9)",
-            W1="N*b_stock + (7*1000+carry)*b_daily + 7*rounds_per_day*(F + mutable*b_stock) + outside + gaps + redo",
-            W2="rounds_per_day*(F + mutable*b_stock) + (1000 + carry)*b_daily + outside + gaps + redo",
+            pV="layer-weighted (imaged items with any eligible missing slot + imaged unknowns) / all; high reserves 1",
+            b="max(direct + pV * V batch seconds/good, d4, d9); direct=max(slowest 256+, active/good, reweighted)",
+            spec_b="max(direct + extra_v - parallel_seconds/2, d4/2, d9/2); extrapolation only",
+            W1="N*b_stock + (7*1000+carry)*b_daily + 7*rounds_per_day*F + outside + gaps + redo",
+            W2="rounds_per_day*F + (1000 + carry)*b_daily + outside + gaps + redo",
             bound="P + F + T, L=D-F-T, short uses min usable and max simultaneous gap",
             restart="ceil(max(0,work-usable)/(usable-redo)), each adds gap + redo",
         ),
     )
     save(root / "cost.json", output)
-    for name in ("S1", "S2"):
-        r = output[name]
-        print(name, r["verdict"], "seconds", r["wall"], "margin", r["margin"], "gaps", r["evidence_gaps"])
+    for label, result in (("recorded", output), ("2A100+2L4", output["spec"])):
+        for name in ("S1", "S2"):
+            r = result[name]
+            print(label, name, r["verdict"], "subtotal", r["subtotal"], "wall", r["wall"], "margin", r["margin"])
+    print("gaps", output["spec"]["S2"]["evidence_gaps"])
     return output

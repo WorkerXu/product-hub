@@ -216,7 +216,11 @@ def smoke(args):
     assert insert["counts"]["failed"] == 5 and insert["counts"]["redo"] == 4
     assert insert["retries"]["rounds"] == {"1": 2, "2": 2} and insert["retries"]["recovered"] == 1
     assert 0 < insert["retries"]["active"] <= bill["S2"]["T_retry"] <= bill["S2"]["T"]
-    assert "insert 有未结失败或欠账" in bill["S2"]["evidence_gaps"]
+    assert "insert 有未结失败或欠账" not in bill["S1"]["evidence_gaps"]
+    assert bill["inputs"]["manual_review"]["insert"][0]["id"] == "mock-007"
+    assert any("insert 终态失败" in reason for reason in bill["S2"]["evidence_gaps"])
+    if args.source_image_versions:
+        assert [r["changes"] for r in bill["stages"]["cycle"]["scans"]] == [0, 2]
     assert bill["S1"]["verdict"] == bill["S2"]["verdict"] == "未证实"
     assert bill["S2"]["F"] > 0 and bill["S2"]["P"] > 0 and bill["S2"]["T"] > 0
     for metric in ("A8", "A9"):
@@ -232,7 +236,7 @@ def check_budget():
 
     layers = {"fixture": 600000}
     plan = dict(
-        identity=dict(fixture=False, scan_interval=43200),
+        identity=dict(fixture=False, scan_interval=43200, source_image_versions=True),
         eligible=600000,
         image_count=60,
         layers=layers,
@@ -253,8 +257,9 @@ def check_budget():
             spans=[],
             gaps=[],
             counts=Counter(examined=10, backlog_active=1, redo=1),
-            layers={"fixture": Counter(n=1, R_text=1, T=1)},
-            requests=dict(types=types),
+            layers={"fixture": Counter(n=4, R_text=4, T=4, V_reserved=2)},
+            visual_triggers=dict(n=4, merged=2),
+            requests=dict(types=types, gpu_busy_seconds={"4B": 20, "9B": 20}, overlap=10),
             disk=dict(growth=1, wal_peak=1, bundle=1, free=1000000),
         )
         for k in SIZES
@@ -279,15 +284,28 @@ def check_budget():
         census_source="sim",
         scan_basis="sim",
         backlog_source="sim",
+        carry=0,
+        extra_seconds={},
         visual_basis="sim",
         visual_input=40,
         visual_output=99,
     )
     cost = calculate(plan, stages, calendar)
-    assert cost["S1"]["wall"] == 600000 * 0.5 + 7000 * 0.5 + 14 * (30 + 60 * 0.5) + 1
-    assert cost["S2"]["wall"] == 2 * (30 + 60 * 0.5) + 1000 * 0.5 + 1
-    assert cost["S2"]["latency"] == 43200 + 30 + 1000 * 0.5 + 60 * 0.5 + 1
+    assert cost["S1"]["wall"] == 607000 * 0.375 + 14 * 30 + 1
+    assert cost["S2"]["wall"] == 2 * 30 + 1000 * 0.375 + 1
+    assert cost["S2"]["latency"] == 43200 + 30 + 1000 * 0.375 + 1
+    assert cost["spec"]["S2"]["wall"] == 2 * 30 + 1000 * 0.355 + 1
+    assert cost["spec"]["S1"]["verdict"] == cost["spec"]["S2"]["verdict"] == "未证实"
     assert cost["S1"]["verdict"] == cost["S2"]["verdict"] == "达标"
+    incomplete = {name: stage for name, stage in stages.items() if name != "scan"}
+    estimate = dict(calendar, scan_estimate=dict(rows=200000, seconds=10))
+    pending = calculate(plan, incomplete, estimate)
+    assert pending["S1"]["illustration"]["work"] == cost["S1"]["wall"]
+    assert pending["S2"]["illustration"]["latency"] == cost["S2"]["latency"]
+    for result in (pending, pending["spec"]):
+        assert result["S1"]["wall"] is None and result["S2"]["latency"] is None
+        assert result["S2"]["P"] is None and result["S2"]["F"] is None
+        assert result["S1"]["verdict"] == result["S2"]["verdict"] == "未证实"
     stages["scan"]["scans"][1]["s"] = 86001
     assert calculate(plan, stages, calendar)["S2"]["verdict"] == "超线"
     for field in ("sessions", "visual_basis"):
