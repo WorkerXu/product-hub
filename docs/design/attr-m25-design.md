@@ -1080,3 +1080,17 @@ python scripts/bench_m25_live_images.py \
 | **Step 4：统一前端 CSRF 封装、既有页面迁移与审核主队列** | `web/src/productIntelApiClient.ts`、`web/src/ProductIntelView.tsx`、`web/src/ModelServiceSettingsPanel.tsx`、`web/src/productIntelReviewTypes.ts`、`productIntelReviewApi.ts`、`ProductIntelReviewView.tsx`、`ProductIntelReviewRowDetail.tsx`、`desktop.css` | ① 实现共享 `productIntelApiClient.ts`（令牌读取/自动获取/续期/403 单次重试），迁移 `ProductIntelView.tsx`（28 处写）与 `ModelServiceSettingsPanel.tsx`（2 处写）全部调用点；② 实现「批量审核与发布」子页：6 分节、筛选排序、「待人抽查」徽章与筛选、异步四态与竞态防护、SWR 缓存与强制刷新、行展开 3–5 条图文并排（`no-referrer` + 原生 `loading="lazy"` + 坏图占位重试）、吸底批量操作栏（选填理由）与结构化拦截/409 冲突反馈。 | `cd web && pnpm typecheck && pnpm build` 零错零警告；既有页面写操作全部经共享封装携带 CSRF。 |
 | **Step 5：前端弹层闭环与维护态降级** | `web/src/ProductIntelReviewModals.tsx`、`ProductIntelReviewView.tsx`、`ProductIntelView.tsx`、`desktop.css` | 实现全部 Portal 弹层：精简概念选择器、新建概念（无低频开关、简短非空理由、相似提醒、品类/字段边界）、精确/估算发布与回滚预览弹窗（诚实估算横幅与新增概念样本估算标识）、202 后台进度轮询（清理与终态刷新分离）、等价校验失败差异展示与重试/回滚、历史版本弹窗、维护态横幅与浅/深主题宽/窄视口适配。 | `cd web && pnpm typecheck && pnpm build` 通过；全部弹层挂 `document.body` 无裁切。 |
 | **Step 6：自动化 E2E（含现有页面 CSRF 回归）、可复现性能、12 张无互斥截图与 M2 回归** | `tests/e2e/conftest.py`、`tests/fixtures/m25_synthetic_fixture.py`、`scripts/build_m25_perf_db.py`、`scripts/bench_m25_live_images.py`、`tests/e2e/test_m25_review_e2e.py`、`tests/e2e/test_product_intel_csrf_regression_e2e.py`、`tests/e2e/test_m25_review_perf.py` | ① 随测试注册全部 pytest 参数（零新依赖）；② 跑通 11 组真实浏览器 E2E（含现有页面全部写操作与清空 Cookie 自动续期回归）并逐张自查 12 张无互斥真实渲染截图；③ 在 2,111 合成基准库上跑通冷/热与最慢组合性能硬断言；④ 全量回归 M1/M2 pytest 与旧发布摘要，交付验收方（Sol）在授权侧执行逐套 A6/A7/A10/A12 与 S3–S5 两档阈值终验。 | 全部 pytest/E2E/性能断言通过、12 张无互斥真实截图逐张核查通过、`docs/attr-vocab/`、`docs/attr-spec.md` 与 `deploy` 仓零改动。 |
+
+## 11. 评审附加的实现与验收要求（GPT-6.1 Terra 第三次评审，2026-12-14）
+
+CSRF 范围按用户裁定，只覆盖属性中心，即 `/desktop/product-intel/*`、审核页，以及现有 ProductIntelView、ModelServiceSettingsPanel 共 30 处写调用。其他模块记入待办，在 M5 前处理。以下要求由实现方落实、验收方逐条核查：
+
+1. **代理与既有入口兼容**：§4.2「未经可信代理则 401」按路由边界实现。nginx 表中 `/mcp` 和 favicon 刻意清空了代理密钥，不能被全局 401 误伤。用真实 nginx 分别验证审核 API、WebSocket、MCP、favicon，以及伪造身份头。
+2. **CSRF 并发续期**：§4.4 的 GET 自动续期须覆盖以下情形：同时过期、响应乱序、多标签页、换账号、清空 Cookie、并发写。不得出现重试后误报成功，或重复提交。
+3. **指纹与实际输入同快照**：预览所用的 profile、候选、发布和商品数据，必须来自同一读快照。发布加锁后重算指纹时，不得使用过期的编译缓存。要逐表测试 INSERT、UPDATE、DELETE，以及迁移重跑、回滚和跨 profile 修改。
+4. **触发器与重算事务**：差额重算、失败回滚、恢复时，变更序号须随事务一起提交或回滚。任务进度会频繁更新 pi_jobs，可能导致预览频繁过期，这种情况也要覆盖。按规格完整复测 S3–S5，不能用局部测量代替。
+5. **新概念与账本**：覆盖多值命中与拒配、重复原子去重、原槽恢复、零成员声明组、失败恢复、历史版本重新启用，并逐组比对商品成员和 hitCount。
+6. **大批量预览**：抽样前的输入顺序必须稳定。页面要明确标出估算，并提示低频组可能未被抽中，不得把样本数显示成全量精确数。
+7. **审批分工与留痕**：验证以下情形——三类受限候选，以及分类缺失或异常时的处理；AI 批准后进入待人抽查；人工改判；批量操作的原子回滚；完整记录改判前后的决定。认证部署须隔离 AI 与人工的凭据和数据库写权限。
+8. **页面验收**：规格第 6 节要求的以下内容，都要由验收方自动化验证：队列、图文、批量操作、发布与回滚、四项速度指标、宽窄视口与浅深主题截图。
+
