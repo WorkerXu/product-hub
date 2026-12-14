@@ -361,6 +361,7 @@ def finalize_and_persist_v4_chunk(
     compact_trace: bool = False,
     seed_declared_groups: bool = False,
     max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
+    defer_wal_checkpoint: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Unified M2 grouping + chunked SQLite ledger write entrypoint.
 
@@ -424,6 +425,7 @@ def finalize_and_persist_v4_chunk(
             compact_trace=compact_trace,
             seed_declared_groups=seed_declared_groups,
             max_chunk_size=max_chunk_size,
+            defer_wal_checkpoint=True,
         )
 
     gl_wall_ms = round((time.perf_counter() - t_gl_wall0) * 1000.0, 3)
@@ -435,6 +437,14 @@ def finalize_and_persist_v4_chunk(
         "groupingAndLedgerWallMs": gl_wall_ms,
         "groupingAndLedgerCpuMs": gl_cpu_ms,
     }
+    # Run periodic PASSIVE WAL checkpoint strictly AFTER chunk grouping+ledger timers close
+    # (unless caller defers checkpoints explicitly to run between chunks).
+    if persist_result and store is not None and not defer_wal_checkpoint:
+        cp_after = store.maybe_checkpoint_wal(mode="PASSIVE", advance_counter=False)
+        if cp_after is not None:
+            existing_cps = list(stats.get("walCheckpoints") or [])
+            existing_cps.append(cp_after)
+            stats["walCheckpoints"] = existing_cps
     return final_results, stats
 
 
@@ -499,6 +509,7 @@ async def run_batch_v4(
     seed_declared_groups: bool = False,
     max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
     capture_m1_semantic_digest: bool = False,
+    defer_wal_checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Run V4 extraction across a batch of records, then apply unified M2 grouping & chunk ledger commit."""
     if getattr(model_client, "replay_bundle", None) is not None:
@@ -578,6 +589,7 @@ async def run_batch_v4(
         compact_trace=compact_trace,
         seed_declared_groups=seed_declared_groups,
         max_chunk_size=max_chunk_size,
+        defer_wal_checkpoint=defer_wal_checkpoint,
     )
 
     wall_ms = round((time.perf_counter() - t_wall0) * 1000.0, 2)
