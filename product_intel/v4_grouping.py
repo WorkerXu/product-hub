@@ -95,6 +95,21 @@ def extract_protected_tokens(
     return frozenset(found)
 
 
+def normalize_oov_evidence_surface(
+    ev: Mapping[str, Any],
+    *,
+    lexicon: Any,
+    attr_code: str,
+) -> str:
+    """Compute canonical R9.1 normalized surface for an OOV evidence entry via `lexicon.normalize`."""
+    raw_ns = str(ev.get("normalizedSurface") or "").strip()
+    raw_val = str(ev.get("rawValue") or ev.get("span") or "").strip()
+    src = raw_ns or raw_val
+    if not src:
+        return ""
+    return lexicon.normalize(src, attr_code=attr_code)
+
+
 def _passes_protected_feature_guard(
     *,
     attr_code: str,
@@ -149,6 +164,9 @@ def _topological_attr_order(attrs: list[dict[str, Any]] | tuple[dict[str, Any], 
                 _visit(p_code)
         ordered.append(attr)
 
+    for priority_code in ("category", "brand"):
+        if priority_code in by_code:
+            _visit(priority_code)
     for a in attrs:
         _visit(str(a["code"]))
     return ordered
@@ -1259,11 +1277,12 @@ def apply_v4_m2_grouping(
             pending_entries: list[dict[str, Any]] = []
             m2_filled_atoms: list[str] = []
             seen_pending_keys: set[str] = set()
+            scope_key_mv = format_scope_key(ordered_parents) if parents_complete else ""
             for ev in oov_by_attr.get(code, ()):
-                norm_surf = str(ev.get("normalizedSurface") or "").strip()
+                norm_surf = normalize_oov_evidence_surface(ev, lexicon=lex, attr_code=code)
                 raw_surf = str(ev.get("rawValue") or ev.get("span") or "").strip()
                 src_f = str(ev.get("sourceField") or "").strip()
-                if not norm_surf or not raw_surf:
+                if not norm_surf or not raw_surf or norm_surf in lex.placeholders:
                     continue
                 # Check brand-scoped then unscoped approved rule
                 matched_rule: CompiledApprovedRule | None = None
@@ -1318,7 +1337,11 @@ def apply_v4_m2_grouping(
                     code, "", norm_surf, category=category, source_field=src_f
                 ):
                     blocked_narrow = True
-                if blocked_narrow or (is_brand_scoped and not parents_complete):
+                if (
+                    blocked_narrow
+                    or (is_brand_scoped and not parents_complete)
+                    or m2_release.lookup_approved_rule(code, scope_key_mv, norm_surf) is not None
+                ):
                     continue
                 if norm_surf not in seen_pending_keys and not is_open_attr:
                     seen_pending_keys.add(norm_surf)
@@ -1704,7 +1727,7 @@ def apply_v4_m2_grouping(
         if attr_oovs and (not is_brand_scoped or can_apply_brand_scoped):
             oov_rule_hits: list[tuple[int, CompiledApprovedRule, dict[str, Any]]] = []
             for ev in attr_oovs:
-                ns = str(ev.get("normalizedSurface") or "").strip()
+                ns = normalize_oov_evidence_surface(ev, lexicon=lex, attr_code=code)
                 rs = str(ev.get("rawValue") or ev.get("span") or "").strip()
                 sf = str(ev.get("sourceField") or "").strip()
                 if not ns or not rs:
@@ -1947,11 +1970,11 @@ def apply_v4_m2_grouping(
         # 4c. Still missing -> evaluate unapproved OOV for internal pending group
         if attr_oovs and (not is_brand_scoped or (can_apply_brand_scoped and parents_complete)):
             # Only attach pending group when there is a single unambiguous normalized OOV surface
-            eligible_oovs: list[dict[str, Any]] = []
+            eligible_oovs: list[tuple[dict[str, Any], str, str]] = []
             seen_ns: set[str] = set()
             scope_key_cur = format_scope_key(ordered_parents) if parents_complete else ""
             for ev in attr_oovs:
-                ns = str(ev.get("normalizedSurface") or "").strip()
+                ns = normalize_oov_evidence_surface(ev, lexicon=lex, attr_code=code)
                 rs = str(ev.get("rawValue") or ev.get("span") or "").strip()
                 sf = str(ev.get("sourceField") or "").strip()
                 if not ns or not rs or ns in lex.placeholders:
@@ -1981,12 +2004,10 @@ def apply_v4_m2_grouping(
                     continue
                 if ns not in seen_ns:
                     seen_ns.add(ns)
-                    eligible_oovs.append(ev)
+                    eligible_oovs.append((ev, ns, rs))
 
             if len(eligible_oovs) == 1:
-                ev0 = eligible_oovs[0]
-                ns0 = str(ev0["normalizedSurface"]).strip()
-                rs0 = str(ev0.get("rawValue") or ev0.get("span") or ns0).strip()
+                _ev0, ns0, rs0 = eligible_oovs[0]
                 # Ensure pending key isn't already taken by an active approved rule in the same scope
                 if m2_release.lookup_approved_rule(code, scope_key_cur, ns0) is None:
                     groups_out[code] = _build_pending_oov_group_entry(
