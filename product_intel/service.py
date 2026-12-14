@@ -791,6 +791,8 @@ class ProductIntelService:
         wait_for_completion: bool = False,
     ) -> dict[str, Any]:
         old_job = self.store.get_job(job_id)
+        if old_job.get("v4Kind"):
+            raise ValueError("Use the V4 scheduler to resume this job")
         status = str(old_job.get("status") or "")
         if status not in ("paused", "cancelled", "failed"):
             raise ValueError(

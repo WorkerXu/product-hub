@@ -633,6 +633,7 @@ def create_product_intel_router(
                 offset=req.offset,
                 after_emitted_at=req.afterEmittedAt,
                 after_record_id=req.afterRecordId,
+                after_record_index=req.afterRecordIndex,
                 bypass_cache=req.bypassCache,
                 wait_for_completion=req.waitForCompletion,
                 trigger_source=req.triggerSource,

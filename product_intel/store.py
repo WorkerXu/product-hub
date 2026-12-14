@@ -1477,6 +1477,48 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
                     f"CREATE TRIGGER IF NOT EXISTS trg_seq_{table}_{event} AFTER {event} ON {table} BEGIN {sql} END"
                 )
 
+        # M3 is part of the same migration transaction as the M2.5 triggers.
+        # Inbox and stream metadata must never invalidate a release preview.
+        for table, additions in {
+            "pi_items": {
+                "v4_row_version": "INTEGER NOT NULL DEFAULT 0",
+                "v4_input_digest": "TEXT",
+                "v4_seen_revision": "TEXT",
+                "v4_seen_digest": "TEXT",
+            },
+            "pi_jobs": {"v4_kind": "TEXT", "v4_run_token": "TEXT", "v4_next_job_id": "TEXT"},
+        }.items():
+            columns = self._table_columns(conn, table)
+            for column, spec in additions.items():
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_v4_active_jobs ON pi_jobs(status,created_at,id)
+                      WHERE v4_kind IS NOT NULL AND status IN ('queued','running')""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pi_v4_inbox(
+            ticket_id TEXT NOT NULL, part_no INTEGER NOT NULL,
+            profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+            binding_id TEXT, kind TEXT NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL,
+            stream_key TEXT, record_id TEXT, round_id TEXT, job_id TEXT, block_no INTEGER,
+            PRIMARY KEY(ticket_id,part_no)) WITHOUT ROWID""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_v4_inbox_queue
+            ON pi_v4_inbox(profile_id,kind,created_at,ticket_id,part_no)""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_v4_inbox_debt
+            ON pi_v4_inbox(stream_key,record_id,kind) WHERE record_id IS NOT NULL""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_v4_inbox_watermark
+            ON pi_v4_inbox(stream_key,kind,created_at,ticket_id)""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_v4_inbox_round
+            ON pi_v4_inbox(round_id,kind) WHERE round_id IS NOT NULL""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_v4_inbox_job
+            ON pi_v4_inbox(job_id,block_no) WHERE job_id IS NOT NULL""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pi_v4_streams(
+            stream_key TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+            binding_id TEXT NOT NULL, dataset_name TEXT NOT NULL, rule_id TEXT, contract_json TEXT NOT NULL,
+            baseline_high_json TEXT, baseline_job_id TEXT, committed_after_json TEXT,
+            owner_job_id TEXT, scan_owner_id TEXT, scanned_round_id TEXT, settled_round_id TEXT,
+            next_due_at TEXT, wake_at TEXT) WITHOUT ROWID""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_v4_stream_binding
+            ON pi_v4_streams(profile_id,binding_id)""")
+
     @staticmethod
     def refresh_candidate_sections(conn, profile_id=None, batch_id=None):
         from .v4_review_vote import queue_section
@@ -5188,7 +5230,11 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
         keys = row.keys()
         resume_cursor_raw = row["resume_cursor_json"] if "resume_cursor_json" in keys else None
         job_params_raw = row["job_params_json"] if "job_params_json" in keys else None
+        extra = {}
+        if "v4_kind" in keys and row["v4_kind"]:
+            extra = {"v4Kind": row["v4_kind"], "nextJobId": row["v4_next_job_id"]}
         return {
+            **extra,
             "id": row["id"],
             "profileId": row["profile_id"],
             "datasetName": row["dataset_name"],
@@ -5300,10 +5346,12 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
             return self.get_job(job_id)
         params.append(job_id)
         with self._lock, closing(self._connect()) as conn, conn:
-            conn.execute(f"UPDATE pi_jobs SET {', '.join(sets)} WHERE id = ?", params)
+            updated = conn.execute(f"UPDATE pi_jobs SET {', '.join(sets)} WHERE id = ? AND v4_kind IS NULL", params)
             row = conn.execute("SELECT * FROM pi_jobs WHERE id = ?", (job_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Job not found: {job_id}")
+            if updated.rowcount != 1:
+                raise ValueError("V4 jobs require a conditional checkpoint")
             result = self._row_to_job(row)
         self._notify("job_updated", job_id, {"status": result["status"]})
         return result

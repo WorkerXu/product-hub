@@ -31,6 +31,8 @@ import uuid
 from geefox_actuator.models.events import utc_now_iso
 from product_intel.store import ProductIntelStore, alias_differs_from_canon
 from product_intel.v4_m2_release import CompiledM2Release
+from product_intel import v4_checkpoint
+from product_intel.v4_jobs import Conflict, encode
 
 
 DEFAULT_MAX_CHUNK_SIZE = 32
@@ -304,11 +306,21 @@ def _commit_single_chunk(
     inject_error_hook: Callable[[sqlite3.Connection], None] | None = None,
     allow_maintenance_job_id: str | None = None,
     defer_wal_checkpoint: bool = False,
+    checkpoint: v4_checkpoint.Checkpoint | None = None,
 ) -> dict[str, Any]:
     """Commit ONE chunk (≤ 32 items) inside a single `BEGIN IMMEDIATE` transaction."""
     t_wall0 = time.perf_counter()
     t_cpu0 = time.process_time()
-    now = utc_now_iso()
+
+    progress = {}
+    if checkpoint is not None:
+        if seed_declared_groups or allow_maintenance_job_id or len(chunk_items) > DEFAULT_MAX_CHUNK_SIZE:
+            raise ValueError("One ordinary checkpoint requires one block of at most 32")
+        with store._borrow_readonly_conn() as reader:
+            receipt = v4_checkpoint.confirmation(reader, checkpoint)
+            if receipt:
+                return receipt
+        checkpoint = checkpoint.recheck()
 
     item_keys: list[str] = []
     for entry in chunk_items:
@@ -333,7 +345,19 @@ def _commit_single_chunk(
         conn = store.get_v4_writer_conn()
         conn.execute("BEGIN IMMEDIATE")
         try:
+            now = utc_now_iso()
             store._check_profile_maintenance_conn(conn, profile_id, allow_job_id=allow_maintenance_job_id)
+            if allow_maintenance_job_id:
+                owner = conn.execute("SELECT maintenance_job_id FROM pi_profiles WHERE id=?", (profile_id,)).fetchone()
+                if not owner or owner[0] != allow_maintenance_job_id:
+                    raise Conflict("Maintenance ownership lost")
+            if checkpoint is not None:
+                receipt = v4_checkpoint.confirmation(conn, checkpoint)
+                if receipt:
+                    conn.rollback()
+                    return receipt
+                state = v4_checkpoint.validate(conn, checkpoint, profile_id, profile_version, m2_release, chunk_items)
+                unique_item_keys = [entry["itemKey"] for entry in chunk_items]
             group_total_deltas: dict[tuple[str, str], int] = defaultdict(int)
 
             # Seed pi_v4_group_totals once per profile from any pre-existing groups (e.g. route anchors / imported vocab)
@@ -355,7 +379,7 @@ def _commit_single_chunk(
                     )
                 store._v4_ensured_totals_profiles.add(profile_id)
 
-            if m2_release is not None:
+            if m2_release is not None and checkpoint is None:
                 rel_cache_key = (profile_id, m2_release.release_id)
                 if seed_declared_groups or rel_cache_key not in store._v4_ensured_releases:
                     _ensure_release_and_declared_groups_conn(
@@ -687,6 +711,7 @@ def _commit_single_chunk(
                         item_write_ops.append(
                             {
                                 "mode": "update_failed_attempt_only",
+                                "entry": entry,
                                 "id": prev_item["id"],
                                 "itemKey": ik,
                                 "error": err_str,
@@ -928,11 +953,13 @@ def _commit_single_chunk(
 
             for op in final_op_by_key.values():
                 mode = op["mode"]
+                entry = op["entry"]
+                value = entry.get("inputDigest") if checkpoint else None
+                seen = encode(entry.get("sourceRevision")) if checkpoint else None
                 if mode == "update_failed_attempt_only":
-                    failed_attempt_rows.append((op["error"], now, now, op["id"]))
+                    failed_attempt_rows.append((seen, value, op["error"], now, now, op["id"]))
                     continue
 
-                entry = op["entry"]
                 res = entry["result"]
                 field_texts = entry.get("fieldTexts") or {}
                 images = entry.get("images") or []
@@ -953,7 +980,7 @@ def _commit_single_chunk(
                             op["itemKey"],
                             res.get("sourceDataset") or None,
                             res.get("recordId") or None,
-                            source_revision,
+                            None if checkpoint else source_revision,
                             input_text,
                             _compact_json(images),
                             _compact_json(field_texts),
@@ -964,6 +991,8 @@ def _commit_single_chunk(
                             now,
                             now,
                             now,
+                            seen,
+                            value,
                         )
                     )
                 else:
@@ -997,6 +1026,9 @@ def _commit_single_chunk(
                             now,
                             now,
                             now,
+                            seen,
+                            value,
+                            value,
                         )
                     )
 
@@ -1004,7 +1036,9 @@ def _commit_single_chunk(
                 conn.executemany(
                     """
                     UPDATE pi_items
-                    SET last_attempt_status = 'failed',
+                    SET v4_row_version = v4_row_version + 1,
+                        v4_seen_revision = ?, v4_seen_digest = ?,
+                        last_attempt_status = 'failed',
                         last_attempt_error = ?,
                         last_attempt_at = ?,
                         updated_at = ?
@@ -1024,9 +1058,12 @@ def _commit_single_chunk(
                         matched_node_path_json, trace_json, content_hash, image_triggered,
                         status, error_message, last_success_release_id,
                         last_attempt_status, last_attempt_error, last_attempt_at,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'FAILED', NULL, '{}', '{}', '[]', '[]', ?, ?, 0, 'failed', ?, NULL, 'failed', ?, ?, ?, ?)
+                        created_at, updated_at, v4_row_version, v4_seen_revision, v4_seen_digest
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'FAILED', NULL, '{}', '{}', '[]', '[]', ?, ?, 0, 'failed', ?, NULL, 'failed', ?, ?, ?, ?, 1, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
+                        v4_row_version = v4_row_version + 1,
+                        v4_seen_revision = excluded.v4_seen_revision,
+                        v4_seen_digest = excluded.v4_seen_digest,
                         profile_version = excluded.profile_version,
                         source_revision = excluded.source_revision,
                         input_text = excluded.input_text,
@@ -1045,8 +1082,16 @@ def _commit_single_chunk(
                 )
 
             if upsert_ok_rows:
+                # A maintenance projection is not a new extraction attempt.
+                attempt_fields = "" if allow_maintenance_job_id else """
+                        v4_seen_revision = excluded.v4_seen_revision,
+                        v4_seen_digest = excluded.v4_seen_digest,
+                        v4_input_digest = excluded.v4_input_digest,
+                        last_attempt_status = 'completed',
+                        last_attempt_error = NULL,
+                        last_attempt_at = excluded.last_attempt_at,"""
                 conn.executemany(
-                    """
+                    f"""
                     INSERT INTO pi_items (
                         id, profile_id, profile_version, item_key, source_dataset, source_record_id,
                         source_revision, input_text, input_images_json, bound_fields_json,
@@ -1055,9 +1100,10 @@ def _commit_single_chunk(
                         matched_node_path_json, trace_json, content_hash, image_triggered,
                         status, error_message, last_success_release_id,
                         last_attempt_status, last_attempt_error, last_attempt_at,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, 'completed', NULL, ?, 'completed', NULL, ?, ?, ?)
+                        created_at, updated_at, v4_row_version, v4_seen_revision, v4_seen_digest, v4_input_digest
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, 'completed', NULL, ?, 'completed', NULL, ?, ?, ?, 1, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
+                        v4_row_version = v4_row_version + 1,
                         profile_version = excluded.profile_version,
                         source_dataset = excluded.source_dataset,
                         source_record_id = excluded.source_record_id,
@@ -1077,13 +1123,14 @@ def _commit_single_chunk(
                         status = 'completed',
                         error_message = NULL,
                         last_success_release_id = excluded.last_success_release_id,
-                        last_attempt_status = 'completed',
-                        last_attempt_error = NULL,
-                        last_attempt_at = excluded.last_attempt_at,
+                        {attempt_fields}
                         updated_at = excluded.updated_at
                     """,
                     upsert_ok_rows,
                 )
+
+            if checkpoint is not None:
+                progress = v4_checkpoint.advance(conn, checkpoint, state, chunk_items, utc_now_iso())
 
             # Optional test hook for deterministic in-chunk rollback verification
             if inject_error_hook is not None:
@@ -1112,6 +1159,7 @@ def _commit_single_chunk(
     )
 
     out_stats: dict[str, Any] = {
+        **progress,
         "committedItems": len(chunk_items),
         "newGroupsCreated": new_groups_created,
         "newAliasesCreated": new_aliases_created,
@@ -1139,6 +1187,7 @@ def commit_v4_chunk(
     inject_error_hook: Callable[[sqlite3.Connection], None] | None = None,
     allow_maintenance_job_id: str | None = None,
     defer_wal_checkpoint: bool = False,
+    checkpoint: v4_checkpoint.Checkpoint | None = None,
 ) -> dict[str, Any]:
     """Commit V4 grouped items to SQLite in atomic chunks of at most `max_chunk_size` (default 32).
 
@@ -1152,7 +1201,7 @@ def commit_v4_chunk(
             "itemKey": <optional str>,
         }
     """
-    if not items and not (seed_declared_groups and m2_release is not None):
+    if checkpoint is None and not items and not (seed_declared_groups and m2_release is not None):
         return {
             "committedItems": 0,
             "newGroupsCreated": 0,
@@ -1164,13 +1213,16 @@ def commit_v4_chunk(
             "ledgerCommitCpuMs": 0.0,
         }
 
-    cap = max(1, int(max_chunk_size))
-    if not items:
+    cap = min(DEFAULT_MAX_CHUNK_SIZE, max(1, int(max_chunk_size)))
+    if checkpoint is not None and (len(checkpoint.positions) > cap or len(items) > cap):
+        raise ValueError("Cannot split a checkpoint")
+    if not items or checkpoint is not None:
         return _commit_single_chunk(
             store,
             profile_id=profile_id,
             profile_version=profile_version,
-            chunk_items=[],
+            chunk_items=list(items),
+            checkpoint=checkpoint,
             m2_release=m2_release,
             compact_trace=compact_trace,
             seed_declared_groups=seed_declared_groups,
