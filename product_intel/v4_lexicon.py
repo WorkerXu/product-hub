@@ -232,6 +232,54 @@ def resolve_lexicon_dir(
     return (search_roots[0] / p).resolve() if search_roots else p.resolve()
 
 
+def _verify_manifest(bundle_dir, manifest):
+    hashes = {}
+    files = manifest.get("files") if isinstance(manifest, Mapping) else None
+    if isinstance(files, Mapping):
+        for fname, meta in files.items():
+            path = bundle_dir / str(fname)
+            expected = str(meta.get("sha256") or "").strip() if isinstance(meta, Mapping) else ""
+            if not path.is_file():
+                raise V4LexiconError(f"Manifest file missing on disk: {path}")
+            actual = _file_sha256(path)
+            hashes[str(fname)] = actual
+            if expected and actual != expected:
+                raise V4LexiconError(f"SHA-256 mismatch for {fname}: expected {expected}, got {actual}")
+    return hashes
+
+
+@lru_cache(maxsize=4)
+def _brand_labels(directory, signature):
+    manifest = directory / "manifest.json"
+    if manifest.is_file():
+        _verify_manifest(directory, json.loads(manifest.read_bytes()))
+    source = json.loads((directory / "concepts.json").read_bytes())
+    retired = {
+        (item.get("concept_id") or item.get("conceptId")) if isinstance(item, dict) else item
+        for item in source.get("retired_concepts") or []
+    }
+    labels = {
+        item["concept_id"]: item["canonical_name"].strip()
+        for item in source["concepts"]
+        if "brand" in item.get("applicable_attrs", []) and item["concept_id"] not in retired
+    }
+    return source["version"], MappingProxyType(labels)
+
+
+def review_brand_labels(configured_path, snapshot):
+    """Read display names only on a cold queue. Decisions still require full compilation."""
+    directory = resolve_lexicon_dir(snapshot.get("lexiconDir") or configured_path)
+    if not directory:
+        raise V4LexiconError("Missing review lexicon")
+    manifest = directory / "manifest.json"
+    signature = _file_sha256(manifest if manifest.is_file() else directory / "concepts.json")
+    version, labels = _brand_labels(directory, signature)
+    if (snapshot.get("lexiconManifestSha256", signature) != signature
+            or snapshot.get("lexiconVersion", version) != version):
+        raise V4LexiconError("Release lexicon mismatch")
+    return labels
+
+
 class V4PublicLexicon:
     """In-memory index over an official v3 public lexicon bundle (zero hardcoded domain terms)."""
 
@@ -255,20 +303,8 @@ class V4PublicLexicon:
         if not self.version:
             raise V4LexiconError("concepts.json missing 'version'")
 
-        self.file_sha256s: dict[str, str] = {}
         self.manifest_sha256: str = _file_sha256(manifest_path) if manifest_path.is_file() else _file_sha256(concepts_path)
-        if verify_sha256 and isinstance(manifest_doc, Mapping):
-            files_map = manifest_doc.get("files")
-            if isinstance(files_map, Mapping):
-                for fname, meta in files_map.items():
-                    fpath = self.bundle_dir / str(fname)
-                    exp = str((meta or {}).get("sha256") or "").strip() if isinstance(meta, Mapping) else ""
-                    if not fpath.is_file():
-                        raise V4LexiconError(f"Manifest file missing on disk: {fpath}")
-                    actual = _file_sha256(fpath)
-                    self.file_sha256s[str(fname)] = actual
-                    if exp and actual != exp:
-                        raise V4LexiconError(f"SHA-256 mismatch for {fname}: expected {exp}, got {actual}")
+        self.file_sha256s = _verify_manifest(self.bundle_dir, manifest_doc) if verify_sha256 else {}
 
         # 1. Normalization config (R9.1) + rule registry + R3.2 placeholders + R2.2 attr_matrix
         algo = norm_doc.get("normalization_algorithm")

@@ -865,6 +865,12 @@ def export_v4_snapshot_from_store(store: ProductIntelStore, profile_id: str, *, 
         with closing(store._open_readonly_conn()) as ro:
             ro.execute("BEGIN")
             return export_v4_snapshot_from_store(store, profile_id, conn=ro)
+    bundle = _read_profile_bundle(conn, profile_id)
+    bundle["digests"] = compute_bundle_digests(bundle)
+    return bundle
+
+
+def _read_profile_bundle(conn, profile_id):
     prof_row = conn.execute("SELECT * FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
     if prof_row is None:
         raise KeyError(f"Profile not found: {profile_id}")
@@ -1022,11 +1028,27 @@ def export_v4_snapshot_from_store(store: ProductIntelStore, profile_id: str, *, 
         "branches": branches,
         "vocabGroups": vocab_groups,
     }
-    computed = compute_bundle_digests(bundle)
-    bundle["digests"] = computed
     if v4_meta.get("digests"):
         bundle["publishedDigests"] = deepcopy(v4_meta["digests"])
     return bundle
+
+
+def review_display_attributes(conn, profile_id):
+    """Match the first effective branch used by the queue without building extraction indexes."""
+    bundle = _read_profile_bundle(conn, profile_id)
+    root = bundle["rootAttributes"]
+    route = next((
+        a for a in root if a["groupingConfig"].get("archetype") == "route"
+        or isinstance(a["parseConfig"].get("routeConfig"), dict)
+    ), None)
+    if not route:
+        raise V4ProfileValidationError(f"Profile '{profile_id}' has no route attribute.")
+    attrs = {}
+    for branch in sorted(bundle["branches"], key=lambda b: (b["sortOrder"], b["routeCanonicalName"])):
+        if not branch["terminal"]:
+            for attr in _expand_branch_effective_attrs(root, branch, route["code"]):
+                attrs.setdefault(attr["code"], attr)
+    return attrs, bundle["globalConfig"].get("publicLexiconPath")
 
 
 def load_v4_profile_from_store(

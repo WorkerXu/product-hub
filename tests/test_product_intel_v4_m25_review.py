@@ -8,8 +8,10 @@ import json
 import time
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.product_intel_routes import create_product_intel_router
 from test_product_intel_v4_m2_phase_c import (
     _make_item_entry,
     _setup_synth_env,
@@ -626,6 +628,24 @@ def test_t5_concurrent_snapshot_and_publish(tmp_path, monkeypatch):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(publish, [1, 2])) == [200, 409]
+
+
+def test_queue_cold_labels_match_compiled_release(tmp_path):
+    store, pid, *_ = setup(tmp_path)
+    service = ProductIntelService(store.data_dir)
+    app = FastAPI()
+    app.include_router(create_product_intel_router(service))
+    with TestClient(app) as tc:
+        params = dict(profileId=pid, includeSamples=False)
+        service.clear_v4_caches()
+        cold = ok(tc.get(API + "/candidates", params=params))
+        assert cold["candidates"][0]["brandLabel"] == "星辉"
+        assert not service._profile_cache
+        service.warm_review_caches()
+        assert service._profile_cache
+        assert cold == ok(tc.get(API + "/candidates", params=params))
+    service.store.close()
+    store.close()
 
 
 def test_t6_shared_cache_eviction(tmp_path):
