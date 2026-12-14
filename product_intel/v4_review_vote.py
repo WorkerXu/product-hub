@@ -27,7 +27,8 @@ Implements M2 design §6.1 and attr-spec §§1.2, 5, 7:
 from __future__ import annotations
 
 import asyncio
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
+from threading import RLock
 from contextlib import closing
 from dataclasses import dataclass
 import difflib
@@ -334,28 +335,33 @@ def _select_display_surfaces(
     return tuple(ordered[:max_surfaces])
 
 
-_TARGET_INDEX_CACHE: dict[tuple[str, str, int], dict[tuple[str, str], tuple[_IndexedTargetConcept, ...]]] = {}
+_TARGET_INDEX_LOCK = RLock()
+_TARGET_INDEX_CACHE = OrderedDict()
 
 
-def _get_release_target_index(
-    m2_release: CompiledM2Release,
-) -> dict[tuple[str, str], tuple[_IndexedTargetConcept, ...]]:
-    """Build (and cache) a per-(attr_code, rep_brand) target concept index with folded equivalent surfaces."""
-    cache_key = (m2_release.release_digest, m2_release.lexicon_manifest_sha256, len(m2_release.lexicon.concepts))
-    cached = _TARGET_INDEX_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+def _get_release_target_index(m2_release: CompiledM2Release):
+    key = (m2_release.release_digest, m2_release.lexicon_manifest_sha256,
+           tuple(m2_release.profile_concepts_by_id))
+    with _TARGET_INDEX_LOCK:
+        if key not in _TARGET_INDEX_CACHE:
+            _TARGET_INDEX_CACHE[key] = _build_target_index(m2_release)
+            if len(_TARGET_INDEX_CACHE) > 8:
+                _TARGET_INDEX_CACHE.popitem(last=False)
+        _TARGET_INDEX_CACHE.move_to_end(key)
+        return _TARGET_INDEX_CACHE[key]
 
+
+def _build_target_index(m2_release: CompiledM2Release):
     lex = m2_release.lexicon
     members_by_rep: dict[str, list[str]] = defaultdict(list)
-    for cid in sorted(lex.concepts.keys()):
+    for cid in sorted(lex.concepts.keys() | m2_release.profile_concepts_by_id.keys()):
         rcid = m2_release.resolve_representative_concept_id(cid) or cid
         members_by_rep[rcid].append(cid)
 
     # Group representative concepts by (attr_code, rep_brand_or_empty)
     buckets: dict[tuple[str, str], list[_IndexedTargetConcept]] = defaultdict(list)
     for rcid, member_cids in sorted(members_by_rep.items()):
-        rent = lex.concepts.get(rcid)
+        rent = m2_release.resolve_concept(rcid)
         if rent is None:
             continue
         member_order = [rcid, *[m for m in member_cids if m != rcid]]
@@ -363,7 +369,7 @@ def _get_release_target_index(
         raw_surfaces: list[str] = []
         seen_raw: set[str] = set()
         for mcid in member_order:
-            ment = lex.concepts.get(mcid)
+            ment = (m2_release.profile_concepts_by_id.get(mcid) or lex.concepts.get(mcid))
             if ment is None:
                 continue
             if ment.canonical_label:
@@ -415,9 +421,6 @@ def _get_release_target_index(
                 buckets[(attr_code, bkey)].append(indexed)
 
     frozen = {k: tuple(v) for k, v in buckets.items()}
-    if len(_TARGET_INDEX_CACHE) >= 8:
-        _TARGET_INDEX_CACHE.clear()
-    _TARGET_INDEX_CACHE[cache_key] = frozen
     return frozen
 
 
@@ -1328,7 +1331,7 @@ def adjudicate_vote_pair(
 
     if not agreed_target:
         return "disagree", {"reasons": ["target:missing_target_concept_id"], "disagreeCategories": ["target"]}
-    target_ent = lex.concepts.get(agreed_target)
+    target_ent = m2_release.resolve_concept(agreed_target)
     if target_ent is None:
         return "disagree", {"reasons": [f"target:unknown_target_concept:{agreed_target}"], "disagreeCategories": ["target"]}
     if agreed_attr and agreed_attr not in target_ent.attributes:
@@ -1470,6 +1473,7 @@ def import_votes_to_store(
     not_found: list[str] = []
 
     with store._lock, closing(store._connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         store._check_profile_maintenance_conn(conn, profile_id)
         if all_cids:
             found_rows: list[Any] = []
@@ -1546,6 +1550,7 @@ def import_votes_to_store(
                     json.dumps(v9_eff, ensure_ascii=False, separators=(",", ":")) if v9_eff is not None else None,
                     json.dumps(v4_eff, ensure_ascii=False, separators=(",", ":")) if v4_eff is not None else None,
                     v_status,
+                    queue_section({"voteStatus": v_status, "voteDetail": v_detail, "suggestedAction": sugg_act}),
                     json.dumps(v_detail, ensure_ascii=False, separators=(",", ":")),
                     sugg_act,
                     sugg_cid,
@@ -1564,7 +1569,7 @@ def import_votes_to_store(
                 UPDATE pi_v4_review_candidate
                 SET vote_9b_json = ?,
                     vote_4b_json = ?,
-                    vote_status = ?,
+                    vote_status = ?, queue_section = ?, row_version = row_version + 1,
                     vote_detail_json = ?,
                     suggested_action = ?,
                     suggested_target_concept_id = ?,
@@ -1643,10 +1648,21 @@ def _is_cross_brand_or_multi_target(cand: Mapping[str, Any]) -> bool:
     if gtype in ("cross_brand_confusion", "same_brand_multi_target"):
         return True
     reasons = vd.get("reasons") or ()
+    if not isinstance(reasons, (list,tuple)):
+        return False
     return any(
         str(r).startswith("cross_brand_confusion") or str(r).startswith("same_brand_multi_target")
         for r in reasons
     )
+
+
+def queue_section(cand: Mapping[str, Any]) -> str:
+    if _is_cross_brand_or_multi_target(cand):
+        return "cross_brand_or_multi"
+    status = cand.get("voteStatus")
+    if status == "agree":
+        return "agree_approve" if _is_agree_approve(cand) else "agree_reject"
+    return status if status in ("screened_out", "disagree") else "abstain"
 
 
 def _is_agree_approve(cand: Mapping[str, Any]) -> bool:

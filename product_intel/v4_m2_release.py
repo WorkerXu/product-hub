@@ -30,7 +30,8 @@ from pathlib import Path
 import re
 from typing import Any, Mapping
 
-from product_intel.v4_lexicon import V4PublicLexicon, resolve_lexicon_dir
+from types import MappingProxyType
+from product_intel.v4_lexicon import V4ConceptEntry, V4PublicLexicon, resolve_lexicon_dir, load_v4_public_lexicon
 
 KEY_ENCODING_VERSION = "v4_m2_key.v1"
 RELEASE_SCHEMA_VERSION = "v4_m2_release.v1"
@@ -125,12 +126,18 @@ class CompiledM2Release:
     rules_first_char_index: Mapping[tuple[str, str], Mapping[str, tuple[tuple[int, CompiledApprovedRule], ...]]]
     declared_groups: tuple[CompiledDeclaredGroup, ...]
     protected_feature_res: Mapping[str, tuple[re.Pattern[str], ...]]
+    profile_concepts_by_id: Mapping[str, V4ConceptEntry]
+    profile_rule_surfaces: frozenset[tuple[str, str]]
     brand_only_allowed_brands: Mapping[tuple[str, str], frozenset[str]] = None  # type: ignore[assignment]
     brand_only_surfaces_by_concept: Mapping[tuple[str, str], frozenset[str]] = None  # type: ignore[assignment]
     declared_group_keys: frozenset[tuple[str, str, str]] = frozenset()
     allowed_equivalence_exceptions: tuple[tuple[str, str], ...] = ()
     cross_attr_collisions: tuple[Mapping[str, Any], ...] = ()
     r65_rule_sha256: str | None = None
+
+    def resolve_concept(self, concept_id: str | None) -> V4ConceptEntry | None:
+        rep = self.resolve_representative_concept_id(concept_id)
+        return (self.lexicon.concepts.get(rep) or self.profile_concepts_by_id.get(rep)) if rep else None
 
     def resolve_representative_concept_id(self, concept_id: str | None) -> str | None:
         if not concept_id:
@@ -302,6 +309,8 @@ def compile_and_validate_equivalence_table(
     """
     direct_map: dict[str, str] = {}
     for old_id, rep_id in raw_pairs:
+        if old_id.startswith("pconcept_") or rep_id.startswith("pconcept_"):
+            raise V4M2ReleaseError("Profile concepts cannot participate in equivalence.")
         if not old_id or not rep_id:
             raise V4M2ReleaseError(f"Equivalence entry has empty concept ID: ({old_id!r}, {rep_id!r})")
         if old_id == rep_id:
@@ -436,6 +445,66 @@ def _resolve_relative_path(raw_path: str | Path, *, base_dir: Path | None) -> Pa
     return (base_dir / p).resolve() if base_dir is not None else p.resolve()
 
 
+def series_blocked(lex, value, brand):
+    if not lex.has_r65:
+        return False
+    from .v4_review_miner import _is_numeric_size_or_model_shape
+
+    norm = lex.normalize(value, attr_code="series")
+    shapes = tuple((ac, r.validation_regex) for ac, r in lex.open_value_rules.items() if r.eval_bucket == "A4")
+    return (
+        lex.is_placeholder(value)
+        or lex.is_r65_non_series(value, brand_concept_id=brand)[0]
+        or lex.lookup("brand", value).matched
+        or bool(_is_numeric_size_or_model_shape(norm, "", shapes))
+    )
+
+
+def profile_concept_entry(pc, lex, profile, eq):
+    from .v4_grouping import _attr_granularity
+
+    cid, ac = pc["conceptId"], pc["attrCode"]
+    name, brand = pc["canonicalName"], pc.get("brandScope") or ""
+    norm = lex.normalize(name, attr_code=ac)
+    cats = tuple(pc.get("applicableCategories") or ())
+    if not cid.startswith("pconcept_") or not norm or pc.get("normalizedCanonicalName", norm) != norm:
+        raise V4M2ReleaseError("Invalid profile concept identity.")
+    if ac in ("category", "brand", "color") or ac in lex.open_value_rules or not cats:
+        raise V4M2ReleaseError("disallowed_new_concept_attr")
+    if profile:
+        for cat in cats:
+            branch = profile.branches_by_category.get(cat)
+            attr = branch.effective_attrs_by_code.get(ac) if branch else None
+            if not attr or pc.get("granularity") != _attr_granularity(attr):
+                raise V4M2ReleaseError("Invalid profile concept attribute, category or granularity.")
+            if "brand" in attr.get("scopeAttrCodes", []) and not brand:
+                raise V4M2ReleaseError("Missing profile concept brand.")
+    elif not any(ac in e.attributes for e in lex.concepts.values()):
+        raise V4M2ReleaseError("disallowed_new_concept_attr")
+    if ac == "series" and not brand:
+        raise V4M2ReleaseError("Missing profile concept brand.")
+    if brand and (
+        brand not in lex.concepts or "brand" not in lex.concepts[brand].attributes or eq.get(brand, brand) != brand
+    ):
+        raise V4M2ReleaseError("Invalid profile concept brand.")
+    for rc in lex.retired_surface_index.get((ac, norm), ()):
+        scopes = rc.get("brand_scope") or []
+        if not scopes or not brand or brand in {eq.get(b, b) for b in scopes}:
+            raise V4M2ReleaseError("retired_concept_resurrection_blocked: " + _canonical_json(dict(rc)))
+    for ent in lex.concepts.values():
+        if ac not in ent.attributes or (
+            brand and ent.brand_scopes and brand not in {eq.get(b, b) for b in ent.brand_scopes}
+        ):
+            continue
+        if any(lex.normalize(s, attr_code=ac) == norm for s in (ent.canonical_label, *ent.surfaces)):
+            raise V4M2ReleaseError("duplicate_concept_exists: " + ent.concept_id)
+    if ac == "series" and series_blocked(lex, name, brand):
+        raise V4M2ReleaseError("r65_non_series_blocked")
+    return V4ConceptEntry(
+        cid, name, (ac,), cats, (brand,) if brand else (), bool(brand), False, None, None, (), None, (), (name,)
+    )
+
+
 def compile_m2_release(
     release_doc: Mapping[str, Any],
     *,
@@ -467,7 +536,7 @@ def compile_m2_release(
     if lexicon is None:
         if lex_dir_raw:
             resolved_lex_dir = _resolve_relative_path(str(lex_dir_raw), base_dir=base_path)
-            lex = V4PublicLexicon(resolved_lex_dir, verify_sha256=True)
+            lex = load_v4_public_lexicon(resolved_lex_dir, verify_sha256=True)
         elif profile is not None and getattr(profile, "lexicon", None) is not None:
             lex = profile.lexicon
         else:
@@ -571,6 +640,18 @@ def compile_m2_release(
     # 3. Validate parent dependency DAG if profile is supplied
     profile_scope_map = _validate_profile_parent_dag(profile)
 
+    concepts = {}
+    definitions = {}
+    names = set()
+    for pc in release_doc.get("profileConcepts") or ():
+        ent = profile_concept_entry(pc, lex, profile, equivalence_map)
+        key = (pc["attrCode"], pc.get("brandScope") or "", lex.normalize(ent.canonical_label, attr_code=pc["attrCode"]))
+        if key in names or ent.concept_id in concepts:
+            raise V4M2ReleaseError("duplicate_concept_exists")
+        names.add(key)
+        concepts[ent.concept_id] = ent
+        definitions[ent.concept_id] = dict(pc)
+
     # 4. Validate & compile approved rules
     raw_rules = release_doc.get("approvedRules")
     if raw_rules is None:
@@ -622,7 +703,7 @@ def compile_m2_release(
             raise V4M2ReleaseError(
                 f"Approved rule '{rule_id}' resolves to retired concept '{target_cid}' in lexicon {lex.version}."
             )
-        target_ent = lex.concepts.get(target_cid)
+        target_ent = lex.concepts.get(target_cid) or concepts.get(target_cid)
         if target_ent is None:
             raise V4M2ReleaseError(
                 f"Approved rule '{rule_id}' targets unknown concept '{raw_target_cid}' (resolved '{target_cid}')."
@@ -688,6 +769,13 @@ def compile_m2_release(
         provenance = str(r.get("provenance") or "approved_release").strip()
         r_batch = str(r.get("approvedBatchId") or r.get("approved_batch_id") or approved_batch_id or "").strip() or None
 
+        if target_cid in definitions:
+            pc = definitions[target_cid]
+            if (brand_scope != pc.get("brandScope", "") or target_canon != pc["canonicalName"]
+                    or not app_cats or not app_cats.issubset(pc["applicableCategories"])
+                    or not allowed_fields or not allowed_fields.issubset(pc["allowedFields"])
+                    or (attr_code == "series" and series_blocked(lex, surface, brand_scope))):
+                raise V4M2ReleaseError("Invalid profile concept rule context.")
         compiled_rule = CompiledApprovedRule(
             rule_id=rule_id,
             attr_code=attr_code,
@@ -751,7 +839,7 @@ def compile_m2_release(
             target_cid = equivalence_map.get(raw_cid, raw_cid)
             if target_cid in retired_cids:
                 raise V4M2ReleaseError(f"declaredGroups[{idx}] resolves to retired concept '{target_cid}'.")
-            ent = lex.concepts.get(target_cid)
+            ent = lex.concepts.get(target_cid) or concepts.get(target_cid)
             if ent is None:
                 raise V4M2ReleaseError(f"declaredGroups[{idx}] references unknown concept '{raw_cid}'.")
             if attr_code not in ent.attributes:
@@ -785,6 +873,12 @@ def compile_m2_release(
             payload = dg.get("canonicalPayload") if dg.get("canonicalPayload") is not None else canon_name
 
         scope_key = format_scope_key(ordered_parents)
+        if target_cid in definitions:
+            pc = definitions[target_cid]
+            expected = "coarse" if pc["granularity"] == "coarse" else "concept"
+            expected_scope = "brand:" + pc["brandScope"] if pc.get("brandScope") else ""
+            if raw_scope != expected_scope or scope_key != expected_scope or vtype != expected or canon_name != pc["canonicalName"]:
+                raise V4M2ReleaseError("Invalid profile concept group scope or valueType.")
         nk_json, gcode = build_natural_key_and_group_code(
             attr_code=attr_code,
             ordered_parents=ordered_parents,
@@ -869,7 +963,7 @@ def compile_m2_release(
             raise V4M2ReleaseError(
                 f"brandOnlySurfaces[{idx}] resolves to retired concept '{bo_cid}' in lexicon {lex.version}."
             )
-        if bo_cid and bo_cid not in lex.concepts:
+        if bo_cid and bo_cid not in lex.concepts and bo_cid not in concepts:
             raise V4M2ReleaseError(
                 f"brandOnlySurfaces[{idx}] references unknown concept '{raw_bo_cid}' (resolved '{bo_cid}')."
             )
@@ -979,6 +1073,8 @@ def compile_m2_release(
         canonical_snapshot["protectedFeaturePatterns"] = protected_feature_raw_out
     if cross_attr_collisions:
         canonical_snapshot["crossAttrCollisions"] = list(cross_attr_collisions)
+    if definitions:
+        canonical_snapshot["profileConcepts"] = [definitions[k] for k in sorted(definitions)]
     release_digest = _sha256_json(canonical_snapshot)
 
     return CompiledM2Release(
@@ -993,6 +1089,9 @@ def compile_m2_release(
         approved_batch_id=approved_batch_id,
         release_digest=release_digest,
         raw_snapshot=canonical_snapshot,
+        profile_concepts_by_id=MappingProxyType(concepts),
+        profile_rule_surfaces=frozenset((r.attr_code, r.normalized_surface) for r in rules_by_key.values()
+                                        if r.target_concept_id in concepts),
         rules_by_key=rules_by_key,
         rules_by_attr_brand=rules_by_attr_brand,
         rules_first_char_index=rules_first_char_index,

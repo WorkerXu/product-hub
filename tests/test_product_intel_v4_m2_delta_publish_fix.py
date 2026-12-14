@@ -28,6 +28,7 @@ from product_intel.v4_m2_release import (
     load_m2_release,
 )
 from product_intel.v4_profile import CompiledV4Profile, import_v4_bundle_to_store
+import product_intel.v4_review_release as review_release
 from product_intel.v4_review_release import (
     ReviewEquivalenceError,
     publish_review_release,
@@ -40,6 +41,16 @@ import scripts.v4_review_cli as v4_review_cli
 # ----------------------------------------------------------------------
 # Strictly fictional lexicon & V4 profile fixtures
 # ----------------------------------------------------------------------
+
+
+def _preview_args(store, pid, *, release_snapshot=None, target_release_id=None):
+    base = store.get_profile_maintenance_state(pid)["activeReleaseId"]
+    preview = review_release.preview_review_release(
+        store,profile_id=pid,mode="rollback" if target_release_id else "publish",base_release_id=base,
+        release_snapshot=release_snapshot,target_release_id=target_release_id)
+    return dict(base_release_id=base,preview_fingerprint=preview["previewFingerprint"],
+                idempotency_key=f"test-{preview['profileChangeSeq']}")
+
 
 
 def _syn_entries(canonical: str, synonyms: list[str] | None = None) -> list[dict[str, Any]]:
@@ -651,7 +662,6 @@ def test_delta_publish_absorbs_pending_oov_format_variants_and_rollback(tmp_path
                 "tester",
                 "--reason",
                 "absorb format-variant pending material",
-                "--verify-equivalence",
                 "--out-report",
                 str(pub_report_path),
             ]
@@ -684,7 +694,6 @@ def test_delta_publish_absorbs_pending_oov_format_variants_and_rollback(tmp_path
                 "tester",
                 "--reason",
                 "rollback to base",
-                "--verify-equivalence",
                 "--out-report",
                 str(rb_report_path),
             ]
@@ -811,11 +820,10 @@ def test_delta_publish_and_rollback_with_narrowed_rule_over_pending_oov(tmp_path
         pub_rep = publish_review_release(
             store,
             profile_id=pid,
+            **_preview_args(store, pid, release_snapshot=cand_doc),
             release_snapshot=cand_doc,
             operator="tester",
             reason="publish narrowed material rule",
-            compiled=compiled,
-            verify_equivalence=True,
         )
         assert pub_rep["verificationFailed"] is False
         assert pub_rep["equivalenceCheck"]["equivalent"] is True, pub_rep["equivalenceCheck"]["diffs"]
@@ -831,11 +839,10 @@ def test_delta_publish_and_rollback_with_narrowed_rule_over_pending_oov(tmp_path
         rb_rep = rollback_review_release(
             store,
             profile_id=pid,
+            **_preview_args(store, pid, target_release_id=base_rel.release_id),
             target_release_id=base_rel.release_id,
             operator="tester",
             reason="rollback narrowed rule",
-            compiled=compiled,
-            verify_equivalence=True,
         )
         assert rb_rep["verificationFailed"] is False
         assert rb_rep["equivalenceCheck"]["equivalent"] is True, rb_rep["equivalenceCheck"]["diffs"]
@@ -1006,11 +1013,10 @@ def test_delta_publish_brand_scoped_nickname_isolation_and_rollback(tmp_path: Pa
         pub_rep = publish_review_release(
             store,
             profile_id=pid,
+            **_preview_args(store, pid, release_snapshot=cand_doc),
             release_snapshot=cand_doc,
             operator="tester",
             reason="publish brand-scoped nicknames",
-            compiled=compiled,
-            verify_equivalence=True,
         )
         assert pub_rep["verificationFailed"] is False
         assert pub_rep["equivalenceCheck"]["equivalent"] is True, pub_rep["equivalenceCheck"]["diffs"]
@@ -1036,11 +1042,10 @@ def test_delta_publish_brand_scoped_nickname_isolation_and_rollback(tmp_path: Pa
         rb_rep = rollback_review_release(
             store,
             profile_id=pid,
+            **_preview_args(store, pid, target_release_id=base_rel.release_id),
             target_release_id=base_rel.release_id,
             operator="tester",
             reason="rollback brand-scoped nicknames",
-            compiled=compiled,
-            verify_equivalence=True,
         )
         assert rb_rep["verificationFailed"] is False
         assert rb_rep["equivalenceCheck"]["equivalent"] is True, rb_rep["equivalenceCheck"]["diffs"]
@@ -1215,11 +1220,10 @@ def test_delta_publish_multivalue_element_absorption_and_rollback(tmp_path: Path
         pub_rep = publish_review_release(
             store,
             profile_id=pid,
+            **_preview_args(store, pid, release_snapshot=cand_doc),
             release_snapshot=cand_doc,
             operator="tester",
             reason="absorb multi-value OOV atom",
-            compiled=compiled,
-            verify_equivalence=True,
         )
         assert pub_rep["verificationFailed"] is False
         assert pub_rep["equivalenceCheck"]["equivalent"] is True, pub_rep["equivalenceCheck"]["diffs"]
@@ -1236,11 +1240,10 @@ def test_delta_publish_multivalue_element_absorption_and_rollback(tmp_path: Path
         rb_rep = rollback_review_release(
             store,
             profile_id=pid,
+            **_preview_args(store, pid, target_release_id=base_rel.release_id),
             target_release_id=base_rel.release_id,
             operator="tester",
             reason="rollback multi-value absorption",
-            compiled=compiled,
-            verify_equivalence=True,
         )
         assert rb_rep["verificationFailed"] is False
         assert rb_rep["equivalenceCheck"]["equivalent"] is True, rb_rep["equivalenceCheck"]["diffs"]
@@ -1332,7 +1335,7 @@ def test_verify_equivalence_failure_exits_nonzero_for_publish_and_rollback(
 
         # --- Part A: publish --verify-equivalence fails -> exit code != 0, report marks verificationFailed ---
         monkeypatch.setattr(
-            v4_review_cli,
+            review_release,
             "verify_release_equivalence_against_full_rebuild",
             lambda *a, **kw: dict(fake_fail_eq),
         )
@@ -1350,7 +1353,6 @@ def test_verify_equivalence_failure_exits_nonzero_for_publish_and_rollback(
                 "tester",
                 "--reason",
                 "simulate equivalence drift on publish",
-                "--verify-equivalence",
                 "--out-report",
                 str(pub_fail_rep_path),
             ]
@@ -1373,7 +1375,7 @@ def test_verify_equivalence_failure_exits_nonzero_for_publish_and_rollback(
 
         # Operator can recover cleanly by re-running publish (with real verifier restored) per §6.3!
         monkeypatch.setattr(
-            v4_review_cli,
+            review_release,
             "verify_release_equivalence_against_full_rebuild",
             verify_release_equivalence_against_full_rebuild,
         )
@@ -1391,7 +1393,6 @@ def test_verify_equivalence_failure_exits_nonzero_for_publish_and_rollback(
                 "tester",
                 "--reason",
                 "resume publish after verification failure",
-                "--verify-equivalence",
                 "--out-report",
                 str(pub_ok_rep_path),
             ]
@@ -1405,7 +1406,7 @@ def test_verify_equivalence_failure_exits_nonzero_for_publish_and_rollback(
 
         # --- Part B: rollback --verify-equivalence fails -> exit code != 0, report marks verificationFailed ---
         monkeypatch.setattr(
-            v4_review_cli,
+            review_release,
             "verify_release_equivalence_against_full_rebuild",
             lambda *a, **kw: dict(fake_fail_eq),
         )
@@ -1423,7 +1424,6 @@ def test_verify_equivalence_failure_exits_nonzero_for_publish_and_rollback(
                 "tester",
                 "--reason",
                 "simulate equivalence drift on rollback",
-                "--verify-equivalence",
                 "--out-report",
                 str(rb_fail_rep_path),
             ]
@@ -1444,7 +1444,7 @@ def test_verify_equivalence_failure_exits_nonzero_for_publish_and_rollback(
 
         # Real verifier rollback takes over failed maintenance job and completes cleanly
         monkeypatch.setattr(
-            v4_review_cli,
+            review_release,
             "verify_release_equivalence_against_full_rebuild",
             verify_release_equivalence_against_full_rebuild,
         )
@@ -1462,7 +1462,6 @@ def test_verify_equivalence_failure_exits_nonzero_for_publish_and_rollback(
                 "tester",
                 "--reason",
                 "complete rollback cleanly",
-                "--verify-equivalence",
                 "--out-report",
                 str(rb_ok_rep_path),
             ]
@@ -1475,16 +1474,15 @@ def test_verify_equivalence_failure_exits_nonzero_for_publish_and_rollback(
         assert store.get_profile_maintenance_state(pid)["maintenanceJobId"] is None
 
         # Python API also raises ReviewEquivalenceError with report attached when verify_equivalence fails
+        monkeypatch.setattr(review_release, "verify_release_equivalence_against_full_rebuild", lambda *a, **kw: dict(fake_fail_eq))
         with pytest.raises(ReviewEquivalenceError) as exc_info:
             publish_review_release(
                 store,
                 profile_id=pid,
+                **_preview_args(store, pid, release_snapshot=cand_doc),
                 release_snapshot=cand_doc,
                 operator="tester",
                 reason="direct api equivalence failure check",
-                compiled=compiled,
-                verify_equivalence=True,
-                equivalence_verifier=lambda *a, **kw: dict(fake_fail_eq),
             )
         assert exc_info.value.report["verificationFailed"] is True
         assert exc_info.value.report["equivalenceCheck"]["diffs"] == fake_fail_eq["diffs"]
@@ -1552,11 +1550,10 @@ def test_delta_publish_pure_narrowing_suppression_and_multichunk_pending_repoint
         pub_a = publish_review_release(
             store,
             profile_id=pid,
+            **_preview_args(store, pid, release_snapshot=cand_narrow),
             release_snapshot=cand_narrow,
             operator="tester",
             reason="pure narrowing suppression parity",
-            compiled=compiled,
-            verify_equivalence=True,
         )
         assert pub_a["verificationFailed"] is False
         assert pub_a["equivalenceCheck"]["equivalent"] is True, pub_a["equivalenceCheck"]["diffs"]
@@ -1566,11 +1563,10 @@ def test_delta_publish_pure_narrowing_suppression_and_multichunk_pending_repoint
         rb_a = rollback_review_release(
             store,
             profile_id=pid,
+            **_preview_args(store, pid, target_release_id=base_rel.release_id),
             target_release_id=base_rel.release_id,
             operator="tester",
             reason="restore pure suppressed pending",
-            compiled=compiled,
-            verify_equivalence=True,
         )
         assert rb_a["verificationFailed"] is False
         assert rb_a["equivalenceCheck"]["equivalent"] is True, rb_a["equivalenceCheck"]["diffs"]
@@ -1647,12 +1643,11 @@ def test_delta_publish_pure_narrowing_suppression_and_multichunk_pending_repoint
         pub_b = publish_review_release(
             store,
             profile_id=pid,
+            **_preview_args(store, pid, release_snapshot=cand_mc),
             release_snapshot=cand_mc,
             operator="tester",
             reason="multi-chunk 40-item pending repoint + narrowing suppression",
-            compiled=compiled,
             max_chunk_size=32,
-            verify_equivalence=True,
         )
         assert pub_b["chunksProcessed"] == 2
         assert pub_b["verificationFailed"] is False
@@ -1663,12 +1658,11 @@ def test_delta_publish_pure_narrowing_suppression_and_multichunk_pending_repoint
         rb_b = rollback_review_release(
             store,
             profile_id=pid,
+            **_preview_args(store, pid, target_release_id=base_rel.release_id),
             target_release_id=base_rel.release_id,
             operator="tester",
             reason="multi-chunk rollback restores all 40 pending items",
-            compiled=compiled,
             max_chunk_size=32,
-            verify_equivalence=True,
         )
         assert rb_b["verificationFailed"] is False
         assert rb_b["equivalenceCheck"]["equivalent"] is True, rb_b["equivalenceCheck"]["diffs"]

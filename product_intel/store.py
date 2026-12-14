@@ -1366,6 +1366,131 @@ class ProductIntelStore:
             """
         )
 
+        # All schema changes and the legacy queue backfill share one transaction.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        cols = self._table_columns(conn, "pi_v4_review_candidate")
+        for name, spec in {
+            "queue_section": "TEXT NOT NULL DEFAULT 'abstain'",
+            "sample_count": "INTEGER NOT NULL DEFAULT 0",
+            "row_version": "INTEGER NOT NULL DEFAULT 1",
+            "decision_operator_type": "TEXT",
+            "spot_check_status": "TEXT NOT NULL DEFAULT 'not_required'",
+            "spot_checked_by": "TEXT",
+            "spot_checked_at": "TEXT",
+        }.items():
+            if name not in cols:
+                conn.execute(f"ALTER TABLE pi_v4_review_candidate ADD COLUMN {name} {spec}")
+        if "queue_section" not in cols:
+            self.refresh_candidate_sections(conn)
+            conn.execute("""UPDATE pi_v4_review_candidate SET decision_operator_type='ai',
+                spot_check_status=CASE WHEN review_status='approved' THEN 'pending_spot_check'
+                ELSE 'not_required' END WHERE decision_operator IS NOT NULL""")
+        for suffix, columns in {
+            "sec_cnt": "queue_section,review_status,distinct_item_count DESC,id",
+            "sec_attr_brand": "queue_section,attr_code,brand_scope",
+            "batch_sec": "batch_id,queue_section,review_status",
+            "unpub_approved": "review_status,decided_release_id,target_concept_id",
+            "spot_check": "spot_check_status,review_status,queue_section",
+        }.items():
+            conn.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_pi_v4_cand_{suffix} ON pi_v4_review_candidate(profile_id,{columns})"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pi_jobs_profile_ds_rule ON pi_jobs(profile_id,dataset_name,rule_id,created_at DESC)"
+        )
+        conn.execute("""
+CREATE TABLE IF NOT EXISTS pi_v4_profile_concepts (
+    concept_id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL REFERENCES pi_profiles(id) ON DELETE CASCADE,
+    attr_code TEXT NOT NULL,
+    canonical_name TEXT NOT NULL,
+    normalized_canonical_name TEXT NOT NULL,
+    brand_scope TEXT NOT NULL DEFAULT '',
+    applicable_categories_json TEXT NOT NULL DEFAULT '[]',
+    allowed_fields_json TEXT NOT NULL DEFAULT '[]',
+    granularity TEXT NOT NULL DEFAULT 'coarse',
+    status TEXT NOT NULL DEFAULT 'staged' CHECK(status IN ('staged','active','withdrawn')),   -- 'staged' | 'active' | 'withdrawn'
+    revision INTEGER NOT NULL DEFAULT 1,
+    source_candidate_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_operator TEXT NOT NULL,
+    created_operator_type TEXT NOT NULL DEFAULT 'human',
+    created_operator_source TEXT NOT NULL DEFAULT 'local_unauthenticated',
+    created_authenticated INTEGER NOT NULL DEFAULT 0,
+    created_reason TEXT NOT NULL,
+    created_idempotency_key TEXT NOT NULL,
+    created_base_release_id TEXT,
+    introduced_release_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)
+""")
+        conn.execute("""
+-- 仅对在役或待发布（staged/active）概念强制重名唯一，允许 withdrawn 复用与回滚再启用
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pi_v4_pconcepts_live_name
+    ON pi_v4_profile_concepts (profile_id, attr_code, brand_scope, normalized_canonical_name)
+    WHERE status IN ('staged', 'active')
+""")
+        conn.execute("""
+CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_scope
+    ON pi_v4_profile_concepts (profile_id, attr_code, brand_scope, status)
+""")
+        conn.execute("""
+CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
+    ON pi_v4_profile_concepts (profile_id, created_idempotency_key)
+""")
+
+        conn.execute("""CREATE TABLE IF NOT EXISTS pi_profile_state_seq(
+            profile_id TEXT PRIMARY KEY, change_seq INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID""")
+        conn.execute("INSERT OR IGNORE INTO pi_profile_state_seq SELECT id,1 FROM pi_profiles")
+        bump = "UPDATE pi_profile_state_seq SET change_seq=change_seq+1 WHERE profile_id="
+        for table in (
+            "pi_profiles",
+            "pi_items",
+            "pi_item_observations",
+            "pi_attr_groups",
+            "pi_attr_aliases",
+            "pi_v4_group_totals",
+            "pi_tree_nodes",
+            "pi_attributes",
+            "pi_dataset_bindings",
+            "pi_v4_release",
+            "pi_v4_review_candidate",
+            "pi_v4_profile_concepts",
+            "pi_jobs",
+        ):
+            events = {
+                "INSERT": bump + "NEW.profile_id;",
+                "DELETE": bump + "OLD.profile_id;",
+                "UPDATE": bump + "NEW.profile_id;" + bump + "OLD.profile_id AND OLD.profile_id IS NOT NEW.profile_id;",
+            }
+            if table == "pi_profiles":
+                events = {
+                    "INSERT": "INSERT OR IGNORE INTO pi_profile_state_seq VALUES(NEW.id,1);",
+                    "DELETE": "DELETE FROM pi_profile_state_seq WHERE profile_id=OLD.id;",
+                    "UPDATE": """DELETE FROM pi_profile_state_seq WHERE profile_id=OLD.id AND OLD.id != NEW.id;
+                        INSERT INTO pi_profile_state_seq VALUES(NEW.id,1)
+                        ON CONFLICT(profile_id) DO UPDATE SET change_seq=change_seq+1;""",
+                }
+            for event, sql in events.items():
+                conn.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS trg_seq_{table}_{event} AFTER {event} ON {table} BEGIN {sql} END"
+                )
+
+    @staticmethod
+    def refresh_candidate_sections(conn, profile_id=None, batch_id=None):
+        from .v4_review_vote import queue_section
+
+        where = " WHERE profile_id=? AND batch_id=?" if profile_id else ""
+        rows = conn.execute(
+            "SELECT * FROM pi_v4_review_candidate" + where, (profile_id, batch_id) if profile_id else ()
+        )
+        changes = []
+        for row in rows:
+            cand = ProductIntelStore._row_to_review_candidate(row)
+            changes.append((queue_section(cand), len(cand["representativeSamples"] or []), row["id"]))
+        conn.executemany("UPDATE pi_v4_review_candidate SET queue_section=?,sample_count=? WHERE id=?", changes)
+
     # ------------------------------------------------------------------
     # Settings
     # ------------------------------------------------------------------
@@ -1629,6 +1754,8 @@ class ProductIntelStore:
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_profile_maintenance_conn(conn, profile_id)
             row = conn.execute("SELECT * FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Profile not found: {profile_id}")
@@ -1677,6 +1804,8 @@ class ProductIntelStore:
 
     def delete_profile(self, profile_id: str) -> bool:
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_profile_maintenance_conn(conn, profile_id)
             cur = conn.execute("DELETE FROM pi_profiles WHERE id = ?", (profile_id,))
             deleted = cur.rowcount > 0
             if deleted:
@@ -1697,6 +1826,8 @@ class ProductIntelStore:
         label = str(data.get("label") or "").strip() or code
         now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_profile_maintenance_conn(conn, profile_id)
             prof = conn.execute("SELECT id FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
             if prof is None:
                 raise KeyError(f"Profile not found: {profile_id}")
@@ -1933,6 +2064,8 @@ class ProductIntelStore:
     def delete_attribute(self, profile_id: str, attr_id_or_code: str, *, node_id: str | None = None) -> bool:
         now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_profile_maintenance_conn(conn, profile_id)
             cur = conn.execute(
                 "DELETE FROM pi_attributes WHERE profile_id = ? AND id = ?",
                 (profile_id, attr_id_or_code),
@@ -2149,6 +2282,8 @@ class ProductIntelStore:
         disabled = _clean_str_list(disabled_attr_codes or [])
 
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_profile_maintenance_conn(conn, profile_id)
             prof = conn.execute("SELECT id FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
             if prof is None:
                 raise KeyError(f"Profile not found: {profile_id}")
@@ -2303,6 +2438,8 @@ class ProductIntelStore:
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_profile_maintenance_conn(conn, profile_id)
             row = conn.execute(
                 "SELECT * FROM pi_tree_nodes WHERE id = ? AND profile_id = ?",
                 (node_id, profile_id),
@@ -2396,6 +2533,8 @@ class ProductIntelStore:
     def delete_tree_node(self, profile_id: str, node_id: str) -> dict[str, Any]:
         now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_profile_maintenance_conn(conn, profile_id)
             row = conn.execute(
                 "SELECT * FROM pi_tree_nodes WHERE id = ? AND profile_id = ?",
                 (node_id, profile_id),
@@ -2517,6 +2656,7 @@ class ProductIntelStore:
             "scopeKey": row["scope_key"],
             "groupCode": row["group_code"],
             "canonicalName": row["canonical_name"],
+            "isProfileConcept": str(row["target_concept_id"] or "").startswith("pconcept_"),
             "status": row["status"],
             "mergedIntoGroupId": row["merged_into_group_id"],
             "mergedIntoGroupCode": merged_target_code,
@@ -3406,7 +3546,7 @@ class ProductIntelStore:
             for r in conn.execute(
                 f"""
                 SELECT id, profile_id, attr_code, scope_key, group_code, canonical_name,
-                       status, merged_into_group_id, {emb_col},
+                       status, target_concept_id, merged_into_group_id, {emb_col},
                        hit_count, (natural_key_json IS NOT NULL) AS has_natural_key,
                        version, created_at, updated_at
                 FROM pi_attr_groups
@@ -3496,6 +3636,7 @@ class ProductIntelStore:
                 "scopeKey": row["scope_key"],
                 "groupCode": row["group_code"],
                 "canonicalName": row["canonical_name"],
+                "isProfileConcept": str(row["target_concept_id"] or "").startswith("pconcept_"),
                 "status": row["status"],
                 "mergedIntoGroupId": merged_id,
                 "mergedIntoGroupCode": merged_code_map.get(str(merged_id)) if merged_id else None,
@@ -4828,6 +4969,8 @@ class ProductIntelStore:
         now = utc_now_iso()
         iid = f"item_{uuid.uuid4().hex[:12]}"
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_profile_maintenance_conn(conn, profile_id)
             conn.execute(
                 """
                 INSERT INTO pi_items (
@@ -4957,6 +5100,8 @@ class ProductIntelStore:
         now = utc_now_iso()
         bid = f"bind_{uuid.uuid4().hex[:10]}"
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_profile_maintenance_conn(conn, data["profileId"])
             if conn.execute("SELECT id FROM pi_profiles WHERE id = ?", (data["profileId"],)).fetchone() is None:
                 raise KeyError(f"Profile not found: {data['profileId']}")
             conn.execute(
@@ -4987,6 +5132,12 @@ class ProductIntelStore:
     def update_binding(self, binding_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = conn.execute("SELECT profile_id FROM pi_dataset_bindings WHERE id=?", (binding_id,)).fetchone()
+            if owner:
+                self._check_profile_maintenance_conn(conn, owner[0])
+            if patch.get("profileId"):
+                self._check_profile_maintenance_conn(conn, patch["profileId"])
             row = conn.execute("SELECT * FROM pi_dataset_bindings WHERE id = ?", (binding_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Binding not found: {binding_id}")
@@ -5022,6 +5173,10 @@ class ProductIntelStore:
 
     def delete_binding(self, binding_id: str) -> bool:
         with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = conn.execute("SELECT profile_id FROM pi_dataset_bindings WHERE id=?", (binding_id,)).fetchone()
+            if owner:
+                self._check_profile_maintenance_conn(conn, owner[0])
             cur = conn.execute("DELETE FROM pi_dataset_bindings WHERE id = ?", (binding_id,))
             deleted = cur.rowcount > 0
         if deleted:
@@ -6284,18 +6439,22 @@ class ProductIntelStore:
             }
 
     @staticmethod
-    def _row_to_review_candidate(row: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_review_candidate(row: sqlite3.Row, *, include_samples=True) -> dict[str, Any]:
         return {
             "id": str(row["id"]),
             "profileId": str(row["profile_id"]),
             "batchId": str(row["batch_id"]),
+            "rowVersion": row["row_version"], "queueSection": row["queue_section"],
+            "sampleCount": row["sample_count"], "decisionOperatorType": row["decision_operator_type"],
+            "spotCheckStatus": row["spot_check_status"], "spotCheckedBy": row["spot_checked_by"],
+            "spotCheckedAt": row["spot_checked_at"],
             "attrCode": str(row["attr_code"]),
             "brandScope": str(row["brand_scope"] or ""),
             "normalizedSurface": str(row["normalized_surface"]),
             "rawSurface": str(row["raw_surface"]),
             "candidateKind": str(row["candidate_kind"] or "oov"),
             "distinctItemCount": int(row["distinct_item_count"] or 0),
-            "representativeSamples": _json_loads(row["representative_samples_json"], []),
+            **({"representativeSamples": _json_loads(row["representative_samples_json"], [])} if include_samples else {}),
             "suggestedAction": row["suggested_action"],
             "suggestedTargetConceptId": row["suggested_target_concept_id"],
             "suggestedTargetName": row["suggested_target_name"],
@@ -6330,6 +6489,10 @@ class ProductIntelStore:
         vote_status: str | None = None,
         review_status: str | None = "pending",
         candidate_kind: str | None = None,
+        queue_section=None, spot_check_status=None, decision_operator_type=None,
+        sort_by="distinct_item_count", sort_dir="desc", min_item_count=None, max_item_count=None,
+        q="", unpublished_only=False, include_samples=True, allow_during_maintenance=False,
+        candidate_id=None,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -6355,12 +6518,30 @@ class ProductIntelStore:
         if candidate_kind and candidate_kind != "all":
             clauses.append("candidate_kind = ?")
             params.append(candidate_kind)
+        if sort_by not in ("distinct_item_count","attr_code","brand_scope","raw_surface","vote_status","updated_at") or sort_dir.lower() not in ("asc","desc"):
+            raise ValueError("invalid_sort")
+        for k,val in (("queue_section",queue_section),("spot_check_status",spot_check_status),
+                      ("decision_operator_type",decision_operator_type),("id",candidate_id)):
+            if val and (val!="all" or k=="id"):
+                clauses.append(k+"=?")
+                params.append(val)
+        for op,val in ((">=",min_item_count),("<=",max_item_count)):
+            if val is not None:
+                clauses.append("distinct_item_count"+op+"?")
+                params.append(val)
+        if q:
+            clauses.append("""(instr(lower(raw_surface),lower(?)) OR instr(lower(suggested_target_name),lower(?))
+                OR instr(lower(normalized_surface),lower(?)) OR instr(lower(target_canonical_name),lower(?)))""")
+            params.extend([q]*4)
+        if unpublished_only:
+            clauses.append("decided_release_id IS NULL")
         where = "WHERE " + " AND ".join(clauses)
 
         with closing(self._open_readonly_conn()) as conn:
             conn.execute("BEGIN")
             try:
-                self._check_profile_maintenance_conn(conn, profile_id)
+                if not allow_during_maintenance:
+                    self._check_profile_maintenance_conn(conn, profile_id)
                 total = int(
                     conn.execute(f"SELECT COUNT(*) FROM pi_v4_review_candidate {where}", params).fetchone()[0]
                 )
@@ -6368,7 +6549,7 @@ class ProductIntelStore:
                     f"""
                     SELECT * FROM pi_v4_review_candidate
                     {where}
-                    ORDER BY distinct_item_count DESC, id ASC
+                    ORDER BY {sort_by} {sort_dir}, id ASC
                     LIMIT ? OFFSET ?
                     """,
                     [*params, eff_limit, eff_offset],
@@ -6388,7 +6569,7 @@ class ProductIntelStore:
                     pass
 
         return {
-            "candidates": [self._row_to_review_candidate(r) for r in rows],
+            "candidates": [self._row_to_review_candidate(r,include_samples=include_samples) for r in rows],
             "total": total,
             "limit": eff_limit,
             "offset": eff_offset,

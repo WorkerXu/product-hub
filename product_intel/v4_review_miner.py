@@ -630,7 +630,7 @@ def _build_clue_scan_index(
         for (ac, cid), norm_sfs in m2_release.brand_only_surfaces_by_concept.items():
             if ac not in scoped_attrs:
                 continue
-            ent = lex.concepts.get(cid)
+            ent = m2_release.resolve_concept(cid)
             cats = tuple(ent.categories) if (ent is not None and ent.categories) else ("*",)
             for norm_sf in norm_sfs:
                 if len(norm_sf) >= 2 and not (norm_sf.isascii() and len(norm_sf) < 3):
@@ -2055,7 +2055,16 @@ def _persist_mined_candidates(
     }
 
     with store._lock, closing(store._connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         store._check_profile_maintenance_conn(conn, profile_id)
+        # Candidate IDs are deterministic. An open browser must not accept a stale
+        # version after re-mining the same batch, even when the surface survives.
+        prior_versions = dict(
+            conn.execute(
+                "SELECT id,row_version FROM pi_v4_review_candidate WHERE profile_id=? AND batch_id=?",
+                (profile_id, batch_id),
+            )
+        )
         # Overwrite same batch_id cleanly (design §6.1: never accumulate old counts!)
         conn.execute(
             "DELETE FROM pi_v4_review_candidate WHERE profile_id = ? AND batch_id = ?",
@@ -2070,11 +2079,12 @@ def _persist_mined_candidates(
                     suggested_action, suggested_target_concept_id, suggested_target_name,
                     suggested_rule_kind, vote_status, vote_detail_json,
                     applicable_categories_json, allowed_fields_json,
-                    review_status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                    review_status, created_at, updated_at, row_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
                 """,
-                rows_to_insert,
+                ((*r, prior_versions.get(r[0], 0) + 1) for r in rows_to_insert),
             )
+            store.refresh_candidate_sections(conn, profile_id, batch_id)
 
     job = store.create_job(
         profile_id=profile_id,

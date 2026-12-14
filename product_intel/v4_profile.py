@@ -859,47 +859,50 @@ def import_v4_bundle_to_store(
     return profile_out, compiled
 
 
-def export_v4_snapshot_from_store(store: ProductIntelStore, profile_id: str) -> dict[str, Any]:
+def export_v4_snapshot_from_store(store: ProductIntelStore, profile_id: str, *, conn=None) -> dict[str, Any]:
     """Export a self-contained V4 bundle snapshot (including approved vocab & digests) from SQLite."""
-    with store._lock, closing(store._connect()) as conn:
-        prof_row = conn.execute("SELECT * FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
-        if prof_row is None:
-            raise KeyError(f"Profile not found: {profile_id}")
-        prof = dict(prof_row)
-        nodes = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM pi_tree_nodes WHERE profile_id = ? ORDER BY sort_order ASC, created_at ASC",
-                (profile_id,),
-            ).fetchall()
-        ]
-        attrs_rows = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM pi_attributes WHERE profile_id = ? AND enabled = 1 ORDER BY sort_order ASC, code ASC",
-                (profile_id,),
-            ).fetchall()
-        ]
-        route_groups = {
-            str(r["id"]): dict(r)
-            for r in conn.execute(
-                "SELECT * FROM pi_attr_groups WHERE profile_id = ?",
-                (profile_id,),
-            ).fetchall()
-        }
-        aliases_by_group: dict[str, list[dict[str, Any]]] = {}
+    if conn is None:
+        with closing(store._open_readonly_conn()) as ro:
+            ro.execute("BEGIN")
+            return export_v4_snapshot_from_store(store, profile_id, conn=ro)
+    prof_row = conn.execute("SELECT * FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
+    if prof_row is None:
+        raise KeyError(f"Profile not found: {profile_id}")
+    prof = dict(prof_row)
+    nodes = [
+        dict(r)
         for r in conn.execute(
-            "SELECT * FROM pi_attr_aliases WHERE profile_id = ? AND source = 'config' ORDER BY created_at ASC, id ASC",
+            "SELECT * FROM pi_tree_nodes WHERE profile_id = ? ORDER BY sort_order ASC, created_at ASC",
             (profile_id,),
-        ).fetchall():
-            aliases_by_group.setdefault(str(r["group_id"]), []).append(dict(r))
-        binding_rows = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM pi_dataset_bindings WHERE profile_id = ? AND enabled = 1 ORDER BY dataset_name ASC",
-                (profile_id,),
-            ).fetchall()
-        ]
+        ).fetchall()
+    ]
+    attrs_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM pi_attributes WHERE profile_id = ? AND enabled = 1 ORDER BY sort_order ASC, code ASC",
+            (profile_id,),
+        ).fetchall()
+    ]
+    route_groups = {
+        str(r["id"]): dict(r)
+        for r in conn.execute(
+            "SELECT * FROM pi_attr_groups WHERE profile_id = ? AND (id IN (SELECT route_group_id FROM pi_tree_nodes WHERE profile_id=?) OR id IN (SELECT group_id FROM pi_attr_aliases WHERE profile_id=? AND source='config'))",
+            (profile_id, profile_id, profile_id),
+        ).fetchall()
+    }
+    aliases_by_group: dict[str, list[dict[str, Any]]] = {}
+    for r in conn.execute(
+        "SELECT * FROM pi_attr_aliases WHERE profile_id = ? AND source = 'config' ORDER BY created_at ASC, id ASC",
+        (profile_id,),
+    ).fetchall():
+        aliases_by_group.setdefault(str(r["group_id"]), []).append(dict(r))
+    binding_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM pi_dataset_bindings WHERE profile_id = ? AND enabled = 1 ORDER BY dataset_name ASC",
+            (profile_id,),
+        ).fetchall()
+    ]
 
     root_node = next((n for n in nodes if not n.get("parent_node_id")), None)
     if root_node is None:
@@ -1030,11 +1033,16 @@ def load_v4_profile_from_store(
     store: ProductIntelStore,
     profile_id: str,
     *,
+    conn=None,
     verify_digest: bool = False,
     lexicon_dir: str | Path | None = None,
 ) -> CompiledV4Profile:
     """Load and compile a V4 profile back from SQLite, optionally verifying its published digest."""
-    snapshot = export_v4_snapshot_from_store(store, profile_id)
+    if conn is None:
+        with closing(store._open_readonly_conn()) as ro:
+            ro.execute("BEGIN")
+            return load_v4_profile_from_store(store, profile_id, conn=ro, verify_digest=verify_digest, lexicon_dir=lexicon_dir)
+    snapshot = export_v4_snapshot_from_store(store, profile_id, conn=conn)
     if verify_digest and snapshot.get("publishedDigests"):
         pub = snapshot["publishedDigests"]
         cur = snapshot["digests"]
@@ -1048,7 +1056,7 @@ def load_v4_profile_from_store(
         for b in snapshot.get("branches") or []
     }
     prof_meta = snapshot.get("profile") or {}
-    root_nid = str(store.get_profile(profile_id).get("rootNodeId") or "")
+    root_nid = conn.execute("SELECT id FROM pi_tree_nodes WHERE profile_id=? AND parent_node_id IS NULL", (profile_id,)).fetchone()[0]
     return compile_v4_bundle(
         snapshot,
         profile_id=profile_id,
