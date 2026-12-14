@@ -6,22 +6,31 @@ Implements M2 design §6.1 and attr-spec §§1.2, 5, 7:
 - Outbound payloads are hard-asserted by `assert_pure_text_vote_payload` to contain ZERO images,
   ZERO URLs, ZERO base64 `data:image/`, ZERO OCR, and ZERO visual descriptions (enforcing
   attr-spec §1.2 text-only attributes as well as M2 design §6.1(3)).
-- Both models receive identical blind prompts & target options; neither sees the other's vote.
-- Vote import adjudicates `vote_status` cleanly into:
-    * `agree`: action, attr_code, brand_scope, representative target_concept_id, and necessary
-      conditions all match AND pass brand-scope, multi-target, and protected-feature checks.
-    * `disagree`: action/target/granularity/condition mismatch, cross-brand confusion, same-brand
-      multi-target conflict, or protected-feature/hierarchy conflict.
-    * `missing_vote` (缺票), `failed` (失败, incl. contaminated image votes), `abstain` (弃权),
-      and `pending` (未投) tracked separately.
+- Each candidate gets deterministic CPU-ranked target options (<= 8, same attr & brand scope,
+  each showing canonical name + up to 5 existing surfaces) using literal, pinyin, bilingual,
+  and same-product sample co-occurrence evidence.
+- Compact Chinese voting prompt & 5-field JSON output (`action`, `target_concept_id`,
+  `brand_scope`, `evidence_quotes`, `reason`); `applicable_categories`, `allowed_fields`,
+  and `brand_only` are determined strictly on CPU from mining context.
+- 9B defaults to `max_tokens=1024`; robust fenced/first-object JSON parser with automatic
+  single retry doubling `max_tokens` on truncation or parse failure.
+- Vote adjudication compares strictly core fields (`action`, `target`, `brand_scope`):
+    * Double `reject` -> `agree` (`reject`) immediately (no secondary-field comparison).
+    * Double `approve_alias` with matching folded target & brand_scope passing protection,
+      cross-brand, and same-brand multi-target guards -> `agree` (`approve_alias`).
+    * Otherwise `disagree` with reasons strictly in `action`, `target`, `brand_scope` (or
+      explicit guard conflicts).
+    * `missing_vote`, `failed`, `abstain`, `pending`, and `screened_out` tracked separately.
 - Zero GPU calls during unit tests (supports injectable `httpx.AsyncBaseTransport` or mock/recorded JSONL).
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
+from dataclasses import dataclass
+import difflib
 import hashlib
 import json
 from pathlib import Path
@@ -31,8 +40,13 @@ from typing import Any, Iterable, Mapping
 
 import httpx
 
+try:
+    from pypinyin import lazy_pinyin as _lazy_pinyin
+except Exception:  # pragma: no cover - optional fallback
+    _lazy_pinyin = None
+
 from geefox_actuator.models.events import utc_now_iso
-from product_intel.model_client import parse_json_strict, split_reasoning_and_content
+from product_intel.model_client import split_reasoning_and_content
 from product_intel.store import ProductIntelStore
 from product_intel.v4_grouping import _attr_granularity, _passes_protected_feature_guard
 from product_intel.v4_m2_release import (
@@ -45,8 +59,19 @@ from product_intel.v4_profile import CompiledV4Profile
 
 DEFAULT_MODEL_9B = "WeMM-Ecom-9B-FP8"
 DEFAULT_MODEL_4B = "Qwen3-VL-4B-Instruct-FP8"
+DEFAULT_MAX_TARGET_OPTIONS = 8
+DEFAULT_MAX_OPTION_SURFACES = 5
+DEFAULT_MAX_TOKENS_9B = 1024
+DEFAULT_MAX_TOKENS_4B = 512
 
 VALID_VOTE_ACTIONS = frozenset({"approve_alias", "reject", "abstain", "new_concept"})
+PROMPT_VOTE_ACTIONS = ("approve_alias", "reject", "abstain")
+
+_ASCII_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SLASH_SPLIT_RE = re.compile(r"[/／|｜]+")
+_CODE_FENCE_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_CODE_FENCE_OPEN_RE = re.compile(r"^\s*```(?:json)?\s*", re.IGNORECASE)
+_CODE_FENCE_CLOSE_RE = re.compile(r"\s*```\s*$")
 
 _FORBIDDEN_PAYLOAD_KEYS = frozenset(
     {
@@ -173,70 +198,524 @@ def assert_pure_text_vote_payload(payload: Mapping[str, Any]) -> None:
     _walk(payload, "$")
 
 
+class VoteJsonParseError(ValueError):
+    """Raised when a model's voting output cannot be parsed or fails core field validation."""
+
+
+def _ascii_boundary_ok(haystack: str, start: int, end: int) -> bool:
+    if start > 0 and haystack[start - 1].isascii() and haystack[start - 1].isalnum():
+        if haystack[start].isascii() and haystack[start].isalnum():
+            return False
+    if end < len(haystack) and haystack[end - 1].isascii() and haystack[end - 1].isalnum():
+        if haystack[end].isascii() and haystack[end].isalnum():
+            return False
+    return True
+
+
+def _find_brand_spans(norm_text: str, brand_surfs_norm: tuple[str, ...]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    if not norm_text or not brand_surfs_norm:
+        return spans
+    for bs in brand_surfs_norm:
+        if len(bs) < 2 or bs not in norm_text:
+            continue
+        pos = norm_text.find(bs)
+        while pos >= 0:
+            end = pos + len(bs)
+            if _ascii_boundary_ok(norm_text, pos, end):
+                spans.append((pos, end))
+            pos = norm_text.find(bs, pos + 1)
+    return spans
+
+
+def _span_overlaps(span: tuple[int, int], blocked: list[tuple[int, int]]) -> bool:
+    s0, e0 = span
+    for s1, e1 in blocked:
+        if s0 < e1 and s1 < e0:
+            return True
+    return False
+
+
+def _cjk_only(text: str) -> str:
+    return "".join(ch for ch in text if "\u4e00" <= ch <= "\u9fff")
+
+
+def _ascii_tokens(text: str) -> tuple[str, ...]:
+    return tuple(t for t in _ASCII_TOKEN_SPLIT_RE.split(text.lower()) if len(t) >= 2)
+
+
+def _to_pinyin_features(text: str) -> tuple[str, tuple[str, ...]]:
+    cjk = _cjk_only(text)
+    if not cjk or _lazy_pinyin is None:
+        return "", ()
+    syls = tuple(str(s).lower() for s in _lazy_pinyin(cjk) if str(s).strip())
+    return "".join(syls), syls
+
+
+@dataclass(frozen=True, slots=True)
+class _SurfaceFeatures:
+    norm: str
+    cjk: str
+    cjk_set: frozenset[str]
+    cjk_bigrams: frozenset[str]
+    ascii_toks: frozenset[str]
+    ascii_join: str
+    pinyin_str: str
+    pinyin_syls: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexedTargetConcept:
+    rep_cid: str
+    canonical_name: str
+    parent_concept_id: str | None
+    ancestor_depth: int
+    display_surfaces: tuple[str, ...]
+    norm_surfaces: tuple[_SurfaceFeatures, ...]
+    scan_surfaces: tuple[str, ...]
+
+
+def _build_surface_features(norm_sf: str) -> _SurfaceFeatures:
+    cjk = _cjk_only(norm_sf)
+    cjk_set = frozenset(cjk)
+    cjk_bigrams = frozenset(cjk[i : i + 2] for i in range(len(cjk) - 1)) if len(cjk) >= 2 else frozenset()
+    a_toks = frozenset(_ascii_tokens(norm_sf))
+    a_join = "".join(ch for ch in norm_sf.lower() if "a" <= ch <= "z" or "0" <= ch <= "9")
+    py_str, py_syls = _to_pinyin_features(norm_sf)
+    return _SurfaceFeatures(
+        norm=norm_sf,
+        cjk=cjk,
+        cjk_set=cjk_set,
+        cjk_bigrams=cjk_bigrams,
+        ascii_toks=a_toks,
+        ascii_join=a_join,
+        pinyin_str=py_str,
+        pinyin_syls=frozenset(py_syls),
+    )
+
+
+def _select_display_surfaces(
+    canonical_label: str,
+    member_canonicals: list[str],
+    all_surfaces: list[str],
+    max_surfaces: int = DEFAULT_MAX_OPTION_SURFACES,
+) -> tuple[str, ...]:
+    """Deterministically select up to `max_surfaces` existing surfaces (canonical + diverse CN/EN)."""
+    ordered: list[str] = []
+    seen_norm: set[str] = set()
+
+    def _try_add(raw: str) -> None:
+        clean = _sanitize_text_for_vote(raw, max_len=60)
+        if not clean:
+            return
+        key = clean.casefold()
+        if key in seen_norm:
+            return
+        seen_norm.add(key)
+        ordered.append(clean)
+
+    _try_add(canonical_label)
+    for mc in member_canonicals:
+        if len(ordered) >= max_surfaces:
+            break
+        _try_add(mc)
+    # Prefer adding at least one opposite-script surface early if available
+    canon_has_cjk = bool(_cjk_only(canonical_label))
+    for sf in all_surfaces:
+        if len(ordered) >= max_surfaces:
+            break
+        if bool(_cjk_only(sf)) != canon_has_cjk:
+            _try_add(sf)
+            break
+    for sf in all_surfaces:
+        if len(ordered) >= max_surfaces:
+            break
+        _try_add(sf)
+    return tuple(ordered[:max_surfaces])
+
+
+_TARGET_INDEX_CACHE: dict[tuple[str, str, int], dict[tuple[str, str], tuple[_IndexedTargetConcept, ...]]] = {}
+
+
+def _get_release_target_index(
+    m2_release: CompiledM2Release,
+) -> dict[tuple[str, str], tuple[_IndexedTargetConcept, ...]]:
+    """Build (and cache) a per-(attr_code, rep_brand) target concept index with folded equivalent surfaces."""
+    cache_key = (m2_release.release_digest, m2_release.lexicon_manifest_sha256, len(m2_release.lexicon.concepts))
+    cached = _TARGET_INDEX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    lex = m2_release.lexicon
+    members_by_rep: dict[str, list[str]] = defaultdict(list)
+    for cid in sorted(lex.concepts.keys()):
+        rcid = m2_release.resolve_representative_concept_id(cid) or cid
+        members_by_rep[rcid].append(cid)
+
+    # Group representative concepts by (attr_code, rep_brand_or_empty)
+    buckets: dict[tuple[str, str], list[_IndexedTargetConcept]] = defaultdict(list)
+    for rcid, member_cids in sorted(members_by_rep.items()):
+        rent = lex.concepts.get(rcid)
+        if rent is None:
+            continue
+        member_order = [rcid, *[m for m in member_cids if m != rcid]]
+        member_canonicals: list[str] = []
+        raw_surfaces: list[str] = []
+        seen_raw: set[str] = set()
+        for mcid in member_order:
+            ment = lex.concepts.get(mcid)
+            if ment is None:
+                continue
+            if ment.canonical_label:
+                member_canonicals.append(ment.canonical_label)
+            for sf in ment.surfaces:
+                if sf and sf not in seen_raw:
+                    seen_raw.add(sf)
+                    raw_surfaces.append(sf)
+
+        display_sfs = _select_display_surfaces(
+            rent.canonical_label,
+            member_canonicals,
+            raw_surfaces,
+            max_surfaces=DEFAULT_MAX_OPTION_SURFACES,
+        )
+        parent_rep = (
+            (m2_release.resolve_representative_concept_id(rent.parent_concept_id) or rent.parent_concept_id)
+            if rent.parent_concept_id
+            else None
+        )
+        anc_depth = len(lex.ancestors_of(rcid))
+        brand_reps = sorted({m2_release.resolve_representative_concept_id(b) or b for b in rent.brand_scopes})
+        brand_keys = brand_reps if brand_reps else [""]
+
+        for attr_code in rent.attributes:
+            seen_norm_sf: set[str] = set()
+            sf_feats: list[_SurfaceFeatures] = []
+            scan_sfs: list[str] = []
+            for sf in raw_surfaces:
+                sfn = lex.normalize(sf, attr_code=attr_code)
+                if not sfn or sfn in seen_norm_sf:
+                    continue
+                seen_norm_sf.add(sfn)
+                sf_feats.append(_build_surface_features(sfn))
+                if (not sfn.isascii() and len(sfn) >= 2) or (sfn.isascii() and len(sfn) >= 3):
+                    scan_sfs.append(sfn)
+            # Longest-first for scan surfaces
+            scan_sfs.sort(key=lambda s: (-len(s), s))
+            indexed = _IndexedTargetConcept(
+                rep_cid=rcid,
+                canonical_name=rent.canonical_label,
+                parent_concept_id=parent_rep,
+                ancestor_depth=anc_depth,
+                display_surfaces=display_sfs,
+                norm_surfaces=tuple(sf_feats),
+                scan_surfaces=tuple(scan_sfs),
+            )
+            for bkey in brand_keys:
+                buckets[(attr_code, bkey)].append(indexed)
+
+    frozen = {k: tuple(v) for k, v in buckets.items()}
+    if len(_TARGET_INDEX_CACHE) >= 8:
+        _TARGET_INDEX_CACHE.clear()
+    _TARGET_INDEX_CACHE[cache_key] = frozen
+    return frozen
+
+
+def derive_candidate_context_scope(candidate: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministically compute applicable_categories, allowed_fields, and brand_only from mined context."""
+    cats: set[str] = set()
+    fields: set[str] = set()
+
+    for c in candidate.get("applicableCategories") or candidate.get("applicable_categories") or ():
+        cs = str(c or "").strip()
+        if cs:
+            cats.add(cs)
+    for f in candidate.get("allowedFields") or candidate.get("allowed_fields") or ():
+        fs = str(f or "").strip()
+        if fs:
+            fields.add(fs)
+
+    samples = candidate.get("representativeSamples") or candidate.get("representative_samples") or ()
+    for samp in samples:
+        if not isinstance(samp, Mapping):
+            continue
+        cat = str(samp.get("category") or "").strip()
+        if cat:
+            cats.add(cat)
+        sf = str(samp.get("sourceField") or samp.get("source_field") or "").strip()
+        if sf:
+            fields.add(sf)
+
+    brand_scope = str(candidate.get("brandScope") or candidate.get("brand_scope") or "").strip()
+    return {
+        "applicable_categories": sorted(cats),
+        "allowed_fields": sorted(fields),
+        "brand_only": bool(brand_scope),
+    }
+
+
+def _collect_attr_strip_suffixes(
+    compiled: CompiledV4Profile | None,
+    lex: Any,
+    attr_code: str,
+) -> tuple[str, ...]:
+    if compiled is None:
+        return ()
+    sfxs: set[str] = set()
+    root_attr = compiled.root_attrs_by_code.get(attr_code)
+    if isinstance(root_attr, Mapping):
+        pc = root_attr.get("parseConfig") or {}
+        for x in pc.get("stripSuffixes") or ():
+            nx = lex.normalize(str(x), attr_code=attr_code)
+            if nx:
+                sfxs.add(nx)
+    for br in compiled.branches_by_category.values():
+        adef = br.effective_attrs_by_code.get(attr_code)
+        if isinstance(adef, Mapping):
+            pc = adef.get("parseConfig") or {}
+            for x in pc.get("stripSuffixes") or ():
+                nx = lex.normalize(str(x), attr_code=attr_code)
+                if nx:
+                    sfxs.add(nx)
+    return tuple(sorted(sfxs, key=lambda s: (-len(s), s)))
+
+
 def build_candidate_target_options(
     *,
     m2_release: CompiledM2Release,
     attr_code: str,
     brand_scope: str,
     normalized_surface: str,
+    raw_surface: str | None = None,
+    representative_samples: Iterable[Mapping[str, Any]] | None = None,
+    compiled: CompiledV4Profile | None = None,
     suggested_target_concept_id: str | None = None,
-    max_options: int = 40,
+    max_options: int = DEFAULT_MAX_TARGET_OPTIONS,
+    max_surfaces: int = DEFAULT_MAX_OPTION_SURFACES,
+    include_scores: bool = False,
 ) -> list[dict[str, Any]]:
-    """Select bounded deterministic target concept options from the release lexicon for voting."""
+    """Select bounded (<= 8) deterministic target concept options from the release lexicon.
+
+    Strictly scoped to the same `attr_code` and `brand_scope`. Ranks candidates deterministically using:
+    1. Literal overlap (exact, brand/suffix/slash-stripped, substring, ASCII tokens, CJK bigrams/chars).
+    2. Pinyin overlap (CJK <-> CJK homophones/syllables) and cross-lingual phonetic/fuzzy similarity (CN <-> EN).
+    3. Representative sample co-occurrence (already-matched series/concept on the same item + brand-masked snippet hits).
+    """
     lex = m2_release.lexicon
     rep_brand = m2_release.resolve_representative_concept_id(brand_scope) if brand_scope else ""
+    idx = _get_release_target_index(m2_release)
+
+    entries: list[_IndexedTargetConcept] = []
     seen_rep: set[str] = set()
-    scored: list[tuple[int, str, dict[str, Any]]] = []
+    if rep_brand:
+        for bucket_key in ((attr_code, rep_brand), (attr_code, "")):
+            for ent in idx.get(bucket_key, ()):
+                if ent.rep_cid not in seen_rep:
+                    seen_rep.add(ent.rep_cid)
+                    entries.append(ent)
+    else:
+        for ent in idx.get((attr_code, ""), ()):
+            if ent.rep_cid not in seen_rep:
+                seen_rep.add(ent.rep_cid)
+                entries.append(ent)
 
-    surf_chars = set(normalized_surface)
-    sugg_rep = m2_release.resolve_representative_concept_id(suggested_target_concept_id) if suggested_target_concept_id else None
+    if not entries:
+        return []
 
-    for cid, ent in lex.concepts.items():
-        if attr_code not in ent.attributes:
-            continue
-        rep_cid = m2_release.resolve_representative_concept_id(cid) or cid
-        if rep_cid in seen_rep:
-            continue
-        rep_ent = lex.concepts.get(rep_cid) or ent
-        ent_brands = {m2_release.resolve_representative_concept_id(b) or b for b in rep_ent.brand_scopes}
-        if rep_brand:
-            if ent_brands and rep_brand not in ent_brands:
-                continue
-        else:
-            if ent_brands:
-                continue
-        seen_rep.add(rep_cid)
+    norm_surf = lex.normalize(normalized_surface or raw_surface or "", attr_code=attr_code)
+    sugg_rep = (
+        m2_release.resolve_representative_concept_id(suggested_target_concept_id)
+        if suggested_target_concept_id
+        else None
+    )
 
-        # Rank relevant options deterministically (suggested first, then lexical overlap)
-        score = 0
-        if sugg_rep and rep_cid == sugg_rep:
-            score += 1000
-        canon_norm = lex.normalize(rep_ent.canonical_label, attr_code=attr_code)
-        if canon_norm == normalized_surface:
-            score += 500
-        elif normalized_surface and (normalized_surface in canon_norm or canon_norm in normalized_surface):
-            score += 200
-        elif surf_chars and canon_norm:
-            score += len(surf_chars & set(canon_norm)) * 10
-        for sf in rep_ent.surfaces[:10]:
-            sf_n = lex.normalize(sf, attr_code=attr_code)
-            if sf_n == normalized_surface:
-                score += 400
+    # Candidate surface variants (slash-split, brand-prefix-stripped, profile suffix-stripped)
+    brand_surfs_norm = lex.brand_surfaces_norm_for(rep_brand) if rep_brand else ()
+    cand_variants: list[str] = []
+    if norm_surf:
+        cand_variants.append(norm_surf)
+    for part in _SLASH_SPLIT_RE.split(norm_surf):
+        p = part.strip()
+        if p and p not in cand_variants:
+            cand_variants.append(p)
+    for bs in brand_surfs_norm:
+        if norm_surf.startswith(bs) and len(norm_surf) > len(bs) + 1:
+            rem = norm_surf[len(bs) :].strip(" -_/")
+            if rem and rem not in cand_variants:
+                cand_variants.append(rem)
+    strip_sfxs = _collect_attr_strip_suffixes(compiled, lex, attr_code)
+    for v in list(cand_variants):
+        for sfx in strip_sfxs:
+            if len(v) > len(sfx) + 1 and v.endswith(sfx):
+                rem = v[: -len(sfx)].strip()
+                if rem and rem not in cand_variants:
+                    cand_variants.append(rem)
                 break
-            if normalized_surface and sf_n and (normalized_surface in sf_n or sf_n in normalized_surface):
-                score += 120
-                break
+
+    cand_feat = _build_surface_features(norm_surf)
+    variant_ascii_toks: set[str] = set(cand_feat.ascii_toks)
+    for v in cand_variants:
+        variant_ascii_toks.update(_ascii_tokens(v))
+
+    # Collect sample co-occurrence evidence (direct already-matched concepts + brand-masked snippet texts)
+    samples_list = [s for s in (representative_samples or ()) if isinstance(s, Mapping)][:5]
+    n_samples = len(samples_list)
+    direct_concept_hits: Counter[str] = Counter()
+    sample_norm_texts: list[tuple[str, list[tuple[int, int]]]] = []
+    is_brand_scoped_scan = bool(rep_brand) or attr_code == "series"
+    for samp in samples_list:
+        for mk in ("matchedConceptId", "matchedSeriesConceptId", "matched_concept_id", "matched_series_concept_id"):
+            mc = samp.get(mk)
+            if mc:
+                mrep = m2_release.resolve_representative_concept_id(str(mc)) or str(mc)
+                if mrep:
+                    direct_concept_hits[mrep] += 1
+        for mlist_k in ("cooccurringConceptIds", "cooccurring_concept_ids"):
+            for mc in samp.get(mlist_k) or ():
+                if mc:
+                    mrep = m2_release.resolve_representative_concept_id(str(mc)) or str(mc)
+                    if mrep:
+                        direct_concept_hits[mrep] += 1
+
+        snips = samp.get("fieldSnippets")
+        if isinstance(snips, Mapping):
+            src_f = str(samp.get("sourceField") or "").strip()
+            parts: list[str] = []
+            if is_brand_scoped_scan:
+                scan_keys = list(
+                    dict.fromkeys([src_f, "title", "sku_name", "series_name", "series_other_name", "alias_name"])
+                )
+            else:
+                scan_keys = [src_f] if src_f else []
+            for fk in scan_keys:
+                if fk and snips.get(fk):
+                    nv = lex.normalize(str(snips[fk]), attr_code=attr_code)
+                    if nv:
+                        parts.append(nv)
+            if parts:
+                joined = " | ".join(parts)
+                b_spans = _find_brand_spans(joined, brand_surfs_norm) if brand_surfs_norm else []
+                sample_norm_texts.append((joined, b_spans))
+
+    scored: list[tuple[int, int, str, dict[str, Any]]] = []
+    eff_max_sfs = max(1, int(max_surfaces))
+
+    for entry in entries:
+        best_lex_score = 0
+        for sf in entry.norm_surfaces:
+            sfn = sf.norm
+            if not sfn:
+                continue
+            if norm_surf and sfn == norm_surf:
+                best_lex_score = max(best_lex_score, 1000)
+                continue
+            for v in cand_variants:
+                if not v:
+                    continue
+                if sfn == v:
+                    best_lex_score = max(best_lex_score, 720)
+                elif len(v) >= 2 and len(sfn) >= 2 and (v in sfn or sfn in v):
+                    # Enforce ASCII boundary if both are ASCII to avoid 'lou' matching 'louis'
+                    if v.isascii() and sfn.isascii():
+                        longer, shorter = (sfn, v) if len(sfn) >= len(v) else (v, sfn)
+                        pos = longer.find(shorter)
+                        if pos < 0 or not _ascii_boundary_ok(longer, pos, pos + len(shorter)):
+                            continue
+                    ratio = min(len(v), len(sfn)) / max(len(v), len(sfn))
+                    best_lex_score = max(best_lex_score, int(180 + 260 * ratio))
+
+            # ASCII token overlap
+            if variant_ascii_toks and sf.ascii_toks:
+                inter = variant_ascii_toks & sf.ascii_toks
+                if inter:
+                    jacc = len(inter) / len(variant_ascii_toks | sf.ascii_toks)
+                    cov = len(inter) / min(len(variant_ascii_toks), len(sf.ascii_toks))
+                    best_lex_score = max(best_lex_score, int(120 + 180 * jacc + 120 * cov))
+
+            # CJK bigram & character overlap
+            if cand_feat.cjk_set and sf.cjk_set:
+                ch_inter = cand_feat.cjk_set & sf.cjk_set
+                if ch_inter:
+                    bi_inter = cand_feat.cjk_bigrams & sf.cjk_bigrams
+                    min_set_len = min(len(cand_feat.cjk_set), len(sf.cjk_set))
+                    if bi_inter or len(ch_inter) >= 2 or min_set_len <= 2:
+                        max_set_len = max(len(cand_feat.cjk_set), len(sf.cjk_set))
+                        sc_c = int(
+                            min(len(bi_inter) * 100, 300)
+                            + 160 * (len(ch_inter) / max_set_len)
+                            + 90 * (len(ch_inter) / min_set_len)
+                        )
+                        best_lex_score = max(best_lex_score, min(sc_c, 480))
+
+            # Pinyin overlap (CJK <-> CJK) and phonetic/cross-lingual similarity (CJK pinyin <-> Latin)
+            if cand_feat.pinyin_str and sf.pinyin_str:
+                if cand_feat.pinyin_str == sf.pinyin_str:
+                    best_lex_score = max(best_lex_score, 560)
+                elif len(cand_feat.pinyin_syls) >= 2 and len(sf.pinyin_syls) >= 2:
+                    inter_syl = cand_feat.pinyin_syls & sf.pinyin_syls
+                    if inter_syl:
+                        r_py = len(inter_syl) / max(len(cand_feat.pinyin_syls), len(sf.pinyin_syls))
+                        best_lex_score = max(best_lex_score, int(100 + 220 * r_py))
+
+            if cand_feat.pinyin_str and sf.ascii_join and len(cand_feat.pinyin_str) >= 3 and len(sf.ascii_join) >= 3:
+                rat = difflib.SequenceMatcher(None, cand_feat.pinyin_str, sf.ascii_join).ratio()
+                if rat >= 0.58:
+                    best_lex_score = max(best_lex_score, int(rat * 260))
+            elif sf.pinyin_str and cand_feat.ascii_join and len(sf.pinyin_str) >= 3 and len(cand_feat.ascii_join) >= 3:
+                rat = difflib.SequenceMatcher(None, sf.pinyin_str, cand_feat.ascii_join).ratio()
+                if rat >= 0.58:
+                    best_lex_score = max(best_lex_score, int(rat * 260))
+            elif cand_feat.ascii_join and sf.ascii_join and len(cand_feat.ascii_join) >= 4 and len(sf.ascii_join) >= 4:
+                rat = difflib.SequenceMatcher(None, cand_feat.ascii_join, sf.ascii_join).ratio()
+                if rat >= 0.65:
+                    best_lex_score = max(best_lex_score, int(rat * 240))
+
+        # Representative sample co-occurrence score
+        cooccur_score = 0
+        if n_samples > 0:
+            d_hits = direct_concept_hits.get(entry.rep_cid, 0)
+            if d_hits > 0:
+                cooccur_score = max(cooccur_score, int(160 + 380 * (d_hits / n_samples)))
+            if sample_norm_texts and entry.scan_surfaces:
+                txt_hits = 0
+                for st, b_spans in sample_norm_texts:
+                    matched_st = False
+                    for scan_sf in entry.scan_surfaces:
+                        if scan_sf == norm_surf or scan_sf not in st:
+                            continue
+                        pos = st.find(scan_sf)
+                        while pos >= 0:
+                            end = pos + len(scan_sf)
+                            if _ascii_boundary_ok(st, pos, end) and not _span_overlaps((pos, end), b_spans):
+                                matched_st = True
+                                break
+                            pos = st.find(scan_sf, pos + 1)
+                        if matched_st:
+                            break
+                    if matched_st:
+                        txt_hits += 1
+                if txt_hits > 0:
+                    cooccur_score = max(cooccur_score, int(140 + 280 * (txt_hits / len(sample_norm_texts))))
+
+        total_score = best_lex_score + cooccur_score
+        if sugg_rep and entry.rep_cid == sugg_rep and total_score == 0:
+            total_score = 1
+        elif sugg_rep and entry.rep_cid == sugg_rep:
+            total_score += 50
 
         opt: dict[str, Any] = {
-            "conceptId": rep_cid,
-            "canonicalName": rep_ent.canonical_label,
+            "conceptId": entry.rep_cid,
+            "canonicalName": entry.canonical_name,
+            "surfaces": list(entry.display_surfaces[:eff_max_sfs]),
         }
-        if rep_ent.parent_concept_id:
-            opt["parentConceptId"] = m2_release.resolve_representative_concept_id(rep_ent.parent_concept_id) or rep_ent.parent_concept_id
-        scored.append((-score, rep_cid, opt))
+        if entry.parent_concept_id:
+            opt["parentConceptId"] = entry.parent_concept_id
+        if include_scores:
+            opt["matchScore"] = total_score
+        scored.append((-total_score, entry.ancestor_depth, entry.rep_cid, opt))
 
-    scored.sort(key=lambda x: (x[0], x[1]))
-    return [opt for _, _, opt in scored[: max(1, int(max_options))]]
+    scored.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [opt for _, _, _, opt in scored[: max(1, int(max_options))]]
 
 
 def _build_vote_response_schema() -> dict[str, Any]:
@@ -250,32 +729,17 @@ def _build_vote_response_schema() -> dict[str, Any]:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["approve_alias", "reject", "abstain", "new_concept"],
+                        "enum": list(PROMPT_VOTE_ACTIONS),
                     },
-                    "attr_code": {"type": "string"},
-                    "brand_scope": {"type": "string"},
                     "target_concept_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                    "rule_kind": {
-                        "anyOf": [
-                            {"type": "string", "enum": ["official", "synonym", "nickname"]},
-                            {"type": "null"},
-                        ]
-                    },
-                    "applicable_categories": {"type": "array", "items": {"type": "string"}},
-                    "allowed_fields": {"type": "array", "items": {"type": "string"}},
-                    "brand_only": {"type": "boolean"},
+                    "brand_scope": {"type": "string"},
                     "evidence_quotes": {"type": "array", "items": {"type": "string"}},
                     "reason": {"type": "string"},
                 },
                 "required": [
                     "action",
-                    "attr_code",
-                    "brand_scope",
                     "target_concept_id",
-                    "rule_kind",
-                    "applicable_categories",
-                    "allowed_fields",
-                    "brand_only",
+                    "brand_scope",
                     "evidence_quotes",
                     "reason",
                 ],
@@ -285,12 +749,91 @@ def _build_vote_response_schema() -> dict[str, Any]:
     }
 
 
+def parse_vote_response_json(text: str) -> dict[str, Any]:
+    """Robustly parse one voting JSON object: strip markdown code fences and decode first complete object."""
+    if not isinstance(text, str) or not text.strip():
+        raise VoteJsonParseError("Empty model output; cannot parse vote JSON.")
+
+    cleaned = text.strip()
+    fence_m = _CODE_FENCE_BLOCK_RE.search(cleaned)
+    if fence_m:
+        cleaned = fence_m.group(1).strip()
+    else:
+        cleaned = _CODE_FENCE_OPEN_RE.sub("", cleaned)
+        cleaned = _CODE_FENCE_CLOSE_RE.sub("", cleaned).strip()
+
+    first_brace = cleaned.find("{")
+    if first_brace < 0:
+        raise VoteJsonParseError(f"No JSON object found in model output: {cleaned[:160]!r}")
+
+    try:
+        parsed, _end_idx = json.JSONDecoder().raw_decode(cleaned, first_brace)
+    except json.JSONDecodeError as exc:
+        raise VoteJsonParseError(f"Vote JSON parse failed (possibly truncated): {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise VoteJsonParseError(f"Expected JSON object for vote, got {type(parsed).__name__}.")
+
+    for req_k in ("action", "target_concept_id", "brand_scope", "evidence_quotes", "reason"):
+        if req_k not in parsed:
+            raise VoteJsonParseError(f"Missing required key '{req_k}' in vote JSON output.")
+
+    action = str(parsed.get("action") or "").strip().lower()
+    if action not in VALID_VOTE_ACTIONS:
+        raise VoteJsonParseError(f"Invalid vote action: {parsed.get('action')!r}")
+
+    target_raw = parsed.get("target_concept_id")
+    if target_raw is not None and not isinstance(target_raw, str):
+        raise VoteJsonParseError(f"Invalid target_concept_id type: {type(target_raw).__name__}")
+    target_cid = target_raw.strip() if isinstance(target_raw, str) and target_raw.strip() else None
+
+    bs_raw = parsed.get("brand_scope")
+    if bs_raw is not None and not isinstance(bs_raw, str):
+        raise VoteJsonParseError(f"Invalid brand_scope type: {type(bs_raw).__name__}")
+    brand_scope = bs_raw.strip() if isinstance(bs_raw, str) else ""
+
+    ev_raw = parsed.get("evidence_quotes")
+    if not isinstance(ev_raw, list):
+        raise VoteJsonParseError(f"evidence_quotes must be a list, got {type(ev_raw).__name__}")
+    evidence_quotes = [str(q).strip() for q in ev_raw if isinstance(q, str) and str(q).strip()][:3]
+
+    reason_raw = parsed.get("reason")
+    if not isinstance(reason_raw, str):
+        raise VoteJsonParseError(f"reason must be a string, got {type(reason_raw).__name__}")
+    reason = " ".join(reason_raw.split())
+
+    out: dict[str, Any] = {
+        "action": action,
+        "target_concept_id": target_cid,
+        "brand_scope": brand_scope,
+        "evidence_quotes": evidence_quotes,
+        "reason": reason,
+    }
+    if "rule_kind" in parsed and parsed["rule_kind"] in ("official", "synonym", "nickname"):
+        out["rule_kind"] = parsed["rule_kind"]
+    return out
+
+
+def _default_max_tokens_for_model(model_name: str, voter: str | None = None) -> int:
+    if voter == "9b":
+        return DEFAULT_MAX_TOKENS_9B
+    if voter == "4b":
+        return DEFAULT_MAX_TOKENS_4B
+    low = str(model_name or "").lower()
+    if "4b" in low and "9b" not in low:
+        return DEFAULT_MAX_TOKENS_4B
+    return DEFAULT_MAX_TOKENS_9B
+
+
 def build_pure_text_vote_payload(
     *,
     candidate: Mapping[str, Any],
     m2_release: CompiledM2Release,
     model_name: str,
-    max_options: int = 40,
+    compiled: CompiledV4Profile | None = None,
+    voter: str | None = None,
+    max_options: int = DEFAULT_MAX_TARGET_OPTIONS,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Build ONE strict pure-text OpenAI chat/completions payload for a review candidate."""
     attr_code = str(candidate.get("attrCode") or candidate.get("attr_code") or "").strip()
@@ -306,16 +849,20 @@ def build_pure_text_vote_payload(
     if brand_scope and brand_scope in lex.concepts:
         brand_name = lex.concepts[brand_scope].canonical_label
 
+    raw_samples = candidate.get("representativeSamples") or candidate.get("representative_samples") or []
     options = build_candidate_target_options(
         m2_release=m2_release,
         attr_code=attr_code,
         brand_scope=brand_scope,
         normalized_surface=norm_surf,
+        raw_surface=raw_surf,
+        representative_samples=raw_samples,
+        compiled=compiled,
         suggested_target_concept_id=str(sugg_cid) if sugg_cid else None,
         max_options=max_options,
+        max_surfaces=DEFAULT_MAX_OPTION_SURFACES,
     )
 
-    raw_samples = candidate.get("representativeSamples") or candidate.get("representative_samples") or []
     clean_samples = [
         sanitize_sample_for_pure_text_vote(s)
         for s in raw_samples[:5]
@@ -323,16 +870,12 @@ def build_pure_text_vote_payload(
     ]
 
     sys_prompt = (
-        "You are an independent strict attribute-lexicon reviewer operating on PURE TEXT evidence only.\n"
-        "Review ONE candidate surface and decide whether it maps unambiguously to an existing concept option, "
-        "should be rejected, represents a new concept, or should abstain.\n"
-        "HARD RULES:\n"
-        "1. Rely strictly on the provided text snippets. Do not guess unstated specs, brands, or grades.\n"
-        "2. NEVER merge distinct specification grades, purities, alloys, or ancestor/descendant levels.\n"
-        "3. Brand-scoped attributes and nicknames MUST stay strictly inside the verified brand_scope; "
-        "if brand_scope is missing or ambiguous across brands, choose `reject` or `abstain`.\n"
-        "4. Color/sub-model nicknames map to their parent series unless a dedicated child series is explicitly named.\n"
-        "5. Output strict JSON matching the schema with verbatim text `evidence_quotes`."
+        "你是纯文本属性词表复核员，只能依据提供的文本样本判断候选写法是否对应候选目标之一。\n"
+        "批准（approve_alias）：写法是某选项在该品牌下的通行叫法、俗称、译名或缩写，且代表样本支持；不得合并不同规格、成色或上下位层级。\n"
+        "驳回（reject）：泛词、描述词、其他属性的值、或不对应任何选项。\n"
+        "弃权（abstain）：文本证据不足或矛盾，无法判断。\n"
+        "只输出严格 JSON，字段固定为 action、target_concept_id、brand_scope、evidence_quotes（最多3条原文短句）、reason（不超过40字）。"
+        "仅 approve_alias 时填候选目标中的 conceptId，否则 target_concept_id 填 null；brand_scope 沿用候选的 brand_scope。"
     )
 
     user_doc = {
@@ -349,10 +892,11 @@ def build_pure_text_vote_payload(
         "representative_text_samples": clean_samples,
     }
 
+    eff_max_tokens = int(max_tokens) if max_tokens is not None else _default_max_tokens_for_model(model_name, voter)
     payload: dict[str, Any] = {
         "model": str(model_name),
         "temperature": 0.0,
-        "max_tokens": 512,
+        "max_tokens": max(128, eff_max_tokens),
         "chat_template_kwargs": {"enable_thinking": False},
         "response_format": _build_vote_response_schema(),
         "messages": [
@@ -369,6 +913,7 @@ def generate_vote_requests(
     *,
     profile_id: str,
     m2_release: CompiledM2Release,
+    compiled: CompiledV4Profile | None = None,
     batch_id: str | None = None,
     out_9b_path: str | Path | None = None,
     out_4b_path: str | Path | None = None,
@@ -376,11 +921,11 @@ def generate_vote_requests(
     model_4b: str = DEFAULT_MODEL_4B,
     min_distinct_items: int = 1,
     limit: int = 500,
-    max_options: int = 40,
+    max_options: int = DEFAULT_MAX_TARGET_OPTIONS,
     only_pending_votes: bool = True,
 ) -> dict[str, Any]:
-    """Generate strict pure-text 9B and 4B voting request JSONL files for mined candidates."""
-    clauses = ["profile_id = ?", "distinct_item_count >= ?"]
+    """Generate strict pure-text 9B and 4B voting request JSONL files (excluding `screened_out` candidates)."""
+    clauses = ["profile_id = ?", "distinct_item_count >= ?", "vote_status != 'screened_out'"]
     params: list[Any] = [profile_id, max(1, int(min_distinct_items))]
     if batch_id:
         clauses.append("batch_id = ?")
@@ -414,6 +959,8 @@ def generate_vote_requests(
                 candidate=cand,
                 m2_release=m2_release,
                 model_name=model_name,
+                compiled=compiled,
+                voter=voter,
                 max_options=max_options,
             )
             assert_pure_text_vote_payload(payload)
@@ -472,7 +1019,10 @@ async def execute_vote_requests_jsonl(
     timeout_seconds: float = 90.0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Execute generated pure-text voting requests against an OpenAI-compatible endpoint (or mock transport)."""
+    """Execute generated pure-text voting requests against an OpenAI-compatible endpoint (or mock transport).
+
+    Automatically retries ONCE with doubled `max_tokens` when JSON output is truncated or fails parsing.
+    """
     in_p = Path(requests_path).expanduser().resolve()
     if not in_p.is_file():
         raise FileNotFoundError(f"Vote requests file not found: {in_p}")
@@ -490,15 +1040,78 @@ async def execute_vote_requests_jsonl(
         client_kwargs["transport"] = transport
 
     async def _run_one(client: httpx.AsyncClient, req_rec: dict[str, Any]) -> dict[str, Any]:
-        payload = req_rec["payload"]
+        base_payload = dict(req_rec["payload"])
         # Re-assert strict pure-text invariant immediately before every outbound POST
-        assert_pure_text_vote_payload(payload)
+        assert_pure_text_vote_payload(base_payload)
         t0 = time.perf_counter()
+        base_max_tokens = max(128, int(base_payload.get("max_tokens") or DEFAULT_MAX_TOKENS_9B))
+
         async with sem:
-            try:
-                resp = await client.post(url, json=payload, headers=headers)
-                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                if resp.status_code < 200 or resp.status_code >= 300:
+            retried = False
+            last_exc: Exception | None = None
+            cur_max_tokens = base_max_tokens
+            for attempt in (0, 1):
+                cur_payload = base_payload if attempt == 0 else {**base_payload, "max_tokens": cur_max_tokens}
+                assert_pure_text_vote_payload(cur_payload)
+                try:
+                    resp = await client.post(url, json=cur_payload, headers=headers)
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    if resp.status_code < 200 or resp.status_code >= 300:
+                        return {
+                            "requestId": req_rec.get("requestId"),
+                            "candidateId": req_rec["candidateId"],
+                            "voter": req_rec["voter"],
+                            "model": req_rec["model"],
+                            "requestSha256": req_rec.get("requestSha256"),
+                            "status": "failed",
+                            "hasImage": False,
+                            "retriedForTruncation": retried,
+                            "effectiveMaxTokens": cur_max_tokens,
+                            "errorType": "http_error",
+                            "errorMessage": f"HTTP {resp.status_code}: {resp.text[:300]}",
+                            "vote": None,
+                            "latencyMs": latency_ms,
+                            "votedAt": utc_now_iso(),
+                        }
+                    data = resp.json()
+                    choices = data.get("choices") or []
+                    if not choices:
+                        raise VoteJsonParseError("Missing 'choices' in chat completion response.")
+                    choice0 = choices[0] or {}
+                    finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
+                    msg = choice0.get("message") or {}
+                    raw_content = msg.get("content") or ""
+                    parsed_reasoning = msg.get("reasoning") or msg.get("reasoning_content")
+                    _, final_text = split_reasoning_and_content(
+                        raw_content,
+                        parsed_reasoning=parsed_reasoning,
+                        thinking_expected=False,
+                    )
+                    try:
+                        vote_obj = parse_vote_response_json(final_text)
+                    except VoteJsonParseError as parse_exc:
+                        last_exc = parse_exc
+                        if attempt == 0:
+                            retried = True
+                            cur_max_tokens = cur_max_tokens * 2
+                            continue
+                        raise
+                    return {
+                        "requestId": req_rec.get("requestId"),
+                        "candidateId": req_rec["candidateId"],
+                        "voter": req_rec["voter"],
+                        "model": req_rec["model"],
+                        "requestSha256": req_rec.get("requestSha256"),
+                        "status": "ok",
+                        "hasImage": False,
+                        "retriedForTruncation": retried,
+                        "effectiveMaxTokens": cur_max_tokens,
+                        "finishReason": finish_reason or "stop",
+                        "vote": vote_obj,
+                        "latencyMs": latency_ms,
+                        "votedAt": utc_now_iso(),
+                    }
+                except httpx.TimeoutException as exc:
                     return {
                         "requestId": req_rec.get("requestId"),
                         "candidateId": req_rec["candidateId"],
@@ -507,71 +1120,53 @@ async def execute_vote_requests_jsonl(
                         "requestSha256": req_rec.get("requestSha256"),
                         "status": "failed",
                         "hasImage": False,
-                        "errorType": "http_error",
-                        "errorMessage": f"HTTP {resp.status_code}: {resp.text[:300]}",
+                        "retriedForTruncation": retried,
+                        "effectiveMaxTokens": cur_max_tokens,
+                        "errorType": "timeout",
+                        "errorMessage": str(exc),
                         "vote": None,
-                        "latencyMs": latency_ms,
+                        "latencyMs": round((time.perf_counter() - t0) * 1000.0, 2),
                         "votedAt": utc_now_iso(),
                     }
-                data = resp.json()
-                choices = data.get("choices") or []
-                if not choices:
-                    raise ValueError("Missing 'choices' in chat completion response.")
-                msg = choices[0].get("message") or {}
-                raw_content = msg.get("content") or ""
-                parsed_reasoning = msg.get("reasoning") or msg.get("reasoning_content")
-                _, final_text = split_reasoning_and_content(
-                    raw_content,
-                    parsed_reasoning=parsed_reasoning,
-                    thinking_expected=False,
-                )
-                vote_obj = parse_json_strict(
-                    final_text,
-                    response_format=payload.get("response_format"),
-                    required_keys=["action", "attr_code", "brand_scope", "target_concept_id", "reason"],
-                )
-                return {
-                    "requestId": req_rec.get("requestId"),
-                    "candidateId": req_rec["candidateId"],
-                    "voter": req_rec["voter"],
-                    "model": req_rec["model"],
-                    "requestSha256": req_rec.get("requestSha256"),
-                    "status": "ok",
-                    "hasImage": False,
-                    "vote": vote_obj,
-                    "latencyMs": latency_ms,
-                    "votedAt": utc_now_iso(),
-                }
-            except httpx.TimeoutException as exc:
-                return {
-                    "requestId": req_rec.get("requestId"),
-                    "candidateId": req_rec["candidateId"],
-                    "voter": req_rec["voter"],
-                    "model": req_rec["model"],
-                    "requestSha256": req_rec.get("requestSha256"),
-                    "status": "failed",
-                    "hasImage": False,
-                    "errorType": "timeout",
-                    "errorMessage": str(exc),
-                    "vote": None,
-                    "latencyMs": round((time.perf_counter() - t0) * 1000.0, 2),
-                    "votedAt": utc_now_iso(),
-                }
-            except Exception as exc:
-                return {
-                    "requestId": req_rec.get("requestId"),
-                    "candidateId": req_rec["candidateId"],
-                    "voter": req_rec["voter"],
-                    "model": req_rec["model"],
-                    "requestSha256": req_rec.get("requestSha256"),
-                    "status": "failed",
-                    "hasImage": False,
-                    "errorType": type(exc).__name__,
-                    "errorMessage": str(exc),
-                    "vote": None,
-                    "latencyMs": round((time.perf_counter() - t0) * 1000.0, 2),
-                    "votedAt": utc_now_iso(),
-                }
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 0 and isinstance(exc, (VoteJsonParseError, json.JSONDecodeError)):
+                        retried = True
+                        cur_max_tokens = cur_max_tokens * 2
+                        continue
+                    return {
+                        "requestId": req_rec.get("requestId"),
+                        "candidateId": req_rec["candidateId"],
+                        "voter": req_rec["voter"],
+                        "model": req_rec["model"],
+                        "requestSha256": req_rec.get("requestSha256"),
+                        "status": "failed",
+                        "hasImage": False,
+                        "retriedForTruncation": retried,
+                        "effectiveMaxTokens": cur_max_tokens,
+                        "errorType": type(exc).__name__,
+                        "errorMessage": str(exc),
+                        "vote": None,
+                        "latencyMs": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "votedAt": utc_now_iso(),
+                    }
+
+            return {
+                "requestId": req_rec.get("requestId"),
+                "candidateId": req_rec["candidateId"],
+                "voter": req_rec["voter"],
+                "model": req_rec["model"],
+                "requestSha256": req_rec.get("requestSha256"),
+                "status": "failed",
+                "hasImage": False,
+                "retriedForTruncation": retried,
+                "effectiveMaxTokens": cur_max_tokens,
+                "errorType": type(last_exc).__name__ if last_exc else "VoteExecutionError",
+                "errorMessage": str(last_exc) if last_exc else "Unknown vote execution failure",
+                "vote": None,
+                "latencyMs": round((time.perf_counter() - t0) * 1000.0, 2),
+                "votedAt": utc_now_iso(),
+            }
 
     async with httpx.AsyncClient(**client_kwargs) as client:
         results = list(await asyncio.gather(*(_run_one(client, r) for r in reqs)))
@@ -584,12 +1179,16 @@ async def execute_vote_requests_jsonl(
 
     ok_cnt = sum(1 for r in results if r["status"] == "ok")
     fail_cnt = len(results) - ok_cnt
+    retried_cnt = sum(1 for r in results if r.get("retriedForTruncation"))
+    retry_ok_cnt = sum(1 for r in results if r.get("retriedForTruncation") and r["status"] == "ok")
     return {
         "requestsPath": str(in_p),
         "outVotesPath": str(out_p),
         "totalRequests": len(results),
         "okCount": ok_cnt,
         "failedCount": fail_cnt,
+        "retriedCount": retried_cnt,
+        "retryRecoveredCount": retry_ok_cnt,
     }
 
 
@@ -608,31 +1207,18 @@ def _normalize_single_vote_record(raw: Mapping[str, Any] | None) -> tuple[str, d
     action = str(v.get("action") or "").strip().lower()
     if action not in VALID_VOTE_ACTIONS:
         return "failed", None, f"invalid_action:{action}"
-    attr_code = str(v.get("attr_code") or v.get("attrCode") or "").strip()
     brand_scope = str(v.get("brand_scope") or v.get("brandScope") or "").strip()
     target_cid = str(v.get("target_concept_id") or v.get("targetConceptId") or "").strip() or None
     rule_kind = str(v.get("rule_kind") or v.get("ruleKind") or "").strip().lower() or None
-    app_cats = sorted(
-        {str(c).strip() for c in (v.get("applicable_categories") or v.get("applicableCategories") or []) if str(c).strip()}
-    )
-    allowed_fields = sorted(
-        {str(f).strip() for f in (v.get("allowed_fields") or v.get("allowedFields") or []) if str(f).strip()}
-    )
-    conds_raw = v.get("conditions") if isinstance(v.get("conditions"), Mapping) else {}
-    brand_only = bool(v.get("brand_only") if "brand_only" in v else conds_raw.get("brand_only", bool(brand_scope)))
-    ev_quotes = [str(q).strip() for q in (v.get("evidence_quotes") or v.get("evidenceQuotes") or []) if str(q).strip()]
+    ev_quotes = [str(q).strip() for q in (v.get("evidence_quotes") or v.get("evidenceQuotes") or []) if str(q).strip()][:3]
     reason = str(v.get("reason") or "").strip()
     return (
         "ok",
         {
             "action": action,
-            "attr_code": attr_code,
             "brand_scope": brand_scope,
             "target_concept_id": target_cid,
             "rule_kind": rule_kind,
-            "applicable_categories": app_cats,
-            "allowed_fields": allowed_fields,
-            "brand_only": brand_only,
             "evidence_quotes": ev_quotes,
             "reason": reason,
         },
@@ -649,7 +1235,16 @@ def adjudicate_vote_pair(
     compiled: CompiledV4Profile | None = None,
     existing_same_key_targets: frozenset[str] = frozenset(),
 ) -> tuple[str, dict[str, Any]]:
-    """Adjudicate 9B + 4B votes for ONE candidate into `(vote_status, detail_dict)`."""
+    """Adjudicate 9B + 4B votes for ONE candidate on core fields (`action`, `target`, `brand_scope`) only.
+
+    - Double `reject` -> `agree` (`reject`) immediately without comparing secondary fields.
+    - Double `approve_alias` with matching equivalence-folded `target` and `brand_scope`, passing
+      protection, cross-brand, and same-brand multi-target guards -> `agree` (`approve_alias`).
+    - All secondary scoping fields (`applicable_categories`, `allowed_fields`, `brand_only`) are
+      derived strictly on CPU from the candidate's mining context.
+    - Otherwise -> `disagree` with core reasons in `action` / `target` / `brand_scope` (or guard conflicts).
+    - `pending`, `missing_vote`, `failed`, `abstain` remain tracked separately.
+    """
     s9, v9, err9 = _normalize_single_vote_record(vote_9b_raw)
     s4, v4, err4 = _normalize_single_vote_record(vote_4b_raw)
 
@@ -677,6 +1272,21 @@ def adjudicate_vote_pair(
     cand_brand_rep = m2_release.resolve_representative_concept_id(cand_brand) if cand_brand else ""
     cand_raw_surf = str(candidate.get("rawSurface") or candidate.get("raw_surface") or "").strip()
     cand_norm_surf = str(candidate.get("normalizedSurface") or candidate.get("normalized_surface") or "").strip()
+    cpu_ctx = derive_candidate_context_scope(candidate)
+
+    # Rule 1: Both votes reject -> immediately agree (reject), never compare other fields
+    if v9["action"] == "reject" and v4["action"] == "reject":
+        return "agree", {
+            "reasons": ["unanimous_reject"],
+            "agreedAction": "reject",
+            "agreedAttrCode": cand_attr,
+            "agreedBrandScope": cand_brand_rep,
+            "agreedTargetConceptId": None,
+            "agreedRuleKind": None,
+            "agreedApplicableCategories": cpu_ctx["applicable_categories"],
+            "agreedAllowedFields": cpu_ctx["allowed_fields"],
+            "agreedBrandOnly": cpu_ctx["brand_only"],
+        }
 
     b9 = m2_release.resolve_representative_concept_id(v9["brand_scope"]) if v9["brand_scope"] else ""
     b4 = m2_release.resolve_representative_concept_id(v4["brand_scope"]) if v4["brand_scope"] else ""
@@ -684,124 +1294,129 @@ def adjudicate_vote_pair(
     t4 = m2_release.resolve_representative_concept_id(v4["target_concept_id"]) if v4["target_concept_id"] else None
 
     disagree_reasons: list[str] = []
+    disagree_categories: list[str] = []
 
     if v9["action"] != v4["action"]:
-        disagree_reasons.append(f"action_mismatch:{v9['action']}!={v4['action']}")
-    if v9["attr_code"] != v4["attr_code"] or (cand_attr and v9["attr_code"] != cand_attr):
-        disagree_reasons.append(f"attr_mismatch:{v9['attr_code']}/{v4['attr_code']}/cand={cand_attr}")
-    if b9 != b4 or (cand_brand_rep and b9 != cand_brand_rep):
-        disagree_reasons.append(f"brand_scope_mismatch:{b9}/{b4}/cand={cand_brand_rep}")
-    if t9 != t4:
-        if t9 and t4 and lex.are_hierarchically_related(t9, t4):
-            disagree_reasons.append(f"granularity_mismatch:{t9}!={t4}")
-        else:
-            disagree_reasons.append(f"target_mismatch:{t9}!={t4}")
-    if v9["applicable_categories"] != v4["applicable_categories"]:
-        disagree_reasons.append("applicable_categories_mismatch")
-    if v9["allowed_fields"] != v4["allowed_fields"]:
-        disagree_reasons.append("allowed_fields_mismatch")
-    if bool(v9["brand_only"]) != bool(v4["brand_only"]):
-        disagree_reasons.append("brand_only_condition_mismatch")
+        disagree_reasons.append(f"action:{v9['action']}!={v4['action']}")
+        disagree_categories.append("action")
+    elif v9["action"] != "approve_alias":
+        disagree_reasons.append(f"action:unsupported:{v9['action']}")
+        disagree_categories.append("action")
+    else:
+        if b9 != b4 or (cand_brand_rep and b9 != cand_brand_rep) or (cand_brand_rep and b4 != cand_brand_rep):
+            disagree_reasons.append(f"brand_scope:{b9}/{b4}/cand={cand_brand_rep}")
+            disagree_categories.append("brand_scope")
+        if t9 != t4:
+            if t9 and t4 and lex.are_hierarchically_related(t9, t4):
+                disagree_reasons.append(f"target:granularity_mismatch:{t9}!={t4}")
+            else:
+                disagree_reasons.append(f"target:{t9}!={t4}")
+            disagree_categories.append("target")
 
     if disagree_reasons:
         return "disagree", {
             "reasons": disagree_reasons,
+            "disagreeCategories": disagree_categories,
             "vote9bResolved": {**v9, "brand_scope": b9, "target_concept_id": t9},
             "vote4bResolved": {**v4, "brand_scope": b4, "target_concept_id": t4},
         }
 
-    # Both votes structurally agree; now run protection, scope, cross-brand, and multi-target guards!
-    agreed_action = v9["action"]
-    agreed_attr = v9["attr_code"]
+    # Both votes agree on approve_alias + target + brand_scope; run protection, cross-brand, multi-target guards!
+    agreed_attr = cand_attr
     agreed_brand = b9
     agreed_target = t9
 
-    if agreed_action == "approve_alias":
-        if not agreed_target:
-            return "disagree", {"reasons": ["missing_target_concept_id"]}
-        target_ent = lex.concepts.get(agreed_target)
-        if target_ent is None:
-            return "disagree", {"reasons": [f"unknown_target_concept:{agreed_target}"]}
-        if agreed_attr not in target_ent.attributes:
-            return "disagree", {"reasons": [f"cross_attribute_target:{agreed_attr}->{agreed_target}"]}
-
-        # Determine if attr is brand-scoped from profile or lexicon concept
-        attr_requires_brand = bool(target_ent.brand_scopes) or target_ent.requires_brand_scope
-        granularity = "coarse"
-        if compiled is not None:
-            for br in compiled.branches_by_category.values():
-                a_def = br.effective_attrs_by_code.get(agreed_attr)
-                if a_def is not None:
-                    if "brand" in (a_def.get("scopeAttrCodes") or []):
-                        attr_requires_brand = True
-                    granularity = _attr_granularity(a_def)
-                    break
-
-        target_brands = {m2_release.resolve_representative_concept_id(b) or b for b in target_ent.brand_scopes}
-        if attr_requires_brand:
-            if not agreed_brand:
-                return "disagree", {"reasons": ["cross_brand_confusion:missing_brand_scope"]}
-            if target_brands and agreed_brand not in target_brands:
-                return "disagree", {"reasons": [f"cross_brand_confusion:{agreed_brand}_not_in_{sorted(target_brands)}"]}
-        elif not agreed_brand:
-            # Unscoped rule must not collide across brands or violate brand_only surface restriction
-            if m2_release.is_surface_brand_only(agreed_attr, cand_norm_surf):
-                return "disagree", {"reasons": ["cross_brand_confusion:surface_is_brand_only"]}
-            if any(
-                (agreed_attr, c, cand_norm_surf) in getattr(lex, "_colliding_brand_keys", ())
-                for c in ("*", *target_ent.categories)
-            ):
-                return "disagree", {"reasons": ["cross_brand_confusion:colliding_brand_surface"]}
-
-        # Same-brand multi-target conflict check (against existing release rules / existing batch targets / lexicon)
-        alias_sk = format_scope_key((("brand", agreed_brand),)) if agreed_brand else ""
-        existing_rule = m2_release.lookup_approved_rule(agreed_attr, alias_sk, cand_norm_surf)
-        if existing_rule is not None and existing_rule.target_concept_id != agreed_target:
-            return "disagree", {
-                "reasons": [f"same_brand_multi_target:existing_rule={existing_rule.target_concept_id}!=vote={agreed_target}"]
-            }
-        other_targets = {t for t in existing_same_key_targets if t and t != agreed_target}
-        if other_targets:
-            return "disagree", {
-                "reasons": [f"same_brand_multi_target:conflicts={sorted(other_targets)}"]
-            }
-
-        # Protected-feature & hierarchy collapse guard
-        extra_pf = m2_release.protected_feature_res.get(agreed_attr, ())
-        if not _passes_protected_feature_guard(
-            attr_code=agreed_attr,
-            granularity=granularity,
-            raw_surface=cand_raw_surf or cand_norm_surf,
-            target_concept_id=agreed_target,
-            m2_release=m2_release,
-            extra_res=extra_pf,
-        ):
-            return "disagree", {"reasons": [f"protection_conflict:{cand_raw_surf}->{agreed_target}"]}
-
-        return "agree", {
-            "reasons": ["unanimous_and_verified"],
-            "agreedAction": agreed_action,
-            "agreedAttrCode": agreed_attr,
-            "agreedBrandScope": agreed_brand,
-            "agreedTargetConceptId": agreed_target,
-            "agreedTargetCanonicalName": target_ent.canonical_label,
-            "agreedRuleKind": v9["rule_kind"] or ("nickname" if agreed_brand else "synonym"),
-            "agreedApplicableCategories": v9["applicable_categories"],
-            "agreedAllowedFields": v9["allowed_fields"],
-            "agreedBrandOnly": bool(v9["brand_only"]),
+    if not agreed_target:
+        return "disagree", {"reasons": ["target:missing_target_concept_id"], "disagreeCategories": ["target"]}
+    target_ent = lex.concepts.get(agreed_target)
+    if target_ent is None:
+        return "disagree", {"reasons": [f"target:unknown_target_concept:{agreed_target}"], "disagreeCategories": ["target"]}
+    if agreed_attr and agreed_attr not in target_ent.attributes:
+        return "disagree", {
+            "reasons": [f"target:cross_attribute_target:{agreed_attr}->{agreed_target}"],
+            "disagreeCategories": ["target"],
         }
 
-    # Unanimous reject or new_concept
+    # Determine if attr is brand-scoped from profile or lexicon concept
+    attr_requires_brand = bool(target_ent.brand_scopes) or target_ent.requires_brand_scope
+    granularity = "coarse"
+    if compiled is not None:
+        for br in compiled.branches_by_category.values():
+            a_def = br.effective_attrs_by_code.get(agreed_attr)
+            if a_def is not None:
+                if "brand" in (a_def.get("scopeAttrCodes") or []):
+                    attr_requires_brand = True
+                granularity = _attr_granularity(a_def)
+                break
+
+    target_brands = {m2_release.resolve_representative_concept_id(b) or b for b in target_ent.brand_scopes}
+    if attr_requires_brand:
+        if not agreed_brand:
+            return "disagree", {
+                "reasons": ["cross_brand_confusion:missing_brand_scope"],
+                "guardConflictType": "cross_brand_confusion",
+            }
+        if target_brands and agreed_brand not in target_brands:
+            return "disagree", {
+                "reasons": [f"cross_brand_confusion:{agreed_brand}_not_in_{sorted(target_brands)}"],
+                "guardConflictType": "cross_brand_confusion",
+            }
+    elif not agreed_brand:
+        if m2_release.is_surface_brand_only(agreed_attr, cand_norm_surf):
+            return "disagree", {
+                "reasons": ["cross_brand_confusion:surface_is_brand_only"],
+                "guardConflictType": "cross_brand_confusion",
+            }
+        if any(
+            (agreed_attr, c, cand_norm_surf) in getattr(lex, "_colliding_brand_keys", ())
+            for c in ("*", *target_ent.categories)
+        ):
+            return "disagree", {
+                "reasons": ["cross_brand_confusion:colliding_brand_surface"],
+                "guardConflictType": "cross_brand_confusion",
+            }
+
+    # Same-brand multi-target conflict check (against existing release rules / existing batch targets)
+    alias_sk = format_scope_key((("brand", agreed_brand),)) if agreed_brand else ""
+    existing_rule = m2_release.lookup_approved_rule(agreed_attr, alias_sk, cand_norm_surf)
+    if existing_rule is not None and existing_rule.target_concept_id != agreed_target:
+        return "disagree", {
+            "reasons": [f"same_brand_multi_target:existing_rule={existing_rule.target_concept_id}!=vote={agreed_target}"],
+            "guardConflictType": "same_brand_multi_target",
+        }
+    other_targets = {t for t in existing_same_key_targets if t and t != agreed_target}
+    if other_targets:
+        return "disagree", {
+            "reasons": [f"same_brand_multi_target:conflicts={sorted(other_targets)}"],
+            "guardConflictType": "same_brand_multi_target",
+        }
+
+    # Protected-feature & hierarchy collapse guard
+    extra_pf = m2_release.protected_feature_res.get(agreed_attr, ())
+    if not _passes_protected_feature_guard(
+        attr_code=agreed_attr,
+        granularity=granularity,
+        raw_surface=cand_raw_surf or cand_norm_surf,
+        target_concept_id=agreed_target,
+        m2_release=m2_release,
+        extra_res=extra_pf,
+    ):
+        return "disagree", {
+            "reasons": [f"protection_conflict:{cand_raw_surf}->{agreed_target}"],
+            "guardConflictType": "protection_conflict",
+        }
+
     return "agree", {
-        "reasons": [f"unanimous_{agreed_action}"],
-        "agreedAction": agreed_action,
+        "reasons": ["unanimous_and_verified"],
+        "agreedAction": "approve_alias",
         "agreedAttrCode": agreed_attr,
         "agreedBrandScope": agreed_brand,
         "agreedTargetConceptId": agreed_target,
-        "agreedRuleKind": v9["rule_kind"],
-        "agreedApplicableCategories": v9["applicable_categories"],
-        "agreedAllowedFields": v9["allowed_fields"],
-        "agreedBrandOnly": bool(v9["brand_only"]),
+        "agreedTargetCanonicalName": target_ent.canonical_label,
+        "agreedRuleKind": v9["rule_kind"] or ("nickname" if agreed_brand else "synonym"),
+        "agreedApplicableCategories": cpu_ctx["applicable_categories"],
+        "agreedAllowedFields": cpu_ctx["allowed_fields"],
+        "agreedBrandOnly": cpu_ctx["brand_only"],
     }
 
 
@@ -857,7 +1472,7 @@ def import_votes_to_store(
     with store._lock, closing(store._connect()) as conn, conn:
         store._check_profile_maintenance_conn(conn, profile_id)
         if all_cids:
-            found_rows: list[sqlite3.Row] = []
+            found_rows: list[Any] = []
             for off in range(0, len(all_cids), 400):
                 sl = all_cids[off : off + 400]
                 ph = ",".join("?" for _ in sl)
@@ -872,7 +1487,10 @@ def import_votes_to_store(
             target_cands = [found_by_id[cid] for cid in all_cids if cid in found_by_id]
         else:
             rows = conn.execute(
-                "SELECT * FROM pi_v4_review_candidate WHERE profile_id = ? AND batch_id = ?",
+                """
+                SELECT * FROM pi_v4_review_candidate
+                WHERE profile_id = ? AND batch_id = ? AND vote_status != 'screened_out'
+                """,
                 (profile_id, batch_id),
             ).fetchall()
             target_cands = [store._row_to_review_candidate(r) for r in rows]
@@ -919,6 +1537,10 @@ def import_votes_to_store(
                     sugg_name = v_detail.get("agreedTargetCanonicalName")
                     sugg_rk = v_detail.get("agreedRuleKind") or sugg_rk
 
+            cpu_ctx = derive_candidate_context_scope(cand)
+            app_cats_json = json.dumps(cpu_ctx["applicable_categories"], ensure_ascii=False, separators=(",", ":"))
+            allowed_fields_json = json.dumps(cpu_ctx["allowed_fields"], ensure_ascii=False, separators=(",", ":"))
+
             updates.append(
                 (
                     json.dumps(v9_eff, ensure_ascii=False, separators=(",", ":")) if v9_eff is not None else None,
@@ -929,6 +1551,8 @@ def import_votes_to_store(
                     sugg_cid,
                     sugg_name,
                     sugg_rk,
+                    app_cats_json,
+                    allowed_fields_json,
                     now,
                     cid,
                 )
@@ -946,6 +1570,8 @@ def import_votes_to_store(
                     suggested_target_concept_id = ?,
                     suggested_target_name = ?,
                     suggested_rule_kind = ?,
+                    applicable_categories_json = ?,
+                    allowed_fields_json = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -959,6 +1585,144 @@ def import_votes_to_store(
     }
 
 
+def _md_cell(text: Any, max_len: int = 120) -> str:
+    s = str(text or "").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+    s = " ".join(s.split())
+    if len(s) > max_len:
+        return s[:max_len] + "..."
+    return s
+
+
+def _format_vote_short(vote_raw: Mapping[str, Any] | None) -> str:
+    if not isinstance(vote_raw, Mapping):
+        return "-"
+    st = str(vote_raw.get("status") or "ok").strip().lower()
+    if st != "ok":
+        err = str(vote_raw.get("errorType") or "failed").strip()
+        return f"failed({err})"
+    if vote_raw.get("hasImage") or vote_raw.get("has_image"):
+        return "failed(image)"
+    v = vote_raw.get("vote") if isinstance(vote_raw.get("vote"), Mapping) else vote_raw
+    if not isinstance(v, Mapping):
+        return "-"
+    act = str(v.get("action") or "-").strip()
+    tcid = str(v.get("target_concept_id") or v.get("targetConceptId") or "").strip()
+    if act == "approve_alias" and tcid:
+        return f"{act}:{tcid}"
+    return act
+
+
+def _format_sample_snippets(samples: Any, max_samples: int = 2) -> str:
+    if not isinstance(samples, list) or not samples:
+        return "-"
+    parts: list[str] = []
+    for s in samples[:max_samples]:
+        if not isinstance(s, Mapping):
+            continue
+        src_f = str(s.get("sourceField") or "").strip()
+        snips = s.get("fieldSnippets") if isinstance(s.get("fieldSnippets"), Mapping) else {}
+        text = ""
+        if src_f and snips.get(src_f):
+            text = _sanitize_text_for_vote(snips[src_f], max_len=55)
+        elif snips.get("title"):
+            text = _sanitize_text_for_vote(snips["title"], max_len=55)
+        elif snips.get("sku_name"):
+            text = _sanitize_text_for_vote(snips["sku_name"], max_len=55)
+        else:
+            text = _sanitize_text_for_vote(s.get("span") or s.get("rawSurface") or "", max_len=55)
+        if not text:
+            continue
+        prefix = f"[{src_f}] " if src_f else ""
+        parts.append(f"{prefix}{text}")
+    return _md_cell(" ; ".join(parts), max_len=150) if parts else "-"
+
+
+def _is_cross_brand_or_multi_target(cand: Mapping[str, Any]) -> bool:
+    vd = cand.get("voteDetail") if isinstance(cand.get("voteDetail"), Mapping) else {}
+    gtype = str(vd.get("guardConflictType") or "").strip()
+    if gtype in ("cross_brand_confusion", "same_brand_multi_target"):
+        return True
+    reasons = vd.get("reasons") or ()
+    return any(
+        str(r).startswith("cross_brand_confusion") or str(r).startswith("same_brand_multi_target")
+        for r in reasons
+    )
+
+
+def _is_agree_approve(cand: Mapping[str, Any]) -> bool:
+    vd = cand.get("voteDetail") if isinstance(cand.get("voteDetail"), Mapping) else {}
+    agreed_act = str(vd.get("agreedAction") or "").strip().lower()
+    if agreed_act:
+        return agreed_act == "approve_alias"
+    sugg_act = str(cand.get("suggestedAction") or "").strip().lower()
+    return sugg_act != "reject"
+
+
+def _build_batch_decisions_payload(
+    *,
+    batch_id: str | None,
+    agree_approve: list[dict[str, Any]],
+    agree_reject: list[dict[str, Any]],
+    screened_out: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build ready-to-submit decision batches for main-chat (`v4_review_cli.py decide --decisions-json`)."""
+    btag = str(batch_id or "all").strip()
+    decisions: list[dict[str, Any]] = []
+
+    for idx, c in enumerate(agree_approve, start=1):
+        vd = c.get("voteDetail") if isinstance(c.get("voteDetail"), Mapping) else {}
+        ctx = derive_candidate_context_scope(c)
+        target_cid = vd.get("agreedTargetConceptId") or c.get("suggestedTargetConceptId")
+        target_name = vd.get("agreedTargetCanonicalName") or c.get("suggestedTargetName")
+        rule_kind = vd.get("agreedRuleKind") or c.get("suggestedRuleKind") or ("nickname" if c.get("brandScope") else "synonym")
+        decisions.append(
+            {
+                "batchSection": "agree_approve",
+                "action": "approve",
+                "candidateIds": [c["id"]],
+                "targetConceptId": target_cid,
+                "targetCanonicalName": target_name,
+                "ruleKind": rule_kind,
+                "attrCode": c["attrCode"],
+                "brandScope": c["brandScope"],
+                "surface": c["rawSurface"],
+                "normalizedSurface": c["normalizedSurface"],
+                "distinctItemCount": c["distinctItemCount"],
+                "applicableCategories": vd.get("agreedApplicableCategories") or ctx["applicable_categories"],
+                "allowedFields": vd.get("agreedAllowedFields") or ctx["allowed_fields"],
+                "brandOnly": bool(vd.get("agreedBrandOnly", ctx["brand_only"])),
+                "reason": f"双模型一致批准：{c['rawSurface']} -> {target_cid}（待主对话核对）",
+                "idempotencyKey": f"dec_{btag}_approve_{idx:04d}_{c['id']}",
+            }
+        )
+
+    if agree_reject:
+        decisions.append(
+            {
+                "batchSection": "agree_reject",
+                "action": "reject",
+                "candidateIds": [c["id"] for c in agree_reject],
+                "candidateCount": len(agree_reject),
+                "reason": f"双模型一致驳回（共 {len(agree_reject)} 条）",
+                "idempotencyKey": f"dec_{btag}_reject_agree_{len(agree_reject)}",
+            }
+        )
+
+    if screened_out:
+        decisions.append(
+            {
+                "batchSection": "screened_out",
+                "action": "reject",
+                "candidateIds": [c["id"] for c in screened_out],
+                "candidateCount": len(screened_out),
+                "reason": f"CPU 确定性预筛排除（共 {len(screened_out)} 条）",
+                "idempotencyKey": f"dec_{btag}_reject_screened_{len(screened_out)}",
+            }
+        )
+
+    return decisions
+
+
 def export_review_tables(
     store: ProductIntelStore,
     *,
@@ -966,79 +1730,194 @@ def export_review_tables(
     batch_id: str | None = None,
     out_json_path: str | Path | None = None,
     out_md_path: str | Path | None = None,
+    out_decisions_json_path: str | Path | None = None,
     review_status: str = "pending",
-    limit: int = 1000,
+    limit: int = 10000,
 ) -> dict[str, Any]:
-    """Export structured JSON + concise Markdown review tables split by `agree` vs `disagree` vs other."""
-    page = store.list_review_candidates(
-        profile_id=profile_id,
-        batch_id=batch_id,
-        review_status=review_status,
-        limit=limit,
-        offset=0,
-    )
-    cands = page["candidates"]
-    agree_list = [c for c in cands if c["voteStatus"] == "agree"]
-    disagree_list = [c for c in cands if c["voteStatus"] == "disagree"]
-    other_list = [c for c in cands if c["voteStatus"] not in ("agree", "disagree")]
+    """Export structured JSON, sectioned Markdown review tables, and batch-decisions JSON.
 
-    report = {
+    Sections (each sorted descending by `distinctItemCount`, tiebreak `id`):
+    1. 一致批准 (`agreeApprove`)
+    2. 一致驳回 (`agreeReject`)
+    3. 分歧 (`disagreeCore` — approve vs reject, target mismatch, brand_scope mismatch)
+    4. 跨品牌易混或同品牌多去向 (`crossBrandOrMultiTarget`)
+    5. 预筛排除 (`screenedOut`)
+    (Plus `other` for abstain/failed/missing_vote/pending.)
+    """
+    eff_limit = max(1, int(limit))
+    cands: list[dict[str, Any]] = []
+    offset = 0
+    total = 0
+    summary: dict[str, Any] = {}
+    while len(cands) < eff_limit:
+        page_sz = min(1000, eff_limit - len(cands))
+        page = store.list_review_candidates(
+            profile_id=profile_id,
+            batch_id=batch_id,
+            review_status=review_status,
+            limit=page_sz,
+            offset=offset,
+        )
+        if offset == 0:
+            total = int(page["total"])
+            summary = page["summary"]
+        batch_rows = page["candidates"]
+        if not batch_rows:
+            break
+        cands.extend(batch_rows)
+        offset += len(batch_rows)
+        if len(batch_rows) < page_sz or offset >= total:
+            break
+
+    def _sort_desc(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(items, key=lambda c: (-int(c.get("distinctItemCount") or 0), str(c.get("id") or "")))
+
+    agree_approve = _sort_desc([c for c in cands if c["voteStatus"] == "agree" and _is_agree_approve(c)])
+    agree_reject = _sort_desc([c for c in cands if c["voteStatus"] == "agree" and not _is_agree_approve(c)])
+    agree_list = _sort_desc([*agree_approve, *agree_reject])
+
+    cross_brand_or_multi = _sort_desc([c for c in cands if c["voteStatus"] == "disagree" and _is_cross_brand_or_multi_target(c)])
+    disagree_core = _sort_desc([c for c in cands if c["voteStatus"] == "disagree" and not _is_cross_brand_or_multi_target(c)])
+    disagree_list = _sort_desc([*disagree_core, *cross_brand_or_multi])
+
+    screened_out = _sort_desc([c for c in cands if c["voteStatus"] == "screened_out"])
+    other_list = _sort_desc([c for c in cands if c["voteStatus"] not in ("agree", "disagree", "screened_out")])
+
+    batch_decisions = _build_batch_decisions_payload(
+        batch_id=batch_id,
+        agree_approve=agree_approve,
+        agree_reject=agree_reject,
+        screened_out=screened_out,
+    )
+
+    decisions_out_str: str | None = None
+    if out_decisions_json_path is not None:
+        dp = Path(out_decisions_json_path).expanduser().resolve()
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        dp.write_text(json.dumps(batch_decisions, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        decisions_out_str = str(dp)
+
+    report: dict[str, Any] = {
         "profileId": profile_id,
         "batchId": batch_id,
         "exportedAt": utc_now_iso(),
-        "total": page["total"],
-        "summary": page["summary"],
+        "total": total,
+        "exportedCount": len(cands),
+        "summary": summary,
         "agreeCount": len(agree_list),
+        "agreeApproveCount": len(agree_approve),
+        "agreeRejectCount": len(agree_reject),
         "disagreeCount": len(disagree_list),
+        "disagreeCoreCount": len(disagree_core),
+        "crossBrandOrMultiTargetCount": len(cross_brand_or_multi),
+        "screenedOutCount": len(screened_out),
         "otherCount": len(other_list),
+        "agreeApprove": agree_approve,
+        "agreeReject": agree_reject,
+        "disagreeCore": disagree_core,
+        "crossBrandOrMultiTarget": cross_brand_or_multi,
+        "screenedOut": screened_out,
         "agree": agree_list,
         "disagree": disagree_list,
         "other": other_list,
+        "batchDecisionsCount": len(batch_decisions),
+        "batchDecisions": batch_decisions,
+        "outDecisionsJson": decisions_out_str,
     }
 
     if out_json_path is not None:
         jp = Path(out_json_path).expanduser().resolve()
         jp.parent.mkdir(parents=True, exist_ok=True)
-        jp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        jp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if out_md_path is not None:
+        def _sugg_str(c: Mapping[str, Any]) -> str:
+            scid = c.get("suggestedTargetConceptId")
+            sname = c.get("suggestedTargetName")
+            if scid and sname:
+                return _md_cell(f"{scid} ({sname})", max_len=64)
+            if scid:
+                return _md_cell(scid, max_len=64)
+            return "-"
+
+        def _render_section(
+            title: str,
+            items: list[dict[str, Any]],
+            *,
+            include_reason: bool = False,
+            reason_col_name: str = "原因",
+        ) -> list[str]:
+            sec: list[str] = ["", f"## {title}（{len(items)}）", ""]
+            if include_reason:
+                sec.append(
+                    f"| candidateId | 写法 | 品牌 | 属性 | 商品数 | 9B 票 | 4B 票 | 建议目标 | {reason_col_name} | 代表样本片段 |"
+                )
+                sec.append("|---|---|---|---|---:|---|---|---|---|---|")
+            else:
+                sec.append("| candidateId | 写法 | 品牌 | 属性 | 商品数 | 9B 票 | 4B 票 | 建议目标 | 代表样本片段 |")
+                sec.append("|---|---|---|---|---:|---|---|---|---|")
+            for c in items:
+                vd = c.get("voteDetail") if isinstance(c.get("voteDetail"), Mapping) else {}
+                reason_txt = _md_cell("; ".join(str(r) for r in (vd.get("reasons") or [])), max_len=80) or "-"
+                v9_s = _md_cell(_format_vote_short(c.get("vote9b")), max_len=48)
+                v4_s = _md_cell(_format_vote_short(c.get("vote4b")), max_len=48)
+                snips = _format_sample_snippets(c.get("representativeSamples"), max_samples=2)
+                base_cells = (
+                    f"| {c['id']} | {_md_cell(c['rawSurface'], max_len=40)} | "
+                    f"{_md_cell(c['brandScope'] or '-', max_len=32)} | {_md_cell(c['attrCode'], max_len=24)} | "
+                    f"{c['distinctItemCount']} | {v9_s} | {v4_s} | {_sugg_str(c)} |"
+                )
+                if include_reason:
+                    sec.append(f"{base_cells} {reason_txt} | {snips} |")
+                else:
+                    sec.append(f"{base_cells} {snips} |")
+            return sec
+
         lines: list[str] = [
             f"# M2 待审候选表（batch={batch_id or 'all'}）",
             "",
-            f"- 总计：{len(cands)}（一致 agree：{len(agree_list)}，分歧 disagree：{len(disagree_list)}，缺票/失败/弃权/待投：{len(other_list)}）",
-            "",
-            "## 1. 两模型一致（agree，供主对话核对批量批准并抽 10% 复查）",
-            "",
-            "| candidateId | 属性 | 品牌作用域 | 词面 | 去重商品数 | 建议动作 | 目标概念 | 样本片段 |",
-            "|---|---|---|---|---:|---|---|---|",
+            (
+                f"- 总计：{len(cands)}（一致批准：{len(agree_approve)}，一致驳回：{len(agree_reject)}，"
+                f"分歧：{len(disagree_core)}，跨品牌易混/同品牌多去向：{len(cross_brand_or_multi)}，"
+                f"预筛排除：{len(screened_out)}，其他（弃权/失败/缺票/待投）：{len(other_list)}）"
+            ),
         ]
-        for c in agree_list:
-            samp = (c["representativeSamples"] or [{}])[0]
-            snip = str(samp.get("span") or samp.get("rawSurface") or "")[:40]
-            lines.append(
-                f"| {c['id']} | {c['attrCode']} | {c['brandScope'] or '-'} | {c['rawSurface']} | "
-                f"{c['distinctItemCount']} | {c.get('suggestedAction') or '-'} | "
-                f"{c.get('suggestedTargetConceptId') or '-'} ({c.get('suggestedTargetName') or ''}) | {snip} |"
-            )
+        lines.extend(_render_section("1. 一致批准（供主对话核对批量批准并抽 10% 复查）", agree_approve))
+        lines.extend(_render_section("2. 一致驳回", agree_reject))
         lines.extend(
-            [
-                "",
-                "## 2. 分歧 / 易混 / 保护冲突（disagree，短表交用户裁定）",
-                "",
-                "| candidateId | 属性 | 品牌作用域 | 词面 | 去重商品数 | 分歧原因 | 9B 票 | 4B 票 |",
-                "|---|---|---|---|---:|---|---|---|",
-            ]
-        )
-        for c in disagree_list:
-            reasons = "; ".join((c.get("voteDetail") or {}).get("reasons") or [])
-            v9 = (c.get("vote9b") or {}).get("vote") or c.get("vote9b") or {}
-            v4 = (c.get("vote4b") or {}).get("vote") or c.get("vote4b") or {}
-            v9_s = f"{v9.get('action')}:{v9.get('target_concept_id')}" if isinstance(v9, Mapping) else "-"
-            v4_s = f"{v4.get('action')}:{v4.get('target_concept_id')}" if isinstance(v4, Mapping) else "-"
-            lines.append(
-                f"| {c['id']} | {c['attrCode']} | {c['brandScope'] or '-'} | {c['rawSurface']} | "
-                f"{c['distinctItemCount']} | {reasons} | {v9_s} | {v4_s} |"
+            _render_section(
+                "3. 分歧（批准对驳回 / 目标不同 / 品牌不同，交用户裁定）",
+                disagree_core,
+                include_reason=True,
+                reason_col_name="分歧原因",
             )
+        )
+        lines.extend(
+            _render_section(
+                "4. 跨品牌易混或同品牌多去向（交用户裁定）",
+                cross_brand_or_multi,
+                include_reason=True,
+                reason_col_name="冲突原因",
+            )
+        )
+        lines.extend(
+            _render_section(
+                "5. 预筛排除（CPU 确定性规则，未送投票）",
+                screened_out,
+                include_reason=True,
+                reason_col_name="预筛理由",
+            )
+        )
+        if other_list:
+            lines.extend(
+                _render_section(
+                    "6. 弃权 / 失败 / 缺票 / 待投",
+                    other_list,
+                    include_reason=True,
+                    reason_col_name="状态说明",
+                )
+            )
+
         mp = Path(out_md_path).expanduser().resolve()
         mp.parent.mkdir(parents=True, exist_ok=True)
         mp.write_text("\n".join(lines) + "\n", encoding="utf-8")

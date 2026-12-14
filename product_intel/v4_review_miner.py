@@ -24,13 +24,14 @@ from collections import Counter, defaultdict, deque
 from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
+import base64
 import hashlib
 import json
 import multiprocessing
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
-import base64
 import time
 from typing import Any, Iterable, Iterator, Mapping
 
@@ -48,6 +49,10 @@ from product_intel.v4_m2_release import (
 )
 from product_intel.v4_parsers import nfkc_clean
 from product_intel.v4_profile import CompiledV4Profile, load_v4_profile_from_store
+from product_intel.v4_review_vote import (
+    DEFAULT_MAX_TARGET_OPTIONS,
+    build_candidate_target_options,
+)
 from product_intel.v4_router import extract_record_fields, route_cpu
 
 
@@ -710,16 +715,571 @@ def _overlaps(span: tuple[int, int], blocked: list[tuple[int, int]]) -> bool:
     return False
 
 
-def _truncate_snippets(field_texts: Mapping[str, str], max_fields: int = 8, max_len: int = 180) -> dict[str, str]:
+def _truncate_snippets(
+    field_texts: Mapping[str, str],
+    *,
+    priority_fields: Iterable[str] = (),
+    max_fields: int = 8,
+    max_len: int = 180,
+) -> dict[str, str]:
     out: dict[str, str] = {}
-    for k, v in field_texts.items():
+    ordered_keys: list[str] = []
+    seen: set[str] = set()
+    for pf in priority_fields:
+        pfs = str(pf or "").strip()
+        if pfs and pfs in field_texts and pfs not in seen:
+            seen.add(pfs)
+            ordered_keys.append(pfs)
+    for k in field_texts:
+        ks = str(k)
+        if ks not in seen:
+            seen.add(ks)
+            ordered_keys.append(ks)
+    for k in ordered_keys:
         if len(out) >= max_fields:
             break
-        s = str(v or "").strip()
+        s = str(field_texts.get(k) or "").strip()
         if not s:
             continue
-        out[str(k)] = s[:max_len] + ("..." if len(s) > max_len else "")
+        out[k] = s[:max_len] + ("..." if len(s) > max_len else "")
     return out
+
+
+_PURE_NUMERIC_RE = re.compile(r"^[\d\s.,/+\-*×x]+$")
+_MODEL_CODE_SHAPE_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^[a-z]{1,5}[-_./]?\d{3,}[a-z0-9\-_./]*$"),
+    re.compile(r"^\d{3,}[-_./]?[a-z][a-z0-9\-_./]*$"),
+    re.compile(r"^\d{2,}[-_./]\d{2,}[a-z0-9\-_./]*$"),
+    re.compile(r"^(?=(?:.*\d){2,})[a-z0-9]{2,}(?:[-_./][a-z0-9]{2,})+$"),
+)
+_POSSESSIVE_S_RE = re.compile(r"'s\b", re.IGNORECASE)
+_ASCII_WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _extract_rule_param_words(
+    rule: Mapping[str, Any] | None,
+    lex: Any,
+    *,
+    attr_code: str | None = None,
+    keys: Iterable[str] | None = None,
+) -> frozenset[str]:
+    if not isinstance(rule, Mapping):
+        return frozenset()
+    params = rule.get("params")
+    if not isinstance(params, Mapping):
+        return frozenset()
+    selected = list(keys) if keys is not None else list(params.keys())
+    out: set[str] = set()
+    for k in selected:
+        val = params.get(k)
+        if isinstance(val, list):
+            for x in val:
+                nx = lex.normalize(str(x), attr_code=attr_code)
+                if nx:
+                    out.add(nx)
+        elif isinstance(val, str) and val.strip():
+            nx = lex.normalize(val, attr_code=attr_code)
+            if nx:
+                out.add(nx)
+    return frozenset(out)
+
+
+def _stem_en_token(tok: str) -> tuple[str, ...]:
+    cands = [tok]
+    if tok.endswith("ies") and len(tok) > 4:
+        cands.append(tok[:-3] + "y")
+    if tok.endswith("es") and len(tok) > 4:
+        cands.append(tok[:-2])
+    if tok.endswith("s") and len(tok) > 3:
+        cands.append(tok[:-1])
+    return tuple(cands)
+
+
+@dataclass(frozen=True, slots=True)
+class PrescreenContext:
+    """Rule- & lexicon-driven deterministic pre-screening tables (zero hardcoded domain vocabulary)."""
+
+    lex: Any
+    m2_release: CompiledM2Release
+    other_attr_keys: Mapping[str, frozenset[str]]
+    sibling_attrs: Mapping[str, frozenset[str]]
+    dual_slot_series_surfaces: frozenset[str]
+    placeholders: frozenset[str]
+    r61_category_and_generic: frozenset[str]
+    r61_attr_reject_exact: Mapping[str, frozenset[str]]
+    r61_attr_reject_res: Mapping[str, tuple[re.Pattern[str], ...]]
+    series_strip_suffixes: tuple[str, ...]
+    series_generic_en_tokens: frozenset[str]
+    series_brand_exact_canon_unrestricted: Mapping[str, frozenset[str]]
+    r64_generic_restricted: frozenset[str]
+    r64_multibrand_owners: Mapping[str, frozenset[str]]
+    r65_available: bool
+    r65_logo_marks: frozenset[str]
+    r65_pattern_words: frozenset[str]
+    r65_descriptor_words: frozenset[str]
+    a4_open_value_res: tuple[tuple[str, re.Pattern[str]], ...]
+
+
+def build_prescreen_context(
+    m2_release: CompiledM2Release,
+    *,
+    compiled: CompiledV4Profile | None = None,
+) -> PrescreenContext:
+    """Construct deterministic prescreening tables strictly from lexicon, release, and profile config files."""
+    lex = m2_release.lexicon
+
+    # 1. Per-attribute normalized surface keys & sibling attribute overlap (>= 50% shared concepts)
+    other_attr_keys: dict[str, frozenset[str]] = {
+        str(ac): frozenset(keys) for ac, keys in getattr(lex, "_attr_norm_keys", {}).items()
+    }
+    attr_concept_counts: Counter[str] = Counter()
+    pair_shared: Counter[tuple[str, str]] = Counter()
+    for ent in lex.concepts.values():
+        attrs = sorted(set(ent.attributes))
+        for a in attrs:
+            attr_concept_counts[a] += 1
+        for i in range(len(attrs)):
+            for j in range(i + 1, len(attrs)):
+                pair_shared[(attrs[i], attrs[j])] += 1
+    sib_mut: dict[str, set[str]] = defaultdict(set)
+    for (a, b), shared in pair_shared.items():
+        min_c = min(attr_concept_counts[a], attr_concept_counts[b])
+        if min_c > 0 and (shared / min_c) >= 0.5:
+            sib_mut[a].add(b)
+            sib_mut[b].add(a)
+    sibling_attrs = {a: frozenset(bs) for a, bs in sib_mut.items()}
+
+    # Explicit dual-slot cross-attr collision surfaces (e.g. style + series nicknames from reviewed release)
+    dual_slot: set[str] = set()
+    for item in m2_release.cross_attr_collisions or ():
+        sf = str(item.get("surface") or "").strip()
+        if sf:
+            ns = lex.normalize(sf, attr_code="series")
+            if ns:
+                dual_slot.add(ns)
+
+    # 2. Placeholders (R3.2 + profile sentinels + R6.1 params)
+    placeholders: set[str] = set(getattr(lex, "placeholders", ()))
+    rule_reg = getattr(lex, "rule_registry", {}) or {}
+    placeholders.update(_extract_rule_param_words(rule_reg.get("R3.2"), lex))
+    if compiled is not None:
+        for seq in (
+            compiled.unknown_sentinels,
+            compiled.default_negative_sentinels,
+            compiled.explicit_other_tokens,
+        ):
+            for x in seq:
+                nx = lex.normalize(str(x))
+                if nx:
+                    placeholders.add(nx)
+
+    # 3. R6.1 category / generic / reject rules (from lexicon R1.1, R1.2, R6.1 + profile routeConfig & attr parseConfig)
+    r61_terms: set[str] = set()
+    for rid in ("R1.1", "R1.2", "R6.1"):
+        r61_terms.update(_extract_rule_param_words(rule_reg.get(rid), lex, attr_code="series"))
+
+    attr_reject_exact: dict[str, set[str]] = defaultdict(set)
+    attr_reject_res: dict[str, list[re.Pattern[str]]] = defaultdict(list)
+    series_strip_sfxs: set[str] = set()
+    series_gen_en: set[str] = set()
+    r64_generic: set[str] = set()
+    r64_generic.update(_extract_rule_param_words(rule_reg.get("R6.4"), lex, attr_code="series"))
+
+    if compiled is not None:
+        rc = compiled.route_config or {}
+        for dict_k in ("sourceCategoryAliases", "saleObjectTerms", "overrideSourceTerms"):
+            d = rc.get(dict_k)
+            if isinstance(d, Mapping):
+                for vals in d.values():
+                    for x in vals or ():
+                        nx = lex.normalize(str(x), attr_code="series")
+                        if nx:
+                            r61_terms.add(nx)
+        for x in rc.get("directTerminalTerms") or ():
+            nx = lex.normalize(str(x), attr_code="series")
+            if nx:
+                r61_terms.add(nx)
+
+        all_attr_defs: list[Mapping[str, Any]] = list(compiled.root_attrs_by_code.values())
+        for br in compiled.branches_by_category.values():
+            all_attr_defs.extend(br.effective_attrs)
+
+        seen_pat: dict[str, set[str]] = defaultdict(set)
+        for adef in all_attr_defs:
+            ac = str(adef.get("code") or "").strip()
+            pc = adef.get("parseConfig") if isinstance(adef.get("parseConfig"), Mapping) else {}
+            if not ac or not pc:
+                continue
+            for x in pc.get("rejectExactValues") or ():
+                nx = lex.normalize(str(x), attr_code=ac)
+                if nx:
+                    attr_reject_exact[ac].add(nx)
+            for pat in pc.get("rejectPatterns") or ():
+                ps = str(pat or "").strip()
+                if ps and ps not in seen_pat[ac]:
+                    seen_pat[ac].add(ps)
+                    try:
+                        attr_reject_res[ac].append(re.compile(ps, re.IGNORECASE))
+                    except re.error:
+                        pass
+            if ac == "series":
+                for x in pc.get("stripSuffixes") or ():
+                    nx = lex.normalize(str(x), attr_code="series")
+                    if nx:
+                        series_strip_sfxs.add(nx)
+                fb = pc.get("fallbackScan") if isinstance(pc.get("fallbackScan"), Mapping) else {}
+                for x in fb.get("excludeScanSurfaces") or ():
+                    nx = lex.normalize(str(x), attr_code="series")
+                    if nx:
+                        r64_generic.add(nx)
+                for x in pc.get("parentStripProtectedRemainders") or ():
+                    nx = lex.normalize(str(x), attr_code="series")
+                    if nx:
+                        r64_generic.add(nx)
+                        if nx.isascii():
+                            series_gen_en.add(nx)
+                for x in pc.get("splitSubSeriesGenericExclude") or ():
+                    nx = lex.normalize(str(x), attr_code="series")
+                    if nx:
+                        r64_generic.add(nx)
+                        if nx.isascii():
+                            series_gen_en.add(nx)
+                lrp = pc.get("lexiconResolvePolicy") if isinstance(pc.get("lexiconResolvePolicy"), Mapping) else {}
+                for x in lrp.get("glossSubMatchExclude") or ():
+                    nx = lex.normalize(str(x), attr_code="series")
+                    if nx:
+                        r64_generic.add(nx)
+                        if nx.isascii():
+                            series_gen_en.add(nx)
+
+    # 4. R6.4 multi-brand colliding generic series surfaces from concepts.json (>= 4 distinct brands with requires_brand_scope)
+    #    and per-brand exact unrestricted canonical names (to avoid over-screening e.g. '<BrandSeries> Bag')
+    surf_r64_brands: dict[str, set[str]] = defaultdict(set)
+    brand_exact_canon_unrestricted: dict[str, set[str]] = defaultdict(set)
+    for ent in lex.concepts.values():
+        if "series" not in ent.attributes:
+            continue
+        ent_brands = {m2_release.resolve_representative_concept_id(b) or b for b in ent.brand_scopes}
+        if not ent.requires_brand_scope and ent.canonical_label:
+            cn = lex.normalize(ent.canonical_label, attr_code="series")
+            if cn:
+                for b in ent_brands:
+                    brand_exact_canon_unrestricted[b].add(cn)
+        if ent.requires_brand_scope:
+            for sf in ent.surfaces:
+                ns = lex.normalize(sf, attr_code="series")
+                if ns:
+                    surf_r64_brands[ns].update(ent_brands)
+    r64_multibrand_owners = {
+        ns: frozenset(bs)
+        for ns, bs in surf_r64_brands.items()
+        if len(bs) >= 4 and ns not in dual_slot
+    }
+
+    # 5. R6.5 logo_marks / pattern_words / descriptor_words (3.0.9+ only; skipped cleanly when absent)
+    r65_rule = rule_reg.get("R6.5")
+    r65_available = isinstance(r65_rule, Mapping) and isinstance(r65_rule.get("params"), Mapping)
+    if r65_available:
+        r65_logo = _extract_rule_param_words(r65_rule, lex, attr_code="series", keys=("logo_marks",))
+        r65_pattern = _extract_rule_param_words(r65_rule, lex, attr_code="series", keys=("pattern_words",))
+        r65_desc = _extract_rule_param_words(r65_rule, lex, attr_code="series", keys=("descriptor_words",))
+    else:
+        r65_logo = frozenset()
+        r65_pattern = frozenset()
+        r65_desc = frozenset()
+
+    # 6. A4 open-value measure/size/dimension/season regexes from open_value_rules.json
+    a4_res: list[tuple[str, re.Pattern[str]]] = []
+    for oa_code, oa_rule in sorted((getattr(lex, "open_value_rules", {}) or {}).items()):
+        if getattr(oa_rule, "eval_bucket", "") == "A4":
+            a4_res.append((str(oa_code), oa_rule.validation_regex))
+
+    return PrescreenContext(
+        lex=lex,
+        m2_release=m2_release,
+        other_attr_keys=other_attr_keys,
+        sibling_attrs=sibling_attrs,
+        dual_slot_series_surfaces=frozenset(dual_slot),
+        placeholders=frozenset(placeholders),
+        r61_category_and_generic=frozenset(r61_terms),
+        r61_attr_reject_exact={k: frozenset(v) for k, v in attr_reject_exact.items()},
+        r61_attr_reject_res={k: tuple(v) for k, v in attr_reject_res.items()},
+        series_strip_suffixes=tuple(sorted(series_strip_sfxs, key=lambda s: (-len(s), s))),
+        series_generic_en_tokens=frozenset(series_gen_en),
+        series_brand_exact_canon_unrestricted={k: frozenset(v) for k, v in brand_exact_canon_unrestricted.items()},
+        r64_generic_restricted=frozenset(r64_generic),
+        r64_multibrand_owners=r64_multibrand_owners,
+        r65_available=r65_available,
+        r65_logo_marks=r65_logo,
+        r65_pattern_words=r65_pattern,
+        r65_descriptor_words=r65_desc,
+        a4_open_value_res=tuple(a4_res),
+    )
+
+
+def _strip_series_suffixes_iter(norm_surf: str, suffixes: tuple[str, ...]) -> tuple[str, bool]:
+    """Iteratively strip known trailing series/category suffixes from `norm_surf`."""
+    cur = norm_surf
+    changed = False
+    for _ in range(3):
+        hit = False
+        for sfx in suffixes:
+            if cur == sfx:
+                return "", True
+            if len(cur) > len(sfx) and cur.endswith(sfx):
+                rem = cur[: -len(sfx)].strip()
+                cur = rem
+                changed = True
+                hit = True
+                break
+        if not hit or not cur:
+            break
+    return cur, changed
+
+
+def _is_numeric_size_or_model_shape(
+    norm_surf: str,
+    stripped_surf: str,
+    a4_open_value_res: tuple[tuple[str, re.Pattern[str]], ...],
+) -> str | None:
+    if not norm_surf:
+        return None
+    if _PURE_NUMERIC_RE.fullmatch(norm_surf):
+        return "numeric_size_or_model_shape:pure_numeric"
+    for cand_s in (norm_surf, stripped_surf) if stripped_surf and stripped_surf != norm_surf else (norm_surf,):
+        for oa_code, rx in a4_open_value_res:
+            if rx.fullmatch(cand_s):
+                return f"numeric_size_or_model_shape:{oa_code}"
+    if norm_surf.isascii():
+        for rx in _MODEL_CODE_SHAPE_RES:
+            if rx.fullmatch(norm_surf):
+                return "numeric_size_or_model_shape:model_code_shape"
+    return None
+
+
+def prescreen_review_candidate(
+    *,
+    attr_code: str,
+    brand_scope: str,
+    normalized_surface: str,
+    raw_surface: str,
+    ctx: PrescreenContext,
+) -> tuple[bool, list[str], str | None]:
+    """Deterministically screen out obvious non-alias candidates using lexicon & rule tables only.
+
+    Returns `(is_screened_out, detailed_reasons, primary_reason_category)`.
+    """
+    lex = ctx.lex
+    ns = lex.normalize(normalized_surface or raw_surface, attr_code=attr_code)
+    rs = str(raw_surface or normalized_surface or "").strip()
+    rep_brand = ctx.m2_release.resolve_representative_concept_id(brand_scope) if brand_scope else ""
+    is_series = attr_code == "series"
+    is_dual_slot = is_series and (ns in ctx.dual_slot_series_surfaces)
+
+    reasons: list[str] = []
+    primary: str | None = None
+
+    def _add(cat: str, detail: str) -> None:
+        nonlocal primary
+        reasons.append(detail)
+        if primary is None:
+            primary = cat
+
+    # Derive brand-prefix-stripped and suffix-stripped variants for series
+    brand_stripped = ns
+    if is_series and rep_brand:
+        for bs in lex.brand_surfaces_norm_for(rep_brand):
+            if bs and ns.startswith(bs) and len(ns) > len(bs):
+                rem = ns[len(bs) :].strip(" -_/")
+                if rem:
+                    brand_stripped = rem
+                    break
+    suffix_stripped, stripped_changed = (
+        _strip_series_suffixes_iter(brand_stripped, ctx.series_strip_suffixes)
+        if is_series and ctx.series_strip_suffixes
+        else (brand_stripped, False)
+    )
+
+    # 1. Placeholders (R3.2 / R6.1 / profile sentinels)
+    if not ns or ns in ctx.placeholders or (is_series and brand_stripped in ctx.placeholders):
+        _add("r6_1_placeholder", "r6_1_placeholder")
+
+    # 2. Pure numeric / pure size / dimension / season / pure model-code shape
+    num_reason = _is_numeric_size_or_model_shape(
+        ns,
+        suffix_stripped if is_series else "",
+        ctx.a4_open_value_res,
+    )
+    if num_reason is not None:
+        _add("numeric_size_or_model_shape", num_reason)
+
+    # 3. R6.5 logo_marks / pattern_words / descriptor_words (only when R6.5 is present in lexicon!)
+    if is_series and ctx.r65_available:
+        r65_check_forms = [x for x in dict.fromkeys([ns, brand_stripped, suffix_stripped]) if x]
+        r65_hit = False
+        for form in r65_check_forms:
+            if form in ctx.r65_logo_marks:
+                _add("r6_5_logo_or_pattern", f"r6_5_logo_or_pattern:logo_marks:{form}")
+                r65_hit = True
+                break
+            if form in ctx.r65_pattern_words:
+                _add("r6_5_logo_or_pattern", f"r6_5_logo_or_pattern:pattern_words:{form}")
+                r65_hit = True
+                break
+            if form in ctx.r65_descriptor_words:
+                _add("r6_5_logo_or_pattern", f"r6_5_logo_or_pattern:descriptor_words:{form}")
+                r65_hit = True
+                break
+        if not r65_hit and ns.isascii():
+            r65_union = ctx.r65_logo_marks | ctx.r65_pattern_words | ctx.r65_descriptor_words
+            toks = [t for t in _ASCII_WORD_SPLIT_RE.split(_POSSESSIVE_S_RE.sub("", ns)) if t and t != "s"]
+            if len(toks) >= 2 and any(any(st in r65_union for st in _stem_en_token(t)) for t in toks):
+                allowed_combo = r65_union | ctx.series_generic_en_tokens | ctx.placeholders
+                if all(any(st in allowed_combo for st in _stem_en_token(t)) for t in toks):
+                    _add("r6_5_logo_or_pattern", "r6_5_logo_or_pattern:composite")
+
+    # 4. Whole-word match against another attribute's known concept (exempting sibling attrs & dual-slot collisions)
+    if not is_dual_slot:
+        sibs = ctx.sibling_attrs.get(attr_code, frozenset())
+        check_forms = [ns]
+        if is_series and brand_stripped and brand_stripped != ns:
+            check_forms.append(brand_stripped)
+        if is_series and stripped_changed and suffix_stripped and suffix_stripped not in check_forms:
+            check_forms.append(suffix_stripped)
+        matched_other: str | None = None
+        for oac, okeys in sorted(ctx.other_attr_keys.items()):
+            if oac == attr_code or oac in sibs:
+                continue
+            if not is_series and oac == "series":
+                continue
+            if any(f in okeys for f in check_forms):
+                matched_other = oac
+                break
+        if matched_other is not None:
+            _add("other_attr_concept", f"other_attr_concept:{matched_other}")
+
+    # 5. R6.1 category / generic / attr-specific rejectExactValues & rejectPatterns
+    if not is_dual_slot:
+        own_reject_exact = ctx.r61_attr_reject_exact.get(attr_code, frozenset())
+        own_reject_res = ctx.r61_attr_reject_res.get(attr_code, ())
+        if ns in own_reject_exact or (is_series and brand_stripped in own_reject_exact):
+            _add("r6_1_category_or_generic", "r6_1_category_or_generic:reject_exact")
+        elif is_series and (
+            ns in ctx.r61_category_and_generic
+            or brand_stripped in ctx.r61_category_and_generic
+            or (stripped_changed and (not suffix_stripped or suffix_stripped in ctx.r61_category_and_generic or suffix_stripped in own_reject_exact))
+        ):
+            _add("r6_1_category_or_generic", "r6_1_category_or_generic:category_or_suffix")
+        elif any(rx.search(rs) or rx.search(ns) or (is_series and rx.search(brand_stripped)) for rx in own_reject_res):
+            _add("r6_1_category_or_generic", "r6_1_category_or_generic:reject_pattern")
+        elif is_series and ns.isascii() and re.search(r"[\s'\-_]", ns):
+            toks = [t for t in _ASCII_WORD_SPLIT_RE.split(_POSSESSIVE_S_RE.sub("", ns)) if t and t != "s"]
+            if len(toks) >= 2:
+                # Protect '<BrandUnrestrictedSeries> <GenericType>' (e.g., an official brand series + 'Bag')
+                brand_canons = ctx.series_brand_exact_canon_unrestricted.get(rep_brand, frozenset())
+                has_brand_canon_head = bool(
+                    brand_canons
+                    and (
+                        toks[0] in brand_canons
+                        or " ".join(toks[:-1]) in brand_canons
+                    )
+                )
+                if not has_brand_canon_head:
+                    brand_toks = set()
+                    if rep_brand:
+                        for bs in lex.brand_surfaces_norm_for(rep_brand):
+                            if bs.isascii():
+                                brand_toks.update(_ASCII_WORD_SPLIT_RE.split(bs))
+                    en_pool = ctx.series_generic_en_tokens | ctx.placeholders | ctx.r61_category_and_generic | brand_toks
+                    non_series_attrs = [a for a in ctx.other_attr_keys if a != "series"]
+
+                    def _is_generic_en_tok(t: str) -> bool:
+                        for st in _stem_en_token(t):
+                            if st in en_pool:
+                                return True
+                            if any(st in ctx.other_attr_keys[a] for a in non_series_attrs):
+                                return True
+                        return False
+
+                    if all(_is_generic_en_tok(t) for t in toks):
+                        _add("r6_1_category_or_generic", "r6_1_category_or_generic:en_generic_phrase")
+        elif is_series and ("/" in ns or " " in ns):
+            seg_parts = [p.strip() for p in re.split(r"[/\s]+", ns) if p.strip()]
+            if len(seg_parts) >= 2:
+                non_series_attrs = [a for a in ctx.other_attr_keys if a != "series"]
+                seg_pool = ctx.placeholders | ctx.r61_category_and_generic | own_reject_exact
+
+                def _is_r61_seg(seg: str) -> bool:
+                    if seg in seg_pool:
+                        return True
+                    if any(seg in ctx.other_attr_keys[a] for a in non_series_attrs):
+                        return True
+                    return False
+
+                if all(_is_r61_seg(p) for p in seg_parts):
+                    _add("r6_1_category_or_generic", "r6_1_category_or_generic:composite_parts")
+
+    # 6. R6.4 generic restricted words (rule params + profile scan exclusions + >=4-brand colliding generic series)
+    if is_series and not is_dual_slot:
+        r64_forms = [x for x in dict.fromkeys([ns, brand_stripped, suffix_stripped]) if x]
+        if any(f in ctx.r64_generic_restricted for f in r64_forms):
+            _add("r6_4_generic_restricted", "r6_4_generic_restricted:rule_or_profile")
+        else:
+            for f in r64_forms:
+                owners = ctx.r64_multibrand_owners.get(f)
+                if owners and (not rep_brand or rep_brand not in owners):
+                    _add("r6_4_generic_restricted", f"r6_4_generic_restricted:multibrand_colliding:{f}")
+                    break
+
+    return bool(reasons), reasons, primary
+
+
+def prescreen_candidates_batch(
+    candidates: Iterable[Mapping[str, Any]],
+    *,
+    m2_release: CompiledM2Release,
+    compiled: CompiledV4Profile | None = None,
+) -> dict[str, Any]:
+    """Run CPU prescreening over a sequence of candidate dicts and return counts, reason distribution, and partition."""
+    ctx = build_prescreen_context(m2_release, compiled=compiled)
+    screened_out: list[dict[str, Any]] = []
+    remaining: list[dict[str, Any]] = []
+    by_reason: Counter[str] = Counter()
+    by_attr_screened: Counter[str] = Counter()
+    by_attr_remaining: Counter[str] = Counter()
+
+    for cand in candidates:
+        ac = str(cand.get("attrCode") or cand.get("attr_code") or "").strip()
+        bs = str(cand.get("brandScope") or cand.get("brand_scope") or "").strip()
+        ns = str(cand.get("normalizedSurface") or cand.get("normalized_surface") or "").strip()
+        rs = str(cand.get("rawSurface") or cand.get("raw_surface") or ns).strip()
+        is_out, reasons, primary = prescreen_review_candidate(
+            attr_code=ac,
+            brand_scope=bs,
+            normalized_surface=ns,
+            raw_surface=rs,
+            ctx=ctx,
+        )
+        if is_out:
+            screened_out.append({**dict(cand), "screenOutPrimaryReason": primary, "screenOutReasons": reasons})
+            by_reason[primary or "unknown"] += 1
+            by_attr_screened[ac] += 1
+        else:
+            remaining.append(dict(cand))
+            by_attr_remaining[ac] += 1
+
+    total = len(screened_out) + len(remaining)
+    return {
+        "beforePrescreen": total,
+        "screenedOutCount": len(screened_out),
+        "remainingForVoteCount": len(remaining),
+        "r65RulePresent": ctx.r65_available,
+        "byReason": dict(by_reason.most_common()),
+        "screenedOutByAttr": dict(by_attr_screened.most_common()),
+        "remainingByAttr": dict(by_attr_remaining.most_common()),
+        "screenedOut": screened_out,
+        "remaining": remaining,
+    }
 
 
 @dataclass(slots=True)
@@ -732,6 +1292,8 @@ class _CandidateBucket:
     product_keys: set[str]
     samples: list[dict[str, Any]]
     sample_product_keys: set[str]
+    categories: set[str]
+    source_fields: set[str]
     suggested_action: str | None = None
     suggested_target_concept_id: str | None = None
     suggested_target_name: str | None = None
@@ -748,6 +1310,12 @@ class _CandidateBucket:
     ) -> None:
         self.raw_surface_counts[raw_surface] += 1
         self.kind_counts[candidate_kind] += 1
+        cat = str(sample.get("category") or "").strip()
+        if cat:
+            self.categories.add(cat)
+        sf = str(sample.get("sourceField") or "").strip()
+        if sf:
+            self.source_fields.add(sf)
         is_new_product = cross_product_key not in self.product_keys
         if is_new_product:
             self.product_keys.add(cross_product_key)
@@ -794,41 +1362,35 @@ def _compute_candidate_suggestion(
     attr_code: str,
     brand_scope: str,
     normalized_surface: str,
+    raw_surface: str,
     dominant_kind: str,
+    representative_samples: list[dict[str, Any]],
     m2_release: CompiledM2Release,
+    compiled: CompiledV4Profile | None,
     is_brand_scoped_attr: bool,
 ) -> tuple[str, str | None, str | None, str]:
-    lex = m2_release.lexicon
+    """Compute top-1 deterministic suggested target concept (same attr & brand scope, <= 8 ranked options)."""
     if is_brand_scoped_attr and not brand_scope:
         return "scope_fix", None, None, "nickname"
 
-    lk = lex.lookup(
-        attr_code,
-        normalized_surface,
-        category=None,
-        brand_concept_id=brand_scope or None,
+    options = build_candidate_target_options(
+        m2_release=m2_release,
+        attr_code=attr_code,
+        brand_scope=brand_scope,
+        normalized_surface=normalized_surface,
+        raw_surface=raw_surface,
+        representative_samples=representative_samples,
+        compiled=compiled,
+        max_options=DEFAULT_MAX_TARGET_OPTIONS,
     )
-    if lk.matched and lk.concept_id:
-        rep_cid = m2_release.resolve_representative_concept_id(lk.concept_id)
-        ent = lex.concepts.get(rep_cid) if rep_cid else None
-        if rep_cid and ent is not None:
-            if ent.brand_scopes:
-                rep_brands = {m2_release.resolve_representative_concept_id(b) or b for b in ent.brand_scopes}
-                if brand_scope and brand_scope in rep_brands:
-                    return (
-                        "brand_scoped_nickname" if dominant_kind == "nickname_clue" else "map_to_concept",
-                        rep_cid,
-                        ent.canonical_label,
-                        "nickname" if dominant_kind == "nickname_clue" else "synonym",
-                    )
-                return "scope_fix", None, None, "nickname"
-            return "map_to_concept", rep_cid, ent.canonical_label, "synonym"
+    top_cid = str(options[0]["conceptId"]) if options else None
+    top_name = str(options[0]["canonicalName"]) if options else None
 
     if dominant_kind == "scope_conflict":
-        return "scope_fix", None, None, "nickname"
+        return "scope_fix", top_cid, top_name, "nickname"
     if dominant_kind == "nickname_clue":
-        return "brand_scoped_nickname" if brand_scope else "review_clue", None, None, "nickname"
-    return "review_oov", None, None, "synonym"
+        return ("brand_scoped_nickname" if brand_scope else "review_clue"), top_cid, top_name, "nickname"
+    return ("map_to_concept" if top_cid else "review_oov"), top_cid, top_name, ("nickname" if brand_scope else "synonym")
 
 
 def _mine_signals_from_grouped_item(
@@ -874,7 +1436,13 @@ def _mine_signals_from_grouped_item(
     contracts = (binding or {}).get("fieldContracts") or {}
 
     eff_attrs_by_code = branch.effective_attrs_by_code
-    snippets_cache: dict[str, str] | None = None
+    # Record any already-matched series concept on this product to help co-occurrence target ranking
+    matched_series_slot = attrs_map.get("series") if isinstance(attrs_map.get("series"), Mapping) else None
+    matched_series_cid: str | None = None
+    if matched_series_slot and str(matched_series_slot.get("status") or "").lower() == "ok":
+        mc = str(matched_series_slot.get("conceptId") or "").strip()
+        if mc:
+            matched_series_cid = m2_release.resolve_representative_concept_id(mc) or mc
 
     def _emit(
         *,
@@ -887,7 +1455,6 @@ def _mine_signals_from_grouped_item(
         span: str,
         span_cp: list[int] | None = None,
     ) -> None:
-        nonlocal snippets_cache
         if not attr_code or not norm_surface or norm_surface in lex.placeholders:
             return
         if len(norm_surface) > 48:
@@ -896,8 +1463,18 @@ def _mine_signals_from_grouped_item(
         alias_sk = format_scope_key((("brand", brand_scope),)) if brand_scope else ""
         if kind != "scope_conflict" and m2_release.lookup_approved_rule(attr_code, alias_sk, norm_surface) is not None:
             return
-        if snippets_cache is None:
-            snippets_cache = _truncate_snippets(field_texts)
+        snippets = _truncate_snippets(
+            field_texts,
+            priority_fields=(
+                source_field,
+                "title",
+                "sku_name",
+                "brand_name",
+                "series_name",
+                "series_other_name",
+                "alias_name",
+            ),
+        )
         bkey = (attr_code, brand_scope, norm_surface)
         bucket = buckets.get(bkey)
         if bucket is None:
@@ -910,9 +1487,11 @@ def _mine_signals_from_grouped_item(
                 product_keys=set(),
                 samples=[],
                 sample_product_keys=set(),
+                categories=set(),
+                source_fields=set(),
             )
             buckets[bkey] = bucket
-        sample = {
+        sample: dict[str, Any] = {
             "itemKey": ikey,
             "crossProductKey": cpk,
             "sourceDataset": ds,
@@ -926,9 +1505,11 @@ def _mine_signals_from_grouped_item(
             "sourceField": source_field,
             "span": span,
             "spanCodepoints": span_cp,
-            "fieldSnippets": snippets_cache,
+            "fieldSnippets": snippets,
             "imageRefs": list(images[:4]),
         }
+        if matched_series_cid and attr_code == "series":
+            sample["matchedSeriesConceptId"] = matched_series_cid
         bucket.add_observation(
             cross_product_key=cpk,
             raw_surface=raw_surface,
@@ -1272,6 +1853,7 @@ def _persist_mined_candidates(
     profile_id: str,
     batch_id: str,
     m2_release: CompiledM2Release,
+    compiled: CompiledV4Profile | None,
     scoped_attrs: frozenset[str],
     buckets: Mapping[tuple[str, str, str], _CandidateBucket],
     allowlist: AllowlistManifest,
@@ -1279,7 +1861,7 @@ def _persist_mined_candidates(
     min_distinct_items: int = 1,
     max_candidates: int | None = None,
 ) -> dict[str, Any]:
-    """Persist mined candidates to `pi_v4_review_candidate` (overwrite same batch_id) and log audit job in `pi_jobs`."""
+    """Prescreen, rank target suggestions, persist to `pi_v4_review_candidate` (overwrite batch_id), and log `pi_jobs`."""
     now = utc_now_iso()
     rows_to_insert: list[tuple[Any, ...]] = []
 
@@ -1297,6 +1879,14 @@ def _persist_mined_candidates(
     if max_candidates is not None and max_candidates > 0:
         ranked = ranked[: int(max_candidates)]
 
+    prescreen_ctx = build_prescreen_context(m2_release, compiled=compiled)
+    screened_out_count = 0
+    remaining_for_vote_count = 0
+    screened_by_reason: Counter[str] = Counter()
+    screened_by_attr: Counter[str] = Counter()
+    remaining_by_attr: Counter[str] = Counter()
+    suggested_non_null_count = 0
+
     by_attr: Counter[str] = Counter()
     by_brand: Counter[str] = Counter()
     by_kind: Counter[str] = Counter()
@@ -1310,16 +1900,59 @@ def _persist_mined_candidates(
             bucket.kind_counts.items(),
             key=lambda x: (-x[1], kind_prio.get(x[0], 9), x[0]),
         )[0][0]
-        sugg_act, sugg_cid, sugg_name, sugg_rk = _compute_candidate_suggestion(
+        # Sort representative samples deterministically
+        samples_sorted = sorted(bucket.samples, key=lambda s: (s["sourceDataset"], s["itemKey"]))
+        mined_cats = sorted(
+            bucket.categories
+            | {str(s.get("category") or "").strip() for s in samples_sorted if str(s.get("category") or "").strip()}
+        )
+        mined_fields = sorted(
+            bucket.source_fields
+            | {str(s.get("sourceField") or "").strip() for s in samples_sorted if str(s.get("sourceField") or "").strip()}
+        )
+
+        is_screened_out, screen_reasons, primary_reason = prescreen_review_candidate(
             attr_code=bucket.attr_code,
             brand_scope=bucket.brand_scope,
             normalized_surface=bucket.normalized_surface,
-            dominant_kind=dominant_kind,
-            m2_release=m2_release,
-            is_brand_scoped_attr=(bucket.attr_code in scoped_attrs),
+            raw_surface=raw_surface,
+            ctx=prescreen_ctx,
         )
-        # Sort representative samples deterministically
-        samples_sorted = sorted(bucket.samples, key=lambda s: (s["sourceDataset"], s["itemKey"]))
+
+        if is_screened_out:
+            screened_out_count += 1
+            screened_by_reason[primary_reason or "unknown"] += 1
+            screened_by_attr[bucket.attr_code] += 1
+            vote_status = "screened_out"
+            vote_detail = {
+                "screenedOut": True,
+                "primaryReason": primary_reason,
+                "reasons": screen_reasons,
+                "r65RulePresent": prescreen_ctx.r65_available,
+            }
+            sugg_act = "screened_out"
+            sugg_cid = None
+            sugg_name = None
+            sugg_rk = "nickname" if bucket.brand_scope else "synonym"
+        else:
+            remaining_for_vote_count += 1
+            remaining_by_attr[bucket.attr_code] += 1
+            vote_status = "pending"
+            vote_detail = {}
+            sugg_act, sugg_cid, sugg_name, sugg_rk = _compute_candidate_suggestion(
+                attr_code=bucket.attr_code,
+                brand_scope=bucket.brand_scope,
+                normalized_surface=bucket.normalized_surface,
+                raw_surface=raw_surface,
+                dominant_kind=dominant_kind,
+                representative_samples=samples_sorted,
+                m2_release=m2_release,
+                compiled=compiled,
+                is_brand_scoped_attr=(bucket.attr_code in scoped_attrs),
+            )
+            if sugg_cid:
+                suggested_non_null_count += 1
+
         rows_to_insert.append(
             (
                 cid,
@@ -1336,6 +1969,10 @@ def _persist_mined_candidates(
                 sugg_cid,
                 sugg_name,
                 sugg_rk,
+                vote_status,
+                json.dumps(vote_detail, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(mined_cats, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(mined_fields, ensure_ascii=False, separators=(",", ":")),
                 now,
                 now,
             )
@@ -1357,6 +1994,22 @@ def _persist_mined_candidates(
             dist_buckets["200+"] += 1
 
     stage_counts["persistedCandidates"] = len(rows_to_insert)
+    stage_counts["beforePrescreenCandidates"] = len(rows_to_insert)
+    stage_counts["screenedOutCandidates"] = screened_out_count
+    stage_counts["remainingForVoteCandidates"] = remaining_for_vote_count
+    stage_counts["screenedOutByReason"] = dict(screened_by_reason.most_common())
+    stage_counts["suggestedTargetNonNullCandidates"] = suggested_non_null_count
+    stage_counts["r65RulePresent"] = prescreen_ctx.r65_available
+
+    prescreen_summary = {
+        "beforePrescreen": len(rows_to_insert),
+        "screenedOutCount": screened_out_count,
+        "remainingForVoteCount": remaining_for_vote_count,
+        "r65RulePresent": prescreen_ctx.r65_available,
+        "byReason": dict(screened_by_reason.most_common()),
+        "screenedOutByAttr": dict(screened_by_attr.most_common()),
+        "remainingByAttr": dict(remaining_by_attr.most_common()),
+    }
 
     distribution = {
         "byAttr": dict(by_attr.most_common()),
@@ -1375,8 +2028,10 @@ def _persist_mined_candidates(
                 "rawSurface": r[6],
                 "candidateKind": r[7],
                 "distinctItemCount": r[8],
+                "voteStatus": r[14],
                 "suggestedAction": r[10],
                 "suggestedTargetConceptId": r[11],
+                "suggestedTargetName": r[12],
             }
             for r in rows_to_insert[:20]
         ],
@@ -1395,6 +2050,7 @@ def _persist_mined_candidates(
         "lexiconVersion": m2_release.lexicon_version,
         "minDistinctItems": int(min_distinct_items),
         "stageCounts": stage_counts,
+        "prescreen": prescreen_summary,
         "distribution": distribution,
     }
 
@@ -1412,8 +2068,10 @@ def _persist_mined_candidates(
                     id, profile_id, batch_id, attr_code, brand_scope, normalized_surface,
                     raw_surface, candidate_kind, distinct_item_count, representative_samples_json,
                     suggested_action, suggested_target_concept_id, suggested_target_name,
-                    suggested_rule_kind, vote_status, review_status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', ?, ?)
+                    suggested_rule_kind, vote_status, vote_detail_json,
+                    applicable_categories_json, allowed_fields_json,
+                    review_status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """,
                 rows_to_insert,
             )
@@ -1548,6 +2206,8 @@ def _mine_worker_chunk(chunk_records: list[dict[str, Any]]) -> tuple[dict[str, A
                 dict(b.kind_counts),
                 list(b.product_keys),
                 b.samples,
+                list(b.categories),
+                list(b.source_fields),
             )
         )
     return local_counts, compact
@@ -1568,7 +2228,7 @@ def _merge_worker_chunk_result(
     for k, v in (local_counts.get("signalsByKind") or {}).items():
         stage_counts["signalsByKind"][k] = stage_counts["signalsByKind"].get(k, 0) + int(v)
 
-    for ac, b_scope, ns, raw_cnts, kind_cnts, pkeys, samples in compact:
+    for ac, b_scope, ns, raw_cnts, kind_cnts, pkeys, samples, cats, sfields in compact:
         bkey = (ac, b_scope, ns)
         bucket = buckets.get(bkey)
         if bucket is None:
@@ -1581,11 +2241,15 @@ def _merge_worker_chunk_result(
                 product_keys=set(),
                 samples=[],
                 sample_product_keys=set(),
+                categories=set(),
+                source_fields=set(),
             )
             buckets[bkey] = bucket
         bucket.raw_surface_counts.update(raw_cnts)
         bucket.kind_counts.update(kind_cnts)
         bucket.product_keys.update(pkeys)
+        bucket.categories.update(cats)
+        bucket.source_fields.update(sfields)
         for sample in samples:
             cpk = str(sample.get("crossProductKey") or "")
             if not cpk or cpk in bucket.sample_product_keys:
@@ -1765,6 +2429,7 @@ def mine_candidates_from_records(
         profile_id=compiled.profile_id,
         batch_id=batch_id,
         m2_release=rel,
+        compiled=compiled,
         scoped_attrs=scoped_attrs,
         buckets=buckets,
         allowlist=allowlist,
@@ -1899,6 +2564,7 @@ def mine_candidates_from_store_items(
         profile_id=compiled.profile_id,
         batch_id=batch_id,
         m2_release=rel,
+        compiled=compiled,
         scoped_attrs=scoped_attrs,
         buckets=buckets,
         allowlist=allowlist,
