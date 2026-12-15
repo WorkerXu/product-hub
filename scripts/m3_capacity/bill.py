@@ -1,10 +1,12 @@
 """Offline recalculation from frozen plan, JSONL clocks and optional card calendar."""
 
+import hashlib
 import json
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from itertools import pairwise
 from math import ceil, isfinite
+from pathlib import Path
 from statistics import median
 from zoneinfo import ZoneInfo
 
@@ -1184,7 +1186,10 @@ def pair_calendar(data, stages, errors, *, strict_m4=False):
     for name, stage in stages.items():
         if name == "scan":
             continue
-        for s in stage["spans"]:
+        spans = stage.get("spans") or []
+        if strict_m4 and not spans:
+            errors.append(name + " 缺实测会话时序")
+        for s in spans:
             key = s["session"]
             if key not in periods:
                 errors.append("卡型或会话日历缺失 " + key)
@@ -1692,13 +1697,39 @@ def scenario(plan, stages, inputs, errors, *, extrapolate):
     return dict(unit_costs=dict(b_stock=bs, b_daily=bd, b_stress=stress), S1=s1, S2=s2)
 
 
+def _contention_report_error(claim, directory):
+    """Bind the declared shared-resource measurements to their offline report."""
+    try:
+        raw = (directory / "shared-contention.json").read_bytes()
+    except OSError:
+        return "双流共享竞争实测报告缺失或不可读"
+    if hashlib.sha256(raw).hexdigest() != claim.get("evidence_sha256"):
+        return "双流共享竞争实测报告摘要不符"
+    try:
+        measured = json.loads(raw)
+    except ValueError:
+        return "双流共享竞争实测报告格式无效"
+    if not isinstance(measured, dict) or any(
+        key not in measured or measured[key] != value or isinstance(measured[key], bool) != isinstance(value, bool)
+        for key, value in claim.items() if key != "evidence_sha256"
+    ):
+        return "双流共享竞争数据与实测报告不一致"
+    return None
+
+
 def report(root, calendar_path, profile_path=None, *, segments=None):
     if sha(root / "plan.json") != (root / "plan.sha256").read_text().strip():
         raise ValueError("Timing plan digest mismatch")
     plan = read(root / "plan.json")
     is_m4 = plan.get("identity", {}).get("schema_version") == "v4.2"
     allowed = visual_slots(profile_path or root / "profile.json", plan["identity"]["profile"])
-    calendar = read(calendar_path) if calendar_path else {}
+    calendar = read(Path(calendar_path)) if calendar_path else {}
+    if is_m4 and calendar_path:
+        evidence = calendar.get("dual_pair_evidence")
+        if isinstance(evidence, dict) and isinstance(evidence.get("shared_contention"), dict):
+            evidence["contention_error"] = _contention_report_error(
+                evidence["shared_contention"], Path(calendar_path).parent
+            )
     valid_sizes = M4_SIZES if is_m4 else SIZES
     protocol = "m4_v4.2" if is_m4 else "m3_v4.1"
     stages = {}

@@ -1,6 +1,7 @@
 """Fictional SQLite source, local photo server and loopback OpenAI-compatible endpoints."""
 
 import asyncio
+import hashlib
 import json
 import threading
 from collections import Counter
@@ -497,7 +498,7 @@ def build_synthetic_m4_bill_fixture(
         return dict(
             complete=True,
             protocol="m4_v4.2",
-            sha256=f"sha256-{stage_name}-{sh:.4f}-{mo:.4f}",
+            sha256=hashlib.sha256(f"{stage_name}-{sh:.4f}-{mo:.4f}".encode()).hexdigest(),
             unique=unique_n,
             good=unique_n,
             active=whole["wall"],
@@ -515,7 +516,7 @@ def build_synthetic_m4_bill_fixture(
             failed=[],
             debt=dict(n=0),
             timing=Counter(maintenance=1.0, retry=2.0),
-            spans=[],
+            spans=[] if stage_name == "interrupt" else [dict(session="s1", start=6.0, end=6.0 + whole["wall"])],
             gaps=[],
             counts=Counter(examined=100, missing_plan_rows=0, backlog_active=1, redo=1, over_calls=0, payload_image_violations=0),
             layers={"fixture": Counter(n=100, first_n=100, first_R_text=50, first_R_image=50, first_T=100, first_V=60, allocated_s=100 * (sh + mo))},
@@ -580,7 +581,7 @@ def build_synthetic_m4_bill_fixture(
             covers_slow_image=True,
             covers_lock_wait=True,
             covers_scan_and_insert=True,
-            evidence_sha256="sha256-dual-contention-sim",
+            evidence_sha256=hashlib.sha256(b"dual-contention-sim").hexdigest(),
         ),
     )
 

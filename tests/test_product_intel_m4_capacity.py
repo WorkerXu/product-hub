@@ -512,6 +512,82 @@ def test_m4_missing_evidence_counterexamples_never_pass():
     assert any("超正常调度器可兑现上限" in g for g in c_cap["S1"]["evidence_gaps"])
 
 
+def test_m4_requires_session_spans_and_evidence_for_used_resources():
+    plan, stages, calendar, _, _ = build_synthetic_m4_bill_fixture()
+    stock = stages["stock"]
+    del stock["spans"]
+    del stock["resources"]["4B"]
+    del stock["resources"]["9B"]["max_capacity"]
+    stock["resources"]["block"]["peak_active"] = 0
+    # Downloaded but rejected by the image quality gate before sending any pixels.
+    daily = stages["daily"]
+    daily["requests"] = dict(types={"T": stock["requests"]["types"]["T"]}, downloads={"n": 1})
+    del daily["resources"]["image"]
+    del daily["resources"]["4B"]
+    result = calculate(plan, stages, calendar)
+    gaps = result["S1"]["evidence_gaps"]
+    assert "stock 缺实测会话时序" in gaps
+    for resource in ("4B", "9B", "block"):
+        assert any(f"stock 资源 {resource} " in gap for gap in gaps)
+    assert any("daily 资源 image " in gap for gap in gaps)
+    assert not any("daily 资源 4B " in gap for gap in gaps)
+    assert result["S1"]["verdict"] == result["spec"]["S1"]["verdict"] == "未证实"
+
+
+def test_m4_rejects_unbound_isolated_batches_and_invalid_shared_digest():
+    plan, stages, calendar, _, _ = build_synthetic_m4_bill_fixture()
+    evidence = calendar["dual_pair_evidence"]
+    del stages["stock"]["sha256"]
+    evidence["shared_contention"]["evidence_sha256"] = "placeholder"
+    del evidence["shared_contention"]["scan_contention_factor"]
+    result = calculate(plan, stages, calendar)
+    errors = result["inputs"]["dual_pair_evidence_audit"]["errors"]
+    assert any("stock 原始 events.jsonl SHA-256 不符" in message for message in errors)
+    assert any("evidence_sha256" in message for message in errors)
+    assert any("核漏竞争系数" in message for message in errors)
+    assert result["spec"]["S1"]["degraded_to_serial"]
+    assert result["spec"]["S2"]["verdict"] == "未证实"
+
+
+def test_m4_report_binds_claims_to_calendar_sibling_file(tmp_path, monkeypatch):
+    plan, stages, calendar, _, _ = build_synthetic_m4_bill_fixture()
+    plan["identity"].update(profile="synthetic", record_db="events.db")
+    source.save(tmp_path / "plan.json", plan)
+    (tmp_path / "plan.sha256").write_text(source.sha(tmp_path / "plan.json"))
+    for name in stages:
+        folder = tmp_path / name / "0001"
+        folder.mkdir(parents=True)
+        (folder / "done.json").touch()
+
+    def summary(folder, *args, **kwargs):
+        return stages[folder.parent.name]
+
+    monkeypatch.setattr("scripts.m3_capacity.bill.summarize", summary)
+    directory = tmp_path / "evidence"
+    directory.mkdir()
+    path = directory / "shared-contention.json"
+    claim = calendar["dual_pair_evidence"]["shared_contention"]
+    measured = dict(claim, command="synthetic")
+    del measured["evidence_sha256"]
+
+    def recalculate():
+        source.save(directory / "calendar.json", calendar)
+        return report(tmp_path, str(directory / "calendar.json"))["spec"]["S1"]
+
+    assert recalculate()["verdict"] == "未证实"
+    source.save(path, measured)
+    claim["evidence_sha256"] = source.sha(path)
+    assert recalculate()["verdict"] == "条件达标"
+    path.write_bytes(path.read_bytes() + b" ")
+    assert recalculate()["degraded_to_serial"]
+    claim["evidence_sha256"] = source.sha(path)
+    claim["dual_stream_shared_s"] /= 2
+    assert recalculate()["verdict"] == "未证实"
+    path.write_text("invalid JSON")
+    claim["evidence_sha256"] = source.sha(path)
+    assert recalculate()["degraded_to_serial"]
+
+
 def test_real_bill_entry_satisfies_section_11_3_14_18_12_counterexample():
     """The REAL `calculate()` entry must produce 14s (exclusive), 18s (shared_quota=1 / serial), > 12s (flawed)."""
     plan, stages, calendar, make_stage, _ = build_synthetic_m4_bill_fixture(

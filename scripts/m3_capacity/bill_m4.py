@@ -17,6 +17,7 @@ executable segmented scheduler (`schedule.py`) to compute:
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import datetime, timedelta
 from itertools import pairwise
@@ -354,6 +355,8 @@ def _verify_dual_pair_evidence(
                     rate_limits[str(rname)] = RateLimit(limit=int(rcfg["limit"]), period_s=float(rcfg["period_s"]))
 
     # 3. Dual-stream shared-host contention observation.
+    if ev.get("contention_error"):
+        errors.append(ev["contention_error"])
     sc = ev.get("shared_contention")
     if not isinstance(sc, dict):
         errors.append("缺双流共享竞争实测证据")
@@ -380,11 +383,11 @@ def _verify_dual_pair_evidence(
             errors.append("双流共享竞争块槽峰值越界或缺失（须 1..4）")
         if type(peak_w) is not int or peak_w != 1:
             errors.append("双流共享竞争未核验 SQLite 单写约束")
-        if not isinstance(ev_sha, str) or not ev_sha.strip():
-            errors.append("双流共享竞争缺少原始日志摘要 evidence_sha256")
+        if not isinstance(ev_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", ev_sha):
+            errors.append("双流共享竞争缺少有效的 SHA-256 摘要 evidence_sha256")
 
-        scf = sc.get("scan_contention_factor", 1.0)
-        sho = sc.get("scan_handover_overhead_s", 0.0)
+        scf = sc.get("scan_contention_factor")
+        sho = sc.get("scan_handover_overhead_s")
         if not _is_nonneg_num(scf) or scf < 1.0 or not _is_nonneg_num(sho):
             errors.append("双流核漏竞争系数或交接开销参数无效")
         else:
@@ -424,7 +427,7 @@ def _verify_dual_pair_evidence(
             if not isinstance(src_stage, dict):
                 errors.append(f"isolated_batches[{idx}] 引用的原始段 {src_stage_name} 不存在")
                 continue
-            if src_stage.get("sha256") and src_sha != src_stage["sha256"]:
+            if not re.fullmatch(r"[0-9a-f]{64}", src_sha) or src_sha != src_stage.get("sha256"):
                 errors.append(f"isolated_batches[{idx}] 摘要与 {src_stage_name} 原始 events.jsonl SHA-256 不符")
                 continue
 
@@ -717,11 +720,23 @@ def calculate_m4(plan: dict[str, Any], stages: dict[str, Any], calendar: dict[st
         # Enforce normal v4.2 scheduler caps on formal capacity streams (never allow calibration-inflated 16 slots!).
         if key in formal_streams:
             res_map = s.get("resources") or {}
+            sent = {kind for kind, info in s["requests"]["types"].items() if info.get("n")}
+            used = {"block"}
+            if sent & {"T", "V"}:
+                used.add("9B")
+            if sent & {"R_text", "R_image"}:
+                used.add("4B")
+            if sent & {"R_image", "V"} or s["requests"].get("downloads", {}).get("n"):
+                used.add("image")
             for rname, cap_limit in NORMAL_SCHEDULER_CAPS.items():
                 rinfo = res_map.get(rname) or {}
                 obs_cap = rinfo.get("max_capacity")
                 obs_peak = rinfo.get("peak_active", 0)
-                if (obs_cap is not None and obs_cap > cap_limit) or (obs_peak and obs_peak > cap_limit):
+                if rname in used and not (
+                    type(obs_cap) is int and type(obs_peak) is int and 0 < obs_peak <= obs_cap
+                ):
+                    errors.append(f"{key} 资源 {rname} 缺有效槽位上限或使用记录")
+                elif (obs_cap is not None and obs_cap > cap_limit) or (obs_peak and obs_peak > cap_limit):
                     errors.append(
                         f"{key} 资源 {rname} 实测上限/峰值({obs_cap}/{obs_peak})超正常调度器可兑现上限 {cap_limit}"
                     )
@@ -738,7 +753,7 @@ def calculate_m4(plan: dict[str, Any], stages: dict[str, Any], calendar: dict[st
     pair = pair_calendar_fn(calendar, stages, errors, strict_m4=True)
 
     inter = stages.get("interrupt", {})
-    spans = inter.get("spans", [])
+    spans = inter.get("spans") or []
     inter_sessions = {s["session"] for s in spans}
     inter_endpoints = {(s["primary"], s["secondary"]) for s in spans}
     if len(inter_sessions) < 2 or not inter.get("counts", {}).get("redo") or len(inter_endpoints) < 2:
