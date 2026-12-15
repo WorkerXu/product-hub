@@ -111,6 +111,20 @@
      - 两张 A100 加两张 L4 外推：S1 504,138 秒，余量 100,662 秒；S2 1,798 秒；
      - 结论均为「未证实」，剩余缺口是日历、修复项和 V。
    - **正式成本账要在 repair 目录上出**：把 smoke 的 scan/ 复制过去，补 calendar.json，用 m3-code-eeead15 运行 bill。
+1. **（2026-12-15 03:40 UTC）repair 目录已合并 scan，已写日历并跑过 bill**：
+   - smoke 目录的 scan/ 已复制到 /root/attr-dev/m3-capacity-repair/scan/。
+   - 日历文件 /root/attr-dev/m3-capacity-repair/calendar.json 由 /root/attr-dev/mkcal.py 生成：取 cost.json 各段 spans 里按会话的起止时间，卡型 A100，9B 和 4B 共卡，exclusive=false。
+   - bill 的日志在 /root/attr-dev/m3-bill-final.log。代码目录名是完整 SHA：/root/attr-dev/m3-code-eeead152c64568708ca2752a2dad8be80884ca3c。
+   - 结果：
+     - subtotal：单卡 S1 741,101 秒（超线），S2 2,331 秒；两张 A100 加两张 L4 外推，S1 423,252 秒（余量约 18 万秒），S2 1,713 秒。
+     - **但 wall 失真**：单卡 S1 算出 8,009,268 秒。原因是我把「录制段的起止时间」当成了 Colab 会话的可用时长，bill 于是按会话很短、频繁重启来算间隙。
+   - **下一步要修正日历**：会话应填 Colab 会话 v3-a100 的真实可用区间。这张 A100 至少从 2026-12-12 起持续在线到现在，没有被回收，可以先用 `colab-serve status --json` 确认。录制用的会话名（india-a100-01/02/03/04）只是逻辑标签，应归并到同一个物理会话。
+     - 独占凭据：9B 和 4B 共用同一张卡，这是事实。按手册允许同一物理 ID，卡时按并集计算。请对照 bill.py 对「服务配置或独占凭据不足」的判定条件补字段；如果 bill 要求的字段确实无法提供，就派 Astra 处理。
+     - 还剩 3 个缺口：
+       - 「缺有基线核漏证据」：把 m3-cycle-baseline-01 的 cycle 段证据接进来，问 Astra 怎么引用；
+       - 「缺当期同范围分层」：需要授权侧的全库分层汇总，可以对全库做只读 SQL 统计；
+       - 「V 真实生成长度」：这是给 M4 的预留，可以作为已知限制交给 Sol 判定。
+   - 逐条入账：stock 和 insert 的终态失败已转人工清单。按用户裁定，它们不阻断容量结论，但阻断「逐条成功入账」的证明，报告时照实写。
 1. **等 scan 第 2 轮跑完**：PID 926135 退出即表示完成；也可以看 `m3-full2.log` 的尾部，或 `scan/0001/round-2.json` 是否生成。
 2. **把 scan 段并进修复目录**：
    - 把 `m3-capacity-smoke/scan/` 复制到 `m3-capacity-repair/scan/`。两个目录的 plan.json 摘要相同，都是 5c980a24…。
