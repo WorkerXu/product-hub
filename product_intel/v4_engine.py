@@ -696,9 +696,12 @@ def summarize_calls(results):
     calls_4b = sum(int((r.get("calls") or {}).get("calls4b") or 0) for r in results)
     calls_4b_text = sum(int((r.get("calls") or {}).get("calls4bText") or 0) for r in results)
     calls_4b_image = sum(int((r.get("calls") or {}).get("calls4bImage") or 0) for r in results)
+    # Cache hits, duplicate positions and reprojections retain the old trace
+    # but have no current call tracker. A fresh CPU route has zeroed counters.
     cpu_routed = sum(
         1 for r in results
-        if r["status"] == "ok" and ((r.get("trace") or {}).get("route") or {}).get("method") == "cpu"
+        if r.get("calls") and r["status"] == "ok"
+        and ((r.get("trace") or {}).get("route") or {}).get("method") == "cpu"
     )
 
     denom = max(1, len(results))

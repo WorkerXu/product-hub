@@ -69,6 +69,7 @@ async def test_visual_projection_and_rollback(tmp_path):
     item = listing(title="云星 双肩包")
     batch = await svc.process_batch(profile_id=pid, items=[item, item])
     assert batch["succeededItems"] == 2 and batch["callStats"]["imageTriggeredCount"] == 1
+    assert batch["callStats"]["cpuRoutedCount"] == 1
     job = svc.store.get_job(batch["jobId"])
     assert job["imageTriggeredCount"] == 1 and job["jobParams"]["attemptCount"] == 3
     row = get_row(svc)
@@ -80,7 +81,9 @@ async def test_visual_projection_and_rollback(tmp_path):
     svc.store.close()
 
     svc = reopen(tmp_path)
-    assert (await svc.process_batch(profile_id=pid, items=[item]))["items"][0]["cacheHit"]
+    cached = await svc.process_batch(profile_id=pid, items=[item])
+    assert cached["items"][0]["cacheHit"]
+    assert cached["callStats"]["cpuRoutedCount"] == cached["callStats"]["cpuRoutedRate"] == 0
     assert flip(svc, pid)["equivalenceCheck"]["equivalent"]
     row = get_row(svc)
     assert row["image_triggered"] and json.loads(row["attributes_json"])["color"]["m2RuleFilled"]
