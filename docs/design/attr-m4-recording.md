@@ -11,6 +11,8 @@
 
 ## 1. india 冻结、小试跑与正式录制
 
+按[规格 §7 的按需用卡裁定](../attr-spec.md)，先准备输入、验签和计划。只有实际跑模型的命令通过[交接文档 §3.2](../attr-handoff.md) 的 attr-colab-run 调用。连续的 GPU 段共用申请，命令结束后释放。离线回放、复算、抽样和 scan 直接在 CPU 上执行。记录每段真实开机、模型就绪和释放时间，换卡等待和重做按实核算。
+
 在包含本提交的 `product-hub` 根目录使用项目 Python 3.12 环境执行。若 MySQL 走 TCP，去掉 `M3_MYSQL_SOCKET` 并改设 `M3_MYSQL_HOST`、`M3_MYSQL_PORT`、`M3_MYSQL_USER`、`M3_MYSQL_PASSWORD`。无 `.git` 元数据时用 `M3_REVISION` 显式传入当前完整提交 SHA。每次换卡或重启服务端必须切换独立 `M3_SESSION`，与 `calendar.json` 一一对齐。
 
 ```bash
@@ -61,10 +63,16 @@ m4_cap run --segments cold,warm,c4,c8,c16
 
 ### 1.3 正式全段录制（接续同一冻结目录）
 
-已完成段自动跳过，按顺序跑完 `consistency,stock,daily,stress,burst,insert,interrupt,cycle,scan`（不含已禁用的 M3 `visual` 探测段）：
+完成校准后，先跑需要模型的段。程序跳过已完成段。计划中断后按 §1.4 续跑。
 
 ```bash
-m4_cap run
+m4_cap run --segments consistency,stock,daily,stress,burst,insert,interrupt,cycle
+```
+
+释放 GPU 后，用同一冻结目录和代码版本单独运行两轮全扫。全扫期间不需要持有 GPU。
+
+```bash
+m4_cap run --segments scan
 ```
 
 - `consistency`（100 件）完成后自动调用 `scripts/verify_m3_cold.py` 产出 `A8.json`、`A9.json` 与 `a10.json`。
@@ -79,7 +87,7 @@ m4_cap run
 export M3_SESSION=india-m4-a100-02
 export M3_PRIMARY_URL=http://127.0.0.1:18200/v1
 export M3_SECONDARY_URL=http://127.0.0.1:18201/v1
-m4_cap run
+m4_cap run --segments consistency,stock,daily,stress,burst,insert,interrupt,cycle
 ```
 
 - **干净暂停续录**：只读校验原 `part-XXXX.db` 后调用 `ReplayBundle.resume_visual_recording` 派生新的可写 `events.db`，原封存分包保持只读不变，所有历史尝试和未交前缀均完整保留在 `visual_attempts` 与 `record_events`。
