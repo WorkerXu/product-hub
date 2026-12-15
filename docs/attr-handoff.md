@@ -1,6 +1,6 @@
 # 全品类属性抽取与分组：主对话交接文档
 
-更新时间为 2026-12-15 06:36 UTC。M3 已由用户裁定通过。M4 当前断点见 §3.6。
+更新时间为 2026-12-15 07:02 UTC。M3 已由用户裁定通过。M4 当前断点见 §3.6。
 
 ---
 
@@ -13,7 +13,7 @@
    - 第 6 节：角色、里程碑、止损规则；
    - **第 7 节：全部用户裁定，按时间顺序排列，最后几条最新**。凡有口径疑问先查这里。
 2. 本文档。
-3. M4 先读 `docs/design/attr-v4-design.md` 第 5、8、9 节及 `docs/attr-spec-conventions.md`，预算和计分以冻结规格最新裁定和现行评分器为准。M4 专项设计交付后见 `docs/design/attr-m4-design.md`。M3 既有证据索引：
+3. M4 专项设计见 `docs/design/attr-m4-design.md`。配合 `docs/attr-spec-conventions.md` 和 `docs/design/attr-v4-design.md` 第 5、8、9 节阅读，预算和计分以冻结规格最新裁定和现行评分器为准。M3 既有证据索引：
    - `docs/design/attr-m3-design.md`（第 12 节是评审附加要求和用户裁定）；
    - `docs/design/attr-m3-acceptance.md`（验收包）；
    - `docs/design/attr-m3-step5-recording.md`（真卡录制手册，含 calendar.json 格式）。
@@ -60,7 +60,7 @@
 | M2 归一、分组、账本、A12 | 通过（2026-12-14，用户放宽 S5 后裁定） | 引擎 4cd2f3c；词表 3.0.9；基础发布 rel_m2_309_base（摘要 a1f09d6a…）；候选发布 rel_m2_309_cand_v1（摘要 9198399f…，含 247 条已批准别名） |
 | M2.5 网页批量审核页 | 通过（2026-12-14，Sol 复验） | 8b6e550 |
 | M3 增量、并发、断点回填 | 通过（2026-12-15，用户接受本次 S3/S4 尾延迟） | 引擎 42f0222，复验包 e5400f4，裁定 129ea95 |
-| **M4 看图补全（A5）** | **Astra 设计中** | 基线 129ea95 |
+| **M4 看图补全（A5）** | **Terra 首审未通过，Astra 修订容量计算** | 设计 7d6bba7，口径澄清 aece9ba |
 | M5 上线 | 未开始 | — |
 
 仓库：`product-hub`。工作树 `/home/ubuntu/.t3/worktrees/agent/t3-8f0dd596-b1940bd2866c9ef8/product-hub`，分支 `t3/8f0dd596`，尚未推送。
@@ -107,10 +107,11 @@
 
 ### 3.6 M4 当前断点
 
-1. 已派 [M4 看图补全 · 六品类 A5 设计（Astra）](t3-thread://v2/f3ce4067-0748-4161-bdab-8cbed9ba50c5/thread:delegated-task:command%3Amcp%3A3de599de-a6b8-4178-a162-6385894fb569%3Adelegate-task%3A31bc8278-40ff-4718-9ad6-74f382c2e7f0)，Codex GPT-6.3 Astra xhigh、独立工作树，基线 129ea95。任务仅交设计文档。收到通知后核对并合入，交新会话 GPT-6.1 Terra xhigh、shared 做跨模型评审。评审通过后由 Astra 分阶段实现，主对话跑 GPU，Sol 新会话脚本化验收。
+1. Astra 的 7d6bba7 已合入 4ed0341。[M4 看图补全 · 六品类方案独立评审（Terra）](t3-thread://v2/f3ce4067-0748-4161-bdab-8cbed9ba50c5/thread:delegated-task:command%3Amcp%3A3de599de-a6b8-4178-a162-6385894fb569%3Adelegate-task%3A5c311609-59c7-4a40-b30d-7ac5edf6cd3e) 首审未通过，唯一阻断在 §11.3。模型请求在途时间包含排队和共享配额等等待，不能一并折半，多个下界的最大值也不能证明墙钟上界。已派 [M4 方案返工 · 双组混合负载与墙钟上界（Astra）](t3-thread://v2/f3ce4067-0748-4161-bdab-8cbed9ba50c5/thread:delegated-task:command%3Amcp%3A3de599de-a6b8-4178-a162-6385894fb569%3Adelegate-task%3Abb72b55e-d446-4808-bba6-4d66239cf6e4)。交付后合入并交全新 Codex GPT-6.1 Terra xhigh、shared 复审，核共享串行配额反例、混合并发和条件外推的可验证上界。通过后再由 Astra 分阶段实现，主对话跑 GPU，Sol 新会话验收。
 2. A5 按品类 × 属性查看 tools/attr_eval/score.py 的 cells。可判样本至少 10 条时逐格查精度 ≥90%，少于 10 条只报数。覆盖率单列，缺预测和不可判定要如实列出。总评状态可能掩盖单格无预测。按规格 §1.2 核全部 6 个品类 15 个允许视觉槽，关注分槽证据、文本优先及启用看图后的 S1/S2 实际成本。
 3. 新开发录制只用 allowed_ids_v2.json。已只读核对旧 dev_pool_v4.json 的 195 个 ID 均在 v2 之外。盲测只在既有封存完成后由授权侧按冻结输入和程序录制。设计和实现仅用公开规格、虚构材料和允许范围的开发数据。
-4. 06:36 UTC 核对，v3-l4-2 的 9B 在线，india 的 4B 端点返回 502。fleet_keeper 在自动申请 A100，最近几轮创建在 180 秒后超时。正式录制前重新核实会话、卡型和两个端点。
+4. aece9ba 已按 Terra 意见澄清两项既有规则。表带按公开附录 R2.2 和当前配置，图上仅金属、皮革、橡胶、织物，具体规格须有文本或结构化依据。主对话按规格 §§4、6、7 和 M0 §§6–7，在独立受限目录先核签封和排除项，再为既定正式范围录制新包。设计和实现方隔离，开发清单严禁混入封存 ID。
+5. 07:00 UTC 核对，v3-l4-2 的 9B 在线，india 的 4B 端点返回 502。fleet_keeper 正在自动申请 A100，最近几轮在 180 秒后超时。主对话以同一配置单次请求，确认 Colab 分配 A100 时返回 HTTP 503。正式录制前重新核实会话、卡型和两个端点。
 
 ---
 
