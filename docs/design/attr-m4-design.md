@@ -12,7 +12,7 @@ M3 已通过，直接进入 M4。A8–A11、S6、隔离、封存回归沿用验�
 |---|---|
 | **表带粒度** | 按[公开附录 R2.2](../attr-vocab/v3.0.9/conventions_v3.md)、[M0 §3](attr-m0-redesign.md) 与[腕表配置](../../product_intel/profiles/v4/branches/watch.json)执行规格 §1.2 的收紧范围。图像只取金属、皮革、橡胶、织物，保留严格观察与排除条件。精钢、间金、鳄鱼皮等具体规格须有文本或结构化依据，与四个大类分组。 |
 | **正式录制权限** | 按[规格 §§4、6、7](../attr-spec.md)和[M0 §§6–7](attr-m0-redesign.md)，开发录制严格限定在开发允许清单 v2。主对话在独立受限目录按既有冻结范围录制正式验收包，先核签封与排除项，隔离真值、输入、输出和实现方。扩大正式范围或改封存真值须先经用户裁定。 |
-| 框和形状 | 按 V4 评审与现有探测代码，96 px 以送模像素核，等比缩小且不放大，合格框在原图也达标。表盘形状按 V4 收紧为四类，配置多出的形状保留文本识别，视觉可弃权。二者均在已批通用门和白名单内。 |
+| 框和形状 | 按 V4 评审与现有探测代码，96 px 以送模像素核，等比缩小且不放大，合格框在原图也达标。2026-12-15 开发与留出真卡验证后，用户按规格 §2 裁定在 v4.2 将三个微小局部槽（`腕表.dial_shape`、`腕表.dial_color`、`箱包.hardware_color`）统一配置为 `imagePolicy = never`（仅文本提取，视觉弃权），保留其余 12 个整物槽；主色视觉枚举收起易受色温反光误报的 `玫瑰金色` 并加暖反光色温难辨弃权枚举，`鞋靴.color` 增加单色鞋面配异色鞋底/细饰边显式分流弃权枚举。 |
 | 有无与样本数 | R2.2 已规定见石无名为 MISSING，明确无石才有正值。按 M0 和现行评分器处理无预测、小样本、无法判定。两套各判，合并只诊断。V4 评审提过的开发抽检 25–30 件、93% 没有进入冻结门槛。 |
 
 固定 WeMM-Ecom-9B-FP8 主力、Qwen3-VL-4B-Instruct-FP8 副手，关思考、温度 0。只用现有客户端、Pillow、SQLite 与只读 MySQL，禁用 Embedding。领域词、部件、值域、排除线索和对应关系由属性中心声明。没有二次定位、逐槽投票、视觉 OCR、图像裁切重问或额外模型服务。
@@ -58,21 +58,21 @@ M1 和文本投影都必须是可补的 missing。需要在原抽取的候选收
 
 | 真值品类 × 属性 | part / 配置值字段 | 允许值与可见性要求 |
 |---|---|---|
-| 腕表.dial_color | dial / primaryHue | 内圈盘面底色 16 类，另允许可见机芯开孔的镂空或明确主体图案，共 18。多色拼盘归拼色。排除圈、刻度、指针和高光，白银难分即弃。贝母或铺镶本身不作颜色。 |
-| 腕表.dial_shape | dial / innerContour | 内圈完整、正面可判才给圆形、方形、矩形、酒桶形。外壳不作证，透视变形、其余外形弃权。现配置 7 项中收起椭圆、枕形、八角形。矩形按 shape_rectangular，词表另有长方形，不能自行并 ID。 |
+| 腕表.dial_color | dial / — | **v4.2 配置弃权（`imagePolicy = never`）**：按 2026-12-15 用户裁定仅走文本/结构化提取，不发视觉请求；A5 评分器仍列该格，如实报告 `no_prediction` / `report_only` 与 0% 视觉覆盖。历史冻结包按各自 `profile.json` 回放。 |
+| 腕表.dial_shape | dial / — | **v4.2 配置弃权（`imagePolicy = never`）**：按 2026-12-15 用户裁定仅走文本/结构化提取，不发视觉请求；A5 评分器如实报告 `no_prediction` / `report_only` 与 0% 视觉覆盖。历史冻结包按各自 `profile.json` 回放。 |
 | 腕表.strap_material | strap / materialFamily | 只看连在表上的带身。链节接合、皮面与切边、成型弹性带结构、可见经纬编织分别支持金属、皮革、橡胶、织物。单凭光泽、颜色、压纹或扣件不足，涂层/混材不清、无带怀表、孤立替换带弃。 |
 | 箱包.bag_style | bag_body / bagStyle | 11 类。以轮廓、提手、背带长短和装配、箱轮拉杆、内格为据。卡位、钞位、手拿结构或肩背方式分不清则弃，闭合外观不能推容量。 |
-| 箱包.color | bag_body / primaryColor | 包身外层主色。排除链扣、内衬、吊牌、包挂和背景，确认拼接/多色才给拼色。 |
-| 箱包.hardware_color | hardware / hardwareColor | 扣件、拉链头或链条连接件本体。金、银、玫瑰金、黑、灰及多种金属色共存的拼色，使用 hw_* 概念。多色须见独立着色部位。全皮/织物且完整相关装配区明确无外露金属才给无金属 hw_none。遮挡、仅局部、反光或包身投色弃。 |
+| 箱包.color | bag_body / primaryColor | 包身外层主色（15 类，按 2026-12-15 用户裁定收起 `玫瑰金色`，暖光/粉金金属反光色温难辨走显式弃权枚举）。排除链扣、内衬、吊牌、包挂和背景，确认拼接/多色才给拼色。 |
+| 箱包.hardware_color | hardware / — | **v4.2 配置弃权（`imagePolicy = never`）**：按 2026-12-15 用户裁定仅走文本/结构化提取，不发视觉请求；A5 评分器如实报告 `no_prediction` / `report_only` 与 0% 视觉覆盖。历史冻结包按各自 `profile.json` 回放。 |
 | 首饰/饰品.jewelry_style | jewelry_body / jewelryStyle | 7 类。佩戴结构、闭合方式、耳针、别针、链与坠连接处等可见，戒与镯、手链与项链、单坠与带链不明弃。 |
-| 首饰/饰品.color | jewelry_body / primaryColor | 主体表面色，多金属色并列按拼色。排除光斑、底座投影和皮肤，颜色不回推 metal/material。 |
+| 首饰/饰品.color | jewelry_body / primaryColor | 主体表面色（15 类，收起 `玫瑰金色`，粉金/暖反光色温难辨弃权），多金属色并列按拼色。排除光斑、底座投影和皮肤，颜色不回推 metal/material。 |
 | 首饰/饰品.gemstone | jewelry_body / gemPresence | 唯一可落值为无 gem_none。需完整可检的素面、可能镶嵌区域清楚且无石。见石无名选「见石未明」后弃权，珠边、车花、闪点难辨选「不确定」后弃权。禁止输出石种或「有」。 |
 | 服装.apparel_style | garment / apparelStyle | 18 类，含袜类、吊带背心、套装。按领口、袖形、下摆、上下连接与成套关系判，模特造型不能证明套装，多件叠穿难定主体弃。 |
-| 服装.color | garment / primaryColor | 所售衣物主体，排除肌肤、内搭、其他衣物及背景。文本颜色位已定则遵循 R5.1 末位覆盖。 |
+| 服装.color | garment / primaryColor | 所售衣物主体（15 类，收起 `玫瑰金色`），排除肌肤、内搭、其他衣物及背景。文本颜色位已定则遵循 R5.1 末位覆盖。 |
 | 鞋靴.shoe_style | shoe / shoeStyle | 7 类。鞋帮、开口、跟、底与系合结构应足以消歧，板鞋与运动鞋缺区分线索弃，休闲泛称不作值。 |
-| 鞋靴.color | shoe / primaryColor | 主鞋面，不以鞋底、细饰条、鞋盒或背景作色。左右同款可确认同一商品，配色版本并列不明弃。 |
+| 鞋靴.color | shoe / primaryColor | 主鞋面（15 类，收起 `玫瑰金色`），不以鞋底、细饰条、鞋盒或背景作色；单色鞋面配异色鞋底或细饰边走显式分流弃权枚举，禁止混判为拼色。左右同款可确认同一商品，配色版本并列不明弃。 |
 | 配饰.accessory_style | accessory_body / accessoryStyle | 8 类，含丝巾扣。按包裹、框架、扣环、笔夹或悬挂结构识别。只见搭配物、扣环用途不清、无公开概念弃。 |
-| 配饰.color | accessory_body / primaryColor | 配饰主体，眼镜按镜框，排除镜片。围巾等排除搭配衣物，挂件排除宿主物。 |
+| 配饰.color | accessory_body / primaryColor | 配饰主体（15 类，收起 `玫瑰金色`，粉金/暖光金属反光色温难辨走显式弃权枚举），眼镜按镜框，排除镜片。围巾等排除搭配衣物，挂件排除宿主物。 |
 
 五金、宝石的否定值须有可检查的相关区域，未看到部件本身不能证明不存在。只见极小目标时不得用整物、背景或分散点的大外接框凑尺寸。多处证据无法用单个清晰局部表达且无法排除混淆时弃权。不同槽各报自己的框和观察，内圈形状和底色可以共用真实部位，但各自判充分性。
 
@@ -99,7 +99,7 @@ M1 和文本投影都必须是可补的 missing。需要在原抽取的候选收
 在[现有 profile](../../product_intel/profiles/v4/profile.json) 和分支的 imageConfig 上扩展，拟以 schemaVersion v4.2 和 globalConfig.visualCompletion.version = 1 显式启用。旧 v4.1 即使已有 on_missing 也走原路径。新版本缺配置、未知版本或冲突明确拒绝。新开关只在发布的属性配置里，单条、整批、规模、验收均从相同快照编译。
 
 - [v4_profile](../../product_intel/v4_profile.py) 展开树后逐分支校验 imagePolicy、R2.2、textOnly、标量、粒度、目标 part、顺序和范围。根 color 在箱包、配饰分支分别指定部位，服装、鞋靴和首饰已有覆写。沿用 targetRegion/regionDescription/contrastBoundary/visualPrompt，显式声明证据 part，不将 main_body 等内部名当公开 part。
-- 只允许公开矩阵的子集，缺矩阵时拒绝启用。发布清单列全 15 格及每格可答/弃权枚举。视觉域另以经审配置限定可输出概念集合，校验 visualSchema.properties、valueField、abstainToken、abstainTokens 与 observationValueRules。每个可答标准名须在抽取与发布词表的本属性、本品类唯一命中兼容概念。词表存在更细值不自动取得视觉权限。拒绝未知部件、域外值、令牌冲突、覆盖保留字段、缺正例规则、同条件多目标及隐藏的像素参数。
+- 只允许公开矩阵的子集，缺矩阵时拒绝启用。经审上限 `domains.json` 保持 15 格不变（保证既有冻结 `v4.2` `profile.json` 离线回放完全兼容）；当前生效 `v4.2` overlay 按 2026-12-15 用户裁定启用 12 个整物 `on_missing` 槽并将 3 个微小局部槽设为 `imagePolicy = never`（发布清单列出全部生效 `on_missing` 槽及每格可答/弃权枚举，槽级弃权枚举须包含 `domains.json` 基准弃权令牌前缀并允许追加非词表显式分流弃权令牌）。视觉域限定可输出概念集合为 `domains.json` 子集，校验 visualSchema.properties、valueField、abstainToken、abstainTokens 与 observationValueRules。每个可答标准名须在抽取与发布词表的本属性、本品类唯一命中兼容概念。词表存在更细值不自动取得视觉权限。拒绝未知部件、域外值、令牌冲突、覆盖保留字段、缺正例规则、同条件多目标及隐藏的像素参数。
 - 按属性顺序和 code 稳定生成请求，配置表单、导入导出、SQLite 读回与编译做等价校验。所有观察标签、特征与对应值、反例和例外均在配置，通用引擎只判断布尔、枚举、成员及等值。把词换成虚构词、调整顺序和屏蔽继承项验证无领域分支。
 
 ### 5.2 报文与规则
