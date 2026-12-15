@@ -1481,7 +1481,12 @@ async def _execute_dual_and_scan_solo(
 
         # Now run baseline solo scan on the EXACT SAME settled store and source (zero concurrent streams).
         scan_log = ContentionTrace(scan_solo_dir)
-        solo_source = TimedSource(source.source, scan_log)
+        solo_base = (
+            LimitedSource([r["id"] for r in all_records], scan_log)
+            if source_mode == "mysql"
+            else source.source
+        )
+        solo_source = TimedSource(solo_base, scan_log)
         svc_solo = ProductIntelService(dual_dir / "store", desktop_store=solo_source)
         try:
             _, _, solo_config, _ = svc_solo.v4.context(pid)
@@ -2438,9 +2443,14 @@ def assemble_contention_report(
         if not local_scan_insert_ok:
             evidence_gaps.extend(local_scan_insert_gaps)
         if not external_mysql_ok:
-            evidence_gaps.append(
-                "外部 MySQL 并发源读与全扫竞争尚未实测（当前源模式为 replay_db 本机 SQLite，严禁冒充 MySQL；须在 india 以 --source mysql 或附经核验的 MySQL 原始日志补测）"
-            )
+            if source_mode == "mysql":
+                evidence_gaps.append(
+                    "外部 MySQL 并发源读或单扫基线缺少完整 SQL 执行计划与检查行数记录（sql_queries / sql_examined / sql_missing_plan_rows 校验未过）"
+                )
+            else:
+                evidence_gaps.append(
+                    "外部 MySQL 并发源读与全扫竞争尚未实测（当前源模式为 replay_db 本机 SQLite，严禁冒充 MySQL；须在 india 以 --source mysql 或附经核验的 MySQL 原始日志补测）"
+                )
     if not external_rate_limits_ok:
         evidence_gaps.append("外部供给限流窗口尚未附独立核验依据（须按方案 §11.3 核对图床/源库/端点限额记录）")
     if driver_mode == "offline_replay":
