@@ -30,6 +30,77 @@ m3_record
 
 命令先打印 plan.json 和每段顺序摘要，再开始计时。预先生成清单可把 run 换成 plan，参数保持一致。默认 CLI 的 --scan-interval 为 0，连扫便于快速校准。上面的正式命令将两轮目标开扫间隔设为 43,200 秒，等待期间无需卡，账上使用实际 s₂ − s₁。扫描用共享主键行程，开发冷库首次扫会把缺基线项全部持久交接，保留欠账、扫描边界、检查行数、计划、字节数与耗时。单独的 cycle 段跑有基线的受控漏回调和差异结清。两者均计入证据。
 
+### 2026-12-15 已批偏差，india 原目录提前开扫第二轮
+
+用户批准提前执行第 2 轮全扫，交 Sol 核验。只提前这一轮。计划仍为 348f028、2 轮、间隔 43,200 秒。计划开扫时刻取第 1 轮 start 加 43,200 秒。两套 S2 及其 actual、high 均取 P = max(实测相邻开扫最大间隔, 43,200 秒)。常规录制沿用实测间隔。
+
+主对话在已合入本改动的本机 product-hub 根目录用 Bash 执行。先核实 PID、原工作目录和等待事件，向 926135 发一次 SIGINT。348f028 的等待循环每秒检查一次暂停，封存 part-*.db，写 pause，打印 PAUSED scan，复算完成后以 **75** 退出。新 SSH 会话无法 wait 原进程取得退出码，以下核对进程退出、暂停记录、分包和锁释放。
+
+```bash
+set -euo pipefail
+ssh india bash -se <<'STOP'
+set -o pipefail
+out=/root/attr-dev/m3-capacity-smoke
+trial="$out/scan/0001"
+ps -p 926135 -o args= | grep -F 'm3wrap.py run' | grep -F -- "--work-dir $out"
+test -f "$trial/round-1.json"
+test ! -e "$trial/round-2.json"
+tail -n 1 "$trial/events.jsonl" | grep -F '"event":"scan_due"' | grep -F '"number":2'
+kill -INT 926135
+while kill -0 926135 2>/dev/null; do sleep 1; done
+grep -F 'PAUSED scan:' /root/attr-dev/m3-full2.log | tail -n 1
+tail -n 1 "$trial/events.jsonl" | grep -F '"event":"pause"' | cut -c1-120
+ls "$trial"/part-*.db
+flock -n "$out/.lock" true
+STOP
+```
+
+确认暂停后，部署实际 HEAD 到独立目录。沿用冻结的 profile、发布文件、白名单、并发和其他计时参数。scan 只读 MySQL，用 CPU 扫描。下面的 wait 等待本次新进程并返回其退出码。
+
+```bash
+set -euo pipefail
+rev=$(git rev-parse HEAD)
+ssh india "mkdir -p /root/attr-dev/m3-code-$rev"
+git archive --format=tar "$rev" | ssh india "tar -xf - -C /root/attr-dev/m3-code-$rev"
+ssh india bash -s -- "$rev" <<'RUN'
+set -euo pipefail
+umask 077
+export M3_REVISION="$1" PYTHONHASHSEED=0 M3_SESSION=india-scan-02
+cd "/root/attr-dev/m3-code-$M3_REVISION"
+export PYTHONPATH="$PWD/actuator/src" PRODUCT_INTEL_V4_LEXICON_DIR="$PWD/docs/attr-vocab/v3.0.9"
+export M3_MYSQL_SOCKET=/var/run/mysqld/mysqld.sock M3_MYSQL_USER=root
+out=/root/attr-dev/m3-capacity-smoke
+py=/opt/product-hub/.venv/bin/python
+read -r arrival maintenance db < <("$py" - "$out/plan.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    frozen = json.load(f)["identity"]
+print(frozen["arrival_seconds"], frozen["maintenance"], frozen["record_db"])
+PY
+)
+log=/root/attr-dev/m3-scan-02.log
+nohup "$py" -u -m scripts.m3_capacity run --segments scan \
+  --work-dir "$out" --profile-json "$out/profile.json" \
+  --m2-release /root/attr-dev/m2_r309/rel_m2_309_cand_v1.4cd2f3c.json \
+  --allowed-ids /root/attr-dev/allowed_ids_v1.json --record-db "$db" \
+  --rounds 2 --scan-interval 43200 --arrival-seconds "$arrival" --maintenance "$maintenance" \
+  --scan-start-now --deviation-ref '2026-12-15 用户裁定，M3 第 2 轮全扫提前执行，S2 的 P 至少按 43200 秒核算' \
+  </dev/null >>"$log" 2>&1 &
+pid=$!
+echo "scan pid=$pid log=$log"
+status=0
+wait "$pid" || status=$?
+tail -n 14 "$log"
+exit "$status"
+RUN
+```
+
+预期日志依次出现 plan（原摘要 5c980a24…）、record scan、scan 2 due、scan 2 start now、S2 已批偏差，P 按计划值保守核算、scan deviation 和两套排程。若实测约 30,600 秒，应看到 P_planned 43200.0 P 43200.0。成功退出码为 0。原目录缺正式日历时仍会列证据缺口。
+
+核对 scan/0001/events.jsonl 的 scan_start、scan_end 和 round-2.json 中相同的 deviation，含 planned_start、actual_start、ref、revision。open 事件和 done.json 的 revision 是本次部署 SHA。若中途再次暂停，用同一份代码和同一引用重跑第二个命令块。已开扫轮次沿用原边界和时间，同一引用仅能提前一轮。该参数组合限定 run --segments scan 续跑，和 --repair、--rerun 互斥。跨修订仅兼容原 348f028 计划。
+
+合并证据后也用本次部署的代码执行 bill。将 cost.json 的 S2 和 spec.S2 中的 deviations、P_measured、P_planned、P、P_basis 连同两轮原始时间交 Sol。本次 P 的复核按上述已批偏差执行。
+
 ### 下一步，仅重录有基线的受控核漏
 
 主对话在新代码目录沿用上面的环境变量、端点和 m3_record 函数。使用新的 M3_OUT 和实际会话名，有 Git 的部署让程序读取 HEAD，代码副本设置 M3_REVISION 为本次提交。只执行下列命令，保留原试次和全域扫描。退出 75 后用同一目录、同一提交重跑第一条录制命令。

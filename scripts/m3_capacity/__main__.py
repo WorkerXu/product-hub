@@ -48,6 +48,8 @@ def parser():
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--rerun", action="store_true", help="Start a fresh numbered run of each selected stage")
     mode.add_argument("--repair", action="store_true", help="Extend 348f028 failed jobs and re-record schema-less V")
+    mode.add_argument("--scan-start-now", action="store_true", help="Resume scan and start the next round immediately")
+    p.add_argument("--deviation-ref", type=str.strip, help="Approval reference for --scan-start-now")
     p.add_argument("--record-db", default="events.db", help="v2 file name inside each segment")
     for key, value in (("engine", "v4"), ("mode", "record"), ("replay-format", "v2"), ("chunk-size", "32")):
         p.add_argument("--" + key, choices=[value], default=value)
@@ -61,6 +63,20 @@ def directory(root, name, rerun):
     number = max((int(f.name) for f in base.glob("[0-9]*") if f.is_dir()), default=0)
     folder = base / f"{number + 1 if rerun or not number else number:04d}"
     folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def scan_resume_directory(args):
+    from .bill import latest
+
+    if args.action != "run" or args.segments != "scan" or not args.scan_start_now or not args.deviation_ref:
+        raise ValueError("Use run --segments scan --scan-start-now --deviation-ref <approval>")
+    folder = latest(args.work_dir, "scan")
+    if not (args.work_dir / "plan.json").is_file() or not folder or args.rounds < 2 or args.scan_interval <= 0:
+        raise ValueError("--scan-start-now requires an existing scheduled scan")
+    required = ("events.jsonl", "store/product_intel.db", "round-1.json")
+    if not all((folder / name).is_file() for name in required) or not read(folder / "round-1.json").get("end"):
+        raise ValueError("Resume a scan with a completed first round")
     return folder
 
 
@@ -146,9 +162,11 @@ def record(args):
     from .bill import calibrate, report
 
     root = args.work_dir
+    path = root / "plan.json"
     names = args.segments.split(",")
     if not set(names) <= SIZES.keys() or len(set(names)) != len(names):
         raise ValueError(f"Choose unique names from {list(SIZES)}")
+    scan_trial = scan_resume_directory(args) if args.scan_start_now or args.deviation_ref is not None else None
     if (
         Path(args.record_db).name != args.record_db
         or not args.record_db.endswith(".db")
@@ -161,7 +179,7 @@ def record(args):
         raise ValueError("--m2-release required")
     if not args.profile_json:
         args.profile_json = root / "profile.json"
-        if not args.profile_json.exists():
+        if not args.profile_json.exists() and not args.scan_start_now:
             save(args.profile_json, load_v4_bundle_from_dir(lexicon_dir=LEX))
     ids = args.fake_ids if args.fixture else allowed(args.allowed_ids)
     identity = dict(
@@ -175,10 +193,8 @@ def record(args):
         rounds=args.rounds,
         arrival_seconds=args.arrival_seconds,
         maintenance=args.maintenance,
+        source_image_versions=True,
     )
-    if not args.repair:
-        identity["source_image_versions"] = True
-    path = root / "plan.json"
     args.revision = identity["commit"]
     if args.repair and (args.action != "run" or not path.exists() or "scan" in names):
         raise ValueError("Use run --repair --segments with completed non-scan trials")
@@ -192,10 +208,13 @@ def record(args):
         raise ValueError("cycle needs at least 3 rows, interrupt needs at least 33")
     if path.exists():
         plan = read(path)
-        if args.repair:
-            previous = plan["identity"]["commit"]
-            if previous not in (LEGACY_REVISION, LEGACY_REVISION[:7]):
-                raise ValueError("Repair requires the original 348f028 plan")
+        previous = plan["identity"]["commit"]
+        legacy = previous in (LEGACY_REVISION, LEGACY_REVISION[:7])
+        if args.repair and not legacy:
+            raise ValueError("Repair requires the original 348f028 plan")
+        if legacy and (args.repair or args.scan_start_now):
+            # 348f028 predates source_image_versions. Keep the executor in args.revision.
+            del identity["source_image_versions"]
             identity["commit"] = previous
         if plan["identity"] != identity or sha(path) != (root / "plan.sha256").read_text().strip():
             raise ValueError("Frozen plan, code or configuration changed. Use a fresh work directory.")
@@ -212,9 +231,10 @@ def record(args):
     if args.action == "plan":
         return
     for name in names:
-        folder = (
-            repair_directory(args, name, plan["segments"][name]) if args.repair else directory(root, name, args.rerun)
-        )
+        if args.repair:
+            folder = repair_directory(args, name, plan["segments"][name])
+        else:
+            folder = scan_trial or directory(root, name, args.rerun)
         done = folder / "done.json"
         if not done.exists():
             n = args.concurrency or 8
@@ -239,7 +259,10 @@ def record(args):
 
 
 def main():
-    args = parser().parse_args()
+    cli = parser()
+    args = cli.parse_args()
+    if args.action != "run" and (args.scan_start_now or args.deviation_ref is not None):
+        cli.error("--scan-start-now and --deviation-ref require run")
     args.fixture = None
     os.umask(0o077)
     root = args.work_dir.resolve()
