@@ -382,8 +382,14 @@ function buildAttributePayload(draft: AttrFormDraft): Record<string, unknown> {
     const merged = { ...original[key] };
     for (const field of new Set([...Object.keys(before[key]), ...Object.keys(payload[key])])) {
       if (JSON.stringify(before[key][field]) === JSON.stringify(payload[key][field])) continue;
-      if (field in payload[key]) merged[field] = payload[key][field];
-      else delete merged[field];
+      if (field in payload[key]) {
+        merged[field] = payload[key][field];
+      } else if (draft.id && field in merged) {
+        // A missing key is preserved by the server for older form clients.
+        merged[field] = null;
+      } else {
+        delete merged[field];
+      }
     }
     payload[key] = merged;
   }

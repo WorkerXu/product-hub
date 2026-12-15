@@ -446,13 +446,13 @@ async def test_api_and_sqlite_roundtrip(bundle, tmp_path):
     app = FastAPI()
     app.include_router(create_product_intel_router(svc))
     api = "/desktop/product-intel"
+    url = f"{api}/profiles/{pid}/attributes"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         client.headers["X-Product-Hub-CSRF"] = (await client.get(api + "/csrf-token")).json()["csrfToken"]
         for node in store.get_profile_tree(pid)["nodes"]:
             for definition in node["attributes"]:
                 if definition["imagePolicy"] == "never":
                     continue
-                url = f"{api}/profiles/{pid}/attributes"
                 payload = {k: v for k, v in definition.items() if k in AttributeUpsertRequest.model_fields}
                 payload = json.loads(json.dumps(payload), parse_float=_browser_number)
                 response = await client.post(url, json=payload)
@@ -485,6 +485,19 @@ async def test_api_and_sqlite_roundtrip(bundle, tmp_path):
         with store._borrow_readonly_conn() as conn:
             assert not conn.execute("select 1 from pi_items").fetchone()
             assert not conn.execute("select 1 from pi_jobs").fetchone()
+
+        numeric = next(a for node in store.get_profile_tree(pid)["nodes"] for a in node["attributes"]
+                       if a["valueType"] == "numeric" and "minValue" in a["parseConfig"])
+        payload = {k: v for k, v in numeric.items() if k in AttributeUpsertRequest.model_fields}
+        payload["parseConfig"] = {"minValue": None}
+        response = await client.post(url, json=payload)
+        assert response.status_code == 200, response.text
+        expected = dict(numeric["parseConfig"])
+        del expected["minValue"]
+        assert response.json()["attribute"]["parseConfig"] == expected
+        saved = next(a for node in store.get_profile_tree(pid)["nodes"] for a in node["attributes"]
+                     if a["id"] == numeric["id"])
+        assert saved["parseConfig"] == expected
     await svc.close()
 
 

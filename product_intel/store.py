@@ -1924,7 +1924,10 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
                         # JSON.stringify writes integral floats as integers. Reuse
                         # unchanged subtrees so signed snapshot digests survive.
                         for name, value in data[key].items():
-                            if name not in previous or previous[name] != value:
+                            if value is None:
+                                # Explicitly cleared form control. Omitted keys survive partial edits.
+                                previous.pop(name, None)
+                            elif name not in previous or previous[name] != value:
                                 previous[name] = value
                         data[key] = previous
 
