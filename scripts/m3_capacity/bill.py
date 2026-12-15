@@ -112,7 +112,7 @@ def calibrate(root, requested):
     return selected
 
 
-def requests(rows, n):
+def requests(rows, n, *, health=None):
     by_type = defaultdict(list)
     busy = defaultdict(list)
     downloads = []
@@ -134,7 +134,7 @@ def requests(rows, n):
         buckets = defaultdict(list)
         for r in group:
             key = tuple(
-                ceil((r[k] or 0) / step) if r[k] is not None else None
+                ceil((r.get(k) or 0) / step) if r.get(k) is not None else None
                 for k, step in [("input_tokens", 512), ("output_tokens", 128), ("pixels", 50000)]
             )
             buckets[str(key)].append(r)
@@ -147,55 +147,92 @@ def requests(rows, n):
         vis_vals = [r["visual_tokens"] for r in group if r.get("visual_tokens") is not None]
         in_vals = [r["input_tokens"] for r in group if r.get("input_tokens") is not None]
         out_vals = [r["output_tokens"] for r in group if r.get("output_tokens") is not None]
+        px_ok_vals = [r.get("pixels") or 0 for r in group if r["ok"] and (r.get("pixels") or 0) > 0]
+        px_all_vals = [r.get("pixels") or 0 for r in group if (r.get("pixels") or 0) > 0]
         finish_reasons = Counter(r.get("finish_reason") for r in group if r.get("finish_reason") is not None)
+        busy_s = seconds(durations)
         detail[kind] = dict(
             n=len(group),
             ok=good,
+            failed=len(group) - good,
+            no_response=sum(bool(r.get("no_response")) for r in group),
+            http_503=sum(r.get("http") == 503 for r in group),
+            unknown_in_flight=sum(bool(r.get("unknown_in_flight")) for r in group),
             peak=peak,
-            busy=seconds(durations),
-            q=good / seconds(durations) if seconds(durations) else None,
+            busy=busy_s,
+            q=good / busy_s if busy_s else None,
             buckets=bins,
             service=distribution(b - a for a, b in durations),
             queue=distribution(r["wait"] for r in group if "wait" in r),
-            input_per_1k=sum(r["input_tokens"] or 0 for r in group) * 1000 / max(1, n),
-            output_per_1k=sum(r["output_tokens"] or 0 for r in group) * 1000 / max(1, n),
-            visual_tokens_per_1k=(sum(vis_vals) * 1000 / max(1, n)) if vis_vals else None,
+            input_per_1k=(sum(r.get("input_tokens") or 0 for r in group) * 1000 / n) if n else None,
+            output_per_1k=(sum(r.get("output_tokens") or 0 for r in group) * 1000 / n) if n else None,
+            visual_tokens_per_1k=(sum(vis_vals) * 1000 / n) if (vis_vals and n) else None,
             visual_tokens_reported=len(vis_vals),
             max_input=max(in_vals, default=0),
             max_output=max(out_vals, default=0),
+            max_pixels=max(px_ok_vals, default=0),
+            max_pixels_sent=max(px_all_vals, default=0),
+            pixels_reported=len(px_all_vals),
             input_dist=distribution(in_vals),
             output_dist=distribution(out_vals),
             finish_reasons=dict(finish_reasons),
             truncated=sum(bool(r.get("truncated") or r.get("finish_reason") == "length") for r in group),
-            http200_parse_failed=sum(r["http"] == 200 and not r["ok"] for r in group),
+            http200_parse_failed=sum(r.get("http") == 200 and not r["ok"] for r in group),
             payload_image_violations=sum(bool(r.get("payload_image_violation")) for r in group),
-            missing_usage=sum(r["ok"] and (r["input_tokens"] is None or r["output_tokens"] is None) for r in group),
+            missing_usage=sum(r["ok"] and (r.get("input_tokens") is None or r.get("output_tokens") is None) for r in group),
         )
     union = seconds(busy["4B"] + busy["9B"])
     dl_durations = [(r["send"], r["end"]) for r in downloads]
-    return dict(
+    health_list = health or []
+    health_durations = [(r["send"], r["end"]) for r in health_list]
+    out = dict(
         types=detail,
         overlap=seconds(busy["4B"]) + seconds(busy["9B"]) - union,
-        gpu_seconds_per_1k={k: seconds(v) * 1000 / max(1, n) for k, v in busy.items()},
+        gpu_seconds_per_1k={k: (seconds(v) * 1000 / n) if n else None for k, v in busy.items()},
         gpu_busy_seconds={k: seconds(v) for k, v in busy.items()},
         downloads=dict(
             n=len(downloads),
-            ok=sum(r["http"] == 200 for r in downloads),
+            ok=sum(r.get("http") == 200 for r in downloads),
+            failed=sum(r.get("http") != 200 for r in downloads),
+            no_response=sum(bool(r.get("no_response")) for r in downloads),
             bytes=sum(r.get("bytes", 0) for r in downloads),
             busy=seconds(dl_durations),
             service=distribution(b - a for a, b in dl_durations),
         ),
     )
+    if health_list:
+        out["health"] = dict(
+            n=len(health_list),
+            ok=sum(r.get("http") == 200 for r in health_list),
+            no_response=sum(bool(r.get("no_response")) for r in health_list),
+            busy=seconds(health_durations),
+        )
+    return out
 
 
-def _decompose_window(w_start, w_end, n_items, kind_label, gpu_intervals, shared_intervals):
+def _decompose_window(
+    w_start,
+    w_end,
+    n_items,
+    kind_label,
+    gpu_intervals,
+    shared_intervals,
+    *,
+    gpu_4b_intervals=None,
+    gpu_9b_intervals=None,
+    gpu_t_intervals=None,
+    gpu_v_intervals=None,
+):
+    def clip(ivs):
+        return seconds([(max(w_start, a), min(w_end, b)) for a, b in ivs if b > w_start and a < w_end])
+
     wall = max(0.0, w_end - w_start)
-    gpu_u = seconds([(max(w_start, a), min(w_end, b)) for a, b in gpu_intervals if b > w_start and a < w_end])
-    shared_ops = seconds([(max(w_start, a), min(w_end, b)) for a, b in shared_intervals if b > w_start and a < w_end])
+    gpu_u = clip(gpu_intervals)
+    shared_ops = clip(shared_intervals)
     non_gpu = max(0.0, wall - gpu_u)
     u_shared = min(wall, max(non_gpu, shared_ops))
     u_model = max(0.0, wall - u_shared)
-    return dict(
+    out = dict(
         kind=kind_label,
         start=w_start,
         end=w_end,
@@ -203,10 +240,20 @@ def _decompose_window(w_start, w_end, n_items, kind_label, gpu_intervals, shared
         wall=wall,
         gpu_union=gpu_u,
         shared_ops=shared_ops,
+        non_gpu=non_gpu,
         u_shared=u_shared,
         u_model=u_model,
         seconds_per_item=wall / n_items if n_items else None,
     )
+    if gpu_4b_intervals is not None:
+        out["gpu_4b_union"] = clip(gpu_4b_intervals)
+    if gpu_9b_intervals is not None:
+        out["gpu_9b_union"] = clip(gpu_9b_intervals)
+    if gpu_t_intervals is not None:
+        out["gpu_t_union"] = clip(gpu_t_intervals)
+    if gpu_v_intervals is not None:
+        out["gpu_v_union"] = clip(gpu_v_intervals)
+    return out
 
 
 def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
@@ -220,8 +267,10 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
     strata = {r["id"]: r["layer"] for r in planned["records"]}
     service = {}
     first_attempts = {}
+    first_attempts_by_ver = {}
     all_attempts = []
     applied_by_rid = {}
+    applied_by_ver = {}
     target_ids = {}
     target_roles = {}
     dup_notification = None
@@ -236,17 +285,87 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
     outcomes_legacy = {}
     outcomes_by_ref = {}
     outcomes_by_step = {}
+    receipts_by_ref = {}
+    receipts_by_step = {}
     receipt_steps_per_attempt = Counter()
+    sent_steps_per_attempt = Counter()
+    started_attempts = {}
+    completed_attempt_keys = set()
+    aborts_by_attempt = {}
+    attempt_signals = defaultdict(lambda: defaultdict(int))
+    latest_digest_by_rid = {}
+    pending_sends = []
+    pending_health_sends = []
+    health_responses = []
+    uncommitted_archive_refs = set()
     unknown_archived = 0
     unsent_receipts = 0
+    unfinished_events = 0
     wal_checkpoints = 0
     wal_checkpoint_ms = 0.0
     gpu_elapsed_intervals = []
+    gpu_4b_elapsed = []
+    gpu_9b_elapsed = []
+    gpu_t_elapsed = []
+    gpu_v_elapsed = []
     shared_elapsed_intervals = []
+    res_caps = defaultdict(set)
+    res_peaks = Counter()
     is_m4 = protocol == "m4_v4.2"
     active_start = None
     setup = None
     maintenance_m = None
+
+    def _record_signal(rid, att, kind_or_step, digest=None, *, source="send"):
+        if rid is None or att is None:
+            return
+        sig = attempt_signals[(rid, att)]
+        if digest and "input_digest" not in sig:
+            sig["input_digest"] = digest
+        # Track send/response and receipt counts independently so a single normal call's
+        # `send` + `receipt` pair is NEVER double-counted as 2 calls!
+        bucket = "rcpt_" if source == "receipt" else "send_"
+        if kind_or_step in ("V", "visual"):
+            sig[bucket + "V"] += 1
+            sig["V_sent"] = max(sig["send_V"], sig["rcpt_V"])
+            sig["visual_sent"] = sig["V_sent"]
+        elif kind_or_step in ("T", "text_extract"):
+            sig[bucket + "T"] += 1
+            sig["T_sent"] = max(sig["send_T"], sig["rcpt_T"])
+        elif kind_or_step == "R_text":
+            sig[bucket + "R_text"] += 1
+            sig["R_text_sent"] = max(sig["send_R_text"], sig["rcpt_R_text"])
+        elif kind_or_step == "R_image":
+            sig[bucket + "R_image"] += 1
+            sig["R_image_sent"] = max(sig["send_R_image"], sig["rcpt_R_image"])
+        elif kind_or_step == "route":
+            sig[bucket + "route"] += 1
+            sig["route_sent"] = max(sig["send_route"], sig["rcpt_route"])
+        elif kind_or_step in ("download", "image_fetch"):
+            sig[bucket + "image_fetch"] += 1
+            sig["image_fetch_sent"] = max(sig["send_image_fetch"], sig["rcpt_image_fetch"])
+
+    def _pop_matching_send(queue, resp):
+        ref = resp.get("receipt_ref")
+        if ref:
+            for idx, item in enumerate(queue):
+                if item.get("receipt_ref") == ref:
+                    return queue.pop(idx)
+        key_step = (resp.get("id"), resp.get("attempt"), resp.get("step"), resp.get("ordinal") or 1)
+        if key_step[0] is not None and key_step[1] is not None and key_step[2]:
+            for idx, item in enumerate(queue):
+                if (item.get("id"), item.get("attempt"), item.get("step"), item.get("ordinal") or 1) == key_step:
+                    return queue.pop(idx)
+        for idx, item in enumerate(queue):
+            if (
+                item.get("id") == resp.get("id")
+                and item.get("attempt") == resp.get("attempt")
+                and item.get("role") == resp.get("role")
+                and item.get("kind") == resp.get("kind")
+            ):
+                return queue.pop(idx)
+        return None
+
     for e in events(folder):
         kind = e["event"]
         t = e["t"]
@@ -283,7 +402,21 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
         if kind == "begin" and active_start is None:
             active_start = elapsed
         if kind == "start":
-            attempts[e["id"]] += 1
+            rid = e["id"]
+            attempts[rid] += 1
+            att_no = e.get("attempt") or attempts[rid]
+            dig = e.get("input_digest")
+            if dig:
+                latest_digest_by_rid[rid] = dig
+            started_attempts[(rid, att_no)] = dict(
+                id=rid, attempt=att_no, input_digest=dig, start_t=t, start_el=elapsed
+            )
+        if kind == "abort":
+            rid, att_no = e.get("id"), e.get("attempt")
+            if rid is not None and att_no is not None:
+                aborts_by_attempt[(rid, att_no)] = (t, elapsed, e.get("error"))
+        if kind == "unfinished":
+            unfinished_events += 1
         if kind == "retry":
             number = e.get("round", 1)
             for rid in e["ids"]:
@@ -293,8 +426,12 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
                 retry_start = elapsed
         if kind == "archive":
             call = e["call"]
+            ref = e.get("ref")
             if call["status"] == "failed" and call.get("committed"):
                 failures[call["recordId"]].append(call)
+            if not call.get("committed") or call["status"] == "unknown":
+                if ref:
+                    uncommitted_archive_refs.add(ref)
             if call["status"] == "unknown":
                 unknown_archived += 1
             if call["status"] == "unsent":
@@ -303,14 +440,50 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
             # Old trials had no retry_end. The active clock excludes inter-session gaps.
             timing["retry"] += elapsed - retry_start
             retry_start = None
+        if kind == "send":
+            send_el = offset + e["send"] - begin
+            send_epoch = e["send"] + (e["t"] - e["m"])
+            entry = dict(e)
+            entry["_send_el"] = send_el
+            entry["_send_epoch"] = send_epoch
+            entry["_span_idx"] = len(spans) - 1
+            if e.get("kind") == "health" or e.get("role") == "health":
+                pending_health_sends.append(entry)
+            else:
+                pending_sends.append(entry)
+                rid, att_no = e.get("id"), e.get("attempt")
+                step = e.get("step")
+                if rid is not None and att_no is not None:
+                    if step:
+                        sent_steps_per_attempt[(rid, att_no, step)] += 1
+                    _record_signal(rid, att_no, e.get("kind") or step, e.get("input_digest"))
         if kind == "response":
-            # Record active-elapsed intervals for conservative shared/model window decomposition.
             send_el = offset + e["send"] - begin
             end_el = offset + e["end"] - begin
+            if e.get("kind") == "health" or e.get("role") == "health":
+                _pop_matching_send(pending_health_sends, e)
+                for field in ("send", "end"):
+                    e[field] += e["t"] - e["m"]
+                health_responses.append(e)
+                previous = e
+                continue
+            matched_send = _pop_matching_send(pending_sends, e)
+            # Record active-elapsed intervals for conservative shared/model window decomposition.
             if e["role"] in ("4B", "9B"):
                 gpu_elapsed_intervals.append((send_el, end_el))
+                if e["role"] == "4B":
+                    gpu_4b_elapsed.append((send_el, end_el))
+                else:
+                    gpu_9b_elapsed.append((send_el, end_el))
+                if e.get("kind") == "T":
+                    gpu_t_elapsed.append((send_el, end_el))
+                elif e.get("kind") == "V":
+                    gpu_v_elapsed.append((send_el, end_el))
             elif e["role"] == "download":
                 shared_elapsed_intervals.append((send_el, end_el))
+            # If no `send` event preceded this `response` (e.g. legacy synthetic log), still record signal.
+            if matched_send is None and e.get("id") is not None and e.get("attempt") is not None:
+                _record_signal(e["id"], e["attempt"], e.get("kind") or e.get("step"), e.get("input_digest"))
             # Preserve monotonic duration, align epochs across process restarts.
             for field in ("send", "end"):
                 e[field] += e["t"] - e["m"]
@@ -321,14 +494,28 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
             if status_val == "unsent":
                 unsent_receipts += 1
             ref = e.get("receipt_ref") or ("/".join(e["receipt"]) if isinstance(e.get("receipt"), list) else None)
+            rcpt_info = dict(
+                status=status_val,
+                ok=ok_flag,
+                error_type=e.get("error_type"),
+                t=t,
+                elapsed_active=elapsed,
+                step=e.get("step"),
+                role=e.get("role"),
+                input_digest=e.get("input_digest"),
+                redo=e.get("redo"),
+            )
             if ref:
                 outcomes_by_ref[ref] = ok_flag
+                receipts_by_ref[ref] = rcpt_info
             step = e.get("step")
             ordinal = e.get("ordinal") or 1
             if step and e.get("id") is not None and e.get("attempt") is not None:
                 outcomes_by_step[(e["id"], e["attempt"], step, ordinal)] = ok_flag
+                receipts_by_step[(e["id"], e["attempt"], step, ordinal)] = rcpt_info
                 if status_val != "unsent":
                     receipt_steps_per_attempt[(e["id"], e["attempt"], step)] += 1
+                    _record_signal(e["id"], e["attempt"], step, e.get("input_digest"), source="receipt")
             if e.get("tier") in ("advanced", "default"):
                 role = "4B" if e["tier"] == "advanced" else "9B"
                 outcomes_legacy[e["id"], e["attempt"], role] = ok_flag
@@ -337,15 +524,24 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
                 counts["redo"] += 1
             if "elapsed" in e and e["elapsed"] > 0:
                 shared_elapsed_intervals.append((max(0.0, elapsed - e["elapsed"]), elapsed))
-        if kind in ("register", "read", "prepared"):
+        if kind in ("register", "read", "prepared", "recorded", "inbox"):
             if "elapsed" in e and e["elapsed"] > 0:
                 shared_elapsed_intervals.append((max(0.0, elapsed - e["elapsed"]), elapsed))
         if kind == "complete":
             if "visual" in e:
                 is_m4 = True
             rid = e["id"]
+            dig = e.get("input_digest")
+            if dig:
+                latest_digest_by_rid[rid] = dig
+            att_no = e.get("attempt")
+            if att_no is not None:
+                completed_attempt_keys.add((rid, att_no))
             if rid not in first_attempts:
                 first_attempts[rid] = e
+            ver_key = (rid, dig) if (is_m4 and dig) else (rid, None)
+            if ver_key not in first_attempts_by_ver:
+                first_attempts_by_ver[ver_key] = e
             all_attempts.append(e)
             service[rid] = e
             timing["early_group_cpu_reported"] += e.get("early_group_cpu_ms", 0) / 1000
@@ -364,14 +560,37 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
             timing["mysql_bytes"] += e["bytes"]
             timing["mysql_select"] += e["select_s"]
             timing["explain"] += e["explain_s"]
+            sql_dur = (e.get("select_s") or 0.0) + (e.get("explain_s") or 0.0)
+            if sql_dur > 0:
+                shared_elapsed_intervals.append((max(0.0, elapsed - sql_dur), elapsed))
         if "elapsed" in e:
             timing[kind] += e["elapsed"]
+        if kind in ("queue", "acquire", "release"):
+            rname = e.get("resource") or e.get("role")
+            if rname:
+                if e.get("capacity") is not None:
+                    res_caps[rname].add(int(e["capacity"]))
+                if e.get("active") is not None:
+                    res_peaks[rname] = max(res_peaks[rname], int(e["active"]))
+                if e.get("peak") is not None:
+                    res_peaks[rname] = max(res_peaks[rname], int(e["peak"]))
+        if kind in ("block_wait", "block_release"):
+            if e.get("capacity") is not None:
+                res_caps["block"].add(int(e["capacity"]))
+            if e.get("active") is not None:
+                res_peaks["block"] = max(res_peaks["block"], int(e["active"]))
+            if e.get("peak") is not None:
+                res_peaks["block"] = max(res_peaks["block"], int(e["peak"]))
         if kind in ("writer", "acquire", "block_wait"):
             waits[e.get("role", kind)].append(e["wait"])
+            if kind == "block_wait" and e.get("wait", 0) > 0:
+                shared_elapsed_intervals.append((max(0.0, elapsed - e["wait"]), elapsed))
         if kind in ("release", "block_release", "writer_release"):
             hold_key = e.get("role") or ("block" if kind == "block_release" else "writer")
             if "hold" in e:
                 holds[hold_key].append(e["hold"])
+            if kind == "writer_release" and e.get("hold", 0) > 0:
+                shared_elapsed_intervals.append((max(0.0, elapsed - e["hold"]), elapsed))
         if kind == "inbox":
             for rid in e["ids"]:
                 detected.setdefault(rid, t)
@@ -430,8 +649,17 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
                 shared_elapsed_intervals.append((max(0.0, elapsed - barrier_s), elapsed))
             if e.get("visual_applied"):
                 applied_by_rid.update(e["visual_applied"])
+            for ver_entry in e.get("visual_applied_versions") or ():
+                if isinstance(ver_entry, dict) and ver_entry.get("id"):
+                    applied_by_ver[(ver_entry["id"], ver_entry.get("input_digest"))] = ver_entry.get("slots") or {}
+            digests_list = e.get("input_digests")
             ok = []
-            for rid, outcome in zip(e["ids"], stats["outcomes"], strict=True):
+            for idx_item, (rid, outcome) in enumerate(zip(e["ids"], stats["outcomes"], strict=True)):
+                dig = (
+                    digests_list[idx_item]
+                    if (isinstance(digests_list, list) and idx_item < len(digests_list))
+                    else latest_digest_by_rid.get(rid)
+                )
                 counts[outcome] += 1
                 if outcome in ("difference", "failed"):
                     detected.setdefault(rid, t)
@@ -445,7 +673,7 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
                             committed=t,
                             latency=t - inject,
                         )
-                    ok.append(rid)
+                    ok.append((rid, dig) if (is_m4 and dig is not None) else rid)
             if e["kind"] != "scan":
                 commits.append((elapsed, ok))
                 timing["begin_to_commit"] = elapsed - (active_start or 0)
@@ -462,14 +690,152 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
     if not finish:
         return dict(complete=False, spans=spans, gaps=gaps, counts=counts)
 
-    # Strict per-attempt call budget verification (never check only the last attempt!).
+    # Reconcile unmatched `send` events (transport failure, timeout, or crash before any HTTP response).
+    # Never drop a sent request that failed without an HTTP response!
+    transport_failed_no_response = 0
+    unknown_no_response = 0
+    span_end_el = []
+    acc_el = 0.0
+    for sp in spans:
+        acc_el += sp.get("elapsed", 0.0)
+        span_end_el.append((sp.get("end", t), acc_el))
+
+    for s_ev in pending_sends:
+        ref = s_ev.get("receipt_ref")
+        step = s_ev.get("step")
+        ordinal = s_ev.get("ordinal") or 1
+        rid, att_no = s_ev.get("id"), s_ev.get("attempt")
+        rcpt = receipts_by_ref.get(ref) if ref else None
+        if rcpt is None and step and rid is not None and att_no is not None:
+            rcpt = receipts_by_step.get((rid, att_no, step, ordinal))
+        send_el = s_ev["_send_el"]
+        send_epoch = s_ev["_send_epoch"]
+        sp_idx = s_ev["_span_idx"]
+        fallback_t, fallback_el = span_end_el[sp_idx] if 0 <= sp_idx < len(span_end_el) else (t, elapsed)
+        if rcpt is not None:
+            end_el = max(send_el, rcpt["elapsed_active"])
+            end_epoch = max(send_epoch, rcpt["t"])
+            status_val = rcpt["status"]
+        elif (rid, att_no) in aborts_by_attempt:
+            ab_t, ab_el, _ = aborts_by_attempt[(rid, att_no)]
+            end_el = max(send_el, ab_el)
+            end_epoch = max(send_epoch, ab_t)
+            status_val = "unknown"
+        else:
+            end_el = max(send_el, fallback_el)
+            end_epoch = max(send_epoch, fallback_t)
+            status_val = "unknown"
+
+        is_failed = status_val == "failed"
+        is_unknown = not is_failed
+        if is_failed:
+            transport_failed_no_response += 1
+        else:
+            unknown_no_response += 1
+        counts["no_response"] += 1
+
+        if s_ev["role"] in ("4B", "9B"):
+            gpu_elapsed_intervals.append((send_el, end_el))
+            if s_ev["role"] == "4B":
+                gpu_4b_elapsed.append((send_el, end_el))
+            else:
+                gpu_9b_elapsed.append((send_el, end_el))
+            if s_ev.get("kind") == "T":
+                gpu_t_elapsed.append((send_el, end_el))
+            elif s_ev.get("kind") == "V":
+                gpu_v_elapsed.append((send_el, end_el))
+        elif s_ev["role"] == "download":
+            shared_elapsed_intervals.append((send_el, end_el))
+
+        synth = dict(
+            role=s_ev["role"],
+            kind=s_ev["kind"],
+            step=step,
+            id=rid,
+            attempt=att_no,
+            receipt_ref=ref,
+            ordinal=ordinal,
+            input_digest=s_ev.get("input_digest"),
+            send=send_epoch,
+            end=end_epoch,
+            http=None,
+            ok=False,
+            no_response=True,
+            transport_failed=is_failed,
+            unknown_in_flight=is_unknown,
+            payload_has_image=s_ev.get("payload_has_image"),
+            pixels=s_ev.get("pixels", 0),
+            input_tokens=None,
+            output_tokens=None,
+            visual_tokens=None,
+            finish_reason=None,
+            truncated=False,
+        )
+        if "wait" in s_ev:
+            synth["wait"] = s_ev["wait"]
+        responses.append(synth)
+
+    for hs in pending_health_sends:
+        sp_idx = hs["_span_idx"]
+        fallback_t, _ = span_end_el[sp_idx] if 0 <= sp_idx < len(span_end_el) else (t, elapsed)
+        health_responses.append(
+            dict(
+                role="health",
+                kind="health",
+                send=hs["_send_epoch"],
+                end=max(hs["_send_epoch"], fallback_t),
+                http=None,
+                no_response=True,
+            )
+        )
+
+    # Ensure uncommitted earlier attempts (started/sent without `complete`) are NOT masked by later retries
+    # in `first_attempts_by_ver` and ARE counted in `uncommitted_prefixes`.
+    uncommitted_started_keys = [k for k in started_attempts if k not in completed_attempt_keys]
+    if is_m4:
+        for (rid, att_no), st_info in sorted(started_attempts.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+            dig = st_info.get("input_digest")
+            ver_key = (rid, dig) if dig else (rid, None)
+            existing = first_attempts_by_ver.get(ver_key)
+            if existing is None or (existing.get("attempt") is not None and att_no < existing["attempt"]):
+                sig = attempt_signals.get((rid, att_no)) or {}
+                first_attempts_by_ver[ver_key] = dict(
+                    id=rid,
+                    attempt=att_no,
+                    input_digest=dig,
+                    status="uncommitted_prefix",
+                    failed_step="uncommitted_prefix",
+                    category="FAILED",
+                    calls=dict(
+                        calls4bText=int(sig.get("R_text_sent", 0)),
+                        calls4bImage=int(sig.get("R_image_sent", 0)),
+                        calls9bText=int(sig.get("T_sent", 0)),
+                        calls9bVisual=int(sig.get("V_sent", 0)),
+                    ),
+                    slots=[],
+                    absent=[],
+                    missing=[],
+                )
+
+    # Strict per-attempt call budget verification across BOTH completed AND uncommitted attempts!
     call_violations = []
+    checked_attempts = set()
     for e in all_attempts:
+        rid, att_no = e.get("id"), e.get("attempt")
+        if rid is not None and att_no is not None:
+            checked_attempts.add((rid, att_no))
         c = e.get("calls") or {}
-        key = tuple(c.get(k, 0) for k in ("calls4bText", "calls4bImage", "calls9bText", "calls9bVisual"))
-        r_total = key[0] + key[1]
-        t_calls, v_calls = key[2], key[3]
-        img_fetches = receipt_steps_per_attempt.get((e.get("id"), e.get("attempt"), "image_fetch"), 0)
+        sig = attempt_signals.get((rid, att_no)) if (rid is not None and att_no is not None) else {}
+        sig = sig or {}
+        r_text = max(int(c.get("calls4bText", 0)), int(sig.get("R_text_sent", 0)))
+        r_img = max(int(c.get("calls4bImage", 0)), int(sig.get("R_image_sent", 0)))
+        r_total = max(r_text + r_img, sent_steps_per_attempt.get((rid, att_no, "route"), 0))
+        t_calls = max(int(c.get("calls9bText", 0)), int(sig.get("T_sent", 0)), sent_steps_per_attempt.get((rid, att_no, "text_extract"), 0))
+        v_calls = max(int(c.get("calls9bVisual", 0)), int(sig.get("V_sent", 0)), sent_steps_per_attempt.get((rid, att_no, "visual"), 0))
+        img_fetches = max(
+            receipt_steps_per_attempt.get((rid, att_no, "image_fetch"), 0),
+            sent_steps_per_attempt.get((rid, att_no, "image_fetch"), 0),
+        )
         if is_m4:
             over = r_total > 1 or t_calls > 1 or v_calls > 1 or (t_calls + v_calls) > 2 or img_fetches > 1
         else:
@@ -477,7 +843,27 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
         if over:
             counts["over_calls"] += 1
             call_violations.append(
-                dict(id=e.get("id"), attempt=e.get("attempt"), calls=c, image_fetches=img_fetches)
+                dict(id=rid, attempt=att_no, calls=c, image_fetches=img_fetches)
+            )
+    for (rid, att_no), sig in sorted(attempt_signals.items()):
+        if (rid, att_no) in checked_attempts or (probes and not is_m4):
+            continue
+        r_total = max(int(sig.get("R_text_sent", 0)) + int(sig.get("R_image_sent", 0)), sent_steps_per_attempt.get((rid, att_no, "route"), 0))
+        t_calls = max(int(sig.get("T_sent", 0)), sent_steps_per_attempt.get((rid, att_no, "text_extract"), 0))
+        v_calls = max(int(sig.get("V_sent", 0)), sent_steps_per_attempt.get((rid, att_no, "visual"), 0))
+        img_fetches = max(
+            receipt_steps_per_attempt.get((rid, att_no, "image_fetch"), 0),
+            sent_steps_per_attempt.get((rid, att_no, "image_fetch"), 0),
+        )
+        over = (
+            (r_total > 1 or t_calls > 1 or v_calls > 1 or (t_calls + v_calls) > 2 or img_fetches > 1)
+            if is_m4
+            else (r_total > 1 or t_calls > 1 or v_calls != 0 or img_fetches > 1)
+        )
+        if over:
+            counts["over_calls"] += 1
+            call_violations.append(
+                dict(id=rid, attempt=att_no, uncommitted=True, calls=dict(sig), image_fetches=img_fetches)
             )
 
     for rid, e in service.items():
@@ -493,19 +879,25 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
 
     # Exact receipt correlation (step/receipt_ref first; legacy role fallback only for pre-M4 logs).
     http200_parse_failed = 0
+    http_503_responses = 0
     for r in responses:
-        ref = r.get("receipt_ref")
-        step = r.get("step")
-        ordinal = r.get("ordinal") or 1
-        if ref and ref in outcomes_by_ref:
-            matched_ok = outcomes_by_ref[ref]
-        elif step and (r.get("id"), r.get("attempt"), step, ordinal) in outcomes_by_step:
-            matched_ok = outcomes_by_step[(r.get("id"), r.get("attempt"), step, ordinal)]
+        if r.get("no_response"):
+            r["ok"] = False
         else:
-            matched_ok = outcomes_legacy.get((r.get("id"), r.get("attempt"), r["role"]), False)
-        r["ok"] = r["http"] == 200 and matched_ok
-        if r["role"] in ("4B", "9B") and r["http"] == 200 and not r["ok"]:
-            http200_parse_failed += 1
+            ref = r.get("receipt_ref")
+            step = r.get("step")
+            ordinal = r.get("ordinal") or 1
+            if ref and ref in outcomes_by_ref:
+                matched_ok = outcomes_by_ref[ref]
+            elif step and (r.get("id"), r.get("attempt"), step, ordinal) in outcomes_by_step:
+                matched_ok = outcomes_by_step[(r.get("id"), r.get("attempt"), step, ordinal)]
+            else:
+                matched_ok = outcomes_legacy.get((r.get("id"), r.get("attempt"), r["role"]), False)
+            r["ok"] = r["http"] == 200 and matched_ok
+            if r["role"] in ("4B", "9B") and r["http"] == 200 and not r["ok"]:
+                http200_parse_failed += 1
+            if r["role"] in ("4B", "9B") and r["http"] == 503:
+                http_503_responses += 1
         # Verify real image payload matches classified request kind (prevent leaking pixels to pure T).
         if r["role"] in ("4B", "9B") and r.get("payload_has_image") is not None:
             has_img = bool(r["payload_has_image"])
@@ -523,11 +915,13 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
     for timestamp, ids in commits:
         newly = set(ids) - seen
         if newly:
-            for rid in newly:
+            for item_key in newly:
+                rid = item_key[0] if isinstance(item_key, tuple) else item_key
                 layers[strata[rid]]["allocated_s"] += (timestamp - last) / len(newly)
             seen.update(newly)
             last = timestamp
     good = total - len(finish["failed"])
+    effective_versions_good = len(seen) if (is_m4 and seen) else good
     remaining = retried.keys() & {r["id"] for r in finish["failed"]}
     if retry_start is not None:
         timing["retry"] += elapsed - retry_start
@@ -535,18 +929,38 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
         final_probes = {r["id"]: r for r in probes}
         total = len(final_probes)
         good = sum(e["status"] == "ok" for e in final_probes.values())
+        effective_versions_good = good
+    denom_good = effective_versions_good if is_m4 else good
     steady = windows(commits, active_start or 0)
     batch_windows = []
     for s_win in steady:
         batch_windows.append(
             _decompose_window(
-                s_win["start"], s_win["end"], s_win["n"], "steady", gpu_elapsed_intervals, shared_elapsed_intervals
+                s_win["start"],
+                s_win["end"],
+                s_win["n"],
+                "steady",
+                gpu_elapsed_intervals,
+                shared_elapsed_intervals,
+                gpu_4b_intervals=gpu_4b_elapsed,
+                gpu_9b_intervals=gpu_9b_elapsed,
+                gpu_t_intervals=gpu_t_elapsed,
+                gpu_v_intervals=gpu_v_elapsed,
             )
         )
-    if good > 0 and elapsed > (active_start or 0):
+    if denom_good > 0 and elapsed > (active_start or 0):
         batch_windows.append(
             _decompose_window(
-                active_start or 0, elapsed, good, "whole", gpu_elapsed_intervals, shared_elapsed_intervals
+                active_start or 0,
+                elapsed,
+                denom_good,
+                "whole",
+                gpu_elapsed_intervals,
+                shared_elapsed_intervals,
+                gpu_4b_intervals=gpu_4b_elapsed,
+                gpu_9b_intervals=gpu_9b_elapsed,
+                gpu_t_intervals=gpu_t_elapsed,
+                gpu_v_intervals=gpu_v_elapsed,
             )
         )
 
@@ -557,24 +971,37 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
     triggers = None
     funnel = None
     bundle_file = folder / record_db if record_db else None
-    if service and planned["records"]:
+    if (service or first_attempts_by_ver) and planned["records"]:
         if is_m4:
             funnel = visual_funnel_and_pv(
-                planned, first_attempts, all_attempts, applied_by_rid, layers, allowed or {}, bundle_file
+                planned,
+                first_attempts_by_ver or first_attempts,
+                all_attempts,
+                applied_by_rid,
+                layers,
+                allowed or {},
+                bundle_file,
+                attempt_signals=attempt_signals,
+                applied_by_version=applied_by_ver,
             )
         else:
             triggers = visual_demand(planned, service, layers, allowed or {}, bundle_file)
 
     resolution = exhausted_failures(folder, finish, retried, failures)
-    req_summary = requests(responses, good)
+    req_summary = requests(responses, denom_good, health=health_responses)
     v_resps = [r for r in responses if r["kind"] == "V"]
+    v_ok_resps = [r for r in v_resps if r["ok"]]
     visual_summary = (
         dict(
-            ok=sum(r["ok"] for r in v_resps),
+            ok=len(v_ok_resps),
             total=len(v_resps),
-            max_pixels=max((r.get("pixels") or 0 for r in v_resps if r["ok"]), default=0),
-            max_output=max((r["output_tokens"] or 0 for r in v_resps if r["ok"]), default=0),
-            max_input=max((r["input_tokens"] or 0 for r in v_resps if r["ok"]), default=0),
+            no_response=sum(bool(r.get("no_response")) for r in v_resps),
+            max_pixels=max((r.get("pixels") or 0 for r in v_ok_resps), default=0),
+            max_pixels_sent=max((r.get("pixels") or 0 for r in v_resps), default=0),
+            v_with_pixels=sum((r.get("pixels") or 0) > 0 for r in v_ok_resps),
+            v_missing_pixels=sum(not (r.get("pixels") or 0) for r in v_ok_resps),
+            max_output=max((r["output_tokens"] or 0 for r in v_ok_resps), default=0),
+            max_input=max((r["input_tokens"] or 0 for r in v_ok_resps), default=0),
             truncated=sum(bool(r.get("truncated") or r.get("finish_reason") == "length") for r in v_resps),
         )
         if is_m4
@@ -582,10 +1009,21 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
             ok=good,
             upper=max((r["pixels"] for r in probes if r["upper"] and r["status"] == "ok"), default=0),
             typical=sum(not r["upper"] and r["status"] == "ok" for r in probes),
-            max_output=max((r["output_tokens"] or 0 for r in v_resps if r["ok"]), default=0),
-            max_input=max((r["input_tokens"] or 0 for r in v_resps if r["ok"]), default=0),
+            max_output=max((r["output_tokens"] or 0 for r in v_ok_resps), default=0),
+            max_input=max((r["input_tokens"] or 0 for r in v_ok_resps), default=0),
         )
     )
+    resources_summary = {
+        rname: dict(
+            capacities=sorted(caps),
+            max_capacity=max(caps) if caps else None,
+            peak_active=res_peaks.get(rname, 0),
+        )
+        for rname, caps in sorted(res_caps.items())
+    }
+    uncommitted_prefixes = max(len(uncommitted_started_keys), unfinished_events, len(uncommitted_archive_refs))
+    if funnel and funnel.get("bundle_audit"):
+        uncommitted_prefixes = max(uncommitted_prefixes, funnel["bundle_audit"]["visual_attempts_uncommitted"])
 
     return dict(
         complete=True,
@@ -594,17 +1032,25 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
         sha256=raw,
         counts=counts,
         call_violations=call_violations,
+        resources=resources_summary,
         accounting=dict(
             succeeded_items=good,
+            effective_versions_good=effective_versions_good,
             technical_failed_items=len(finish["failed"]),
             http200_parse_failed=http200_parse_failed,
-            unknown_in_flight=unknown_archived,
+            http_503_responses=http_503_responses,
+            transport_failed_no_response=transport_failed_no_response,
+            unknown_no_response=unknown_no_response,
+            unknown_in_flight=unknown_archived + unknown_no_response,
+            uncommitted_prefixes=uncommitted_prefixes,
             cached_commits=counts["cached"],
             unsent_receipts=unsent_receipts,
             redo_receipts=counts["redo"],
+            health_probes=len(health_responses),
             exhausted_manual=len(resolution["manual"]),
-            total_attempts=len(all_attempts),
-            first_attempts=len(first_attempts),
+            total_attempts=len(all_attempts) + len(uncommitted_started_keys),
+            completed_attempts=len(all_attempts),
+            first_attempts=len(first_attempts_by_ver) if is_m4 else len(first_attempts),
         ),
         timing=timing,
         wal=dict(checkpoints=wal_checkpoints, checkpoint_ms=round(wal_checkpoint_ms, 3)),
@@ -612,7 +1058,7 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
         gaps=gaps,
         active=elapsed,
         wall=t - spans[0]["start"],
-        good=good,
+        good=denom_good,
         unique=total,
         failed=finish["failed"],
         debt=finish["debt"],
@@ -627,10 +1073,10 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
             active=timing["retry"],
         ),
         repeated=sum(v - 1 for v in attempts.values()),
-        per_item=elapsed / good if good else None,
+        per_item=elapsed / denom_good if denom_good else None,
         steady=steady,
         batch_windows=batch_windows,
-        slow=max([elapsed / good] + [s["seconds_per_item"] for s in steady]) if good else None,
+        slow=max([elapsed / denom_good] + [s["seconds_per_item"] for s in steady]) if denom_good else None,
         waits={k: distribution(v) for k, v in waits.items()},
         holds={k: distribution(v) for k, v in holds.items()},
         joint=joint,
@@ -651,12 +1097,14 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
     )
 
 
-def pair_calendar(data, stages, errors):
+def pair_calendar(data, stages, errors, *, strict_m4=False):
     """Co-resident models share one physical clock and one card-hour bill."""
     cards = defaultdict(list)
     exclusive_cards = defaultdict(list)
     shared_cards = defaultdict(list)
+    card_sessions = defaultdict(dict)  # card_id -> {session_id: (min_a, max_b, all_exclusive)}
     periods = {}
+    session_cards = {}
     pricing = {}
     topology = data.get("topology")
     if topology not in (None, "shared_a100", "a100_l4"):
@@ -672,26 +1120,66 @@ def pair_calendar(data, stages, errors):
             errors.append(f"{session} 录制卡型与其他会话或声明不一致")
         topology = topology or actual
         bounds = []
+        role_exclusives = {}
         for role, target in [("9B", "A100"), ("4B", "A100" if shared else "L4")]:
             c = row[role]
             a, b = c["start"], c["end"]
-            if not c["id"] or c["type"] != target or not 0 < a < b or not isfinite(b):
+            if not c["id"] or c["type"] != target or not 0 < a < b or not isfinite(a) or not isfinite(b):
                 errors.append(f"{session} {role} 缺目标卡或有效占用区间")
             if not c.get("service") or not c.get("exclusive"):
                 errors.append(f"{session} 服务配置或独占凭据不足")
-            cards[c["id"]].append((a, b))
-            if c.get("exclusive"):
-                exclusive_cards[c["id"]].append((a, b))
-            else:
-                shared_cards[c["id"]].append((a, b))
-            if "price" in c:
-                pricing[c["id"]] = c["price"]
+            cid = c["id"]
+            cards[cid].append((a, b))
+            is_excl = bool(c.get("exclusive"))
+            role_exclusives[role] = (cid, a, b, is_excl)
+            if "price" in c and c["price"] is not None:
+                price = c["price"]
+                if type(price) not in (int, float) or not isfinite(price) or price < 0:
+                    errors.append(f"{session} {role} 费率无效")
+                elif cid in pricing and abs(pricing[cid] - price) > 1e-9:
+                    errors.append(f"物理卡 {cid} 费率不一致")
+                else:
+                    pricing[cid] = float(price)
             bounds.append((a, b))
+        # Resolve co-resident exclusive/shared flags on the same card within the same session.
+        if shared:
+            cid = row["9B"]["id"]
+            excl_9b = role_exclusives["9B"][3]
+            excl_4b = role_exclusives["4B"][3]
+            if excl_9b != excl_4b:
+                errors.append(f"{session} 同卡独占标记矛盾")
+            both_excl = excl_9b and excl_4b
+            for _, a, b, _ in role_exclusives.values():
+                (exclusive_cards if both_excl else shared_cards)[cid].append((a, b))
+            card_sessions[cid][session] = (
+                min(role_exclusives["9B"][1], role_exclusives["4B"][1]),
+                max(role_exclusives["9B"][2], role_exclusives["4B"][2]),
+                both_excl,
+            )
+        else:
+            for _, (cid, a, b, is_excl) in role_exclusives.items():
+                (exclusive_cards if is_excl else shared_cards)[cid].append((a, b))
+                card_sessions[cid][session] = (a, b, is_excl)
         a, b = max(v[0] for v in bounds), min(v[1] for v in bounds)
-        if session in periods or not a <= row["ready"] < b or session == "unknown":
+        if session in periods or not a <= row["ready"] < b or not isfinite(row["ready"]) or session == "unknown":
             errors.append(f"{session} 会话身份或就绪时刻无效")
             continue
         periods[session] = (a, row["ready"], b)
+        session_cards[session] = (row["9B"]["id"], row["4B"]["id"])
+
+    # Detect overlapping sessions on the same physical card ID (prevent double-counting or fake exclusivity).
+    raw_hours = {}
+    overlap_hours = {}
+    for cid, sess_map in card_sessions.items():
+        ordered_c = sorted((iv[0], iv[1], sid, iv[2]) for sid, iv in sess_map.items())
+        raw_s = sum(max(0.0, b - a) for a, b, _, _ in ordered_c)
+        union_s = seconds(cards[cid])
+        raw_hours[cid] = raw_s / 3600
+        overlap_hours[cid] = max(0.0, raw_s - union_s) / 3600
+        for (a1, b1, s1, _), (a2, b2, s2, _) in pairwise(ordered_c):
+            if b1 > a2 + 1e-9:
+                errors.append(f"物理卡 {cid} 存在重叠会话区间 ({s1}, {s2})")
+
     used = set()
     for name, stage in stages.items():
         if name == "scan":
@@ -701,23 +1189,55 @@ def pair_calendar(data, stages, errors):
             if key not in periods:
                 errors.append("卡型或会话日历缺失 " + key)
                 continue
-            a, _, b = periods[key]
-            if not a <= s["start"] <= s["end"] <= b:
+            a, ready, b = periods[key]
+            if s["start"] < ready:
+                errors.append(f"{key} 就绪时刻晚于 {name} 实录开始")
+            elif not ready <= s["start"] <= s["end"] <= b:
                 errors.append(f"{key} 未覆盖 {name} 录制")
             used.add(key)
-    ordered = sorted(periods[k] for k in used)
-    gap = [nxt[1] - prev[2] for prev, nxt in pairwise(ordered)]
-    if len(ordered) < 2 or any(g < 0 for g in gap):
-        errors.append("缺连续跨会话样本")
-        gap = []
+
+    ordered_keys = sorted(used, key=lambda k: periods[k])
+    ordered = [periods[k] for k in ordered_keys]
+    raw_gap = [nxt[1] - prev[2] for prev, nxt in pairwise(ordered)]
+    real_card_swaps = 0
+    same_card_restarts = 0
+    for k1, k2 in pairwise(ordered_keys):
+        if session_cards.get(k1) != session_cards.get(k2):
+            real_card_swaps += 1
+        else:
+            same_card_restarts += 1
+
+    gap = list(raw_gap)
+    if strict_m4:
+        if len(ordered) == 0:
+            errors.append("缺物理会话日历")
+            gap = []
+        elif len(ordered) == 1:
+            errors.append("仅单次物理会话，缺真实跨卡换卡空窗实测（按规格 §7 留至 M5 正式回填前补测）")
+            gap = []
+        elif any(g < 0 for g in gap):
+            errors.append("缺连续跨会话样本")
+            gap = []
+        elif real_card_swaps == 0:
+            errors.append("同卡换址/重启不得计作真实换卡（真实换卡须在 M5 正式回填前补测）")
+            gap = []
+    else:
+        if len(ordered) < 2 or any(g < 0 for g in gap):
+            errors.append("缺连续跨会话样本")
+            gap = []
+
     lengths = [b - ready for a, ready, b in ordered]
     hours = {key: seconds(v) / 3600 for key, v in cards.items()}
     excl_hours = {key: seconds(exclusive_cards[key]) / 3600 for key in cards}
     shared_hours = {key: seconds(shared_cards[key]) / 3600 for key in cards}
     charges = {k: pricing[k] * v for k, v in hours.items() if k in pricing}
+    if strict_m4 and charges and charges.keys() != hours.keys():
+        errors.append("部分物理卡缺少费率")
     return dict(
         topology=topology or "unknown",
         hours=hours,
+        raw_hours=raw_hours,
+        overlap_hours=overlap_hours,
         exclusive_hours=excl_hours,
         shared_hours=shared_hours,
         charges=charges,
@@ -726,17 +1246,24 @@ def pair_calendar(data, stages, errors):
         gap=gap,
         longest=max(gap, default=None),
         startup=max((ready - a for a, ready, b in ordered), default=None),
+        used_sessions=ordered_keys,
+        session_cards={k: list(session_cards[k]) for k in ordered_keys if k in session_cards},
+        distinct_physical_pairs=len({session_cards[k] for k in ordered_keys if k in session_cards}),
+        real_card_swaps=real_card_swaps,
+        same_card_restarts=same_card_restarts,
+        single_physical_session=len(ordered) <= 1,
+        ready_windows=[[ready, b] for _, ready, b in ordered],
     )
 
 
 def valid_session(row):
-    if not row.get("id") or not isinstance(row.get("ready"), (float, int)):
+    if not row.get("id") or type(row.get("ready")) not in (float, int):
         return False
     for role in ("9B", "4B"):
         c = row.get(role) or {}
         if not c.get("type") or not c.get("id"):
             return False
-        if any(not isinstance(c.get(k), (float, int)) for k in ("start", "end")):
+        if any(type(c.get(k)) not in (float, int) for k in ("start", "end")):
             return False
     return True
 

@@ -539,6 +539,121 @@ def session_interruption_bounds(
     )
 
 
+@dataclass(frozen=True)
+class BatchPhase:
+    """One ordered shared or model phase inside a single batch release-to-drain cycle."""
+
+    kind: str
+    domain: str  # "shared" or "model"
+    duration_u: float
+    barrier: bool = True
+    resources: dict[str, int] = field(default_factory=dict)
+    rate_limits: tuple[str, ...] = ()
+    basis: str = ""
+
+
+def _build_batch_round_segments(
+    prefix: str,
+    lane_phases: list[tuple[str, list[BatchPhase]]],
+    *,
+    prev_barrier: tuple[str, ...],
+    effective_parallel: bool,
+    shared_quota_limit: int | None,
+    block_demand: int,
+    phase_barrier: bool,
+) -> tuple[list[ScheduleSegment], tuple[str, ...]]:
+    """Build explicit ScheduleSegments for 1 or 2 concurrent lanes with block holds, barriers & quotas."""
+    segs: list[ScheduleSegment] = []
+    if not lane_phases:
+        return segs, prev_barrier
+
+    max_k = max(len(ps) for _, ps in lane_phases)
+    last_by_lane: dict[str, tuple[str, ...]] = {lane: prev_barrier for lane, _ in lane_phases}
+    prev_step_ids: tuple[str, ...] = prev_barrier
+    final_ids: list[str] = []
+
+    for k in range(max_k):
+        step_ids: list[str] = []
+        for lane, phases in lane_phases:
+            if k >= len(phases):
+                continue
+            ph = phases[k]
+            sid = f"{prefix}_{lane}_p{k}_{ph.kind}"
+            is_first = k == 0
+            is_last = k == len(phases) - 1
+
+            res = dict(ph.resources)
+            if ph.domain == "shared":
+                res["shared_host"] = max(1, res.get("shared_host", 1))
+                if ph.kind in ("commit", "shared_commit", "writer") or "writer" in res:
+                    res["writer"] = max(1, res.get("writer", 1))
+                requires_gpu = False
+                gpu_lane = None
+            elif ph.domain == "model":
+                model_lane = lane if effective_parallel else "pair_0"
+                res[model_lane] = max(1, res.get(model_lane, 1))
+                if shared_quota_limit is not None:
+                    res["shared_quota"] = max(1, res.get("shared_quota", 1))
+                requires_gpu = True
+                gpu_lane = model_lane
+            else:
+                raise ValueError(f"Unknown BatchPhase domain: {ph.domain!r}")
+
+            hold_group = None
+            hold_res: dict[str, int] = {}
+            release_group = None
+            if block_demand > 0:
+                if is_first and is_last:
+                    res["block"] = max(block_demand, res.get("block", 0))
+                elif is_first:
+                    hold_group = f"{prefix}_blk_{lane}"
+                    hold_res = {"block": block_demand}
+                elif is_last:
+                    release_group = f"{prefix}_blk_{lane}"
+
+            deps = prev_step_ids if (phase_barrier and ph.barrier) else last_by_lane[lane]
+            segs.append(
+                ScheduleSegment(
+                    id=sid,
+                    kind=ph.kind,
+                    duration_u=ph.duration_u,
+                    lane="shared" if ph.domain == "shared" else lane,
+                    deps=deps,
+                    resources=res,
+                    rate_limits=ph.rate_limits,
+                    requires_gpu=requires_gpu,
+                    gpu_lane=gpu_lane,
+                    hold_group=hold_group,
+                    hold_resources=hold_res,
+                    release_group=release_group,
+                    basis=ph.basis,
+                )
+            )
+            step_ids.append(sid)
+            last_by_lane[lane] = (sid,)
+            if is_last:
+                final_ids.append(sid)
+        if step_ids:
+            prev_step_ids = tuple(step_ids)
+
+    return segs, tuple(final_ids) if final_ids else prev_step_ids
+
+
+def _default_phases(u_shared: float, u_model: float, clock_error_s: float, *, tail: bool = False) -> list[BatchPhase]:
+    s_dur = u_shared + clock_error_s
+    m_dur = u_model if u_model > 0 else 0.0
+    phases = [BatchPhase("shared_tail" if tail else "shared_batch", "shared", s_dur)]
+    if m_dur > 0:
+        phases.append(BatchPhase("model_tail" if tail else "model_batch", "model", m_dur))
+    return phases
+
+
+def _with_clock_margin(phases: list[BatchPhase], clock_error_s: float) -> list[BatchPhase]:
+    if clock_error_s <= 0:
+        return list(phases)
+    return [*phases, BatchPhase("clock_error", "shared", clock_error_s, barrier=True, basis="clock_error")]
+
+
 def expand_workload_schedule(
     *,
     name: str,
@@ -554,20 +669,42 @@ def expand_workload_schedule(
     pair_isolated: bool = False,
     shared_quota_limit: int | None = None,
     extra_serial_phases: list[tuple[str, float]] | None = None,
+    phases_lane_0: list[BatchPhase] | None = None,
+    phases_lane_1: list[BatchPhase] | None = None,
+    tail_phases_lane_0: list[BatchPhase] | None = None,
+    tail_phases_lane_1: list[BatchPhase] | None = None,
+    blocks_global: int = 4,
+    blocks_per_job: int = 2,
+    writer_slots: int = 1,
+    rate_limits: dict[str, RateLimit] | None = None,
+    phase_barrier: bool = True,
 ) -> dict[str, Any]:
     """Expand `total_items` into explicit full + tail batches, fixed-item lane split, and run segmented schedule.
 
     - Preserves fixed per-item lane assignment (odd items differ by 1; same-key redos stay on same lane).
-    - `u_shared` is ALWAYS serialized across both pairs (cap=1) unless proven otherwise.
-    - `u_model` overlaps across Pair 0 and Pair 1 ONLY when `dual_pair and pair_isolated` AND
-      `shared_quota_limit` allows >= 2 concurrent pairs! Otherwise `u_model` runs serially.
-    - Does NOT halve in-flight duration. Uses the exact segmented schedule model (aggregated over identical
-      full-batch rounds + explicit tail batch, verified via `build_schedule` on representative rounds).
+    - `u_shared` and `shared` phases are ALWAYS serialized across both pairs (`shared_host=1`, `writer=1`).
+    - Global block pool (`blocks_global <= 4`) and per-job block cap (`blocks_per_job <= 2`) are explicitly
+      enforced via cross-segment holds and NEVER duplicated across two pairs.
+    - `model` phases overlap across Pair 0 and Pair 1 ONLY when `dual_pair and pair_isolated` AND
+      `shared_quota_limit` allows >= 2 concurrent pairs AND `blocks_global >= 2`. Otherwise model phases
+      conservatively serialize on `pair_0`.
+    - Supports multi-phase asymmetric batch templates (`phases_lane_0`, `phases_lane_1`) so the §11.3
+      14s / 18s / 12s counterexample is executed directly by the real billing engine.
     """
     if total_items < 0 or batch_size < 1:
         raise ValueError("Invalid total_items or batch_size")
+    if blocks_global < 1 or blocks_per_job < 1 or writer_slots < 1:
+        raise ValueError("Invalid block or writer capacities")
+    if shared_quota_limit is not None and shared_quota_limit < 1:
+        raise ValueError("shared_quota_limit must be >= 1")
     extra_serial_phases = extra_serial_phases or []
-    effective_parallel = bool(dual_pair and pair_isolated and (shared_quota_limit is None or shared_quota_limit >= 2))
+    rate_limits = rate_limits or {}
+    effective_parallel = bool(
+        dual_pair
+        and pair_isolated
+        and (shared_quota_limit is None or shared_quota_limit >= 2)
+        and blocks_global >= 2
+    )
     degraded_to_serial = bool(dual_pair and not effective_parallel)
 
     # Fixed per-item split across 2 lanes (odd count differs by 1).
@@ -584,114 +721,204 @@ def expand_workload_schedule(
     q0, r0 = split_batches(lane_0_items)
     q1, r1 = split_batches(lane_1_items)
 
-    # Per-batch conservative bounds including clock error.
-    s_full = u_shared_batch + clock_error_s
-    m_full = u_model_batch + clock_error_s
+    # Build explicit full-batch phase templates for lane 0 and lane 1.
+    if phases_lane_0 is not None:
+        full_p0 = _with_clock_margin(list(phases_lane_0), clock_error_s)
+        full_p1 = _with_clock_margin(list(phases_lane_1 if phases_lane_1 is not None else phases_lane_0), clock_error_s)
+    else:
+        full_p0 = _default_phases(u_shared_batch, u_model_batch, clock_error_s, tail=False)
+        full_p1 = list(full_p0)
 
-    def tail_bounds(rem: int) -> tuple[float, float]:
+    s_full = sum(p.duration_u for p in full_p0 if p.domain == "shared")
+    m_full = sum(p.duration_u for p in full_p0 if p.domain == "model")
+    s_full_1 = sum(p.duration_u for p in full_p1 if p.domain == "shared")
+    m_full_1 = sum(p.duration_u for p in full_p1 if p.domain == "model")
+
+    def tail_phases_for(rem: int, custom: list[BatchPhase] | None, fallback_full: list[BatchPhase]) -> list[BatchPhase]:
         if rem == 0:
-            return 0.0, 0.0
-        # Never under-cover a tail larger than the short-batch trial size:
-        # if no short trial covers `rem`, conservatively charge a full batch bound.
+            return []
+        if custom is not None and (tail_max_covered_n is None or rem <= tail_max_covered_n):
+            return _with_clock_margin(list(custom), clock_error_s)
         if (
             u_shared_tail is not None
             and u_model_tail is not None
             and (tail_max_covered_n is None or rem <= tail_max_covered_n)
         ):
             ratio = rem / batch_size
-            s_t = max(u_shared_tail, u_shared_batch * ratio) + clock_error_s
-            m_t = max(u_model_tail, u_model_batch * ratio) + clock_error_s
-        else:
-            s_t = u_shared_batch + clock_error_s
-            m_t = u_model_batch + clock_error_s
-        return s_t, m_t
+            s_base = sum(p.duration_u for p in fallback_full if p.domain == "shared")
+            m_base = sum(p.duration_u for p in fallback_full if p.domain == "model")
+            s_t = max(u_shared_tail, s_base * ratio)
+            m_t = max(u_model_tail, m_base * ratio)
+            return _default_phases(s_t, m_t, clock_error_s, tail=True)
+        return list(fallback_full)
 
-    s_t0, m_t0 = tail_bounds(r0)
-    s_t1, m_t1 = tail_bounds(r1)
+    tail_p0 = tail_phases_for(r0, tail_phases_lane_0, full_p0)
+    tail_p1 = tail_phases_for(r1, tail_phases_lane_1, full_p1)
 
-    # Build explicit representative round schedule and verify via `build_schedule` + `verify_schedule`.
-    # - Dual pair: min(q0, q1) paired full rounds (leaving at most 1 unpaired full batch on lane 0).
-    # - Single card: q0 identical single-lane full rounds (verified once, multiplied by q0 in O(1)).
     paired_full = min(q0, q1) if dual_pair else 0
     single_full = 0 if dual_pair else q0
     unpaired_full_0 = (q0 - paired_full) if dual_pair else 0
     unpaired_full_1 = (q1 - paired_full) if dual_pair else 0
 
-    caps = dict(shared_host=1, pair_0=1)
+    caps = dict(shared_host=1, writer=writer_slots, block=blocks_global, pair_0=1)
     if dual_pair:
         caps["pair_1"] = 1
     if shared_quota_limit is not None:
-        caps["shared_quota"] = max(1, int(shared_quota_limit))
+        caps["shared_quota"] = int(shared_quota_limit)
 
-    def model_res(lane: str) -> dict[str, int]:
-        if not effective_parallel:
-            res = dict(pair_0=1)
-        else:
-            res = {lane: 1}
-        if shared_quota_limit is not None:
-            res["shared_quota"] = 1
-        return res
+    block_demand = min(blocks_per_job, max(1, blocks_global // 2)) if (dual_pair and blocks_global >= 2) else min(blocks_per_job, blocks_global)
 
-    # Verify one representative full round using the exact segment scheduler.
+    # Verify representative full round (and 2 back-to-back rounds when rate_limits exist to capture cross-round waits).
     paired_round_wall = 0.0
+    steady_round_wall = 0.0
     paired_audit = None
+    has_asymmetric_single = (not dual_pair) and (phases_lane_1 is not None) and (phases_lane_1 != phases_lane_0) and single_full >= 2
     if paired_full > 0:
-        r_segs = [
-            ScheduleSegment("s0", "shared_batch", s_full, lane="shared", resources=dict(shared_host=1)),
-            ScheduleSegment("s1", "shared_batch", s_full, lane="shared", resources=dict(shared_host=1)),
-            ScheduleSegment("m0", "model_batch", m_full, lane="pair_0", deps=("s0", "s1"), resources=model_res("pair_0"), requires_gpu=True),
-            ScheduleSegment("m1", "model_batch", m_full, lane="pair_1", deps=("s0", "s1"), resources=model_res("pair_1"), requires_gpu=True),
-        ]
-        r_sched = build_schedule(r_segs, capacities=caps)
+        r1_segs, b1 = _build_batch_round_segments(
+            "r1",
+            [("pair_0", full_p0), ("pair_1", full_p1)],
+            prev_barrier=(),
+            effective_parallel=effective_parallel,
+            shared_quota_limit=shared_quota_limit,
+            block_demand=block_demand,
+            phase_barrier=phase_barrier,
+        )
+        r_sched = build_schedule(r1_segs, capacities=caps, rate_limits=rate_limits)
         if not r_sched["feasible"]:
             raise RuntimeError(f"Infeasible paired round schedule for {name}: {r_sched}")
         paired_round_wall = r_sched["makespan"]
+        steady_round_wall = paired_round_wall
+        paired_audit = r_sched["audit"]
+        if rate_limits and paired_full >= 2:
+            r2_segs, _ = _build_batch_round_segments(
+                "r2",
+                [("pair_0", full_p0), ("pair_1", full_p1)],
+                prev_barrier=b1,
+                effective_parallel=effective_parallel,
+                shared_quota_limit=shared_quota_limit,
+                block_demand=block_demand,
+                phase_barrier=phase_barrier,
+            )
+            r2_sched = build_schedule(r1_segs + r2_segs, capacities=caps, rate_limits=rate_limits)
+            if not r2_sched["feasible"]:
+                raise RuntimeError(f"Infeasible 2-round rate-limited schedule for {name}: {r2_sched}")
+            steady_round_wall = max(paired_round_wall, r2_sched["makespan"] - paired_round_wall)
+            paired_audit = r2_sched["audit"]
+    elif has_asymmetric_single:
+        # Single-card serial execution of paired asymmetric lane_0 + lane_1 workload (e.g., §11.3 18s serial).
+        a_segs, ba = _build_batch_round_segments(
+            "sa",
+            [("pair_0", full_p0)],
+            prev_barrier=(),
+            effective_parallel=False,
+            shared_quota_limit=shared_quota_limit,
+            block_demand=block_demand,
+            phase_barrier=phase_barrier,
+        )
+        b_segs, _ = _build_batch_round_segments(
+            "sb",
+            [("pair_0", full_p1)],
+            prev_barrier=ba,
+            effective_parallel=False,
+            shared_quota_limit=shared_quota_limit,
+            block_demand=block_demand,
+            phase_barrier=phase_barrier,
+        )
+        r_sched = build_schedule(a_segs + b_segs, capacities=caps, rate_limits=rate_limits)
+        if not r_sched["feasible"]:
+            raise RuntimeError(f"Infeasible asymmetric single-lane schedule for {name}: {r_sched}")
+        paired_round_wall = r_sched["makespan"]
+        steady_round_wall = paired_round_wall
         paired_audit = r_sched["audit"]
     elif single_full > 0:
-        r_segs = [
-            ScheduleSegment("s0", "shared_batch", s_full, lane="shared", resources=dict(shared_host=1)),
-            ScheduleSegment("m0", "model_batch", m_full, lane="pair_0", deps=("s0",), resources=model_res("pair_0"), requires_gpu=True),
-        ]
-        r_sched = build_schedule(r_segs, capacities=caps)
+        r1_segs, b1 = _build_batch_round_segments(
+            "s1",
+            [("pair_0", full_p0)],
+            prev_barrier=(),
+            effective_parallel=False,
+            shared_quota_limit=shared_quota_limit,
+            block_demand=block_demand,
+            phase_barrier=phase_barrier,
+        )
+        r_sched = build_schedule(r1_segs, capacities=caps, rate_limits=rate_limits)
         if not r_sched["feasible"]:
             raise RuntimeError(f"Infeasible single-lane round schedule for {name}: {r_sched}")
         paired_round_wall = r_sched["makespan"]
+        steady_round_wall = paired_round_wall
         paired_audit = r_sched["audit"]
+        if rate_limits and single_full >= 2:
+            r2_segs, _ = _build_batch_round_segments(
+                "s2",
+                [("pair_0", full_p0)],
+                prev_barrier=b1,
+                effective_parallel=False,
+                shared_quota_limit=shared_quota_limit,
+                block_demand=block_demand,
+                phase_barrier=phase_barrier,
+            )
+            r2_sched = build_schedule(r1_segs + r2_segs, capacities=caps, rate_limits=rate_limits)
+            if not r2_sched["feasible"]:
+                raise RuntimeError(f"Infeasible 2-round single-lane rate-limited schedule for {name}: {r2_sched}")
+            steady_round_wall = max(paired_round_wall, r2_sched["makespan"] - paired_round_wall)
+            paired_audit = r2_sched["audit"]
 
-    # Build explicit residual schedule (unpaired full batches + both tails + extra serial phases).
+    # Build explicit residual schedule (unpaired full batches + tails + extra serial phases).
     rem_segs: list[ScheduleSegment] = []
     prev_barrier: tuple[str, ...] = ()
     idx = 0
+    if has_asymmetric_single and (single_full % 2 == 1):
+        u_segs, prev_barrier = _build_batch_round_segments(
+            f"u0_{idx}",
+            [("pair_0", full_p0)],
+            prev_barrier=prev_barrier,
+            effective_parallel=False,
+            shared_quota_limit=shared_quota_limit,
+            block_demand=block_demand,
+            phase_barrier=phase_barrier,
+        )
+        rem_segs.extend(u_segs)
+        idx += 1
     for _ in range(unpaired_full_0):
-        sid, mid = f"u0_s_{idx}", f"u0_m_{idx}"
-        rem_segs.append(ScheduleSegment(sid, "shared_batch", s_full, lane="shared", deps=prev_barrier, resources=dict(shared_host=1)))
-        rem_segs.append(ScheduleSegment(mid, "model_batch", m_full, lane="pair_0", deps=(sid,), resources=model_res("pair_0"), requires_gpu=True))
-        prev_barrier = (mid,)
+        u_segs, prev_barrier = _build_batch_round_segments(
+            f"u0_{idx}",
+            [("pair_0", full_p0)],
+            prev_barrier=prev_barrier,
+            effective_parallel=effective_parallel,
+            shared_quota_limit=shared_quota_limit,
+            block_demand=block_demand,
+            phase_barrier=phase_barrier,
+        )
+        rem_segs.extend(u_segs)
         idx += 1
     for _ in range(unpaired_full_1):
-        sid, mid = f"u1_s_{idx}", f"u1_m_{idx}"
-        rem_segs.append(ScheduleSegment(sid, "shared_batch", s_full, lane="shared", deps=prev_barrier, resources=dict(shared_host=1)))
-        rem_segs.append(ScheduleSegment(mid, "model_batch", m_full, lane="pair_1", deps=(sid,), resources=model_res("pair_1"), requires_gpu=True))
-        prev_barrier = (mid,)
+        u_segs, prev_barrier = _build_batch_round_segments(
+            f"u1_{idx}",
+            [("pair_1", full_p1)],
+            prev_barrier=prev_barrier,
+            effective_parallel=effective_parallel,
+            shared_quota_limit=shared_quota_limit,
+            block_demand=block_demand,
+            phase_barrier=phase_barrier,
+        )
+        rem_segs.extend(u_segs)
         idx += 1
 
-    # Tail batches (if both lanes have a tail, schedule them together just like a paired round).
-    tail_shared_ids: list[str] = []
-    if r0 > 0:
-        rem_segs.append(ScheduleSegment("tail0_s", "shared_tail", s_t0, lane="shared", deps=prev_barrier, resources=dict(shared_host=1)))
-        tail_shared_ids.append("tail0_s")
-    if r1 > 0:
-        rem_segs.append(ScheduleSegment("tail1_s", "shared_tail", s_t1, lane="shared", deps=prev_barrier, resources=dict(shared_host=1)))
-        tail_shared_ids.append("tail1_s")
-    tail_model_ids: list[str] = []
-    if r0 > 0:
-        rem_segs.append(ScheduleSegment("tail0_m", "model_tail", m_t0, lane="pair_0", deps=tuple(tail_shared_ids), resources=model_res("pair_0"), requires_gpu=True))
-        tail_model_ids.append("tail0_m")
-    if r1 > 0:
-        rem_segs.append(ScheduleSegment("tail1_m", "model_tail", m_t1, lane="pair_1", deps=tuple(tail_shared_ids), resources=model_res("pair_1"), requires_gpu=True))
-        tail_model_ids.append("tail1_m")
-    if tail_model_ids:
-        prev_barrier = tuple(tail_model_ids)
+    tail_lanes: list[tuple[str, list[BatchPhase]]] = []
+    if r0 > 0 and tail_p0:
+        tail_lanes.append(("pair_0", tail_p0))
+    if r1 > 0 and tail_p1:
+        tail_lanes.append(("pair_1", tail_p1))
+    if tail_lanes:
+        t_segs, prev_barrier = _build_batch_round_segments(
+            "tail",
+            tail_lanes,
+            prev_barrier=prev_barrier,
+            effective_parallel=effective_parallel,
+            shared_quota_limit=shared_quota_limit,
+            block_demand=block_demand,
+            phase_barrier=phase_barrier,
+        )
+        rem_segs.extend(t_segs)
 
     for p_idx, (phase_name, dur) in enumerate(extra_serial_phases):
         if dur <= 0:
@@ -700,14 +927,30 @@ def expand_workload_schedule(
         rem_segs.append(ScheduleSegment(pid, phase_name, dur, lane="shared", deps=prev_barrier, resources=dict(shared_host=1)))
         prev_barrier = (pid,)
 
-    rem_sched = build_schedule(rem_segs, capacities=caps) if rem_segs else dict(feasible=True, makespan=0.0, audit=dict(ok=True, errors=[]), placed=[])
+    rem_sched = (
+        build_schedule(rem_segs, capacities=caps, rate_limits=rate_limits)
+        if rem_segs
+        else dict(feasible=True, makespan=0.0, audit=dict(ok=True, errors=[]), placed=[])
+    )
     if not rem_sched["feasible"]:
         raise RuntimeError(f"Infeasible residual schedule for {name}: {rem_sched}")
 
-    full_rounds = paired_full if dual_pair else single_full
-    total_wall = full_rounds * paired_round_wall + rem_sched["makespan"]
+    if dual_pair:
+        full_rounds = paired_full
+    elif has_asymmetric_single:
+        full_rounds = single_full // 2
+    else:
+        full_rounds = single_full
+
+    full_wall = (paired_round_wall + max(0, full_rounds - 1) * steady_round_wall) if full_rounds > 0 else 0.0
+    total_wall = full_wall + rem_sched["makespan"]
+
+    s_t0 = sum(p.duration_u for p in tail_p0 if p.domain == "shared")
+    m_t0 = sum(p.duration_u for p in tail_p0 if p.domain == "model")
+    s_t1 = sum(p.duration_u for p in tail_p1 if p.domain == "shared")
+    m_t1 = sum(p.duration_u for p in tail_p1 if p.domain == "model")
     lane_0_work = q0 * (s_full + m_full) + (s_t0 + m_t0 if r0 else 0.0)
-    lane_1_work = q1 * (s_full + m_full) + (s_t1 + m_t1 if r1 else 0.0)
+    lane_1_work = q1 * (s_full_1 + m_full_1) + (s_t1 + m_t1 if r1 else 0.0)
 
     return dict(
         name=name,
@@ -718,6 +961,10 @@ def expand_workload_schedule(
         effective_parallel=effective_parallel,
         degraded_to_serial=degraded_to_serial,
         shared_quota_limit=shared_quota_limit,
+        blocks_global=blocks_global,
+        blocks_per_job=blocks_per_job,
+        writer_slots=writer_slots,
+        phase_barrier=phase_barrier,
         lanes=dict(
             lane_0=dict(items=lane_0_items, full_batches=q0, tail_items=r0, solo_work_s=lane_0_work),
             lane_1=dict(items=lane_1_items, full_batches=q1, tail_items=r1, solo_work_s=lane_1_work),
@@ -725,6 +972,7 @@ def expand_workload_schedule(
         ),
         paired_full_rounds=paired_full,
         paired_round_wall_s=paired_round_wall,
+        steady_round_wall_s=steady_round_wall,
         residual_wall_s=rem_sched["makespan"],
         wall_s=total_wall,
         bounds=dict(
@@ -741,6 +989,189 @@ def expand_workload_schedule(
     )
 
 
+def schedule_s1_concurrent(
+    *,
+    backfill_wall_s: float,
+    daily_arrival_wall_s: float,
+    carry_wall_s: float,
+    scan_duration_f: float,
+    scan_period_p: float,
+    rounds_per_day: int = 2,
+    days: int = 7,
+    extra_serial_phases: list[tuple[str, float]] | None = None,
+    blocks_global: int = 4,
+    blocks_per_job: int = 2,
+    gpu_windows: dict[str, list[tuple[float, float]]] | None = None,
+) -> dict[str, Any]:
+    """Explicit 7-day concurrent S1 timeline respecting arrival timestamps, scan periods, and block caps.
+
+    Prevents mistaking a pure weekly work sum for an arrival-respecting timeline upper bound:
+    every full scan arrives at `r * scan_period_p`, every daily incremental wave arrives at
+    `d * 86400`, and backfill drains across epoch spare capacity (yielding at block boundaries)
+    while competing on the same shared resources.
+    """
+    extra_serial_phases = extra_serial_phases or []
+    num_scans = days * rounds_per_day
+    caps = dict(shared_host=1, exec_slot=1, block=max(1, blocks_global))
+    blk = min(max(1, blocks_per_job), max(1, blocks_global))
+
+    segs: list[ScheduleSegment] = []
+    init_deps: list[str] = []
+    init_used = 0.0
+    if carry_wall_s > 0:
+        segs.append(
+            ScheduleSegment("s1_carry", "carry", carry_wall_s, lane="shared", arrival=0.0, resources=dict(shared_host=1, exec_slot=1, block=blk))
+        )
+        init_deps.append("s1_carry")
+        init_used += carry_wall_s
+    prev_extra: tuple[str, ...] = tuple(init_deps)
+    for idx, (pname, dur) in enumerate(extra_serial_phases):
+        if dur <= 0:
+            continue
+        pid = f"s1_extra_{idx}_{pname}"
+        segs.append(ScheduleSegment(pid, pname, dur, lane="shared", arrival=0.0, deps=prev_extra, resources=dict(shared_host=1, exec_slot=1)))
+        prev_extra = (pid,)
+        init_used += dur
+
+    bf_remaining = max(0.0, float(backfill_wall_s))
+    prev_bf: tuple[str, ...] = prev_extra
+    wave_ids: list[tuple[str, float]] = []
+    bf_ids: list[str] = []
+
+    for r in range(num_scans):
+        scan_arrival = float(r) * scan_period_p
+        next_epoch = float(r + 1) * scan_period_p
+        epoch_used = init_used if r == 0 else 0.0
+
+        scan_id = f"s1_scan_{r}"
+        segs.append(
+            ScheduleSegment(
+                scan_id,
+                "full_scan",
+                scan_duration_f,
+                lane="shared",
+                arrival=scan_arrival,
+                resources=dict(shared_host=1, exec_slot=1),
+            )
+        )
+        epoch_used += scan_duration_f
+
+        if r % rounds_per_day == 0:
+            day_idx = r // rounds_per_day
+            if day_idx < days and daily_arrival_wall_s > 0:
+                wave_arr = float(day_idx) * 86400.0
+                wid = f"s1_inc_day_{day_idx}"
+                segs.append(
+                    ScheduleSegment(
+                        wid,
+                        "daily_arrival",
+                        daily_arrival_wall_s,
+                        lane="shared",
+                        arrival=wave_arr,
+                        resources=dict(shared_host=1, exec_slot=1, block=blk),
+                    )
+                )
+                wave_ids.append((wid, wave_arr))
+                epoch_used += daily_arrival_wall_s
+
+        # Drain as much backfill as fits in this epoch's spare capacity (yielding at epoch boundary);
+        # on the final epoch, place all remaining backfill so any overflow past 7 days is exposed.
+        if bf_remaining > EPS:
+            spare = max(0.0, (next_epoch - scan_arrival) - epoch_used)
+            slice_dur = bf_remaining if r == num_scans - 1 else min(bf_remaining, spare)
+            if slice_dur > EPS:
+                bf_id = f"s1_bf_{r}"
+                segs.append(
+                    ScheduleSegment(
+                        bf_id,
+                        "backfill_slice",
+                        slice_dur,
+                        lane="shared",
+                        arrival=scan_arrival,
+                        deps=prev_bf,
+                        resources=dict(shared_host=1, exec_slot=1, block=blk),
+                    )
+                )
+                prev_bf = (bf_id,)
+                bf_ids.append(bf_id)
+                bf_remaining = max(0.0, bf_remaining - slice_dur)
+
+    sched = build_schedule(segs, capacities=caps, gpu_windows=gpu_windows)
+    by_id = {p["id"]: p for p in sched.get("placed") or []}
+    total_active = sum(s.duration_u for s in segs)
+    bf_done = by_id[bf_ids[-1]]["end"] if (bf_ids and bf_ids[-1] in by_id) else 0.0
+    wave_latencies = [
+        dict(id=wid, arrival=arr, start=by_id[wid]["start"], end=by_id[wid]["end"], latency_s=by_id[wid]["end"] - arr)
+        for wid, arr in wave_ids
+        if wid in by_id
+    ]
+    return dict(
+        feasible=sched["feasible"],
+        audit=sched.get("audit"),
+        total_active_work_s=total_active,
+        backfill_completion_s=bf_done,
+        concurrent_7d_makespan_s=sched["makespan"],
+        worst_daily_wave_latency_s=max((w["latency_s"] for w in wave_latencies), default=0.0),
+        daily_waves=wave_latencies,
+        placed_count=len(by_id),
+    )
+
+
+def schedule_s2_per_item(
+    *,
+    P: float,
+    F: float,
+    arrivals_wall_s: float,
+    blocking_s: float = 0.0,
+    extra_serial_phases: list[tuple[str, float]] | None = None,
+    blocks_global: int = 4,
+    blocks_per_job: int = 2,
+) -> dict[str, Any]:
+    """Explicit S2 per-item worst-case discovery-to-commit timeline: P -> F -> blocking -> overhead -> drain."""
+    extra_serial_phases = extra_serial_phases or []
+    caps = dict(shared_host=1, block=max(1, blocks_global))
+    blk = min(max(1, blocks_per_job), max(1, blocks_global))
+    segs: list[ScheduleSegment] = [
+        ScheduleSegment("s2_wait_P", "scan_period_wait", P, lane="shared", arrival=0.0),
+        ScheduleSegment("s2_scan_F", "full_scan_handover", F, lane="shared", deps=("s2_wait_P",), resources=dict(shared_host=1)),
+    ]
+    prev = ("s2_scan_F",)
+    if blocking_s > 0:
+        segs.append(ScheduleSegment("s2_blocking", "in_flight_blocking", blocking_s, lane="shared", deps=prev, resources=dict(shared_host=1)))
+        prev = ("s2_blocking",)
+    for idx, (pname, dur) in enumerate(extra_serial_phases):
+        if dur <= 0:
+            continue
+        pid = f"s2_extra_{idx}_{pname}"
+        segs.append(ScheduleSegment(pid, pname, dur, lane="shared", deps=prev, resources=dict(shared_host=1)))
+        prev = (pid,)
+    if arrivals_wall_s > 0:
+        segs.append(
+            ScheduleSegment(
+                "s2_drain",
+                "arrival_batch_drain",
+                arrivals_wall_s,
+                lane="shared",
+                deps=prev,
+                resources=dict(shared_host=1, block=blk),
+            )
+        )
+        prev = ("s2_drain",)
+    sched = build_schedule(segs, capacities=caps)
+    by_id = {p["id"]: p for p in sched.get("placed") or []}
+    scan_end = by_id["s2_scan_F"]["end"] if "s2_scan_F" in by_id else P + F
+    t_sched = max(0.0, (sched["makespan"] or 0.0) - scan_end)
+    return dict(
+        feasible=sched["feasible"],
+        audit=sched.get("audit"),
+        P=P,
+        F=F,
+        T_scheduled=t_sched,
+        P_plus_F_plus_T_scheduled=sched["makespan"],
+        placed=sched.get("placed") or [],
+    )
+
+
 def backcheck_windows(
     observed_windows: list[dict[str, Any]],
     *,
@@ -751,8 +1182,13 @@ def backcheck_windows(
     u_model_tail: float | None = None,
     tail_max_covered_n: int | None = None,
     clock_error_s: float = 0.0,
+    phases_lane_0: list[BatchPhase] | None = None,
+    tail_phases_lane_0: list[BatchPhase] | None = None,
 ) -> dict[str, Any]:
-    """Recompute every held-out observed window with the single-card segmented schedule and detect underestimates."""
+    """Recompute every held-out observed window with the single-card segmented schedule and detect underestimates.
+
+    Returns `ok=False` whenever ZERO valid windows were checked (never pass on missing window evidence!).
+    """
     checks: list[dict[str, Any]] = []
     underestimated: list[dict[str, Any]] = []
     for idx, win in enumerate(observed_windows):
@@ -772,6 +1208,8 @@ def backcheck_windows(
             tail_max_covered_n=tail_max_covered_n,
             clock_error_s=clock_error_s,
             dual_pair=False,
+            phases_lane_0=phases_lane_0,
+            tail_phases_lane_0=tail_phases_lane_0,
         )
         pred = sched["wall_s"]
         ok = pred + EPS >= obs
@@ -779,6 +1217,15 @@ def backcheck_windows(
         checks.append(entry)
         if not ok:
             underestimated.append(entry)
+    if not checks:
+        return dict(
+            checked=0,
+            passed=0,
+            ok=False,
+            reason="no_windows_checked",
+            underestimated=[],
+            checks=[],
+        )
     return dict(
         checked=len(checks),
         passed=len(checks) - len(underestimated),
