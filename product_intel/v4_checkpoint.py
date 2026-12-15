@@ -26,6 +26,7 @@ class Position:
     skip: str | None = None
     cached: bool = False
     reproject: bool = False
+    prior_failure: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,10 @@ class Checkpoint:
         checked = []
         for p in self.positions:
             row = rows[p.rid]
+            if p.skip == "manual" and input_digest(params, row) == p.input_digest:
+                # A move in the fast cursor alone cannot reopen an exhausted input.
+                checked.append(p)
+                continue
             if params["kind"] != "manifest" and source_key(row) != p.after:
                 if not params["scope"]["bindingId"]:
                     raise Conflict("Moved input has no binding for handoff")
@@ -70,7 +75,11 @@ class Checkpoint:
 def input_digest(params, record):
     # Canonicalize the contract, but never reorder a source object's effective field sequence.
     raw = {k: record[k] for k in ("payload", "item", "text", "fieldTexts", "images",
-                                 "expectedImageSha256ByIndex", "imageVersions", "ruleId") if k in record}
+                                 "expectedImageSha256ByIndex", "ruleId") if k in record}
+    # Both bound URLs (in payload) and explicit images retain their order. Missing
+    # and empty refs are equivalent, including for pre-existing successful rows.
+    if record.get("cacheRefs"):
+        raw["cacheRefs"] = digest(record["cacheRefs"])
     scope = params["scope"]
     if "bindings" in params["config"]:
         # Identical source evidence may arrive by explicit ID, window or callback.
@@ -88,13 +97,15 @@ def versions(conn, profile_id, keys):
         return {}
     rows = conn.execute(f"""SELECT item_key,id,v4_row_version,source_dataset,source_record_id,
         source_revision,v4_input_digest,v4_seen_revision,v4_seen_digest,status,last_attempt_status,
-        last_success_release_id FROM pi_items WHERE profile_id=? AND item_key IS NOT NULL
+        last_success_release_id,last_attempt_error,last_attempt_at, CASE WHEN last_attempt_status='failed' THEN (
+            SELECT payload_json FROM pi_v4_inbox WHERE ticket_id='failure:' || pi_items.id AND part_no=0
+        ) END AS failure_state FROM pi_items WHERE profile_id=? AND item_key IS NOT NULL
         AND item_key!='' AND item_key IN ({','.join('?' for _ in keys)})""", [profile_id, *keys])
     return {r["item_key"]: r for r in rows}
 
 
-def _position(params, record, key, row, after, release):
-    from product_intel.service import _record_matches_filter, extract_text_and_images_from_record
+def _position(params, record, key, row, after, release, failure):
+    from product_intel.service import _record_matches_filter
 
     rid = record.get("id") or record.get("recordId") or ""
     dataset = record.get("datasetName") or record.get("sourceDataset") or params["scope"]["datasetName"]
@@ -118,25 +129,19 @@ def _position(params, record, key, row, after, release):
                 raise Conflict("Revision type changed")
             if rev < previous:
                 skip = "superseded"
-        manual = params["kind"] == "manifest" and not params["automatic"]
-        if manual and row["v4_seen_digest"] not in (None, value) and (not trusted or seen == encode(rev)):
+        explicit = params["kind"] == "manifest" and not params["automatic"]
+        if explicit and row["v4_seen_digest"] not in (None, value) and (not trusted or seen == encode(rev)):
             raise Conflict("Conflicting explicit input requires an authoritative source")
-        # Without reliable content versions a mutable reference must be fetched again.
-        mutable = False
-        if params["config"]["images"]:
-            _, bound = extract_text_and_images_from_record(
-                record.get("payload", record.get("item")), image_fields=params["scope"].get("imageFields"))
-            images = list(dict.fromkeys([*(record.get("images") or []), *bound]))
-            versions_by_index = record.get("expectedImageSha256ByIndex") or record.get("imageVersions") or {}
-            mutable = any(not (versions_by_index.get(str(i)) or versions_by_index.get(i))
-                          for i in range(len(images)))
-        evidence = bool(not skip and not mutable and not params["bypassCache"]
+        if (not skip and failure and failure["inputDigest"] == value
+                and failure["failureCount"] > attempts.RETRY_ROUNDS):
+            skip = "manual"
+        evidence = bool(not skip and not params["bypassCache"]
                       and row["status"] == row["last_attempt_status"] == "completed"
                       and row["v4_input_digest"] == row["v4_seen_digest"] == value
                       and seen == encode(rev))
         cached = evidence and row["last_success_release_id"] == release[0]
         reproject = evidence and not cached
-    return Position(key, rid, dataset, rev, value, tuple(row) if row else None, after, skip, cached, reproject)
+    return Position(key, rid, dataset, rev, value, tuple(row) if row else None, after, skip, cached, reproject, failure)
 
 
 def prepare_block(store, run, records, *, source=None):
@@ -158,6 +163,8 @@ def prepare_block(store, run, records, *, source=None):
     with store._borrow_readonly_conn() as conn:
         release = release_state(conn, run.profile_id, params["config"])
         current = versions(conn, run.profile_id, keys)
+        failures = {key: attempts.previous_failure(conn, row, params["streamKey"])
+                    for key, row in current.items() if row["last_attempt_status"] == "failed" and row["v4_seen_digest"]}
     positions = []
     seen = {}
     remaining = cursor["remaining"]
@@ -170,7 +177,7 @@ def prepare_block(store, run, records, *, source=None):
             after = record["id"]
         else:
             after = source_key(record)
-        p = _position(params, record, key, current.get(key), after, release)
+        p = _position(params, record, key, current.get(key), after, release, failures.get(key))
         if key in seen and seen[key] != (p.input_digest, p.revision, p.dataset, p.rid):
             raise Conflict(f"Ambiguous duplicate: {key}")
         seen[key] = (p.input_digest, p.revision, p.dataset, p.rid)
@@ -267,11 +274,14 @@ def advance(conn, checkpoint, state, items, now):
     positions = checkpoint.positions
     kind, key = params["kind"], params["streamKey"]
     statuses = {e["itemKey"]: e["result"]["status"] for e in items}
+    attempts.update_failures(conn, checkpoint, statuses, current, now)
     outcomes, missing = [], []
     for pos in positions:
         if pos.skip == "moved":
             missing.append(pos)
-        if kind == "scan":
+        if pos.skip == "manual":
+            status = "manual"
+        elif kind == "scan":
             status = "matched" if pos.cached else "difference"
             if not pos.cached:
                 missing.append(pos)
@@ -284,6 +294,15 @@ def advance(conn, checkpoint, state, items, now):
             elif status == "failed":
                 add_debt(conn, params["scope"], pos.rid, params["rootJobId"], now,
                          reason="failed", input_digest=pos.input_digest)
+            elif status == "manual":
+                # A concurrent job may have exhausted this input after this scan began.
+                root = params["rootJobId"]
+                debt = conn.execute("""SELECT 1 FROM pi_v4_inbox WHERE stream_key=? AND record_id=?
+                    AND kind='debt' AND (created_at<=? OR round_id=?) LIMIT 1""",
+                    (key, pos.rid, params.get("started", now), root)).fetchone()
+                if not debt:
+                    add_debt(conn, params["scope"], pos.rid, root, now, reason="failed",
+                             input_digest=pos.input_digest, round_id=root)
     handoffs = handoff(conn, params, missing, now)
     hits, failed = outcomes.count("cached"), outcomes.count("failed")
     succeeded = outcomes.count("ok") + hits
@@ -296,6 +315,7 @@ def advance(conn, checkpoint, state, items, now):
     for name, delta in dict(scanned=len(positions), processed=processed, succeeded=succeeded, failed=failed,
                             skipped=skipped, cacheHits=hits, differences=len(missing), handoffs=handoffs).items():
         cursor[name] += delta
+    cursor["manual"] = cursor.get("manual", 0) + outcomes.count("manual")
     if positions:
         cursor["after"] = positions[-1].after
     if kind == "scan" and checkpoint.scan_through is not None:

@@ -435,6 +435,62 @@ async def test_preflight_limit_cancel_and_late_503(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_scan_redos_link_receipts_and_cache_ref_edit_releases_manual(tmp_path):
+    from product_intel.v4_fault_injection import _build_llm_fault_outcome
+
+    svc, pid = setup(tmp_path)
+    store, source = svc.store, svc.desktop_store
+    populate(source, 1)
+    with closing(source._connect()) as db, db:
+        db.execute("UPDATE emitted_records SET payload_json=?,cache_refs_json=?",
+                   (json.dumps(item(0)), '[{"key":"old"}]'))
+    binding, = store.list_bindings(profile_id=pid, dataset_name=DS)
+    scope = auto_scope(binding, [binding])
+    endpoint = svc._transport
+    send = endpoint.handle_async_request
+    calls = []
+
+    async def truncate(request):
+        if request.method == "POST":
+            calls.append(request.url)
+            return _build_llm_fault_outcome("truncation", request)
+        return await send(request)
+
+    endpoint.handle_async_request = truncate
+    job = await svc.start_dataset_batch(profile_id=pid, dataset_name=DS, baseline=True, limit=0,
+                                        wait_for_completion=True)
+    assert job["failed"] == 1
+    for expected in (2, 3, 3, 3):
+        await svc.v4.poll(force=True)
+        await svc.v4.drain()
+        assert len(calls) == expected
+    manual, = v4_attempts.manual_review(store, pid)
+    assert manual["failureCount"] == 3 and windows.watermarks(store, scope)["manual"] == [manual]
+    previous = None
+    for row in query(store, "SELECT job_params_json FROM pi_jobs WHERE failed>0 ORDER BY created_at"):
+        (ref, call), = json.loads(row["job_params_json"])["attempts"].items()
+        assert call["status"] == "failed" and call.get("redoOf") == previous
+        previous = ref
+    assert previous in manual["references"].values()
+    assert not query(store, "SELECT 1 FROM pi_v4_inbox WHERE kind IN ('queued','execution')")
+
+    endpoint.handle_async_request = send
+    with closing(source._connect()) as db, db:
+        db.execute("UPDATE emitted_records SET cache_refs_json=?", ('[{"key":"new"}]',))
+    await svc.v4.poll(force=True)
+    await svc.v4.drain()
+    assert not v4_attempts.manual_review(store, pid)
+    assert not windows.watermarks(store, scope)["debts"]
+    assert query(store, "SELECT status,v4_row_version FROM pi_items") == [
+        dict(status="completed", v4_row_version=4)]
+    single = await svc.process_single(profile_id=pid, item=item(0), source_dataset=DS, source_record_id="i0000",
+                                      rule_id="rule", cache_refs=[dict(key="new")])
+    assert single["cacheHit"]
+    _assert_a10_pass(store.db_path, pid)
+    await svc.close()
+
+
+@pytest.mark.asyncio
 async def test_shared_scan_missed_day_end(tmp_path, monkeypatch):
     from datetime import datetime
     from time import monotonic

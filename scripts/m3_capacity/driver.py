@@ -17,6 +17,7 @@ from product_intel import v4_jobs as jobs
 from product_intel import v4_windows as windows
 from product_intel.replay_bundle import ReplayBundle
 from product_intel.service import ProductIntelService
+from product_intel.v4_attempts import RETRY_ROUNDS, manual_review
 from product_intel.v4_dispatch import auto_scope
 from product_intel.v4_ledger import commit_v4_chunk
 from product_intel.v4_m2_release import load_m2_release
@@ -24,7 +25,7 @@ from product_intel.v4_profile import import_v4_bundle_to_store
 from tools.attr_eval.adapter_product_intel import export_ledger_snapshot_from_sqlite
 from tools.attr_eval.score import score_a10
 
-from .evidence import DEBT_QUERY, RETRY_ROUNDS
+from .evidence import DEBT_QUERY
 from .source import DATASETS, LimitedSource, TimedSource, ids_hash, read, save
 from .trace import Trace, observe, size
 from .visual import run_visual
@@ -333,7 +334,7 @@ class Segment:
     def controlled_source(self, local):
         ds = self.rows[0]["ds"]
         self.scopes = [s for s in self.scopes if s["datasetName"] == ds]
-        self.svc.desktop_store = self.source = TimedSource(local, self.log, self.source.version_bindings)
+        self.svc.desktop_store = self.source = TimedSource(local, self.log)
 
     async def cycle(self):
         # Only the isolated SQLite copy changes. Changing rule identity under a wildcard
@@ -349,14 +350,15 @@ class Segment:
                         r = rows[rid]
                         db.execute(
                             """INSERT INTO emitted_records(id,run_id,rule_id,rule_name,node_id,
-                            dataset_name,record_index,payload_json,deliveries_json,emitted_at)
-                            VALUES(?,'run','old','name','node',?,?,?,'[]',?)""",
+                            dataset_name,record_index,payload_json,deliveries_json,emitted_at,cache_refs_json)
+                            VALUES(?,'run','old','name','node',?,?,?,'[]',?,?)""",
                             (
                                 rid,
                                 ds,
                                 self.ids.index(rid),
                                 json.dumps(r["payload"], ensure_ascii=False),
                                 r["emittedAt"],
+                                json.dumps(r["cacheRefs"], ensure_ascii=False),
                             ),
                         )
                 db.execute("UPDATE emitted_records SET dataset_name='held' WHERE id=?", (self.ids[0],))
@@ -364,6 +366,8 @@ class Segment:
         self.controlled_source(local)
         await self.resume()
         await self.backfill([ds])
+        if not (self.folder / "round-1.json").exists():
+            await self.retry()
         await self.scan(1)
         await self.drain_inbox()
         with closing(local._connect()) as db:
@@ -419,6 +423,7 @@ class Segment:
                             sourceDataset=records[rid]["datasetName"],
                             ruleId=records[rid]["ruleId"],
                             item=records[rid]["payload"],
+                            cacheRefs=records[rid]["cacheRefs"],
                         )
                         for rid in self.ids
                     ],
@@ -456,7 +461,7 @@ class Segment:
         previous = {}
         for _, ref, call in self.archived():
             if call["committed"] and call["status"] == "failed":
-                key = call["itemKey"]
+                key = (call["itemKey"], call["inputDigest"])
                 if key not in previous or call["finishedAt"] > previous[key][1]["finishedAt"]:
                     previous[key] = ref, call
         groups = defaultdict(list)
@@ -471,8 +476,9 @@ class Segment:
                     refs = {}
                     for position, row in enumerate(batch, 1):
                         key = row["item_key"]
-                        if key in previous:
-                            ref, call = previous[key]
+                        last = previous.get((key, row["v4_seen_digest"]))
+                        if last:
+                            ref, call = last
                             refs[jobs.digest([position, key, call["step"], call["ordinal"]])] = ref
                     jobs.enqueue(
                         db,
@@ -486,11 +492,15 @@ class Segment:
     async def retry(self):
         await self.drain_inbox()
         self.check_jobs()
-        for number in range(self.retry_round() + 1, RETRY_ROUNDS + 1):
-            failed = self.query("""SELECT source_record_id id, source_dataset, item_key FROM pi_items
-                WHERE last_attempt_status='failed' ORDER BY source_dataset, source_record_id""")
+        # The controlled baseline and the injected version have independent budgets.
+        # Legacy repairs have only the harness round marker.
+        for number in range(1, RETRY_ROUNDS + 1):
+            failed = self.query("""SELECT i.source_record_id id, i.source_dataset, i.item_key, i.v4_seen_digest
+                FROM pi_items i LEFT JOIN pi_v4_inbox f ON f.ticket_id='failure:' || i.id AND f.part_no=0
+                WHERE i.last_attempt_status='failed' AND COALESCE(json_extract(f.payload_json,'$.failureCount'),?)=?
+                ORDER BY i.source_dataset, i.source_record_id""", (self.retry_round() + 1, number))
             if not failed:
-                return
+                continue
             self.log("retry", round=number, ids=[r["id"] for r in failed])
             self.queue_retries(failed, number)
             await self.drain_inbox()
@@ -544,8 +554,6 @@ class Segment:
         self.pid = bootstrap(self.svc, self.args, MODELS)
         self.profile, _, self.config, _ = self.scheduler.context(self.pid)
         bindings = self.config["bindings"]
-        if self.args.source_image_versions:
-            self.source.version_bindings = bindings
         self.scopes = [auto_scope(b, bindings) for b in bindings if b["autoTrigger"]]
         bundle = ReplayBundle.open_for_record(self.path)
         log.observe_bundle(bundle)
@@ -554,7 +562,8 @@ class Segment:
                 log("begin", **log.disk(self.store))
                 try:
                     repair = self.folder / "repair.json"
-                    if self.name not in ("scan", "visual") and (self.retry_round() or repair.exists()):
+                    retrying = self.name not in ("cycle", "scan", "visual") and self.retry_round()
+                    if retrying or repair.exists():
                         if repair.exists() and jobs.digest(self.config) != read(repair)["config"]:
                             raise ValueError("Repair extraction configuration changed")
                         if self.name == "cycle":
@@ -596,6 +605,7 @@ class Segment:
                 "finish",
                 total=count,
                 failed=failed,
+                manual=manual_review(self.store, self.pid),
                 debt=debt,
                 bundle=size(self.path),
                 free=shutil.disk_usage(self.folder).free,

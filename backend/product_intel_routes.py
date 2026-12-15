@@ -460,6 +460,7 @@ def create_product_intel_router(
                 source_record_id=req.sourceRecordId,
                 engine=req.engine,
                 rule_id=req.ruleId,
+                cache_refs=req.cacheRefs,
                 expected_image_sha256_by_index=req.expectedImageSha256ByIndex,
             )
         except Conflict as exc:

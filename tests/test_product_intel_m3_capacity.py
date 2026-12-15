@@ -24,20 +24,22 @@ from scripts.verify_m3_cold import LEX
 
 
 def test_source_image_versions_follow_order_and_cache_refs():
-    bindings = [dict(datasetName="test", enabled=True, ruleId=None, imageFields=["photos"])]
+    from product_intel.v4_checkpoint import input_digest
+
+    params = dict(scope=dict(imageFields=["photos"]), config=dict(images=True))
     urls = ["https://fixture/a", "https://fixture/b"]
 
     def versions(photos, key):
         row = dict(datasetName="test", id="r", payload=dict(photos=photos), cacheRefs=[dict(key=key)])
-        source.source_image_versions(row, bindings)
-        assert "expectedImageSha256ByIndex" not in row
-        return row["imageVersions"]
+        value = input_digest(params, row)
+        assert "expectedImageSha256ByIndex" not in row and "imageVersions" not in row
+        return value
 
     original = versions(urls, "v1")
     assert original == versions(urls, "v1")
     assert original != versions(urls[::-1], "v1")
     assert original != versions(urls, "v2")
-    assert original["0"] == versions(urls[:1], "v1")["0"]
+    assert original != versions(urls[:1], "v1")
 
 
 def test_visual_trigger_merges_inherited_and_branch_slots_once(tmp_path):
@@ -86,6 +88,12 @@ def test_exhaustion_requires_same_input_and_matching_debt(tmp_path):
         finish["debt"]["items"] = [dict(item, **change)]
         assert pending({1, 2}, failure)
     del finish["debt"]["items"]
+    assert pending({1, 2}, failure)
+    finish["manual"] = [dict(recordId="x", inputDigest="a", failureCount=3, lastError="truncation")]
+    finish["debt"]["items"] = [dict(item, reason="difference"), item]
+    assert not pending(set(), failure)
+    assert pending({1, 2}, dict(failure, inputDigest="b"))
+    finish["manual"] = []
     assert pending({1, 2}, failure)
 
 

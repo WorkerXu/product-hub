@@ -204,9 +204,13 @@ class ItemClient:
             raise jobs.Conflict("Endpoint interrupted")
         if self.run:
             p = self.pos
+            redo = None
+            if p.prior_failure and p.prior_failure["inputDigest"] == p.input_digest:
+                redo = p.prior_failure["references"].get(step)
             return attempts.register(self.store, self.run, position=p.after, step=step, ordinal=1,
                                      item_key=p.key, revision=p.revision, input_digest=p.input_digest,
-                                     role=role, request_digest=request_digest, origin=origin, record_id=p.rid)
+                                     role=role, request_digest=request_digest, origin=origin, record_id=p.rid,
+                                     redo_of=redo)
 
     def finish(self, receipt, tier, *, code=None, error=None, reason=None):
         if receipt:

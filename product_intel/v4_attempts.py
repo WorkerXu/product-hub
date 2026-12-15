@@ -8,6 +8,81 @@ from geefox_actuator.models.events import utc_now_iso
 from product_intel.store import ProductIntelStore, ProfileMaintenanceError
 from product_intel.v4_jobs import Conflict, Run, add_debt, digest, encode, load_job, running, write
 
+RETRY_ROUNDS = 2
+
+
+def previous_failure(conn, row, stream_key):
+    if row["failure_state"]:
+        return json.loads(row["failure_state"])
+    # On upgrade an old failed row has no summary yet. Only unresolved, committed
+    # failures of this digest are evidence. Duplicate positions share one root job.
+    history = conn.execute("""SELECT job_id, MAX(created_at) AS failed_at FROM pi_v4_inbox
+        WHERE stream_key=? AND record_id=? AND kind='debt'
+        AND json_extract(payload_json,'$.reason')='failed'
+        AND json_extract(payload_json,'$.inputDigest')=?
+        GROUP BY job_id ORDER BY failed_at DESC LIMIT ?""",
+        (stream_key, row["source_record_id"], row["v4_seen_digest"], RETRY_ROUNDS + 1)).fetchall()
+    return dict(itemId=row["id"], itemKey=row["item_key"], recordId=row["source_record_id"],
+                datasetName=row["source_dataset"], inputDigest=row["v4_seen_digest"],
+                failureCount=max(1, len(history)), lastError=row["last_attempt_error"],
+                lastJobId=history[0]["job_id"] if history else None, failedAt=row["last_attempt_at"], references={})
+
+
+def update_failures(conn, checkpoint, statuses, current, now):
+    """Apply at most one transition per key, even for duplicate manifest positions."""
+    run = checkpoint.run
+    stream = run.params["streamKey"]
+    for pos in {p.key: p for p in checkpoint.positions}.values():
+        prior = pos.prior_failure
+        if statuses.get(pos.key) == "failed":
+            _record_failure(conn, run, pos, current, now)
+        elif prior and statuses.get(pos.key) == "ok":
+            conn.execute("DELETE FROM pi_v4_inbox WHERE ticket_id=? AND part_no=0",
+                         ("failure:" + prior["itemId"],))
+        elif stream and pos.skip == "manual" and prior.get("streamKey") != stream:
+            # Bind an imported summary or an explicit failure to the observing stream.
+            _save_failure(conn, run, prior)
+        elif prior and not pos.skip and run.params["kind"] == "scan" and prior["inputDigest"] != pos.input_digest:
+            # Retain the reset across a crash before the handoff, even on A → B → A.
+            _save_failure(conn, run, dict(prior, inputDigest=pos.input_digest, failureCount=0,
+                                          lastError=None, lastJobId=None, failedAt=now, references={}))
+
+
+def _record_failure(conn, run, pos, current, now):
+    """Replace one item's streak in the ledger/checkpoint transaction, before ticket archival."""
+    row = conn.execute("""SELECT id,last_attempt_error FROM pi_items WHERE profile_id=? AND item_key=?
+                          AND item_key IS NOT NULL AND item_key!=''""", (run.profile_id, pos.key)).fetchone()
+    previous = pos.prior_failure
+    count = 1
+    if previous and previous["inputDigest"] == pos.input_digest:
+        count += previous["failureCount"]
+    refs = {call["step"]: f"{ticket}/{key}" for ticket, data in current.items()
+            for key, call in data["calls"].items()
+            if call["itemKey"] == pos.key and call["status"] == "failed" and call["inputDigest"] == pos.input_digest}
+    data = dict(itemId=row["id"], itemKey=pos.key, recordId=pos.rid, datasetName=pos.dataset,
+                inputDigest=pos.input_digest, failureCount=count, lastError=row["last_attempt_error"],
+                lastJobId=run.job_id, failedAt=now, references=refs)
+    _save_failure(conn, run, data)
+
+
+def _save_failure(conn, run, data):
+    data = dict(data, streamKey=run.params["streamKey"])
+    kind = "manual" if data["failureCount"] > RETRY_ROUNDS else "retry_state"
+    conn.execute("""INSERT INTO pi_v4_inbox(ticket_id,part_no,profile_id,binding_id,kind,created_at,
+        payload_json,stream_key,record_id,job_id) VALUES(?,0,?,?,?,?,?,?,?,?)
+        ON CONFLICT(ticket_id,part_no) DO UPDATE SET kind=excluded.kind,created_at=excluded.created_at,
+        binding_id=excluded.binding_id,stream_key=excluded.stream_key,payload_json=excluded.payload_json,
+        job_id=excluded.job_id""",
+        ("failure:" + data["itemId"], run.profile_id, run.params["scope"]["bindingId"], kind, data["failedAt"],
+         encode(data), run.params["streamKey"], data["recordId"], data["lastJobId"]))
+
+
+def manual_review(store, profile_id):
+    """Current exhausted inputs only. Historical failed calls stay on their jobs."""
+    with store._borrow_readonly_conn() as conn:
+        return [json.loads(row[0]) for row in conn.execute("""SELECT payload_json FROM pi_v4_inbox
+            WHERE profile_id=? AND kind='manual' ORDER BY created_at,ticket_id""", (profile_id,))]
+
 
 def tickets(conn, job_id, block=None):
     sql = "SELECT ticket_id,payload_json FROM pi_v4_inbox WHERE job_id=? AND kind='execution'"
@@ -30,7 +105,7 @@ def _new(run):
 
 
 def register(store, run: Run, *, position, step, ordinal, item_key, revision, input_digest,
-             role, request_digest, origin="model", record_id=None):
+             role, request_digest, origin="model", record_id=None, redo_of=None):
     """Wait for this commit before dispatch. A receipt identifies exactly one call."""
     with write(store) as conn:
         row = running(conn, run)
@@ -50,7 +125,7 @@ def register(store, run: Run, *, position, step, ordinal, item_key, revision, in
         call = dict(status="in_flight", position=position, step=step, ordinal=ordinal,
                     itemKey=item_key, recordId=record_id, sourceRevision=revision, inputDigest=input_digest,
                     role=role, requestDigest=request_digest, origin=origin, registeredAt=utc_now_iso())
-        previous = params.get("redo", {}).get(key)
+        previous = params.get("redo", {}).get(key) or redo_of
         if previous:
             call["redoOf"] = previous
         data["calls"][key] = call

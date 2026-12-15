@@ -217,10 +217,11 @@ def smoke(args):
     assert insert["retries"]["rounds"] == {"1": 2, "2": 2} and insert["retries"]["recovered"] == 1
     assert 0 < insert["retries"]["active"] <= bill["S2"]["T_retry"] <= bill["S2"]["T"]
     assert "insert 有未结失败或欠账" not in bill["S1"]["evidence_gaps"]
-    assert bill["inputs"]["manual_review"]["insert"][0]["id"] == "mock-007"
-    assert any("insert 终态失败" in reason for reason in bill["S2"]["evidence_gaps"])
-    if args.source_image_versions:
-        assert [r["changes"] for r in bill["stages"]["cycle"]["scans"]] == [0, 2]
+    manual, = bill["inputs"]["manual_review"]["insert"]
+    assert manual["id"] == "mock-007" and manual["failure_count"] == 3
+    assert any("insert 终态失败" in reason for reason in bill["S2"]["per_item_blockers"])
+    assert bill["inputs"]["image_policy"]["baseline_verified"]
+    assert [r["changes"] for r in bill["stages"]["cycle"]["scans"]] == [0, 2]
     assert bill["S1"]["verdict"] == bill["S2"]["verdict"] == "未证实"
     assert bill["S2"]["F"] > 0 and bill["S2"]["P"] > 0 and bill["S2"]["T"] > 0
     for metric in ("A8", "A9"):
@@ -268,6 +269,7 @@ def check_budget():
     stages["visual"]["counts"]["visual_request"] = 1000
     stages["scan"]["scans"] = [dict(s=1, F=20, n=600000), dict(s=43201, F=30, n=600000)]
     stages["cycle"]["controlled"] = {"a": {"latency": 1}, "b": {"latency": 2}}
+    stages["cycle"]["scans"] = [dict(n=999, changes=0), dict(n=1000, changes=2)]
     sessions = []
     for key, start in [("a", 1), ("b", 400010)]:
         end = start + 400000
@@ -295,8 +297,13 @@ def check_budget():
     assert cost["S2"]["wall"] == 2 * 30 + 1000 * 0.375 + 1
     assert cost["S2"]["latency"] == 43200 + 30 + 1000 * 0.375 + 1
     assert cost["spec"]["S2"]["wall"] == 2 * 30 + 1000 * 0.355 + 1
-    assert cost["spec"]["S1"]["verdict"] == cost["spec"]["S2"]["verdict"] == "未证实"
+    assert cost["spec"]["S1"]["verdict"] == cost["spec"]["S2"]["verdict"] == "达标"
+    assert cost["spec"]["S1"]["extrapolated"] and not cost["S1"]["extrapolated"]
     assert cost["S1"]["verdict"] == cost["S2"]["verdict"] == "达标"
+    stages["insert"]["resolution"] = dict(manual=[dict(id="x")], pending=False)
+    exhausted = calculate(plan, stages, calendar)
+    assert exhausted["S2"]["verdict"] == "达标" and exhausted["S2"]["per_item_blockers"]
+    del stages["insert"]["resolution"]
     incomplete = {name: stage for name, stage in stages.items() if name != "scan"}
     estimate = dict(calendar, scan_estimate=dict(rows=200000, seconds=10))
     pending = calculate(plan, incomplete, estimate)

@@ -356,6 +356,7 @@ class ProductIntelService:
         source_record_id: str | None = None,
         engine: str = "auto",
         rule_id: str | None = None,
+        cache_refs: list[dict[str, Any]] | None = None,
         expected_image_sha256_by_index=None,
     ) -> dict[str, Any]:
         """Select the engine before looking up any cached item."""
@@ -370,7 +371,7 @@ class ProductIntelService:
         if resolved_engine == "v4":
             result = await self.v4.explicit(profile_id, [
                 dict(recordId=source_record_id, sourceDataset=source_dataset, text=text,
-                     item=item, images=images, ruleId=rule_id,
+                     item=item, images=images, ruleId=rule_id, cacheRefs=cache_refs,
                      expectedImageSha256ByIndex=expected_image_sha256_by_index)
             ], persist=persist_result, bypass_cache=bypass_cache, concurrency=1)
             if not result["items"]:

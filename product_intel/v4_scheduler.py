@@ -218,6 +218,8 @@ class Scheduler:
                        payload=item.get("item"), text=item.get("text") or "", images=item.get("images") or [])
             if item.get("expectedImageSha256ByIndex"):
                 raw["expectedImageSha256ByIndex"] = item["expectedImageSha256ByIndex"]
+            if item.get("cacheRefs"):
+                raw["cacheRefs"] = item["cacheRefs"]
             selected = self._profile_for(profile, raw, config)
             if not raw["id"]:
                 if not (raw["payload"] or raw["images"] or raw["text"].strip()):
@@ -449,7 +451,7 @@ class Scheduler:
         for pos, status in zip(cp.positions, outcomes):
             row = items.get(pos.key)
             result = committed.get(pos.key)
-            if result is None and status == "failed":
+            if result is None and status in ("failed", "manual"):
                 result = dict(recordId=pos.rid, status="failed", category="FAILED", attributes={}, groups={},
                               errorMessage=row["last_attempt_error"])
             if result is None:
