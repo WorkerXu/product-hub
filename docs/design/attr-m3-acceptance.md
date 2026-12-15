@@ -1,6 +1,6 @@
 # M3 冻结与独立验收
 
-验收对象为 product-hub **e4573bab9313a17f1a7ce54e09f4f59ca641dd3a**。代码终版是 **eeead152c64568708ca2752a2dad8be80884ca3c**，它在 e4573ba 上增加了已批准的提前开扫改动 15bc3c2，成本账和全扫续跑都用这一版。此后的提交只改文档。按[冻结规格 §§2、3、6、7](../attr-spec.md)和[M3 方案 §§8、9、11、12](attr-m3-design.md)复验。GPT-6.2 Sol 在独立环境先保存原始输出，再逐项给出实测值、外推前提、结论和证据缺口。第 7 节是实现侧自测。正式成本账已由主对话补齐，见第 4 节回填栏；封存集由授权侧复核。
+首验基线为 product-hub **eeead152c64568708ca2752a2dad8be80884ca3c**，含提前开扫改动 15bc3c2。首验 HEAD 38bbe52，首验后裁定见 79d9680。按[冻结规格 §§2、3、6、7](../attr-spec.md)和[M3 方案 §§8、9、11、12](attr-m3-design.md)复验。GPT-6.2 Sol 在独立环境先保存原始输出，再逐项给出实测值、外推前提、结论和证据缺口。第 4 节保留首验账和复验补证，第 7 节是实现侧自测。封存集由授权侧复核。
 
 ## 1. 规格与证据索引
 
@@ -50,7 +50,7 @@ tail -n 2 "$out/full.log"
 bash scripts/accept_m25.sh --browser-executable "$browser" | tee "$out/m25.log"
 ```
 
-冻结 SHA-256 依次为规格 9410b8aa0dfba177d635be84b4e0b47222bcf446b4f5b40971cc5e1d4f891bed、词表 manifest f445a96f2cff6ce1037173fa51705e2f626ec19205ab2491d85866b85dba6842、方案 7f88c5cb476a8565db1ea449cf6f88d8f47568d23c35682767b95db794ce8e1e。若验收包与引擎分开提交，以 e4573ba 的文件核对。Chromium 路径按本机调整，Playwright 已有配套浏览器时可省去该参数。
+按 79d9680 核对首验后裁定版规格 SHA-256 8500dd8d7f91c474b1d3503a77abdc2af68e58bf364f4945ee1af9e71b53ad87，词表 manifest f445a96f2cff6ce1037173fa51705e2f626ec19205ab2491d85866b85dba6842，方案 7f88c5cb476a8565db1ea449cf6f88d8f47568d23c35682767b95db794ce8e1e。Chromium 路径按本机调整，Playwright 已有配套浏览器时可省去该参数。
 
 ### M3 专项
 
@@ -195,7 +195,7 @@ print("controlled_max_latency", bill["S2"]["controlled_max_latency"])
 PY
 ```
 
-**正式回填栏（主对话）**　补齐 scan 两轮实测、合并依据和摘要、卡型与日历出处、成本账路径和哈希。在下表填秒数、余量、容量 verdict、evidence_gaps 和逐条人工缺口。规格 §7 的约数为单卡约 739000 秒，双组外推约 421000 秒，供复算查差。
+**首验原账**　下表保留修正日历、当期全量分层后的数值。复验时使用副本复算，另核补录耗时和逐条结果。
 
 | 配置 | S1 墙钟 / 余量 | S2 墙钟 / 余量 | P、F、T、总时延 / 余量 | 卡时、磁盘、人工与证据缺口 |
 |---|---|---|---|---|
@@ -206,7 +206,7 @@ PY
 
 - 代码与目录：bill 用 eeead15（e4573ba 加已批提前开扫 15bc3c2）运行，india 目录 /root/attr-dev/m3-code-eeead152c64568708ca2752a2dad8be80884ca3c，环境变量为 PYTHONHASHSEED=0、PYTHONPATH=$PWD/actuator/src、PRODUCT_INTEL_V4_LEXICON_DIR=$PWD/docs/attr-vocab/v3.0.9，解释器 /opt/product-hub/.venv/bin/python。录制目录 /root/attr-dev/m3-capacity-repair，日志 /root/attr-dev/m3-bill-v2.log。
 - 摘要：plan.json 5c980a24…6b4d32d，profile.json 1ee5823a…b965447，calendar.json 0c4633d1…f9b4df1，cost.json bcf3a990…0ede5ce0。上一版失真日历和总账另存为 calendar.v1-distorted.json、cost.v1-distorted.json。
-- scan 合并：smoke 目录的 scan/ 原样复制进修复目录，两目录 plan.json 摘要相同。两轮各 487,532 条全覆盖，F 为 305.1 秒和 419.8 秒，examined 1,588,309 行，missing_plan_rows 为 0。两轮都把全部记录判为差异，原因是冷扫描库没有已处理基线，所以跨时段源变更量没有测到。有基线的核漏证据见 m3-cycle-baseline-01（独立复算命令在上文）。
+- scan 合并：smoke 目录的 scan/ 原样复制进修复目录，两目录 plan.json 摘要相同。两轮各 487,532 条全覆盖，F 为 305.1 秒和 419.8 秒，examined 1,588,309 行，missing_plan_rows 为 0。两轮都把全部记录判为差异，原因是冷扫描库没有已处理基线。有基线核漏由 m3-cycle-baseline-01 独立复核。
 - 日历：Colab 运行时 v3-a100，GPU-a4f7db6c-ddca-d944-f382-d81c1b3aee5a，A100-SXM4-40GB。uptime 显示 2026-12-14T03:55:19Z 开机。9B（vLLM，pid 794）从 v3-a100.log 看 04:02:31 就绪，4B（pid 2488）从 v3-4b.log 看 04:06:53 就绪，startup 694 秒。写日历时这张卡仍在运行，所以 end 截在写入时刻。三个逻辑会话标签（india-a100-01、02-readdress、03-repair）共用这一个物理区间，因此 bill 如实列出「缺连续跨会话样本」。中断段实测的是换址，不是换卡。
 - 当期分层：/root/attr-dev/census_m3_20261215.json，在 2026-12-15 03:36:38 UTC 只读统计四个 V4 数据集的全部行。分层键由 source.metadata 生成，与 plan.json 用的是同一段代码。population 为 609,049，共 14 层。
 - 剩余三项证据缺口，均为已知限制，不是遗漏：
@@ -214,6 +214,18 @@ PY
   - 有基线核漏：旧修复计划没有 source_image_versions，按上文要求另出示独立循环报告。
   - 真实跨会话换卡：本次没有发生回收。
 - 逐条入账：stock 终态失败 5 条、insert 1 条，转人工清单。按用户裁定，这些不阻断容量结论，但阻断「逐条成功入账」的证明。
+
+### 首验后补证与换卡预算（2026-12-15）
+
+Sol 首验报告在 india 的 /root/attr-accept-m3-20261215.8j6BlVKo/report.md。A8、A9 实录各 32/32，封存百条各 30/30。A10 零偏差，A11 故障 18/18，S6 通过。独立复算确认有基线循环 319/0、320/2，欠账为 0，最大受控时延 12.92 秒。正式 V 输入及生成长度在 M4 重测。原始 cost.json 的证据缺口和逐条阻断须在复验报告中逐项核销。
+
+两轮扫描跨版本核对见 india 的 /root/attr-dev/m3-scan-compare-01/compare.py（SHA-256 381ad963…）和 result.log。由 scan/0001/store/product_intel.db 的 pi_jobs 定位每轮 4 个作业，按 pi_v4_inbox 中的 round_id、record_id 配对。仅对 v2 范围内的 ID 查询只读源。两轮各 487379 个唯一 ID，新增 0、移出 0。348f028 和 eeead15 的 input_digest 对 cacheRefs 的处理不同，直接比较摘要会报 487379 条差异。用同一份只读输入分别按两个版本复算，487379 对全部复现，说明两轮共同覆盖的 payload、ruleId 和绑定没有观测到差异。首轮缓存引用缺证，轮间短暂改写也无法据此排除。P、F 沿用原录制完整范围。
+
+按规格 §7 首验后裁定，M3 双组外推的 S1 原账用时 430781.461 秒，距 604800 秒剩 174018.539 秒。首轮启动 694 秒已在账内。令 n 为后续换卡造成的有效中断次数，g 为从失去服务到替代服务就绪的空窗（含重新启动），r 为重做成本，Δ 为补录导致的额外墙钟外推。通过条件为 **Σ(g + r) + Δ ≤ 174018.539 秒**。按原账 inputs.redo_seconds_per_interruption，每次未交 32 件重做估计 26.695 秒。
+
+- 按每次开机后 24 小时回收、启动 694 秒估计，每会话可用 85706 秒。用 [interruptions](../../scripts/m3_capacity/bill.py) 对净工作量 430087.461 秒计算，需要换卡 5 次。若预算均分且 Δ 为零，每次空窗加重做最多 34803.7 秒（约 9.67 小时），扣除重做后空窗最多 34777.0 秒。若实际有 8 次中断，相应上限为 21752.3 秒、21725.6 秒。计入 Δ 后每次上限再减 Δ/n。
+- 逐条 S2 另受 40558.628 秒余量约束，核最坏连续窗口内累计排队、空窗和补录增量，日工作量与单条时延分别复算。受控源从真实提交时刻起计时，原插入段保留实际收件时间和提交证据，区分补录实验与原作业。
+- 用户批准真实换卡延至 M5 正式回填前实测。需记录实际可用周期、回收时刻、双端就绪时间、未交块重做与双组吞吐后重算。原账单 A100 仍超线 149036.150 秒。
 
 ## 5. 不退化清单
 
@@ -387,6 +399,15 @@ PY
   --out-json "$out/scale/score.json"
 ```
 
+### S4 正式数据两轮留痕
+
+india 首验目录 /root/attr-accept-m3-20261215.8j6BlVKo，单独诊断目录 /root/attr-dev/s4-diag-01。均用 eeead15、同一清单、同一份导出、相同 profile（1ee5823a…）及 s4.py（5f1371c1…），禁网单进程，阈值 900 秒。复验另建工作目录，单独测量后独立核账。
+
+| 轮次 | 成功件数 | CPU 秒 | 墙钟秒 | 3125 块最大 ms | A10 | scale/s4.json 摘要 |
+|---|---|---|---|---|---|---|
+| Sol 首验，前段与封存复跑重叠 | 100000 | 927.069 | 1014.125 | 185.870 | 106114 组零偏差 | d879e5a5… |
+| 主对话单独诊断 | 100000 | 868.392 | 956.929 | 128.337 | 106114 组零偏差 | 78c303dc… |
+
 ## 6. 隔离审计、限制与待办
 
 - [ ] **范围**　以 4cd2f3c 之后至验收提交为总审查区间，包含 M2.5。以 M2.5 通过记录 1e53f91 后的提交为 M3 专查范围，含方案、实现、合并、修复和本包。引擎节点 fdd7f59、f7c492e、d0b8cce、348f028、9a3300c、7d5c104、e4573ba。另核词表和评分器零差异，规格改动只来自已裁定记录。后续补账提交一并审查。
@@ -403,7 +424,8 @@ git log --oneline 4cd2f3c.."$end" -- docs/attr-spec.md
 ```
 
 - [ ] **封存字面量**　仅授权侧在私有目录从历次封存、确认集、A12、候补和已曝光材料提取记录 ID、商品标题、型号、稀有连续片段、图片地址与哈希。按文件和行号对 m3.diff 与 m3-history.diff 的新增行做固定字符串扫描（用 rg -n -F -f 读取去空行的本地字面量文件），覆盖曾加入后删除的内容。另检查转义字串、拆分拼接、正则、查表、ID/哈希分支及测试期望值，对 NFKC、大小写、空白和标点归一后复扫。逐个命中回溯提交与公开词表、通用规则或虚构夹具的独立出处。明细留原机，对外只给结论、通用原因和虚构例子。
-- [ ] **数据来源**　后端和 M3 专项使用仓内虚构记录、mock/回环、临时 SQLite。三库 mock 用 [fictional](../../scripts/verify_m3_cold.py)，回环来自 [smoke.py](../../scripts/m3_capacity/smoke.py)，M2.5 来自 [synthetic 夹具](../../tests/fixtures/m25_synthetic_fixture.py) 和 [性能库生成器](../../scripts/build_m25_perf_db.py)。真卡录制仅限开发允许清单 /root/attr-dev/allowed_ids_v1.json，492453 个唯一 ID，文件 SHA-256 为 695d4ac7a09668fe130aff0de209ff240f7bb166a9d95a560af17ba3d7974a2b。核 plan.json、各段原序和所有 ID 均在允许域内、抽样前 SQL 白名单及只读证据。授权侧另查评测与开发样本交集。
+- [ ] **数据来源**　后端和 M3 专项使用仓内虚构记录、mock/回环、临时 SQLite。三库 mock 用 [fictional](../../scripts/verify_m3_cold.py)，回环来自 [smoke.py](../../scripts/m3_capacity/smoke.py)，M2.5 来自 [synthetic 夹具](../../tests/fixtures/m25_synthetic_fixture.py) 和 [性能库生成器](../../scripts/build_m25_perf_db.py)。首验真卡录制按原清单 /root/attr-dev/allowed_ids_v1.json（492453 个 ID，文件 SHA-256 为 695d4ac7a09668fe130aff0de209ff240f7bb166a9d95a560af17ba3d7974a2b）审计，核冻结计划及 SQL 限域留痕，原包只作历史核对。
+- [ ] **已批隔离偏差**　授权侧复核旧封存的 12 条与 v1 重叠，1 条进入 stock，现行三套与原计划零交集。旧封存历史对照排除 /root/attr-sealed/exposed_m3_dev_overlap.PRIVATE.json 中的 12 条。用户批准保留原录制。后续新录制及补录一律核 /root/attr-dev/allowed_ids_v2.json（492300 个唯一 ID，文件 SHA-256 为 d2d991c6c435de5b9dc068426204d0c6e650ba5546904d98d6767c242ee6bf32）。v2 比 v1 多排除 153 条，原计划 consistency 有 1 条、stock 有 2 条落在差集。区分扩大排除范围与实际历史封存重叠。核本次补录仅含 v2 范围内的 6 条。
 
 ### 已知限制与 M5 前待办
 
