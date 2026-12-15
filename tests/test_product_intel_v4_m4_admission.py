@@ -480,11 +480,12 @@ async def test_api_and_sqlite_roundtrip(bundle, tmp_path):
             ))
             assert res.status_code == 200, res.text
             assert res.json()["trace"]["visual"]["eligibleCodes"] == ["color", "hardware_color"]
-        with pytest.raises(v4_jobs.Conflict):
-            await svc.process_single(profile_id=pid, item={"title": "双肩包"}, persist_result=True)
         with store._borrow_readonly_conn() as conn:
             assert not conn.execute("select 1 from pi_items").fetchone()
             assert not conn.execute("select 1 from pi_jobs").fetchone()
+
+        saved_item = await svc.process_single(profile_id=pid, item={"title": "双肩包"}, persist_result=True)
+        assert saved_item["status"] == "ok" and saved_item["itemId"]
 
         numeric = next(a for node in store.get_profile_tree(pid)["nodes"] for a in node["attributes"]
                        if a["valueType"] == "numeric" and "minValue" in a["parseConfig"])

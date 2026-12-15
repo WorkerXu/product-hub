@@ -106,6 +106,7 @@ class ChatCompletionResult:
     latencyMs: float
     requestPayload: dict[str, Any]
     logprobs: list[dict[str, Any]] | None = None
+    httpStatus: int = 200
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -919,6 +920,7 @@ class ModelClient:
                         usage=dict(data.get("usage") or {}),
                         latencyMs=latency_ms,
                         requestPayload=payload,
+                        httpStatus=status_code,
                         logprobs=raw_logprobs if isinstance(raw_logprobs, list) else None,
                     )
                 except ModelTruncationError as exc:

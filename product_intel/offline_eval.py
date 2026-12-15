@@ -200,7 +200,7 @@ def _normalize_record_entry(
     require_id: bool = False,
 ) -> dict[str, Any]:
     extra: dict[str, Any] = {}
-    for key in ("ruleId", "cacheRefs", "effectiveImages"):
+    for key in ("ruleId", "cacheRefs", "effectiveImages", "effectiveBinding"):
         if key in raw:
             extra[key] = raw[key]
     if isinstance(raw.get("images"), list):
@@ -450,6 +450,7 @@ def _open_readonly_emitted_connection(
     data_dir: str | Path,
     *,
     timeout_sec: int = 900,
+    local_only: bool = False,
 ) -> tuple[Any, str]:
     """Open a strictly read-only DBConnection for `emitted_records` without constructing DesktopStore.
 
@@ -473,6 +474,8 @@ def _open_readonly_emitted_connection(
         raw_conn.execute("PRAGMA query_only = ON;")
         return dba.DBConnection(raw_conn, engine="sqlite"), tbl
 
+    if local_only:
+        raise ReplayOfflineGuardError("Replay requires a local SQLite source or frozen inputs")
     raw_conn = dba._open_remote_connection(cfg, timeout_sec=max(int(timeout_sec), 15))
     conn = dba.DBConnection(raw_conn, engine=engine)
     try:
@@ -495,26 +498,38 @@ def load_records_from_local_store(
     dataset: str | None = None,
     limit: int | None = None,
     timeout_sec: int = 900,
+    local_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Read emitted records read-only from a local store directory without constructing DesktopStore."""
-    conn, tbl = _open_readonly_emitted_connection(store_dir, timeout_sec=timeout_sec)
+    from backend.store import DesktopStore
+
+    conn, tbl = _open_readonly_emitted_connection(store_dir, timeout_sec=timeout_sec, local_only=local_only)
     out: list[dict[str, Any]] = []
     try:
+        # Old read-only snapshots may only have the original five columns.
+        cols = {c[0] for c in conn.execute(f"SELECT * FROM {tbl} WHERE 1=0")._cur.description}
+        fields = ", ".join(k for k in ("id", "dataset_name", "payload_json", "rule_id", "cache_refs_json") if k in cols)
+
+        def unpack(row):
+            result = dict(id=str(row["id"]), datasetName=str(row["dataset_name"] or ""),
+                          payload=json.loads(row["payload_json"]))
+            if "rule_id" in cols:
+                result["ruleId"] = row["rule_id"]
+            if "cache_refs_json" in cols:
+                result["cacheRefs"] = DesktopStore._parse_cache_refs(row["cache_refs_json"])
+            return result
+
         if record_ids is not None:
             found: dict[str, dict[str, Any]] = {}
             for start in range(0, len(record_ids), 400):
                 chunk = record_ids[start : start + 400]
                 ph = ",".join("?" for _ in chunk)
                 rows = conn.execute(
-                    f"SELECT id, dataset_name, payload_json FROM {tbl} WHERE id IN ({ph})",
+                    f"SELECT {fields} FROM {tbl} WHERE id IN ({ph})",
                     chunk,
                 ).fetchall()
                 for row in rows:
-                    found[str(row["id"])] = {
-                        "id": str(row["id"]),
-                        "datasetName": str(row["dataset_name"] or ""),
-                        "payload": json.loads(row["payload_json"]),
-                    }
+                    found[str(row["id"])] = unpack(row)
             out = [found[rid] for rid in record_ids if rid in found]
             if limit is not None and limit > 0:
                 out = out[:limit]
@@ -531,15 +546,11 @@ def load_records_from_local_store(
             lim_sql = " LIMIT ?"
             params.append(int(limit))
         rows = conn.execute(
-            f"SELECT id, dataset_name, payload_json FROM {tbl} {where} ORDER BY emitted_at ASC, record_index ASC, id ASC{lim_sql}",
+            f"SELECT {fields} FROM {tbl} {where} ORDER BY emitted_at ASC, record_index ASC, id ASC{lim_sql}",
             params,
         ).fetchall()
         for row in rows:
-            out.append({
-                "id": str(row["id"]),
-                "datasetName": str(row["dataset_name"] or ""),
-                "payload": json.loads(row["payload_json"]),
-            })
+            out.append(unpack(row))
     finally:
         try:
             conn.rollback()
@@ -624,6 +635,21 @@ else:
         raise
 
 try:
+    cols = {c[0] for c in conn.execute(f"SELECT * FROM {tbl} WHERE 1=0")._cur.description}
+    fields = ", ".join(k for k in ("id","dataset_name","payload_json","rule_id","cache_refs_json") if k in cols)
+
+    def unpack(row, payload):
+        result = dict(id=str(row["id"]), datasetName=str(row["dataset_name"] or ""), payload=payload)
+        if "rule_id" in cols:
+            result["ruleId"] = row["rule_id"]
+        if "cache_refs_json" in cols:
+            try:
+                refs = json.loads(row["cache_refs_json"] or "[]")
+            except (TypeError, ValueError):
+                refs = []
+            result["cacheRefs"] = [v for v in refs if isinstance(v, dict) and v.get("key")] if isinstance(refs, list) else []
+        return result
+
     rids = req.get("record_ids") or []
     if rids:
         found = {}
@@ -631,15 +657,11 @@ try:
             chunk = rids[i:i+400]
             ph = ",".join("?" for _ in chunk)
             rows = conn.execute(
-                f"SELECT id, dataset_name, payload_json FROM {tbl} WHERE id IN ({ph})",
+                f"SELECT {fields} FROM {tbl} WHERE id IN ({ph})",
                 chunk,
             ).fetchall()
             for r in rows:
-                found[str(r["id"])] = {
-                    "id": str(r["id"]),
-                    "datasetName": str(r["dataset_name"] or ""),
-                    "payload": json.loads(r["payload_json"]),
-                }
+                found[str(r["id"])] = unpack(r, json.loads(r["payload_json"]))
         for rid in rids:
             rec = found.get(rid)
             if rec is not None:
@@ -662,14 +684,14 @@ try:
                 fetch_n = min(page_sz, limit_n - emitted) if not cat_filter else page_sz
                 if cur_ts is None:
                     rows = conn.execute(
-                        f"SELECT id, dataset_name, emitted_at, record_index, payload_json "
+                        f"SELECT {fields}, emitted_at, record_index "
                         f"FROM {tbl} WHERE dataset_name = ?{cat_like_sql} "
                         f"ORDER BY emitted_at ASC, record_index ASC, id ASC LIMIT ?",
                         (ds_name, *cat_like_params, fetch_n),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        f"SELECT id, dataset_name, emitted_at, record_index, payload_json "
+                        f"SELECT {fields}, emitted_at, record_index "
                         f"FROM {tbl} WHERE dataset_name = ? AND emitted_at >= ? "
                         f"AND (emitted_at > ? OR (emitted_at = ? AND (record_index > ? OR (record_index = ? AND id > ?))))"
                         f"{cat_like_sql} "
@@ -685,11 +707,7 @@ try:
                     payload_obj = json.loads(r["payload_json"])
                     if not _matches_cat(payload_obj):
                         continue
-                    rec = {
-                        "id": cur_id,
-                        "datasetName": str(r["dataset_name"] or ""),
-                        "payload": payload_obj,
-                    }
+                    rec = unpack(r, payload_obj)
                     out.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
                     emitted += 1
                     if emitted >= limit_n:
@@ -1363,7 +1381,9 @@ async def run_offline_eval_v4(
     bundle_format_label: str = "off"
     bundle_integrity: dict[str, Any] | None = None
     bundle_seal: dict[str, Any] | None = None
-    require_id = mode in ("record", "replay")
+    require_id = mode in ("record", "replay") or record_db_path is not None
+    if require_id and records is not None and not isinstance(records, list):
+        records = list(records)
     prevalidated_records: list[dict[str, Any]] | None = (
         _normalize_and_validate_records(records, require_id=require_id)
         if isinstance(records, list)
@@ -1443,11 +1463,6 @@ async def run_offline_eval_v4(
         t_s4_wall0 = time.perf_counter()
         t_s4_cpu0 = time.process_time()
 
-        store = ProductIntelStore(target_dir)
-        store.configure_v4_writer(
-            synchronous=wal_synchronous,
-            checkpoint_interval_chunks=wal_checkpoint_interval,
-        )
         settings = {
             **DEFAULT_MODEL_SETTINGS,
             "engineMode": "v4",
@@ -1464,9 +1479,48 @@ async def run_offline_eval_v4(
                 "enableThinking": False,
             },
         }
-        store.update_settings(settings)
 
         bundle = profile_bundle if profile_bundle is not None else load_v4_bundle_from_dir(v4_profile_dir or DEFAULT_V4_PROFILE_DIR)
+        if mode == "replay" and (bundle.get("schemaVersion") == "v4.2" or
+                                 (active_bundle and "visualCompletion" in active_bundle.manifest.get("switches", {}))):
+            from .v4_profile import compile_v4_bundle
+            from .v4_engine import bind_visual_bundle, visual_binding
+            from .v4_router import extract_record_fields
+            if not active_bundle or bundle.get("schemaVersion") != "v4.2":
+                raise ReplayIntegrityError("Visual replay requires a v2 bundle and v4.2 profile")
+            checked_profile = compile_v4_bundle(bundle)
+            plan_source = visual_plan_release or m2_release_path
+            checked_plan = plan_source
+            if plan_source is not None and not isinstance(plan_source, CompiledM2Release):
+                checked_plan = load_m2_release(plan_source, profile=checked_profile)
+            _check_visual_run(checked_profile, checked_plan, False)
+            bind_visual_bundle(active_bundle, checked_profile, checked_plan, settings, images=use_images)
+            if records_jsonl:
+                validation_rows = (row for chunk in iter_record_chunks_from_jsonl(
+                    records_jsonl, record_ids=record_ids, dataset=dataset, limit=limit,
+                    chunk_size=chunk_sz, require_id=True) for row in chunk)
+            else:
+                validation_rows = frozen_replay_records if frozen_replay_records is not None else prevalidated_records
+            if validation_rows is None:
+                raise ReplayIntegrityError("Visual replay requires frozen inputs")
+            checked_ids = []
+            for row in validation_rows:
+                ds = row["datasetName"]
+                binding = checked_profile.binding_for(ds, row.get("ruleId")) or row.get("effectiveBinding") or {}
+                item = v4_input(row, binding, use_images=use_images)
+                images = extract_record_fields(item, binding)[2]
+                active_bundle.check_visual_input(row["id"], dict(
+                    row, effectiveImages=images, effectiveBinding=visual_binding(ds, binding),
+                ))
+                checked_ids.append(row["id"])
+            if strict_manifest_records and checked_ids != active_bundle.manifest["expected_record_ids"]:
+                raise ReplayIntegrityError("Visual inputs differ from the sealed order")
+        store = ProductIntelStore(target_dir)
+        store.configure_v4_writer(
+            synchronous=wal_synchronous,
+            checkpoint_interval_chunks=wal_checkpoint_interval,
+        )
+        store.update_settings(settings)
         existing_profs = store.list_profiles(include_attributes=False) if preseeded_work_dir is not None else []
         if preseeded_work_dir is not None and existing_profs:
             from product_intel.v4_profile import compile_v4_bundle
@@ -1490,7 +1544,7 @@ async def run_offline_eval_v4(
         elif m2_release_path is not None:
             compiled_m2 = load_m2_release(m2_release_path, profile=compiled)
 
-        _check_visual_run(compiled, compiled_m2, persist_result)
+        _check_visual_run(compiled, compiled_m2, persist_result, store=store)
         planning = compiled_m2
         switches = dict(useSecondary=bool(use_secondary), includeImages=bool(use_images), engine="v4")
         if visual_plan_release is not None:
@@ -1498,7 +1552,7 @@ async def run_offline_eval_v4(
                 raise ValueError("--visual-plan-release requires v4.2")
             planning = (visual_plan_release if isinstance(visual_plan_release, CompiledM2Release)
                         else load_m2_release(visual_plan_release, profile=compiled))
-            _check_visual_run(compiled, planning, persist_result)
+            _check_visual_run(compiled, planning, persist_result, store=store)
         if compiled.visual_contract:
             switches.update(
                 visualCompletion=visual_protocol(compiled), visualContractDigest=compiled.visual_contract.digest,
@@ -1530,8 +1584,13 @@ async def run_offline_eval_v4(
             preseed_cpu_offset = time.process_time() - t_ps_c0
 
         def _norm_to_v4_input(norm: dict[str, Any]) -> dict[str, Any]:
-            binding = compiled.bindings_by_dataset.get(norm["datasetName"]) or {}
-            record = v4_input(norm, binding, use_images=use_images)
+            binding = compiled.binding_for(norm["datasetName"], norm.get("ruleId"))
+            frozen_binding = norm.get("effectiveBinding") if compiled.visual_contract and mode == "replay" else None
+            record = v4_input(norm, binding or frozen_binding or {}, use_images=use_images)
+            if compiled.visual_contract and mode == "replay":
+                record["sourceDataset"] = norm["datasetName"]
+                if frozen_binding and not binding:
+                    record["recordedBinding"] = frozen_binding
             if compiled.visual_contract and mode == "replay" and "effectiveImages" in norm:
                 record["expectedImages"] = norm["effectiveImages"]
             return record
@@ -1679,6 +1738,8 @@ async def run_offline_eval_v4(
         failed = 0
         calls_9b_text = 0
         calls_9b_visual = 0
+        image_triggered_count = 0
+        image_fetch_count = 0
         calls_4b = 0
         calls_4b_text = 0
         calls_4b_image = 0
@@ -1764,6 +1825,8 @@ async def run_offline_eval_v4(
                     cs = batch_out["callStats"]
                     calls_9b_text += int(cs["calls9bText"])
                     calls_9b_visual += int(cs["calls9bVisual"])
+                    image_triggered_count += cs["imageTriggeredCount"]
+                    image_fetch_count += cs["imageFetchCount"]
                     calls_4b += int(cs["calls4bTotal"])
                     calls_4b_text += int(cs["calls4bText"])
                     calls_4b_image += int(cs["calls4bImage"])
@@ -2086,6 +2149,8 @@ async def run_offline_eval_v4(
             "callStats": {
                 "calls9bText": calls_9b_text,
                 "calls9bVisual": calls_9b_visual,
+                "imageTriggeredCount": image_triggered_count,
+                "imageFetchCount": image_fetch_count,
                 "calls9bTotal": calls_9b_text + calls_9b_visual,
                 "avg9bPerItem": round((calls_9b_text + calls_9b_visual) / denom, 4),
                 "calls4bTotal": calls_4b,
@@ -2681,7 +2746,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
         else:
             records = load_records_from_local_store(
-                args.source_store_dir,
+                args.source_store_dir, local_only=True,
                 record_ids=record_ids,
                 dataset=args.dataset,
                 limit=args.limit if args.limit > 0 else None,

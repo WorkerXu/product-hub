@@ -134,12 +134,17 @@ def build_compact_batch_trace(item_result: Mapping[str, Any]) -> dict[str, Any]:
     warnings = extract.get("auditWarnings") if isinstance(extract, Mapping) else None
     compact: dict[str, Any] = {
         "engine": "v4",
-        "routeMethod": route.get("method") if isinstance(route, Mapping) else None,
+        "routeMethod": (route or {}).get("method") or raw_trace.get("routeMethod"),
         "category": item_result.get("category"),
-        "calls": item_result.get("calls") or {},
+        "calls": raw_trace.get("calls") or item_result.get("calls") or {},
         "m2ReleaseId": item_result.get("m2ReleaseId"),
         "m2RuleFilledAttrs": item_result.get("m2RuleFilledAttrs") or [],
     }
+    for key in ("visual", "visualEvidenceDigest", "bindingRuleId", "httpStatus", "warningCount"):
+        if key in raw_trace:
+            compact[key] = raw_trace[key]
+    if "visual" in compact:
+        compact["m2ReleaseDigest"] = item_result.get("m2ReleaseDigest")
     if isinstance(warnings, list) and warnings:
         compact["warningCount"] = len(warnings)
     if item_result.get("status") != "ok":
@@ -147,6 +152,23 @@ def build_compact_batch_trace(item_result: Mapping[str, Any]) -> dict[str, Any]:
         compact["errorType"] = item_result.get("errorType")
         compact["errorMessage"] = item_result.get("errorMessage")
     return compact
+
+
+def _full_visual_trace(result):
+    # Model decisions, unconsumed text and free-form warnings do not belong
+    # in the working ledger. Structured visual replies already live in visual.
+    trace = result["trace"]
+    safe = build_compact_batch_trace(result)
+    for key in ("profileDigests", "visualLatencyMs", "jobId"):
+        if key in trace:
+            safe[key] = trace[key]
+    for stage, keys in (
+        ("route", ("method", "reason", "category", "calls4b", "calls4bImage", "calls4bText")),
+        ("extract", ("terminal", "structuredLocked", "structuredCandidates", "visualEvidence")),
+    ):
+        if stage in trace:
+            safe[stage] = {k: trace[stage][k] for k in keys if k in trace[stage]}
+    return safe
 
 
 def _open_txn_conn(store: ProductIntelStore) -> sqlite3.Connection:
@@ -173,9 +195,11 @@ def _ensure_release_and_declared_groups_conn(
 ) -> None:
     """Persist immutable M2 release snapshot in `pi_v4_release` and optionally seed declared 0-hit groups."""
     existing_rel = conn.execute(
-        "SELECT release_id FROM pi_v4_release WHERE release_id = ?",
+        "SELECT profile_id, release_digest FROM pi_v4_release WHERE release_id = ?",
         (m2_release.release_id,),
     ).fetchone()
+    if existing_rel and tuple(existing_rel) != (profile_id, m2_release.release_digest):
+        raise Conflict("Release identity or digest mismatch")
     if existing_rel is None:
         eff_parent_id = m2_release.parent_release_id
         if eff_parent_id:
@@ -380,6 +404,14 @@ def _commit_single_chunk(
                 store._v4_ensured_totals_profiles.add(profile_id)
 
             if m2_release is not None and checkpoint is None:
+                if m2_release.visual_binding and not allow_maintenance_job_id:
+                    active = conn.execute("""SELECT p.version,p.active_release_id,r.release_digest
+                        FROM pi_profiles p LEFT JOIN pi_v4_release r ON r.release_id=p.active_release_id
+                        AND r.profile_id=p.id WHERE p.id=?""", (profile_id,)).fetchone()
+                    if not active or active[0] != profile_version or (
+                        active[1] and tuple(active)[1:] != (m2_release.release_id, m2_release.release_digest)
+                    ):
+                        raise Conflict("Visual projection requires the current profile and release")
                 rel_cache_key = (profile_id, m2_release.release_id)
                 if seed_declared_groups or rel_cache_key not in store._v4_ensured_releases:
                     _ensure_release_and_declared_groups_conn(
@@ -757,7 +789,8 @@ def _commit_single_chunk(
                         aid = alias_id_by_key[ak]
                         gd["aliasId"] = aid
                         new_alias_set.add(aid)
-                        obs_src = str(gd.get("ruleKind") or "text")
+                        attr = (res.get("attributes") or {}).get(gk[0]) or {}
+                        obs_src = "image" if attr.get("source") == "image" else str(gd.get("ruleKind") or "text")
                         new_obs_map[(gk[0], a_scope, aid)] = obs_src
 
                 old_obs_map = old_obs_by_key.get(ik, {})
@@ -767,8 +800,9 @@ def _commit_single_chunk(
                 # Observation set diff
                 for okey in set(old_obs_map.keys()) - set(new_obs_map.keys()):
                     obs_to_delete.append((profile_id, ik, okey[0], okey[1], okey[2]))
-                for okey in set(new_obs_map.keys()) - set(old_obs_map.keys()):
-                    obs_to_insert.append((profile_id, ik, okey[0], okey[1], okey[2], new_obs_map[okey], now))
+                for okey, source in new_obs_map.items():
+                    if old_obs_map.get(okey) != source:
+                        obs_to_insert.append((profile_id, ik, okey[0], okey[1], okey[2], source, now))
 
                 # Alias hit_count set diff
                 for aid in new_alias_set - old_alias_set:
@@ -963,12 +997,18 @@ def _commit_single_chunk(
                 res = entry["result"]
                 field_texts = entry.get("fieldTexts") or {}
                 images = entry.get("images") or []
+                if "visual" in (res.get("trace") or {}):
+                    images = [ref for ref in images if not str(ref).lower().startswith("data:")]
                 source_revision = entry.get("sourceRevision")
                 input_text = entry.get("inputText")
                 if input_text is None:
                     input_text = "\n".join(f"{k}: {v}" for k, v in field_texts.items())
 
-                trace_obj = build_compact_batch_trace(res) if compact_trace else (res.get("trace") or {})
+                trace_obj = res.get("trace") or {}
+                if compact_trace:
+                    trace_obj = build_compact_batch_trace(res)
+                elif "visual" in trace_obj:
+                    trace_obj = _full_visual_trace(res)
                 rel_id = m2_release.release_id if m2_release is not None else res.get("m2ReleaseId")
 
                 if mode == "upsert_first_failed":
@@ -996,11 +1036,13 @@ def _commit_single_chunk(
                         )
                     )
                 else:
-                    calls = res.get("calls") or {}
-                    img_trig = int(int(calls.get("calls4bImage") or 0) > 0)
+                    calls = trace_obj.get("calls") or res.get("calls") or {}
+                    img_trig = int(bool(calls.get("calls4bImage") or calls.get("calls9bVisual")))
                     routed_cat = str(res.get("category") or "").strip() or None
                     canon_brand = res.get("canonicalBrand") or None
-                    oov_evs = res.get("oovEvidences") or []
+                    oov_evs = entry.get("m1OovEvidences")
+                    if oov_evs is None:
+                        oov_evs = res.get("oovEvidences") or []
                     upsert_ok_rows.append(
                         (
                             op["id"],
@@ -1047,9 +1089,15 @@ def _commit_single_chunk(
                     failed_attempt_rows,
                 )
 
-            if first_failed_rows:
-                conn.executemany(
-                    """
+            # A maintenance projection is not a new extraction attempt.
+            attempt_fields = "" if allow_maintenance_job_id else """
+                    v4_seen_revision = excluded.v4_seen_revision,
+                    v4_seen_digest = excluded.v4_seen_digest,
+                    v4_input_digest = excluded.v4_input_digest,
+                    last_attempt_status = 'completed',
+                    last_attempt_error = NULL,
+                    last_attempt_at = excluded.last_attempt_at,"""
+            first_failed_sql = """
                     INSERT INTO pi_items (
                         id, profile_id, profile_version, item_key, source_dataset, source_record_id,
                         source_revision, input_text, input_images_json, bound_fields_json,
@@ -1077,21 +1125,8 @@ def _commit_single_chunk(
                         last_attempt_error = excluded.last_attempt_error,
                         last_attempt_at = excluded.last_attempt_at,
                         updated_at = excluded.updated_at
-                    """,
-                    first_failed_rows,
-                )
-
-            if upsert_ok_rows:
-                # A maintenance projection is not a new extraction attempt.
-                attempt_fields = "" if allow_maintenance_job_id else """
-                        v4_seen_revision = excluded.v4_seen_revision,
-                        v4_seen_digest = excluded.v4_seen_digest,
-                        v4_input_digest = excluded.v4_input_digest,
-                        last_attempt_status = 'completed',
-                        last_attempt_error = NULL,
-                        last_attempt_at = excluded.last_attempt_at,"""
-                conn.executemany(
-                    f"""
+                    """
+            success_sql = f"""
                     INSERT INTO pi_items (
                         id, profile_id, profile_version, item_key, source_dataset, source_record_id,
                         source_revision, input_text, input_images_json, bound_fields_json,
@@ -1125,9 +1160,21 @@ def _commit_single_chunk(
                         last_success_release_id = excluded.last_success_release_id,
                         {attempt_fields}
                         updated_at = excluded.updated_at
-                    """,
-                    upsert_ok_rows,
-                )
+                    """
+            if first_failed_rows and upsert_ok_rows:
+                # Preserve first-insert order for mixed outcome batches as well.
+                # Each item already has one final operation in source order.
+                failures = iter(first_failed_rows)
+                successes = iter(upsert_ok_rows)
+                for op in final_op_by_key.values():
+                    if op["mode"] == "upsert_first_failed":
+                        conn.execute(first_failed_sql, next(failures))
+                    elif op["mode"] != "update_failed_attempt_only":
+                        conn.execute(success_sql, next(successes))
+            elif first_failed_rows:
+                conn.executemany(first_failed_sql, first_failed_rows)
+            elif upsert_ok_rows:
+                conn.executemany(success_sql, upsert_ok_rows)
 
             if checkpoint is not None:
                 progress = v4_checkpoint.advance(conn, checkpoint, state, chunk_items, utc_now_iso())

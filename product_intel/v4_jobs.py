@@ -82,7 +82,8 @@ def extraction_config(compiled, *, models, request, images):
         config.update(
             visualContractDigest=compiled.visual_contract.digest,
             visualCompletion=visual_protocol(compiled),
-            fieldContractsDigest=digest(compiled.bindings_by_dataset),
+            fieldContractsDigest=digest([compiled.bindings_by_dataset,
+                                         [compiled.rule_bindings[k] for k in sorted(compiled.rule_bindings)]]),
             routeTemplateDigest=digest(build_v4_route_prompt_and_schema(compiled)),
             textTemplateDigests={
                 cat: digest(build_v4_text_extract_prompt_and_schema(branch, branch.effective_attrs))
@@ -370,6 +371,7 @@ def successor(conn, job_id, config):
     verify_owner(conn, job_id, params, cursor)
     next_id = new_id()
     params.pop("attempts", None)
+    params.pop("requestCounts", None)
     params.update(attemptCount=0, failures=0)
     cursor.pop("reason", None)
     insert_job(conn, next_id, params, cursor, parent=job_id)

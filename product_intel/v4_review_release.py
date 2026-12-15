@@ -617,14 +617,15 @@ def _find_affected_item_keys_conn(
                     affected.add(ik)
                     breakdown["fromRuleOovScan"] += 1
 
-    # Path 2b: Bound-field scan for added/modified rules (plus conflict-unblock removed rules)
+    # Scan bound fields even when the currently projected slot is occupied by
+    # an image. A withdrawn alias may also unblock a previously masked image.
     # Indexed by (profile_id, routed_category, canonical_brand) to catch prior MISSING / dual-slot items.
     field_scan_rules: list[Any] = list(add_rules)
     if rem_rules:
         seen_fkeys = {(r.attr_code, r.alias_scope_key, r.normalized_surface) for r in field_scan_rules}
         for r in rem_rules:
             # Removing a rule can unblock a competing rule in target_release that previously abstained on conflict
-            if (r.attr_code, r.brand_scope) in target_release.rules_by_attr_brand or (
+            if target_release.visual_binding or (r.attr_code, r.brand_scope) in target_release.rules_by_attr_brand or (
                 r.attr_code,
                 "",
             ) in target_release.rules_by_attr_brand:
@@ -1256,7 +1257,7 @@ def _execute_in_place_recompute(
                         SELECT id, item_key, source_dataset, source_record_id, source_revision,
                                input_text, input_images_json, bound_fields_json, oov_evidences_json,
                                routed_category, attributes_json, groups_json, matched_node_path_json,
-                               trace_json, content_hash, last_attempt_status, last_attempt_error, last_attempt_at
+                               trace_json, content_hash, image_triggered, last_attempt_status, last_attempt_error, last_attempt_at
                         FROM pi_items
                         WHERE profile_id = ? AND item_key IN ({ph})
                         ORDER BY item_key ASC
@@ -1275,6 +1276,7 @@ def _execute_in_place_recompute(
                     chunk_entries.append(
                         {
                             "result": new_res,
+                            "m1OovEvidences": _safe_json_loads(irow["oov_evidences_json"], []) if compiled.visual_contract else None,
                             "fieldTexts": field_texts,
                             "images": images if isinstance(images, list) else [],
                             "inputText": input_text,
@@ -1719,13 +1721,33 @@ def _prepare(conn, store, pid, mode, base, target, candidate_ids, snapshot, *, l
     return compiled, prior, dest, cands, audit, _safe_json_loads(params, {})
 
 
-def restore_m1_entry(row, binding):
+def restore_m1_entry(row, binding=None, *, compiled=None):
     """Use the stored M1 evidence, including original slots displaced by M2."""
     fields = _safe_json_loads(row["bound_fields_json"], None)
     if not isinstance(fields, dict) or (not fields and str(row["input_text"] or "").strip()):
         raise ReviewValidationError("missing_bound_fields", "Missing bound_fields_json for " + row["item_key"])
     persisted = _safe_json_loads(row["attributes_json"], {})
     ds = row["source_dataset"] or ""
+    trace = _safe_json_loads(row["trace_json"], {})
+    if compiled:
+        binding = compiled.binding_for(ds, trace.get("bindingRuleId"))
+    plan = trace.get("visual")
+    if plan:
+        slots = {}
+        for code, decision in plan["slots"].items():
+            slots[code] = {k: v for k, v in decision.items() if k not in ("applied", "projectionReason")}
+        trace["visual"] = dict(plan, slots=slots)
+        if _sha256_json(trace["visual"]) != trace.get("visualEvidenceDigest"):
+            raise ReviewValidationError("visual_evidence_digest_mismatch")
+    elif trace.get("visualEvidenceDigest") or any(
+        isinstance(v, dict) and v.get("source") == "image" for v in persisted.values()
+    ):
+        raise ReviewValidationError("missing_visual_evidence")
+    if "calls" not in trace:
+        route = trace.get("route") or {}
+        trace["calls"] = {k: route[k] for k in ("calls4b", "calls4bImage", "calls4bText") if k in route}
+        if "image_triggered" in row.keys() and row["image_triggered"]:
+            trace["calls"].setdefault("calls4bImage", 1)
     data = dict(
         recordId=row["source_record_id"] or "",
         sourceDataset=ds,
@@ -1736,14 +1758,14 @@ def restore_m1_entry(row, binding):
         oovEvidences=_safe_json_loads(row["oov_evidences_json"], []),
         matchedNodePath=_safe_json_loads(row["matched_node_path_json"], []),
         contentHash=row["content_hash"] or "",
-        trace=_safe_json_loads(row["trace_json"], {}),
+        calls={}, trace=trace,
     )
     return dict(result=data, fieldTexts=fields, binding=binding,
                 images=_safe_json_loads(row["input_images_json"], []))
 
 
 def _regroup(row, compiled, release):
-    entry = restore_m1_entry(row, compiled.bindings_by_dataset.get(row["source_dataset"]))
+    entry = restore_m1_entry(row, compiled=compiled)
     fields = entry["fieldTexts"]
     persisted = _safe_json_loads(row["attributes_json"], {})
     result = apply_v4_m2_grouping(
@@ -2046,11 +2068,27 @@ def _extract_canonical_db_state(db_path: Path, profile_id: str) -> dict[str, Any
             if adj > 0:
                 totals[tk] = adj
 
+        aliases = hashlib.sha256()
+        for row in conn.execute("""
+            SELECT a.attr_code, a.scope_key, a.normalized_alias, g.group_code,
+                   a.hit_count, o.item_key, o.source
+            FROM pi_attr_aliases a JOIN pi_attr_groups g ON g.id=a.group_id
+            JOIN pi_item_observations o ON o.alias_id=a.id AND o.profile_id=a.profile_id
+            WHERE a.profile_id=? ORDER BY a.attr_code,a.scope_key,a.normalized_alias,o.item_key
+        """, (profile_id,)):
+            aliases.update(_canonical_json(tuple(row)).encode())
+
     return {
+        "aliases": aliases.hexdigest(),
         "groupsMeta": groups_meta,
         "membersByGroupKey": {k: sorted(v) for k, v in members_by_gkey.items()},
         "totals": totals,
     }
+
+
+def _logical_groups(groups):
+    return [(g["attrCode"], g.get("scopeKey"), g.get("groupCode"), g.get("normalizedAlias"))
+            for g in _iter_group_entries_flat(groups)]
 
 
 def verify_release_equivalence_against_full_rebuild(
@@ -2069,23 +2107,27 @@ def verify_release_equivalence_against_full_rebuild(
     - A10 = 0 drift / 0 conflicts on BOTH databases.
     """
     profile_id = compiled.profile_id
-    # Read all items from the live DB at current watermark
-    with closing(store._open_readonly_conn()) as rconn:
+    # Stream the effective snapshots in one read transaction. Original input,
+    # M1 slots and per-image evidence may be much larger than the group index.
+    if not 1 <= max_chunk_size <= DEFAULT_MAX_CHUNK_SIZE:
+        raise ValueError("Invalid rebuild chunk size")
+    watermark_count = 0
+    with (closing(store._open_readonly_conn()) as rconn,
+          tempfile.TemporaryDirectory(prefix="v4_m2_equiv_rebuild_") as td):
+        rconn.execute("BEGIN")
         item_rows = rconn.execute(
             """
             SELECT item_key, source_dataset, source_record_id, source_revision,
                    input_text, input_images_json, bound_fields_json, oov_evidences_json,
                    routed_category, attributes_json, matched_node_path_json, trace_json,
-                   content_hash, status, last_success_release_id
+                   content_hash, status, last_success_release_id, image_triggered, groups_json
             FROM pi_items
             WHERE profile_id = ? AND item_key IS NOT NULL AND item_key != ''
               AND (LOWER(COALESCE(status, 'completed')) IN ('completed', 'ok') OR last_success_release_id IS NOT NULL)
             ORDER BY item_key ASC
             """,
             (profile_id,),
-        ).fetchall()
-
-    with tempfile.TemporaryDirectory(prefix="v4_m2_equiv_rebuild_") as td:
+        )
         fresh_store = ProductIntelStore(Path(td))
         # Create minimal matching profile row in fresh_store so foreign keys match
         now = utc_now_iso()
@@ -2099,59 +2141,41 @@ def verify_release_equivalence_against_full_rebuild(
                 (profile_id, compiled.profile_name, compiled.profile_version, now, now),
             )
 
-        rebuilt_entries: list[dict[str, Any]] = []
-        for irow in item_rows:
-            field_texts = _safe_json_loads(irow["bound_fields_json"], {})
-            images = _safe_json_loads(irow["input_images_json"], [])
-            oov_evs = _safe_json_loads(irow["oov_evidences_json"], [])
-            persisted_attrs = _safe_json_loads(irow["attributes_json"], {})
-            node_path = _safe_json_loads(irow["matched_node_path_json"], [])
-            trace_obj = _safe_json_loads(irow["trace_json"], {})
-            ds = str(irow["source_dataset"] or "")
-            binding = compiled.bindings_by_dataset.get(ds) if ds else None
-
-            base_res = {
-                "recordId": str(irow["source_record_id"] or ""),
-                "sourceDataset": ds,
-                "status": "ok",
-                "category": str(irow["routed_category"] or ""),
-                "attributes": restore_m1_base_attributes(
-                    persisted_attrs if isinstance(persisted_attrs, Mapping) else {}
-                ),
-                "groups": {},
-                "oovEvidences": oov_evs if isinstance(oov_evs, list) else [],
-                "matchedNodePath": node_path if isinstance(node_path, list) else [],
-                "contentHash": str(irow["content_hash"] or ""),
-                "trace": trace_obj if isinstance(trace_obj, dict) else {},
-            }
-            grouped = apply_v4_m2_grouping(
-                compiled=compiled,
-                m2_release=target_release,
-                item_result=base_res,
-                field_texts=field_texts if isinstance(field_texts, dict) else {},
-                binding=binding,
+        diffs: list[str] = []
+        while True:
+            batch = item_rows.fetchmany(max_chunk_size)
+            if not batch and watermark_count:
+                break
+            rebuilt_entries = []
+            for irow in batch:
+                entry = restore_m1_entry(irow, compiled=compiled)
+                grouped = apply_v4_m2_grouping(
+                    compiled=compiled, m2_release=target_release, item_result=entry["result"],
+                    field_texts=entry["fieldTexts"], binding=entry["binding"],
+                )
+                if compiled.visual_contract:
+                    stored_trace = _safe_json_loads(irow["trace_json"], {})
+                    calls = grouped["trace"].get("calls", {})
+                    used = bool(calls.get("calls4bImage") or calls.get("calls9bVisual"))
+                    stored_groups = _safe_json_loads(irow["groups_json"], {})
+                    if (grouped["attributes"] != _safe_json_loads(irow["attributes_json"], {})
+                            or _logical_groups(grouped["groups"]) != _logical_groups(stored_groups)
+                            or grouped["trace"].get("visual") != stored_trace.get("visual")
+                            or used != bool(irow["image_triggered"])):
+                        diffs.append("projection_diff:" + irow["item_key"])
+                rebuilt_entries.append(dict(
+                    result=grouped, fieldTexts=entry["fieldTexts"], images=entry["images"],
+                    inputText=irow["input_text"] or "", sourceRevision=irow["source_revision"],
+                    itemKey=irow["item_key"],
+                ))
+            commit_v4_chunk(
+                fresh_store, profile_id=profile_id, profile_version=compiled.profile_version,
+                items=rebuilt_entries, m2_release=target_release, compact_trace=True,
+                seed_declared_groups=watermark_count == 0, max_chunk_size=max_chunk_size,
             )
-            rebuilt_entries.append(
-                {
-                    "result": grouped,
-                    "fieldTexts": field_texts if isinstance(field_texts, dict) else {},
-                    "images": images if isinstance(images, list) else [],
-                    "inputText": str(irow["input_text"] or ""),
-                    "sourceRevision": irow["source_revision"],
-                    "itemKey": str(irow["item_key"]),
-                }
-            )
-
-        commit_v4_chunk(
-            fresh_store,
-            profile_id=profile_id,
-            profile_version=compiled.profile_version,
-            items=rebuilt_entries,
-            m2_release=target_release,
-            compact_trace=True,
-            seed_declared_groups=True,
-            max_chunk_size=max_chunk_size,
-        )
+            watermark_count += len(batch)
+            if len(batch) < max_chunk_size:
+                break
         fresh_store.close_v4_writer(checkpoint_truncate=True)
 
         inc_state = _extract_canonical_db_state(store.db_path, profile_id)
@@ -2160,7 +2184,8 @@ def verify_release_equivalence_against_full_rebuild(
         a10_inc = score_a10(export_ledger_snapshot_from_sqlite(store.db_path, profile_id=profile_id))
         a10_full = score_a10(export_ledger_snapshot_from_sqlite(fresh_store.db_path, profile_id=profile_id))
 
-    diffs: list[str] = []
+    if inc_state["aliases"] != full_state["aliases"]:
+        diffs.append("alias_or_observation_diff")
     if inc_state["groupsMeta"] != full_state["groupsMeta"]:
         inc_keys = set(inc_state["groupsMeta"].keys())
         full_keys = set(full_state["groupsMeta"].keys())
@@ -2184,10 +2209,10 @@ def verify_release_equivalence_against_full_rebuild(
     if inc_state["totals"] != full_state["totals"]:
         diffs.append(f"totals_diff:inc={inc_state['totals']} vs full={full_state['totals']}")
     a10_inc_ok = (a10_inc.get("status") == "pass" and int(a10_inc.get("drift_groups") or 0) == 0) or (
-        len(item_rows) == 0 and len(inc_state["groupsMeta"]) == 0 and int(a10_inc.get("drift_groups") or 0) == 0
+        watermark_count == 0 and len(inc_state["groupsMeta"]) == 0 and int(a10_inc.get("drift_groups") or 0) == 0
     )
     a10_full_ok = (a10_full.get("status") == "pass" and int(a10_full.get("drift_groups") or 0) == 0) or (
-        len(item_rows) == 0 and len(full_state["groupsMeta"]) == 0 and int(a10_full.get("drift_groups") or 0) == 0
+        watermark_count == 0 and len(full_state["groupsMeta"]) == 0 and int(a10_full.get("drift_groups") or 0) == 0
     )
     if not a10_inc_ok:
         diffs.append(f"a10_incremental_failed:{a10_inc}")
@@ -2196,7 +2221,7 @@ def verify_release_equivalence_against_full_rebuild(
 
     return {
         "equivalent": len(diffs) == 0,
-        "itemWatermarkCount": len(item_rows),
+        "itemWatermarkCount": watermark_count,
         "incrementalGroupCount": len(inc_state["groupsMeta"]),
         "fullRebuildGroupCount": len(full_state["groupsMeta"]),
         "diffCount": len(diffs),

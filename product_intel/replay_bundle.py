@@ -114,6 +114,7 @@ class RecordReplayContext:
     _staged_blobs: dict[str, _StagedBlob] = field(default_factory=dict)
     _staged_events: list[RecordedEvent] = field(default_factory=list)
     committed: bool = False
+    visual_attempt: int | None = None
 
     # Replay-mode cursor
     _replay_events: list[RecordedEvent] = field(default_factory=list)
@@ -161,6 +162,8 @@ class RecordReplayContext:
             attempt_seq=aseq,
             payload=dict(payload),
         )
+        if self.visual_attempt is not None:
+            self.bundle.save_visual_event(self, ev)
         self._staged_events.append(ev)
         return ev
 
@@ -290,6 +293,10 @@ class ReplayBundle:
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self.manifest: dict[str, Any] = {}
+        self.visual_run: dict[str, Any] | None = None
+        self.visual_run_key = None
+        self.visual_run_digest = None
+        self.sealed = False
         self.format_version: str = REPLAY_BUNDLE_FORMAT_VERSION
 
         if self.read_only:
@@ -297,9 +304,18 @@ class ReplayBundle:
                 raise ReplayIntegrityError(f"Replay bundle file does not exist: {self.db_path}")
             self._open_ro()
             if verify_on_open:
-                self.verify_integrity()
+                try:
+                    self.verify_integrity()
+                except Exception:
+                    self.close()
+                    raise
         else:
             self._ensure_initialized_rw()
+            pending = self._read_manifest_dict(self._open_rw()).get("visual_run")
+            if pending:
+                self.sealed = bool(self._open_rw().execute("SELECT sealed FROM bundle_manifest WHERE id=1").fetchone()[0])
+                self.visual_run = pending
+                self.visual_run_digest = sha256_json(pending)
 
     @classmethod
     def open_readonly(
@@ -319,6 +335,25 @@ class ReplayBundle:
         shared_blob_dirs: list[str | Path] | None = None,
     ) -> ReplayBundle:
         return cls(path, mode="record", shared_blob_dirs=shared_blob_dirs, verify_on_open=False)
+
+    def resume_visual_recording(self, destination: str | Path) -> ReplayBundle:
+        """Fork a verified partial recording without changing its original seal."""
+        if not self.read_only:
+            raise ReplayIntegrityError("Resume requires a read-only source")
+        self.verify_integrity()
+        if "visual_run" not in self.manifest or not self.manifest.get("extra", {}).get("partial"):
+            raise ReplayIntegrityError("Expected a partial visual recording")
+        db, _ = resolve_bundle_db_path(destination)
+        db.parent.mkdir(parents=True, exist_ok=True)
+        db.touch(exist_ok=False)
+        target = sqlite3.connect(db)
+        try:
+            with self._lock, target:
+                self._open_ro().backup(target)
+                target.execute("UPDATE bundle_manifest SET sealed=0,bundle_sha256='' WHERE id=1")
+        finally:
+            target.close()
+        return ReplayBundle.open_for_record(destination, shared_blob_dirs=self.shared_blob_dirs)
 
     def _open_rw(self) -> sqlite3.Connection:
         if self._conn is not None:
@@ -498,6 +533,107 @@ class ReplayBundle:
             raise ReplayIntegrityError("Corrupt manifest_json in replay bundle: expected JSON object.")
         return obj
 
+    def bind_visual_run(self, contract):
+        """Bind the v2 writer or check a frozen v4.2 protocol before the first request."""
+        with self._lock:
+            if self.visual_run is not None:
+                if self.visual_run != contract:
+                    raise ReplayIntegrityError("Visual recording contract changed")
+                return
+            if self.read_only:
+                frozen = self.manifest.get("visual_run")
+                if (not self.sealed or self.manifest.get("extra", {}).get("partial")
+                        or (frozen is not None and frozen != contract)):
+                    raise ReplayIntegrityError("Unsealed or incompatible visual replay")
+                for key in ("config_digest", "prompt_digest", "models", "switches", "prep_params"):
+                    if contract[key] != self.manifest.get(key):
+                        raise ReplayIntegrityError(f"Visual replay mismatch: {key}")
+            else:
+                conn = self._open_rw()
+                if conn.execute("SELECT sealed FROM bundle_manifest WHERE id=1").fetchone()[0]:
+                    raise ReplayIntegrityError("Cannot append to a sealed visual bundle")
+                with conn:
+                    conn.execute("""CREATE TABLE IF NOT EXISTS visual_attempts(
+                        record_id TEXT, attempt_id INTEGER, input_json TEXT, protocol_sha256 TEXT,
+                        started_at TEXT, receipts_json TEXT DEFAULT '{}', semantic_json TEXT, finished_at TEXT,
+                        PRIMARY KEY(record_id,attempt_id))""")
+                    prior = conn.execute("SELECT protocol_sha256 FROM visual_attempts LIMIT 1").fetchone()
+                    if prior and prior[0] != sha256_json(contract):
+                        raise ReplayIntegrityError("Cannot mix visual recording protocols")
+                    if not prior and conn.execute("SELECT 1 FROM record_commits LIMIT 1").fetchone():
+                        raise ReplayIntegrityError("Cannot mix old and new recordings")
+                    pending = self._read_manifest_dict(conn)
+                    pending["visual_run"] = contract
+                    conn.execute("UPDATE bundle_manifest SET manifest_json=?,manifest_sha256=? WHERE id=1",
+                                 (canonical_json_dumps(pending), sha256_json(pending)))
+            self.visual_run = contract
+            self.visual_run_digest = sha256_json(contract)
+
+    def _begin_visual_attempt(self, ctx):
+        with self._lock, self._open_rw() as conn:
+            attempt = conn.execute("SELECT COALESCE(MAX(attempt_id),0)+1 FROM visual_attempts WHERE record_id=?",
+                                   (ctx.record_id,)).fetchone()[0]
+            conn.execute("""INSERT INTO visual_attempts
+                (record_id,attempt_id,input_json,protocol_sha256,started_at) VALUES(?,?,?,?,?)""",
+                (ctx.record_id, attempt, preserve_order_json_dumps(ctx.input_record),
+                 self.visual_run_digest, _utc_now_iso()))
+            ctx.visual_attempt = attempt
+
+    def save_visual_receipt(self, ctx, step, receipt):
+        if ctx.visual_attempt is None:
+            return
+        with self._lock, self._open_rw() as conn:
+            conn.execute("""UPDATE visual_attempts SET receipts_json=json_set(receipts_json,?,json(?))
+                WHERE record_id=? AND attempt_id=?""",
+                ("$." + step, canonical_json_dumps(receipt), ctx.record_id, ctx.visual_attempt))
+
+    @staticmethod
+    def _save_blobs(conn, ctx, now):
+        for blob in ctx._staged_blobs.values():
+            if sha256_bytes(blob.data) != blob.sha256:
+                raise ReplayIntegrityError("Staged blob SHA-256 mismatch")
+            conn.execute("""INSERT OR IGNORE INTO media_blobs
+                (sha256, byte_len, mime_type, data, created_at) VALUES(?,?,?,?,?)""",
+                (blob.sha256, len(blob.data), blob.mime_type, sqlite3.Binary(blob.data), now))
+
+    def save_visual_event(self, ctx, event):
+        # A process kill between steps must leave an unselected prefix and its media.
+        now = _utc_now_iso()
+        with self._lock, self._open_rw() as conn:
+            if event.event_kind == "image":
+                self._save_blobs(conn, ctx, now)
+            conn.execute("""INSERT INTO record_events
+                (record_id,attempt_id,event_seq,event_kind,logical_call,attempt_seq,payload_json,created_at)
+                VALUES(?,?,?,?,?,?,?,?)""",
+                (ctx.record_id, ctx.visual_attempt, event.event_seq, event.event_kind, event.logical_call,
+                 event.attempt_seq, canonical_json_dumps(event.payload), now))
+
+    @staticmethod
+    def _visual_history_digest(conn):
+        history = hashlib.sha256()
+        for table in ("visual_attempts", "record_events"):
+            for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid"):
+                history.update(canonical_json_dumps(list(row)).encode())
+        return history.hexdigest()
+
+    def check_visual_input(self, rid, actual):
+        with self._lock:
+            row = self._open_ro().execute("SELECT record_json FROM input_snapshots WHERE record_id=?", (rid,)).fetchone()
+        if not row:
+            raise ReplayIntegrityError("Missing visual input")
+
+        def canonical(record):
+            # Source field order is semantic. Cache reference object order is not.
+            return (record.get("id"), record.get("datasetName"), record.get("ruleId") or None,
+                    preserve_order_json_dumps(record.get("payload")), record.get("text") or "",
+                    record.get("images") or [], record.get("effectiveImages"), record.get("cacheRefs") or [],
+                    _normalize_expected_image_sha256_map(record.get("expectedImageSha256ByIndex")))
+        original = json.loads(row[0])
+        if original.get("effectiveBinding") and original["effectiveBinding"] != actual.get("effectiveBinding"):
+            raise ReplayInputConflictError(f"Visual binding mismatch for {rid}")
+        if canonical(original) != canonical(actual):
+            raise ReplayInputConflictError(f"Visual input mismatch for {rid}")
+
     def _compute_bundle_digest(
         self,
         conn: sqlite3.Connection,
@@ -596,8 +732,9 @@ class ReplayBundle:
             except json.JSONDecodeError as exc:
                 raise ReplayIntegrityError(f"Corrupt manifest_json in replay bundle: {exc}") from exc
             self.manifest = manifest
+            visual = "visualCompletion" in (manifest.get("switches") or {}) or "visual_run" in manifest
 
-            commits = conn.execute("SELECT * FROM record_commits ORDER BY record_id ASC").fetchall()
+            commits = conn.execute("SELECT * FROM record_commits ORDER BY record_id ASC")
             committed_ids: set[str] = set()
             referenced_blobs: set[str] = set()
 
@@ -606,6 +743,8 @@ class ReplayBundle:
                 aid = int(c["attempt_id"])
                 if str(c["status"]) != "committed":
                     raise ReplayIntegrityError(f"Record '{rid}' is not committed (status={c['status']!r}).")
+                if visual and sha256_bytes(c["semantic_result_json"].encode()) != c["result_digest"]:
+                    raise ReplayIntegrityError(f"Semantic result digest mismatch for {rid}")
                 committed_ids.add(rid)
                 ev_rows = conn.execute(
                     """
@@ -654,7 +793,7 @@ class ReplayBundle:
                 self.read_blob_verified(bsha)
 
             # Verify all media_blobs rows stored in DB aren't corrupted
-            for brow in conn.execute("SELECT sha256, byte_len, data FROM media_blobs").fetchall():
+            for brow in conn.execute("SELECT sha256, byte_len, data FROM media_blobs"):
                 bdata = bytes(brow["data"])
                 b_actual = sha256_bytes(bdata)
                 if b_actual != str(brow["sha256"]) or len(bdata) != int(brow["byte_len"]):
@@ -674,6 +813,19 @@ class ReplayBundle:
 
             # Verify expected_record_ids if sealed
             sealed = bool(mrow["sealed"])
+            self.sealed = sealed
+            if visual:
+                expected = manifest.get("expected_record_ids") or []
+                inputs = {row[0] for row in conn.execute("SELECT record_id FROM input_snapshots")}
+                if (not sealed or len(expected) != len(set(expected)) or set(expected) != committed_ids
+                        or inputs != committed_ids or manifest.get("expected_record_count") != len(expected)):
+                    raise ReplayIntegrityError("Visual replay requires a complete sealed input and commit set")
+                if "visual_run" in manifest:
+                    if self._visual_history_digest(conn) != manifest.get("visual_history_sha256"):
+                        raise ReplayIntegrityError("Visual attempt history mismatch")
+                elif conn.execute("""SELECT 1 FROM record_events e LEFT JOIN record_commits c
+                        USING(record_id,attempt_id) WHERE c.record_id IS NULL LIMIT 1""").fetchone():
+                    raise ReplayIntegrityError("Unsealed extra attempts in legacy visual recording")
             if sealed:
                 exp_ids = [str(x) for x in (manifest.get("expected_record_ids") or [])]
                 missing_commits = [rid for rid in exp_ids if rid not in committed_ids]
@@ -822,17 +974,8 @@ class ReplayBundle:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 # 1. Persist all staged media blobs FIRST (SHA-256 deduplicated)
-                for blob in ctx._staged_blobs.values():
-                    actual_sha = sha256_bytes(blob.data)
-                    if actual_sha != blob.sha256:
-                        raise ReplayIntegrityError(f"Staged blob SHA-256 mismatch before commit: {blob.sha256}")
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO media_blobs (sha256, byte_len, mime_type, data, created_at)
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (blob.sha256, len(blob.data), blob.mime_type, sqlite3.Binary(blob.data), now),
-                    )
+                if ctx.visual_attempt is None:
+                    self._save_blobs(conn, ctx, now)
 
                 # 2. Persist frozen input snapshot preserving exact original field order
                 if ctx.input_record is not None:
@@ -865,7 +1008,7 @@ class ReplayBundle:
                     int(prev["max_aid"]) if (prev is not None and prev["max_aid"] is not None) else 0,
                     int(prev_commit["attempt_id"]) if prev_commit is not None else 0,
                 )
-                attempt_id = max_prev + 1
+                attempt_id = ctx.visual_attempt or max_prev + 1
 
                 img_cnt = 0
                 llm_cnt = 0
@@ -874,6 +1017,8 @@ class ReplayBundle:
                         img_cnt += 1
                     elif ev.event_kind == "llm":
                         llm_cnt += 1
+                    if ctx.visual_attempt is not None:
+                        continue
                     conn.execute(
                         """
                         INSERT INTO record_events (
@@ -892,6 +1037,10 @@ class ReplayBundle:
                             now,
                         ),
                     )
+
+                if ctx.visual_attempt is not None:
+                    conn.execute("""UPDATE visual_attempts SET semantic_json=?,finished_at=?
+                        WHERE record_id=? AND attempt_id=?""", (sem_json, now, ctx.record_id, attempt_id))
 
                 # 4. Atomically commit completion marker LAST
                 conn.execute(
@@ -942,7 +1091,12 @@ class ReplayBundle:
         if self.read_only:
             raise ReplayIntegrityError("Cannot seal a read-only replay bundle.")
         now = _utc_now_iso()
-        exp_list = list(dict.fromkeys(str(x) for x in expected_record_ids))
+        exp_list = [str(x) for x in expected_record_ids]
+        if self.visual_run and self.sealed:
+            raise ReplayIntegrityError("Cannot reseal an existing visual bundle")
+        if self.visual_run and len(exp_list) != len(set(exp_list)):
+            raise ReplayIntegrityError("Duplicate visual record IDs")
+        exp_list = list(dict.fromkeys(exp_list))
         with self._lock:
             conn = self._open_rw()
             committed_set = {
@@ -978,6 +1132,15 @@ class ReplayBundle:
                 "bundle_digest_version": 2,
                 "sealed_at": now,
             }
+            if self.visual_run:
+                if set(exp_list) != committed_set:
+                    raise ReplayIntegrityError("Unexpected visual records")
+                for key in ("config_digest", "prompt_digest", "models", "switches", "prep_params"):
+                    if manifest_obj[key] and manifest_obj[key] != self.visual_run[key]:
+                        raise ReplayIntegrityError(f"Inconsistent visual manifest: {key}")
+                    manifest_obj[key] = self.visual_run[key]
+                manifest_obj["visual_run"] = self.visual_run
+                manifest_obj["visual_history_sha256"] = self._visual_history_digest(conn)
             if extra:
                 manifest_obj["extra"] = extra
 
@@ -1009,6 +1172,7 @@ class ReplayBundle:
                 pass
 
             self.manifest = manifest_obj
+            self.sealed = True
             return {
                 "format_version": REPLAY_BUNDLE_FORMAT_VERSION,
                 "manifest_sha256": msha,
@@ -1053,6 +1217,13 @@ class ReplayBundle:
                 expected_image_sha256_by_index=exp_img_shas,
             )
 
+        if self.visual_run:
+            if self.read_only:
+                self.check_visual_input(rid, input_record)
+            elif self.sealed:
+                raise ReplayIntegrityError("Cannot append to a sealed visual bundle")
+            else:
+                self._begin_visual_attempt(ctx)
         token = _ACTIVE_REPLAY_CONTEXT.set(ctx)
         try:
             yield ctx

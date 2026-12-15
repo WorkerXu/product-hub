@@ -2492,7 +2492,7 @@ def mine_candidates_from_store_items(
                     f"""
                     SELECT source_dataset, source_record_id, source_revision, routed_category,
                            canonical_brand, attributes_json, groups_json, oov_evidences_json,
-                           bound_fields_json, input_images_json, content_hash
+                           bound_fields_json, input_images_json, content_hash, trace_json
                     FROM pi_items
                     WHERE profile_id = ?
                       AND (LOWER(COALESCE(status, 'completed')) IN ('completed', 'ok') OR last_success_release_id IS NOT NULL)
@@ -2521,7 +2521,8 @@ def mine_candidates_from_store_items(
                     images = json.loads(row["input_images_json"] or "[]")
                     attrs = json.loads(row["attributes_json"] or "{}")
                     oov_evs = json.loads(row["oov_evidences_json"] or "[]")
-                    binding = compiled.bindings_by_dataset.get(ds) if ds else None
+                    trace = json.loads(row["trace_json"] or "{}")
+                    binding = compiled.binding_for(ds, trace.get("bindingRuleId"))
 
                     # Re-apply current release grouping over lossless M1 base attributes if release differs
                     base_res = {

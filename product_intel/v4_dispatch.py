@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from time import monotonic
 
 import httpx
@@ -12,8 +11,9 @@ import httpx
 from . import v4_attempts as attempts, v4_jobs as jobs
 from .image_prep import acquire_and_prepare_image
 from .model_client import ModelClient, ModelTruncationError
-from .replay_bundle import current_logical_call
+from .replay_bundle import current_logical_call, get_active_replay_context
 from .replay_errors import ModelClientError, ReplayError
+from .v4_profile import scoped_profile
 from .v4_engine import _extract_single_v4_m1, v4_input
 from .v4_fault_injection import fault_record_scope
 from .v4_review_vote import DEFAULT_MODEL_4B, DEFAULT_MODEL_9B
@@ -38,24 +38,6 @@ def auto_scope(binding, bindings):
         if rules:
             scope["excludeRules"] = rules
     return scope
-
-
-def scoped_profile(profile, scope):
-    """Substitute the effective binding in both M1 and its precompiled route index."""
-    ds = scope["datasetName"]
-    original = profile.bindings_by_dataset.get(ds, {})
-    if "textFields" not in scope:
-        return profile
-    text, images = scope["textFields"], scope["imageFields"]
-    binding = dict(original, datasetName=ds, textFields=text, imageFields=images, ruleId=scope["ruleId"])
-    if original == binding:
-        return profile
-    route = profile.compiled_route
-    if route and ds in route.bindings_meta:
-        meta = replace(route.bindings_meta[ds], text_fields=tuple(text), image_fields=tuple(images),
-                       image_fields_set=frozenset(images))
-        route = replace(route, bindings_meta={**route.bindings_meta, ds: meta})
-    return replace(profile, bindings_by_dataset={**profile.bindings_by_dataset, ds: binding}, compiled_route=route)
 
 
 def model_contract(settings):
@@ -127,9 +109,11 @@ class Resources:
 
     def client(self, settings):
         if self.model is None or self.model.settings != settings:
+            bundle = self.model.replay_bundle if self.model else None
             if self.model:
                 self.retired.append(self.model)
-            self.model = ModelClient(settings, transport=self.service._transport, pool_transport=True)
+            self.model = ModelClient(settings, transport=self.service._transport, pool_transport=True,
+                                     replay_bundle=bundle)
         if self.images is None:
             self.images = httpx.AsyncClient(transport=self.service._transport, follow_redirects=True, trust_env=False)
         return self.model
@@ -196,33 +180,55 @@ class ItemClient:
         self.pool = resources
         self.client = client
         self.run, self.pos = run, pos
-        self.generation = generation
+        self.generation = resources.generation if generation is None else generation
         self.store = resources.service.store
         self.replay_bundle = client.replay_bundle
         self.replay_mode = client.replay_mode
+        self.dispatched = set()
+        self.settings = getattr(client, "settings", None)
 
     def has_secondary_model(self):
         return self.client.has_secondary_model()
 
     def register(self, step, role, request_digest, origin="model"):
+        if step in self.dispatched:
+            raise jobs.Conflict("Duplicate request step")
         if self.pool.outage or self.generation != self.pool.generation:
             raise jobs.Conflict("Endpoint interrupted")
+        self.dispatched.add(step)
         if self.run:
             p = self.pos
             redo = None
             if p.prior_failure and p.prior_failure["inputDigest"] == p.input_digest:
                 redo = p.prior_failure["references"].get(step)
-            return attempts.register(self.store, self.run, position=p.after, step=step, ordinal=1,
-                                     item_key=p.key, revision=p.revision, input_digest=p.input_digest,
-                                     role=role, request_digest=request_digest, origin=origin, record_id=p.rid,
-                                     redo_of=redo)
+            receipt = attempts.register(
+                self.store, self.run, position=p.after, step=step, ordinal=1, item_key=p.key,
+                revision=p.revision, input_digest=p.input_digest, role=role, request_digest=request_digest,
+                origin=origin, record_id=p.rid, redo_of=redo,
+            )
+            ctx = get_active_replay_context()
+            if ctx and ctx.visual_attempt:
+                ctx.bundle.save_visual_receipt(ctx, step, dict(
+                    receipt=receipt, job=self.run.job_id, block=self.run.block,
+                    requestDigest=request_digest, status="in_flight",
+                ))
+            return receipt
 
-    def finish(self, receipt, tier, *, code=None, error=None, reason=None, whitespace_run=0):
+    def finish(self, receipt, tier, *, code=None, error=None, reason=None, whitespace_run=0,
+               image_status=None, consumer=None, unsent=False):
         if receipt:
-            attempts.finish(self.store, self.run, receipt, status="failed" if error else "ok",
-                            http_status=code, tier=tier, error_type=error,
-                            transport=self.client.replay_mode if self.client.replay_mode != "off" else "http",
-                            pause_reason=reason, whitespace_run=whitespace_run)
+            status = "unsent" if unsent else ("failed" if error else "ok")
+            call = attempts.finish(
+                self.store, self.run, receipt, status=status,
+                http_status=code, tier=tier, error_type=error,
+                transport=self.client.replay_mode if self.client.replay_mode != "off" else "http",
+                pause_reason=reason, whitespace_run=whitespace_run, image_status=image_status, consumer=consumer,
+            )
+            ctx = get_active_replay_context()
+            if ctx and ctx.visual_attempt:
+                ctx.bundle.save_visual_receipt(ctx, call["step"], dict(
+                    call, receipt=receipt, job=self.run.job_id, block=self.run.block,
+                ))
 
     async def chat_completion(self, **kwargs):
         await self.pool.gate.wait()
@@ -239,11 +245,17 @@ class ItemClient:
             nonlocal receipt
             receipt = self.register(step, "4B" if tier == "advanced" else "9B", request_digest)
             if on_send:
-                on_send(request_digest)
+                try:
+                    on_send(request_digest)
+                except Exception:
+                    self.finish(receipt, tier, unsent=True)
+                    raise
 
         try:
             result = await self.client.chat_completion(**kwargs, before_send=before_send)
         except ReplayError:
+            if self.replay_mode == "replay":
+                self.finish(receipt, tier, unsent=True)
             raise
         except ModelClientError as exc:
             code = getattr(exc, "status_code", None)
@@ -255,7 +267,7 @@ class ItemClient:
             if probe and not self.pool.outage:
                 await self.pool.probe(self.client, retry=True)
             raise
-        self.finish(receipt, tier, code=200)
+        self.finish(receipt, tier, code=getattr(result, "httpStatus", 200))
         return result
 
     async def acquire_image(self, ref, **kwargs):
@@ -265,10 +277,12 @@ class ItemClient:
             try:
                 result = await acquire_and_prepare_image(ref, **kwargs)
             except ReplayError:
+                self.finish(receipt, "image", error="image_integrity", unsent=self.replay_mode == "replay")
                 raise
             except Exception:
                 self.finish(receipt, "image", error="image_fetch_failed")
                 raise
             error = "image_fetch_failed" if result.branch == "failed" and result.status != "size_gate_skipped" else None
-            self.finish(receipt, "image", code=result.httpStatus, error=error)
+            self.finish(receipt, "image", code=result.httpStatus, error=error, image_status=result.status,
+                        consumer=kwargs.get("logical_call", "").removeprefix("v4."))
             return result

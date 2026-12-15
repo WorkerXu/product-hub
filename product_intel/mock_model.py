@@ -865,10 +865,9 @@ class MockModelTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.rstrip("/")
         if request.method.upper() == "GET" and path.endswith("/models"):
-            return httpx.Response(
-                200,
-                json={"object": "list", "data": [{"id": "mock-primary"}, {"id": "mock-secondary"}]},
-            )
+            from .v4_review_vote import DEFAULT_MODEL_4B, DEFAULT_MODEL_9B
+            models = ("mock-primary", "mock-secondary", DEFAULT_MODEL_9B, DEFAULT_MODEL_4B)
+            return httpx.Response(200, json={"object": "list", "data": [{"id": name} for name in models]})
         if request.method.upper() == "GET":
             return synthetic_image_response(request)
         if request.method.upper() == "POST" and path.endswith("/chat/completions"):

@@ -273,6 +273,7 @@ class BatchRunItemInput(BaseModel):
 
 
 class RunBatchRequest(BaseModel):
+    useImages: bool = True
     engine: Literal["auto", "v3", "v4"] = "auto"
     bypassCache: bool = False
     profileId: str = Field(min_length=1)
@@ -283,6 +284,7 @@ class RunBatchRequest(BaseModel):
 
 
 class RunSingleRequest(BaseModel):
+    useImages: bool = True
     profileId: str = Field(min_length=1)
     cacheRefs: list[dict[str, Any]] = Field(default_factory=list)
     text: str = ""
@@ -331,6 +333,7 @@ class ResumeJobRequest(BaseModel):
 
 
 class BatchRunDatasetRequest(BaseModel):
+    useImages: bool = True
     engine: Literal["auto", "v2", "v3", "v4"] = "auto"
     concurrency: int = Field(default=16, ge=1, le=64)
     profileId: str = Field(min_length=1)

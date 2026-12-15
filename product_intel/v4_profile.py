@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
@@ -23,6 +23,7 @@ from product_intel.v4_compiled_rules import (
     CompiledAttrParse,
     CompiledRouteIndex,
     compile_attr_parse,
+    compile_binding_meta,
     compile_route_index,
 )
 from product_intel.v4_lexicon import V4PublicLexicon, load_v4_public_lexicon
@@ -93,6 +94,36 @@ class CompiledV4Profile:
     vocab_aliases_by_group: dict[tuple[str, str, str], tuple[str, ...]] = field(default_factory=dict)
     vocab_loose_by_group: dict[tuple[str, str, str], tuple[str, ...]] = field(default_factory=dict)
     visual_contract: VisualContract | None = None
+    rule_bindings: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+
+    def binding_for(self, dataset, rule=None):
+        if self.rule_bindings:
+            selected = self.rule_bindings.get((dataset, rule))
+            if selected:
+                return selected
+            if dataset not in self.bindings_by_dataset and any(ds == dataset for ds, _ in self.rule_bindings):
+                raise V4ProfileValidationError("No matching rule binding")
+        return self.bindings_by_dataset.get(dataset)
+
+
+def scoped_profile(profile, scope):
+    """Use one binding for field extraction, routing and the precompiled M1 indices."""
+    if "textFields" not in scope:
+        return profile
+    ds = scope["datasetName"]
+    rule = scope.get("bindingRule", scope.get("ruleId"))
+    original = profile.bindings_by_dataset.get(ds)
+    selected = profile.rule_bindings.get((ds, rule)) or original or {}
+    binding = dict(selected, datasetName=ds, textFields=scope["textFields"],
+                   imageFields=scope["imageFields"], ruleId=rule)
+    if original == binding and not profile.rule_bindings:
+        return profile
+    route = profile.compiled_route
+    if route:
+        meta = compile_binding_meta(ds, binding)
+        route = replace(route, bindings_meta={**route.bindings_meta, ds: meta})
+    return replace(profile, bindings_by_dataset={**profile.bindings_by_dataset, ds: binding},
+                   compiled_route=route, rule_bindings={})
 
 
 def _canonical_digest(obj: Any) -> str:
@@ -122,7 +153,7 @@ def compute_bundle_digests(bundle: dict[str, Any]) -> dict[str, str]:
                 }
                 for b in (bundle.get("bindings") or [])
             ],
-            key=lambda x: str(x.get("datasetName") or ""),
+            key=lambda x: (x["datasetName"], (x["ruleId"] or "") if bundle.get("schemaVersion") == "v4.2" else ""),
         ),
         "branches": sorted(
             [
@@ -613,9 +644,19 @@ def compile_v4_bundle(
     target_cats = tuple(str(c).strip() for c in route_cfg["targetCategories"])
 
     bindings_by_ds: dict[str, dict[str, Any]] = {}
+    rule_bindings = {}
     for b in bundle.get("bindings") or []:
         ds = str(b.get("datasetName") or "").strip()
-        if ds:
+        if not ds:
+            continue
+        if contract and b.get("ruleId"):
+            key = ds, b["ruleId"]
+            if key in rule_bindings:
+                raise V4ProfileValidationError("Duplicate rule binding")
+            rule_bindings[key] = deepcopy(b)
+        else:
+            if contract and ds in bindings_by_ds:
+                raise V4ProfileValidationError("Duplicate dataset binding")
             bindings_by_ds[ds] = deepcopy(b)
 
     compiled_route = compile_route_index(
@@ -716,6 +757,7 @@ def compile_v4_bundle(
         vocab_by_attr_scope=vocab_by_attr_scope,
         approved_groups=approved_groups,
         visual_contract=contract,
+        rule_bindings=rule_bindings,
         lexicon=lex,
         compiled_route=compiled_route,
         vocab_aliases_by_group=vocab_aliases_by_group,
@@ -774,15 +816,24 @@ def import_v4_bundle_to_store(
     bindings_contracts = {
         str(b["datasetName"]): deepcopy(b.get("fieldContracts") or {})
         for b in (bundle.get("bindings") or [])
-        if str(b.get("datasetName") or "").strip()
+        if str(b.get("datasetName") or "").strip() and (not b.get("ruleId") or bundle.get("schemaVersion") != "v4.2")
     }
+    rule_contracts = {}
+    if bundle.get("schemaVersion") == "v4.2":
+        for b in bundle.get("bindings") or []:
+            if b.get("ruleId"):
+                rule_contracts.setdefault(b["datasetName"], {})[b["ruleId"]] = b.get("fieldContracts") or {}
     # M2-backed jobs skip seeding the alias ledger. Keep the extraction
     # vocabulary reproducible independently of that storage optimization.
     global_cfg_imp = bundle.get("globalConfig") or {}
     lex_path_imp = global_cfg_imp.get("publicLexiconPath")
     lex_for_import = load_v4_public_lexicon(str(lex_path_imp)) if lex_path_imp else None
     unseeded = {}
-    if bundle.get("schemaVersion") == "v4.2" and not import_vocab and bundle.get("vocabGroups"):
+    if bundle.get("schemaVersion") == "v4.2":
+        # V4.2 always uses M2 natural keys. Seeding M1 concept IDs as competing
+        # live groups makes the first observed canonical alias ambiguous.
+        import_vocab = False
+    if bundle.get("schemaVersion") == "v4.2" and bundle.get("vocabGroups"):
         if bundle["vocabGroups"] == lex_for_import.export_vocab_groups():
             unseeded["vocabFromLexicon"] = True
         else:
@@ -795,6 +846,7 @@ def import_v4_bundle_to_store(
                 "schemaVersion": str(bundle.get("schemaVersion") or "v4.1"),
                 "globalConfig": deepcopy(bundle.get("globalConfig") or {}),
                 "fieldContractsByDataset": bindings_contracts,
+                **({"fieldContractsByRule": rule_contracts} if rule_contracts else {}),
                 "digests": digests,
                 "terminalBranches": [
                     str(b.get("routeCanonicalName") or b.get("name"))
@@ -1045,13 +1097,14 @@ def _read_profile_bundle(conn, profile_id):
     bindings: list[dict[str, Any]] = []
     for b in binding_rows:
         ds = str(b["dataset_name"])
+        by_rule = (v4_meta.get("fieldContractsByRule") or {}).get(ds, {})
         bindings.append(
             {
                 "datasetName": ds,
                 "ruleId": b.get("rule_id"),
                 "textFields": json.loads(b.get("text_fields_json") or "[]"),
                 "imageFields": json.loads(b.get("image_fields_json") or "[]"),
-                "fieldContracts": deepcopy(contracts_by_ds.get(ds) or {}),
+                "fieldContracts": deepcopy(by_rule.get(b.get("rule_id"), contracts_by_ds.get(ds) or {})),
             }
         )
 

@@ -430,6 +430,29 @@ class CompiledRouteIndex:
     bindings_meta: Mapping[str, CompiledBindingMeta]
 
 
+def compile_binding_meta(ds, b) -> CompiledBindingMeta:
+    contracts = b.get("fieldContracts") or {}
+    t_fields = tuple(str(f).strip() for f in (b.get("textFields") or []) if str(f).strip())
+    i_fields = tuple(str(f).strip() for f in (b.get("imageFields") or []) if str(f).strip())
+    desc_fields = tuple(dict.fromkeys(str(f) for f in (contracts.get("descriptiveTextFields") or []) if str(f)))
+    labeled = frozenset(str(f) for f in (contracts.get("labeledTextFields") or []) if str(f))
+    return CompiledBindingMeta(
+        dataset_name=str(ds),
+        text_fields=t_fields,
+        image_fields=i_fields,
+        image_fields_set=frozenset(i_fields),
+        ignore_fields=frozenset(str(f).strip() for f in (contracts.get("ignoreFields") or []) if str(f).strip()),
+        nested_map_fields=frozenset(str(f) for f in (contracts.get("nestedMapFields") or []) if str(f)),
+        labeled_text_fields=labeled,
+        desc_fields=desc_fields,
+        desc_fields_set=frozenset(desc_fields),
+        text_ctx_fields=frozenset(desc_fields) | labeled,
+        mixed_source_categories=_norm_key_frozenset(contracts.get("mixedSourceCategories")),
+        dataset_default_category_hint=str(contracts.get("datasetDefaultCategoryHint") or "").strip() or None,
+        composite_axis_contracts=contracts.get("compositeAxisContracts") or {},
+    )
+
+
 def compile_route_index(
     *,
     route_attr: Mapping[str, Any],
@@ -605,28 +628,7 @@ def compile_route_index(
         )
 
     # Bindings metadata
-    bindings_meta: dict[str, CompiledBindingMeta] = {}
-    for ds, b in bindings_by_dataset.items():
-        contracts = b.get("fieldContracts") or {}
-        t_fields = tuple(str(f).strip() for f in (b.get("textFields") or []) if str(f).strip())
-        i_fields = tuple(str(f).strip() for f in (b.get("imageFields") or []) if str(f).strip())
-        desc_fields = tuple(dict.fromkeys(str(f) for f in (contracts.get("descriptiveTextFields") or []) if str(f)))
-        labeled = frozenset(str(f) for f in (contracts.get("labeledTextFields") or []) if str(f))
-        bindings_meta[str(ds)] = CompiledBindingMeta(
-            dataset_name=str(ds),
-            text_fields=t_fields,
-            image_fields=i_fields,
-            image_fields_set=frozenset(i_fields),
-            ignore_fields=frozenset(str(f).strip() for f in (contracts.get("ignoreFields") or []) if str(f).strip()),
-            nested_map_fields=frozenset(str(f) for f in (contracts.get("nestedMapFields") or []) if str(f)),
-            labeled_text_fields=labeled,
-            desc_fields=desc_fields,
-            desc_fields_set=frozenset(desc_fields),
-            text_ctx_fields=frozenset(desc_fields) | labeled,
-            mixed_source_categories=_norm_key_frozenset(contracts.get("mixedSourceCategories")),
-            dataset_default_category_hint=str(contracts.get("datasetDefaultCategoryHint") or "").strip() or None,
-            composite_axis_contracts=contracts.get("compositeAxisContracts") or {},
-        )
+    bindings_meta = {str(ds): compile_binding_meta(ds, b) for ds, b in bindings_by_dataset.items()}
 
     return CompiledRouteIndex(
         fold_table=fold_tbl,

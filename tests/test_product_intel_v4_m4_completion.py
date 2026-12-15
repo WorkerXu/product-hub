@@ -556,7 +556,7 @@ async def test_offline_trial_record_replay_and_faults(tmp_path, profile, release
                                   visual_plan_release=compile_m2_release(dict(releaseId="wrong"), profile=profile))
 
 
-async def test_service_trial_single_batch_and_persistence_barrier(tmp_path):
+async def test_service_trial_single_batch_and_persistence(tmp_path):
     transport = MockModelTransport()
     service = ProductIntelService(tmp_path, transport=transport)
     store = service.store
@@ -585,14 +585,21 @@ async def test_service_trial_single_batch_and_persistence_barrier(tmp_path):
             other = batch.json()["items"][0]
             assert other["groups"]["color"]["groupCode"] == single.json()["groups"]["color"]["groupCode"]
             assert other["trace"]["visual"]["planningReleaseDigest"] == approved.release_digest
+            with store._borrow_readonly_conn() as conn:
+                for table in ("pi_items", "pi_jobs"):
+                    assert not conn.execute("SELECT 1 FROM " + table).fetchone()
             sent = transport.call_count
             for endpoint, params in [("run-single", item), ("run-batch", dict(items=[item]))]:
                 res = await client.post(f"{base}/{endpoint}", json=dict(request, persistResult=True, **params))
-                assert res.status_code == 409
-            assert transport.call_count == sent
+                assert res.status_code == 200, res.text
+                data = res.json() if endpoint == "run-single" else res.json()["items"][0]
+                assert data["cacheHit"] == (endpoint == "run-batch")
+                assert data["attributes"]["color"]["source"] == "image"
+                assert data["trace"]["visual"]["slots"]["color"]["applied"]
+            assert transport.call_count == sent + 2
         with store._borrow_readonly_conn() as conn:
-            for table in ("pi_items", "pi_jobs"):
-                assert not conn.execute("SELECT 1 FROM " + table).fetchone()
+            assert conn.execute("SELECT COUNT(*) FROM pi_items").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM pi_jobs").fetchone()[0] == 2
     finally:
         await service.close()
 

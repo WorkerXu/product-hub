@@ -299,6 +299,41 @@ def export_v4_predictions_jsonl(
     return exported
 
 
+def export_v4_predictions_from_sqlite(
+    db_path: str | Path,
+    *,
+    profile_id: str,
+    out_path: str | Path,
+    expected_record_ids: list[str] | None = None,
+    multi_group_format: str = "list",
+) -> list[dict[str, Any]]:
+    """Re-export in original insert order, using the last accepted attempt for A11."""
+    uri = Path(db_path).expanduser().resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(pi_items)")}
+        status = "COALESCE(last_attempt_status,status)" if "last_attempt_status" in columns else "status"
+        rows = conn.execute(f"""SELECT source_record_id,routed_category,attributes_json,groups_json,
+                                {status} AS attempt FROM pi_items WHERE profile_id=? ORDER BY rowid""",
+                            (profile_id,))
+
+        def results():
+            for row in rows:
+                failed = str(row["attempt"]).lower() in _EXPLICIT_FAILED_STATUSES
+                yield dict(recordId=row["source_record_id"], status=row["attempt"],
+                           category="FAILED" if failed else row["routed_category"],
+                           attributes={} if failed else json.loads(row["attributes_json"] or "{}"),
+                           groups={} if failed else json.loads(row["groups_json"] or "{}"))
+
+        ordered = results()
+        if expected_record_ids is not None:
+            # Older writers inserted first failures before successes in each chunk.
+            rank = {rid: n for n, rid in enumerate(expected_record_ids)}
+            ordered = sorted(ordered, key=lambda item: rank.get(item["recordId"], len(rank)))
+        return export_v4_predictions_jsonl(ordered, out_path, expected_record_ids=expected_record_ids,
+                                           multi_group_format=multi_group_format)
+
+
 def _resolve_category_lexicon_fallback(
     conn: sqlite3.Connection,
     *,
