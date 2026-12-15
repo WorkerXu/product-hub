@@ -101,6 +101,16 @@
 ### 3.4 接下来要做的（按顺序）
 
 1. **（2026-12-15 约 02:45 UTC 已执行）第 2 轮提前开扫**：Astra 的提前开扫改动 15bc3c2 已合入，主线现为 eeead15。已用 SIGINT 让 PID 926135 安全暂停，它以 operator_pause 退出，留下分包 part-0001.db，并释放了锁。新代码部署在 india 的 /root/attr-dev/m3-code-eeead15，用 --scan-start-now 在原目录 m3-capacity-smoke 里只续跑 scan 段，日志写到 /root/attr-dev/m3-scan-02.log。跑完后会生成 scan/0001/round-2.json，退出码 0，日志里应能看到「已批偏差，P 按计划值保守核算」。之后接下面第 2 步。注意：bill 必须用 m3-code-eeead15 运行，命令写法与第 4 步相同，只是改用这个目录，并额外设置 PYTHONPATH=$PWD/actuator/src。
+1. **（2026-12-15 03:29 UTC）第 2 轮全扫已完成**，退出码 0。
+   - 03:22:07 开始，03:29:07 结束，F 实测约 420 秒；与第 1 轮的实际开扫间隔为 31,660 秒。成本账按已批偏差取 P = 43,200 秒。轮次文件 scan/0001/round-2.json 里已写入偏差记录。
+   - **注意：第 2 轮仍然是 48.8 万条全部判为差异**，原因是 smoke 目录的 scan 库只交接差异、从不处理，库里没有任何已处理的基线。所以这两轮测不出「真实的跨时段源变更量」。
+     - 有基线的情形，用 m3-cycle-baseline-01 作为证据：第一轮 0 差异，插入、改写后第二轮 2 条差异。
+     - 如果要量真实跨时段变更：比较 round-1（分包 scan/0001/part-0001.db）与 round-2 的源摘要，统计源级差异条数。可以派 Astra 写一个只读统计脚本，不需要 GPU。
+   - smoke 目录上的成本账（用 m3-code-eeead15，未含修复、未补日历）结果如下：
+     - 单卡：S1 882,711 秒，超线；S2 2,492 秒，余量 83,908 秒；
+     - 两张 A100 加两张 L4 外推：S1 504,138 秒，余量 100,662 秒；S2 1,798 秒；
+     - 结论均为「未证实」，剩余缺口是日历、修复项和 V。
+   - **正式成本账要在 repair 目录上出**：把 smoke 的 scan/ 复制过去，补 calendar.json，用 m3-code-eeead15 运行 bill。
 1. **等 scan 第 2 轮跑完**：PID 926135 退出即表示完成；也可以看 `m3-full2.log` 的尾部，或 `scan/0001/round-2.json` 是否生成。
 2. **把 scan 段并进修复目录**：
    - 把 `m3-capacity-smoke/scan/` 复制到 `m3-capacity-repair/scan/`。两个目录的 plan.json 摘要相同，都是 5c980a24…。
