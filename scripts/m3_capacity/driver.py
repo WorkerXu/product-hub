@@ -7,7 +7,7 @@ import signal
 import time
 from collections import defaultdict
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 from geefox_actuator.models.events import utc_now_iso
@@ -280,7 +280,7 @@ class Segment:
             if jid:
                 await self.scheduler.run(jid, True)
 
-    async def scan(self, number):
+    async def scan(self, number, *, planned_start=None):
         datasets = tuple(sorted(s["datasetName"] for s in self.scopes))
         # A prior process may have stopped between claims. Finish missing scopes
         # against the same J and s, preserving earlier commits and the gap.
@@ -289,12 +289,18 @@ class Segment:
             state = read(statefile)
         else:
             start = utc_now_iso()
-            self.log("scan_start", number=number, start=start, datasets=datasets)
-            bound = self.source.emitted_window(dataset_name=datasets, by_id=True)
-            state = dict(start=start, bound=bound)
+            state = dict(start=start)
+            if planned_start is not None:
+                state["deviation"] = dict(
+                    planned_start=planned_start, actual_start=start, ref=self.args.deviation_ref,
+                    revision=self.args.revision,
+                )
+                print(f"scan {number} start now {start} ref={self.args.deviation_ref}", flush=True)
+            self.log("scan_start", number=number, datasets=datasets, **state)
+            state["bound"] = self.source.emitted_window(dataset_name=datasets, by_id=True)
             save(statefile, state)
         if state.get("end"):
-            return
+            return state
         start, bound = state["start"], state["bound"]
         claimed = {
             r["ds"]
@@ -330,6 +336,7 @@ class Segment:
         state.update(end=utc_now_iso(), scopes=[json.loads(r["payload_json"]) for r in totals])
         self.log("scan_end", number=number, **state)
         save(statefile, state)
+        return state
 
     def controlled_source(self, local):
         ds = self.rows[0]["ds"]
@@ -394,16 +401,24 @@ class Segment:
             return
         await self.resume()
         if self.name == "scan":
+            override = self.args.scan_start_now
+            previous = None
             for i in range(1, self.args.rounds + 1):
-                if i > 1 and self.args.scan_interval:
-                    previous = read(self.folder / f"round-{i - 1}.json")
+                planned_start = None
+                if previous and self.args.scan_interval and not (self.folder / f"round-{i}.json").exists():
                     due = datetime.fromisoformat(previous["start"]).timestamp() + self.args.scan_interval
                     self.log("scan_due", number=i, due=due)
                     print(f"scan {i} due {datetime.fromtimestamp(due).astimezone().isoformat()} (CPU only)", flush=True)
-                    while time.time() < due:
-                        self.check()
-                        await asyncio.sleep(min(1, max(0, due - time.time())))
-                await self.scan(i)
+                    if override:
+                        planned_start = datetime.fromtimestamp(due, UTC).isoformat()
+                    else:
+                        while time.time() < due:
+                            self.check()
+                            await asyncio.sleep(min(1, max(0, due - time.time())))
+                previous = await self.scan(i, planned_start=planned_start)
+                # A retry of the same approval must not advance another round.
+                if previous.get("deviation", {}).get("ref") == self.args.deviation_ref:
+                    override = False
             return
         if self.name == "visual":
             if not await run_visual(self.svc, self.profile, self.rows, self.log, self.n):

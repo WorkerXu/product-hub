@@ -291,6 +291,8 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
                     scopes=e["scopes"],
                 )
             )
+            if "deviation" in e:
+                scans[-1]["deviation"] = dict(number=e["number"], **e["deviation"])
         if kind == "commit":
             stats = e["stats"]
             timing["ledger"] += stats["ledgerCommitWallMs"] / 1000
@@ -765,7 +767,10 @@ def scenario(plan, stages, inputs, errors, *, extrapolate):
         bd = max(bd, b("insert"), b("burst"))
     F = max((r["F"] for r in rounds), default=None)
     projected = max((r["F"] * max(1, population / r["n"]) for r in rounds if r["n"]), default=None)
-    P = max((r2["s"] - r1["s"] for r1, r2 in pairwise(rounds)), default=None)
+    measured = max((r2["s"] - r1["s"] for r1, r2 in pairwise(rounds)), default=None)
+    deviations = [r["deviation"] for r in rounds if "deviation" in r]
+    interval = plan["identity"].get("scan_interval", 0)
+    P = max(measured, interval) if deviations and measured is not None else measured
     carry = calendar.get("carry", 0)
     extras = calendar.get("extra_seconds", {})
     # Calibration trials already include their own inbox, retries, maintenance and WAL.
@@ -774,7 +779,6 @@ def scenario(plan, stages, inputs, errors, *, extrapolate):
         startup=pair["startup"] or 0,
         **{key: extras.get(key, 0) for key in ("maintenance", "retry", "blocking", "catchup", "close")},
     )
-    interval = plan["identity"].get("scan_interval", 0)
 
     def daily_parts(volume, per_item):
         return dict(
@@ -824,6 +828,11 @@ def scenario(plan, stages, inputs, errors, *, extrapolate):
         return result
 
     s2 = daily_schedule(1000, bd)
+    if deviations:
+        s2.update(
+            deviations=deviations, P_measured=measured, P_planned=interval,
+            P_basis="已批偏差，P 按计划值保守核算，取实测最大间隔与计划间隔的较大值",
+        )
     T = s2["T"]
     s2.update(
         controlled=observed,
@@ -934,6 +943,11 @@ def report(root, calendar_path, profile_path=None):
         ),
     )
     save(root / "cost.json", output)
+    s2 = output["S2"]
+    if s2.get("deviations"):
+        print("S2", s2["P_basis"], "P_measured", s2["P_measured"], "P_planned", s2["P_planned"], "P", s2["P"])
+        for deviation in s2["deviations"]:
+            print("scan deviation", json.dumps(deviation, ensure_ascii=False))
     for label, result in (("recorded", output), ("2A100+2L4", output["spec"])):
         for name in ("S1", "S2"):
             r = result[name]

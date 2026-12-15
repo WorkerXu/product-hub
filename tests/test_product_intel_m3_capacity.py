@@ -1,8 +1,10 @@
 """M3 capacity regressions with fictional inputs and no external services."""
 
+import asyncio
 import json
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -14,13 +16,115 @@ from product_intel.schemas import DEFAULT_MODEL_SETTINGS
 from product_intel.v4_profile import load_v4_bundle_from_dir
 from product_intel.v4_visual import build_visual_request, extract_visual
 from scripts.m3_capacity import source
-from scripts.m3_capacity.__main__ import repair_directory
-from scripts.m3_capacity.bill import demand, pair_calendar, summarize
-from scripts.m3_capacity.driver import MODELS
+from scripts.m3_capacity.__main__ import LEGACY_REVISION, parser, record, repair_directory
+from scripts.m3_capacity.bill import calculate, demand, events, pair_calendar, summarize
+from scripts.m3_capacity.driver import MODELS, Paused
 from scripts.m3_capacity.evidence import exhausted_failures, visual_demand, visual_slots
 from scripts.m3_capacity.smoke import check_budget
 from scripts.m3_capacity.visual import probe_slots
 from scripts.verify_m3_cold import LEX
+
+
+@pytest.fixture
+def paused_scan(tmp_path, monkeypatch):
+    from test_product_intel_v4_m2_phase_c import _build_synthetic_bundle
+    from test_product_intel_v4_m3 import populate
+    from test_product_intel_v4_scheduler import setup, snapshot
+
+    folder = tmp_path / "scan/0001"
+    folder.mkdir(parents=True)
+    svc, _ = setup(tmp_path)
+    populate(svc.desktop_store, 2)
+    asyncio.run(svc.close())
+    svc.store.close()
+    (tmp_path / "pi_store").rename(folder / "store")
+    profile, release = tmp_path / "profile.json", tmp_path / "release.json"
+    source.save(profile, _build_synthetic_bundle(tmp_path / "synth_lex"))
+    source.save(release, snapshot(tmp_path, "base"))
+    ids = ["i0000", "i0001"]
+
+    def run(*extra):
+        args = parser().parse_args([
+            "run", "--work-dir", str(tmp_path), "--m2-release", str(release), "--segments", "scan",
+            "--concurrency", "4", "--scan-interval", "43200", *extra,
+        ])
+        args.fake_ids, args.fixture = ids, tmp_path / "source"
+        record(args)
+
+    monkeypatch.setenv("M3_REVISION", LEGACY_REVISION)
+    identity = dict(
+        allowed=source.ids_hash(ids), fixture=True, profile=source.sha(profile), release=source.sha(release),
+        record_db="events.db", commit=LEGACY_REVISION, scan_interval=43200, rounds=2, arrival_seconds=60,
+        maintenance=1, source_image_versions=True,
+    )
+    segment = dict(records=[], count=2, order_sha256=identity["allowed"])
+    plan = dict(identity=identity, segments=dict(scan=segment, daily=segment, cycle=segment),
+                eligible=2, layers={"fixture": 2}, image_count=0)
+    path, digest = tmp_path / "plan.json", tmp_path / "plan.sha256"
+    source.save(path, plan)
+    digest.write_text(source.sha(path))
+
+    async def pause_on_wait(delay):
+        assert delay == 1
+        raise Paused("waiting for next round")
+
+    monkeypatch.setattr(asyncio, "sleep", pause_on_wait)
+    with pytest.raises(SystemExit) as stopped:
+        run()
+    assert stopped.value.code == 75
+    assert not (folder / "round-2.json").exists()
+    first = source.read(folder / "round-1.json")
+    assert first["end"] and "deviation" not in first
+    assert list(events(folder))[-1]["event"] == "pause"
+
+    # Match the original 348f028 plan schema for the cross-revision resume.
+    del identity["source_image_versions"]
+    source.save(path, plan)
+    digest.write_text(source.sha(path))
+    monkeypatch.setenv("M3_REVISION", "executor")
+    return run, folder, plan
+
+
+def test_approved_scan_resume_preserves_frozen_trial(tmp_path, paused_scan, capsys):
+    run, folder, plan = paused_scan
+    path, digest = tmp_path / "plan.json", tmp_path / "plan.sha256"
+    frozen = source.sha(path)
+    first = source.read(folder / "round-1.json")
+    flags = ["--scan-start-now", "--deviation-ref", "批准提前第二轮"]
+    with pytest.raises(ValueError, match="Frozen plan"):
+        run()
+    with pytest.raises(ValueError, match="Frozen plan"):
+        run(*flags, "--scan-interval", "30600")
+    with pytest.raises(ValueError, match="--segments scan"):
+        run(*flags, "--segments", "scan,stock")
+    with pytest.raises(ValueError, match="--deviation-ref"):
+        run("--scan-start-now", "--deviation-ref", "  ")
+    with pytest.raises(ValueError, match="--scan-start-now"):
+        run("--deviation-ref", flags[-1])
+    run(*flags)
+    assert source.sha(path) == digest.read_text() == frozen
+    assert source.read(folder / "round-1.json") == first
+    second = source.read(folder / "round-2.json")
+    due = datetime.fromisoformat(first["start"]) + timedelta(seconds=43200)
+    assert datetime.fromisoformat(second["start"]) < due
+    expected = dict(planned_start=due.isoformat(), actual_start=second["start"], ref=flags[-1], revision="executor")
+    assert second["deviation"] == expected
+    rows = list(events(folder))
+    assert [e.get("deviation") for e in rows if e["event"] == "scan_start"] == [None, expected]
+    assert [e["revision"] for e in rows if e["event"] == "open"] == [LEGACY_REVISION, "executor"]
+    assert source.read(folder / "done.json")["revision"] == "executor"
+    bill = source.read(tmp_path / "cost.json")
+    assert "已批偏差，P 按计划值保守核算" in capsys.readouterr().out
+    for result in (bill["S2"], bill["spec"]["S2"]):
+        assert result["deviations"] == [dict(number=2, **expected)]
+        assert result["P_measured"] < result["P"] == result["actual"]["P"] == result["high"]["P"] == 43200
+    stages = dict(scan=summarize(folder, plan["segments"]["scan"]))
+    scans = stages["scan"]["scans"]
+    scans[1]["s"] = scans[0]["s"] + 50000
+    assert calculate(plan, stages, {})["S2"]["P"] == 50000
+    del scans[1]["deviation"]
+    scans[1]["s"] = scans[0]["s"] + 30600
+    assert calculate(plan, stages, {})["S2"]["P"] == 30600
 
 
 def test_source_image_versions_follow_order_and_cache_refs():
