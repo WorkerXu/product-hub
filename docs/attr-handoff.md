@@ -135,7 +135,13 @@
      - S2 时延 P+F+T = 43,200 + 524 + 2,117 = 45,841 秒，余量 40,559 秒。
    - 剩余缺口只有三项，都是已知限制：V 生成长度留给 M4；有基线核漏用独立的 m3-cycle-baseline-01 证明（验收包已写明这种情形该怎么出示）；真实跨会话换卡本次没有发生。
    - 验收包第 4 节的回填栏和规格 §7 已补上这些数字。
-   - 封存回归：代码已部署到 /root/v4-eval/code-eeead15（与 m3-code-eeead152… 一致），脚本 /root/attr-dev/m2_final_eeead15.sh 正在后台运行（nohup），日志 /root/attr-dev/m2_final_eeead15.log。跑完后再跑 diff_m1m2.py，跑之前先把其中的 f7c492e 换成 eeead15。
+   - **封存回归已完成（03:46 UTC），M2 没有退化**：
+     - 代码部署在 /root/v4-eval/code-eeead15，脚本 /root/attr-dev/m2_final_eeead15.sh，日志 /root/attr-dev/m2_final_eeead15.log。
+     - 两个发布重建后 releaseDigest 不变（a1f09d6a…、9198399f…）。
+     - 三套集合在 base 与 cand 上的 preds.jsonl 和 f7c492e 逐字节相同；ledger 用 cmp_ledger 比对，差异为 0。
+     - A12 候选：精度 138/142，召回 138/145。与 M1 逐条比，只有 3 条「双C」变为 MISSING（/root/attr-dev/diff_m1m2_eeead15.py）。
+     - 发布与回滚演练逐组一致，A10 增量校验通过。
+   - 下一步：派 Sol 做 M3 正式验收（第 7 步）。
 1. **等 scan 第 2 轮跑完**：PID 926135 退出即表示完成；也可以看 `m3-full2.log` 的尾部，或 `scan/0001/round-2.json` 是否生成。
 2. **把 scan 段并进修复目录**：
    - 把 `m3-capacity-smoke/scan/` 复制到 `m3-capacity-repair/scan/`。两个目录的 plan.json 摘要相同，都是 5c980a24…。
