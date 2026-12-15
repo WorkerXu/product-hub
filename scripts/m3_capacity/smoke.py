@@ -433,11 +433,182 @@ def fixture_m4(path, image_url):
     return ids
 
 
+def build_synthetic_m4_bill_fixture(
+    *,
+    per_item_shared: float = 0.05,
+    per_item_model: float = 0.20,
+    population: int = 600000,
+    scan_interval: int = 43200,
+    blocking_s: float = 10.0,
+):
+    """Build a complete, verifiable synthetic M4 plan/stages/calendar fixture for billing tests."""
+    layers = {"fixture": population}
+    plan = dict(
+        identity=dict(
+            protocol="m4_v4.2",
+            schema_version="v4.2",
+            fixture=False,
+            scan_interval=scan_interval,
+            rounds=2,
+            source_image_versions=True,
+            pixel_params=dict(maxModelPixels=200704),
+        ),
+        eligible=population,
+        image_count=int(population * 0.66),
+        layers=layers,
+        segments={k: dict(count=320 if k == "cycle" else 1000, layers=layers) for k in M4_SIZES},
+    )
+    types = {
+        k: dict(
+            q=50.0,
+            ok=100,
+            n=100,
+            failed=0,
+            no_response=0,
+            missing_usage=0,
+            max_input=800,
+            max_output=200,
+            max_pixels=200704 if k in ("V", "R_image") else 0,
+            buckets={"(2,2,4)": dict(q=40.0)},
+        )
+        for k in ("R_text", "R_image", "T", "V")
+    }
+
+    def make_stage(stage_name, *, sh=per_item_shared, mo=per_item_model, unique_n=3072):
+        wall_256 = 256 * (sh + mo)
+        win = dict(
+            kind="steady",
+            n=256,
+            wall=wall_256,
+            gpu_union=256 * mo,
+            shared_ops=256 * sh,
+            u_shared=256 * sh,
+            u_model=256 * mo,
+        )
+        whole = dict(
+            kind="whole",
+            n=unique_n,
+            wall=unique_n * (sh + mo),
+            gpu_union=unique_n * mo,
+            shared_ops=unique_n * sh,
+            u_shared=unique_n * sh,
+            u_model=unique_n * mo,
+        )
+        return dict(
+            complete=True,
+            protocol="m4_v4.2",
+            sha256=f"sha256-{stage_name}-{sh:.4f}-{mo:.4f}",
+            unique=unique_n,
+            good=unique_n,
+            active=whole["wall"],
+            slow=sh + mo,
+            per_item=sh + mo,
+            steady=[dict(n=256, seconds_per_item=sh + mo)] * 2,
+            batch_windows=[win, win, whole],
+            resources={
+                "9B": dict(capacities=[8], max_capacity=8, peak_active=8),
+                "4B": dict(capacities=[8], max_capacity=8, peak_active=4),
+                "image": dict(capacities=[16], max_capacity=16, peak_active=8),
+                "block": dict(capacities=[4], max_capacity=4, peak_active=4),
+            },
+            waits={"detected_to_commit": dict(max=10.0)},
+            failed=[],
+            debt=dict(n=0),
+            timing=Counter(maintenance=1.0, retry=2.0),
+            spans=[],
+            gaps=[],
+            counts=Counter(examined=100, missing_plan_rows=0, backlog_active=1, redo=1, over_calls=0, payload_image_violations=0),
+            layers={"fixture": Counter(n=100, first_n=100, first_R_text=50, first_R_image=50, first_T=100, first_V=60, allocated_s=100 * (sh + mo))},
+            visual_funnel=dict(first_attempt=dict(n=100, v_sent=60, unknown_imaged=0, image_from_plan=0, pV=0.6), missing_profile=False),
+            visual=dict(ok=60, total=60, max_pixels=200704, v_with_pixels=60, v_missing_pixels=0, max_input=800, max_output=200, truncated=0),
+            requests=dict(types=types, gpu_busy_seconds={"4B": 10.0, "9B": 40.0}, overlap=5.0),
+            disk=dict(growth=100, wal_peak=50, bundle=100, free=10**9),
+        )
+
+    stages = {k: make_stage(k) for k in M4_SIZES}
+    for short_k in ("cold", "warm", "c4", "c8", "c16"):
+        stages[short_k] = make_stage(short_k, unique_n=32)
+    stages["scan"]["scans"] = [dict(s=1.0, F=20.0, n=population), dict(s=1.0 + scan_interval, F=30.0, n=population)]
+    stages["cycle"]["controlled"] = {f"t{i}": dict(latency=2.0) for i in range(4)}
+    stages["cycle"]["scans"] = [dict(n=319, changes=0), dict(n=320, changes=4)]
+    stages["cycle"]["duplicate_notification"] = dict(passed=True, cache_hits=2, new_attempt_calls=0)
+
+    sessions = []
+    for key, start in [("s1", 1.0), ("s2", 400010.0)]:
+        end = start + 400000.0
+        stages["interrupt"]["spans"].append(dict(session=key, primary=f"http://{key}:18200", secondary=f"http://{key}:18201", start=start + 5, end=end - 1))
+        card = dict(id=f"a100-{key}", type="A100", start=start, end=end, exclusive=True, service=f"vllm-{key}-direct")
+        sessions.append(dict(id=key, ready=start + 1.0, **{"9B": card, "4B": card}))
+
+    def make_isolated_batch(sname, sh, mo, batch_n=256):
+        return dict(
+            stream=sname,
+            lane="both",
+            batch_n=batch_n,
+            wall_s=batch_n * (sh + mo),
+            source_stage=sname,
+            source_events_sha256=stages[sname]["sha256"],
+            phases=[
+                dict(kind="prep", domain="shared", duration_s=batch_n * sh * 0.4, barrier=True),
+                dict(kind="T", domain="model", duration_s=batch_n * mo * 0.6, barrier=True),
+                dict(kind="vprep", domain="shared", duration_s=batch_n * sh * 0.3, barrier=True),
+                dict(kind="V", domain="model", duration_s=batch_n * mo * 0.4, barrier=True),
+                dict(kind="commit", domain="shared", duration_s=batch_n * sh * 0.3, barrier=True),
+            ],
+        )
+
+    dual_pair_evidence = dict(
+        endpoints=dict(
+            pair_0=dict(primary="http://p0:18200/v1", secondary="http://p0:18201/v1", card_9b="a100-0", card_4b="l4-0"),
+            pair_1=dict(primary="http://p1:18200/v1", secondary="http://p1:18201/v1", card_9b="a100-1", card_4b="l4-1"),
+        ),
+        shared_quota=dict(concurrency_limit=None, blocks_global=4, blocks_per_job=2, writer_slots=1, image_slots=16, rate_limits={}),
+        isolated_batches=[
+            make_isolated_batch(sname, per_item_shared, per_item_model)
+            for sname in ("stock", "daily", "stress", "insert", "burst")
+        ],
+        shared_contention=dict(
+            mode="dual_stream_replay",
+            sample_items=512,
+            single_stream_shared_s=256 * per_item_shared,
+            dual_stream_shared_s=512 * per_item_shared,
+            scan_contention_factor=1.0,
+            scan_handover_overhead_s=0.0,
+            observed_peak_blocks=4,
+            observed_peak_writer=1,
+            covers_burst=True,
+            covers_slow_image=True,
+            covers_lock_wait=True,
+            covers_scan_and_insert=True,
+            evidence_sha256="sha256-dual-contention-sim",
+        ),
+    )
+
+    calendar = dict(
+        topology="shared_a100",
+        sessions=sessions,
+        population=population,
+        layers=layers,
+        census_source="sim",
+        scan_basis="sim",
+        backlog_source="sim",
+        carry=0,
+        clock_error_s=0.01,
+        extra_seconds=dict(maintenance=1.0, retry=0.0, blocking=blocking_s, catchup=0.0, close=0.0),
+        visual_basis="sim",
+        visual_input=500,
+        visual_output=150,
+        visual_pixels=200704,
+        dual_pair_evidence=dual_pair_evidence,
+    )
+    return plan, stages, calendar, make_stage, make_isolated_batch
+
+
 def check_m4_schedule_and_budget():
     """Verify §11.3 counterexamples (14s/18s/12s), dynamic pass/fail/unproven verdicts, backcheck & M4 gates."""
     from .bill import calculate
 
-    # 1. Exact §11.3 worked counterexample
+    # 1. Exact §11.3 worked counterexample (direct helper)
     excl = counterexample_two_jobs(shared_quota=False, phase_barrier=True)
     shared = counterexample_two_jobs(shared_quota=True, phase_barrier=True)
     shared_nb = counterexample_two_jobs(shared_quota=True, phase_barrier=False)
@@ -452,108 +623,75 @@ def check_m4_schedule_and_budget():
     assert not s_bad["feasible"] and s_bad["wall"] is None
 
     # 3. Dynamic M4 budget verification: pass ("达标"/"条件达标"), over ("超线"), unproven ("未证实")
-    layers = {"fixture": 600000}
-    plan = dict(
-        identity=dict(
-            protocol="m4_v4.2",
-            schema_version="v4.2",
-            fixture=False,
-            scan_interval=43200,
-            rounds=2,
-            source_image_versions=True,
-        ),
-        eligible=600000,
-        image_count=400000,
-        layers=layers,
-        segments={k: dict(count=320 if k == "cycle" else 1000, layers=layers) for k in M4_SIZES},
-    )
-    types = {k: dict(q=50.0, ok=100, n=100, missing_usage=0, max_input=800, max_output=200, buckets={"(2,2,4)": dict(q=40.0)}) for k in ("R_text", "R_image", "T", "V")}
+    plan, stages, calendar, make_stage, make_isolated_batch = build_synthetic_m4_bill_fixture()
 
-    def make_stage(per_item_shared=0.05, per_item_model=0.20, unique_n=3072):
-        wall_256 = 256 * (per_item_shared + per_item_model)
-        win = dict(kind="steady", n=256, wall=wall_256, u_shared=256 * per_item_shared, u_model=256 * per_item_model)
-        whole = dict(kind="whole", n=unique_n, wall=unique_n * (per_item_shared + per_item_model), u_shared=unique_n * per_item_shared, u_model=unique_n * per_item_model)
-        return dict(
-            complete=True,
-            protocol="m4_v4.2",
-            unique=unique_n,
-            good=unique_n,
-            active=whole["wall"],
-            slow=per_item_shared + per_item_model,
-            per_item=per_item_shared + per_item_model,
-            steady=[dict(n=256, seconds_per_item=per_item_shared + per_item_model)] * 2,
-            batch_windows=[win, win, whole],
-            waits={"detected_to_commit": dict(max=10.0)},
-            failed=[],
-            debt=dict(n=0),
-            timing=Counter(maintenance=1.0, retry=2.0),
-            spans=[],
-            gaps=[],
-            counts=Counter(examined=100, missing_plan_rows=0, backlog_active=1, redo=1, over_calls=0, payload_image_violations=0),
-            layers={"fixture": Counter(n=100, first_n=100, first_R_text=50, first_R_image=50, first_T=100, first_V=60, allocated_s=100 * (per_item_shared + per_item_model))},
-            visual_funnel=dict(first_attempt=dict(n=100, v_sent=60, unknown_imaged=0, image_from_plan=0, pV=0.6), missing_profile=False),
-            visual=dict(ok=60, total=60, max_pixels=200704, max_input=800, max_output=200, truncated=0),
-            requests=dict(types=types, gpu_busy_seconds={"4B": 10.0, "9B": 40.0}, overlap=5.0),
-            disk=dict(growth=100, wal_peak=50, bundle=100, free=10**9),
-        )
-
-    stages = {k: make_stage() for k in M4_SIZES}
-    for short_k in ("cold", "warm", "c4", "c8", "c16"):
-        stages[short_k] = make_stage(unique_n=32)
-    stages["scan"]["scans"] = [dict(s=1.0, F=20.0, n=600000), dict(s=43201.0, F=30.0, n=600000)]
-    stages["cycle"]["controlled"] = {f"t{i}": dict(latency=2.0) for i in range(4)}
-    stages["cycle"]["scans"] = [dict(n=319, changes=0), dict(n=320, changes=4)]
-    stages["cycle"]["duplicate_notification"] = dict(passed=True, cache_hits=2, new_attempt_calls=0)
-
-    sessions = []
-    for key, start in [("s1", 1.0), ("s2", 400010.0)]:
-        end = start + 400000.0
-        stages["interrupt"]["spans"].append(dict(session=key, primary=key, secondary=key, start=start + 5, end=end - 1))
-        card = dict(id=f"a100-{key}", type="A100", start=start, end=end, exclusive=True, service="vllm-direct")
-        sessions.append(dict(id=key, ready=start + 1.0, **{"9B": card, "4B": card}))
-
-    calendar = dict(
-        topology="shared_a100",
-        sessions=sessions,
-        population=600000,
-        layers=layers,
-        census_source="sim",
-        scan_basis="sim",
-        backlog_source="sim",
-        carry=0,
-        clock_error_s=0.01,
-        extra_seconds=dict(maintenance=1.0, retry=0.0, blocking=10.0, catchup=0.0, close=0.0),
-        visual_basis="sim",
-        visual_input=500,
-        visual_output=150,
-        dual_pair_isolation=dict(independent_endpoints=True, shared_quota_limit=None, basis="sim-isolated"),
-    )
-
-    # All gates satisfied -> dynamic PASS ("达标" / "条件达标")!
+    # All verifiable gates satisfied -> dynamic PASS ("达标" / "条件达标")!
     cost = calculate(plan, stages, calendar)
     assert cost["S1"]["verdict"] == "达标" and cost["S2"]["verdict"] == "达标"
     assert cost["spec"]["S1"]["verdict"] == "条件达标" and cost["spec"]["S2"]["verdict"] == "条件达标"
-    assert cost["spec"]["S1"]["wall"] < cost["S1"]["wall"]  # parallel isolated model batches beat single card
+    assert cost["spec"]["S1"]["wall"] < cost["S1"]["wall"]
 
-    # Missing isolation evidence -> spec degrades to serial & reports "未证实"
-    no_iso = dict(calendar, dual_pair_isolation={})
-    c_no_iso = calculate(plan, stages, no_iso)
-    assert c_no_iso["spec"]["S1"]["degraded_to_serial"] and c_no_iso["spec"]["S1"]["verdict"] == "未证实"
-    assert c_no_iso["spec"]["S1"]["subtotal"] >= c_no_iso["S1"]["subtotal"]
+    # Counterexample A: deleting stock.batch_windows MUST yield "未证实" (never pass!)
+    no_bw = dict(stages, stock=dict(stages["stock"], batch_windows=[]))
+    c_no_bw = calculate(plan, no_bw, calendar)
+    assert c_no_bw["S1"]["verdict"] == "未证实" and c_no_bw["spec"]["S1"]["verdict"] == "未证实"
 
-    # Shared quota = 1 -> spec degrades to serial even when independent_endpoints=True
-    q1 = dict(calendar, dual_pair_isolation=dict(independent_endpoints=True, shared_quota_limit=1, basis="shared-proxy"))
-    c_q1 = calculate(plan, stages, q1)
+    # Counterexample B: boolean independent_endpoints=True + text basis WITHOUT dual_pair_evidence -> serial & "未证实"
+    bool_only = dict(
+        calendar,
+        dual_pair_evidence=None,
+        dual_pair_isolation=dict(independent_endpoints=True, shared_quota_limit=None, basis="trust-me"),
+    )
+    c_bool = calculate(plan, stages, bool_only)
+    assert c_bool["spec"]["S1"]["degraded_to_serial"] and c_bool["spec"]["S1"]["verdict"] == "未证实"
+    assert c_bool["spec"]["S2"]["verdict"] == "未证实"
+    assert c_bool["spec"]["S1"]["subtotal"] + 1e-6 >= c_bool["S1"]["subtotal"]
+
+    # Counterexample C: shared_quota_limit=1 MUST degrade to serial & yield "未证实" (NEVER "条件达标"!)
+    q1_ev = dict(
+        calendar["dual_pair_evidence"],
+        shared_quota=dict(calendar["dual_pair_evidence"]["shared_quota"], concurrency_limit=1),
+    )
+    c_q1 = calculate(plan, stages, dict(calendar, dual_pair_evidence=q1_ev))
     assert c_q1["spec"]["S1"]["degraded_to_serial"]
-    assert abs(c_q1["spec"]["S1"]["subtotal"] - c_q1["S1"]["subtotal"]) < 1e-6
+    assert c_q1["spec"]["S1"]["verdict"] == "未证实" and c_q1["spec"]["S2"]["verdict"] == "未证实"
 
-    # Slow stock (1.2s/item) -> single card S1 exceeds 604800s ("超线"), while 2-pair isolated still passes!
-    slow_stages = dict(stages, stock=make_stage(per_item_shared=0.10, per_item_model=1.10))
-    c_slow = calculate(plan, slow_stages, calendar)
+    # Counterexample D: blocking 10 -> 200 (+190s) MUST increase S2.T_scheduled & S1.subtotal by EXACTLY +190s (NOT +380s!)
+    cal_b200 = dict(calendar, extra_seconds=dict(calendar["extra_seconds"], blocking=200.0))
+    c_b200 = calculate(plan, stages, cal_b200)
+    assert abs((c_b200["S2"]["T_scheduled"] - cost["S2"]["T_scheduled"]) - 190.0) < 1e-6
+    assert abs((c_b200["spec"]["S2"]["T_scheduled"] - cost["spec"]["S2"]["T_scheduled"]) - 190.0) < 1e-6
+    assert abs((c_b200["S1"]["subtotal"] - cost["S1"]["subtotal"]) - 190.0) < 1e-6
+
+    # Counterexample E: slow stock (1.2s/item) -> single card S1 "超线", verified 2-pair still "条件达标"!
+    slow_stock = make_stage("stock", sh=0.10, mo=1.10)
+    slow_stages = dict(stages, stock=slow_stock)
+    slow_iso_batches = [
+        dict(
+            stream="stock",
+            lane="both",
+            batch_n=256,
+            wall_s=256 * 1.20,
+            source_stage="stock",
+            source_events_sha256=slow_stock["sha256"],
+            phases=[
+                dict(kind="prep", domain="shared", duration_s=256 * 0.04, barrier=True),
+                dict(kind="T", domain="model", duration_s=256 * 0.66, barrier=True),
+                dict(kind="vprep", domain="shared", duration_s=256 * 0.03, barrier=True),
+                dict(kind="V", domain="model", duration_s=256 * 0.44, barrier=True),
+                dict(kind="commit", domain="shared", duration_s=256 * 0.03, barrier=True),
+            ],
+        )
+        if b["stream"] == "stock"
+        else b
+        for b in calendar["dual_pair_evidence"]["isolated_batches"]
+    ]
+    slow_cal = dict(calendar, dual_pair_evidence=dict(calendar["dual_pair_evidence"], isolated_batches=slow_iso_batches))
+    c_slow = calculate(plan, slow_stages, slow_cal)
     assert c_slow["S1"]["verdict"] == "超线" and c_slow["S1"]["margin"] < 0
     assert c_slow["spec"]["S1"]["verdict"] == "条件达标" and c_slow["spec"]["S1"]["margin"] > 0
 
-    # M4 early-scan deviation forbidden -> "未证实"
+    # Counterexample F: M4 early-scan deviation & scan_interval=60 forbidden -> "未证实"
     dev_stages = dict(stages, scan=dict(stages["scan"], scans=[dict(s=1.0, F=20.0, n=600000), dict(s=30000.0, F=30.0, n=600000, deviation=dict(ref="m3"))]))
     c_dev = calculate(plan, dev_stages, calendar)
     assert c_dev["S2"]["verdict"] == "未证实" and any("禁止沿用 M3 提前开扫特批" in g for g in c_dev["S2"]["evidence_gaps"])

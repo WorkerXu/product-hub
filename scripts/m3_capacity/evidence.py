@@ -145,9 +145,21 @@ def visual_funnel_and_pv(
     layers,
     allowed_cells,
     bundle_path,
+    *,
+    attempt_signals=None,
+    applied_by_version=None,
 ):
-    """M4 §11.2 formal visual accounting: first-attempt pV denominator, redo load, and 15-cell funnel."""
+    """M4 §11.2 formal visual accounting: first-attempt pV denominator, redo load, and 15-cell funnel.
+
+    - Separates distinct input versions `(record_id, input_digest)` so a rewritten input version
+      counts as a fresh first attempt rather than a redo of an older version.
+    - Never treats a technical failure after V was sent (e.g. transport error, 503, schema_error,
+      or uncommitted abort) as `v_sent = 0` or `sent = 0`.
+    - Explicitly separates `model_answered`, `answered` (CPU-accepted visual answer), `applied`
+      (adopted after M2 text projection), and `not_applied` (shadowed/blocked at projection).
+    """
     images = {}
+    bundle_audit = None
     if bundle_path and bundle_path.is_file():
         with closing(ReplayBundle.open_readonly(bundle_path, verify=True)) as bundle:
             for r in bundle.load_frozen_input_records():
@@ -155,6 +167,40 @@ def visual_funnel_and_pv(
                     images[r["id"]] = bool(r["effectiveImages"])
                 elif "images" in r:
                     images[r["id"]] = bool(r["images"])
+            conn = bundle._open_ro()
+            has_va = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='visual_attempts'"
+            ).fetchone()
+            va_total = va_finished = va_uncommitted = 0
+            if has_va:
+                row_va = conn.execute(
+                    "SELECT COUNT(*) AS n, SUM(CASE WHEN finished_at IS NOT NULL THEN 1 ELSE 0 END) AS fin "
+                    "FROM visual_attempts"
+                ).fetchone()
+                va_total = int(row_va["n"] or 0)
+                va_finished = int(row_va["fin"] or 0)
+                va_uncommitted = va_total - va_finished
+            bundle_audit = dict(
+                has_visual_run="visual_run" in (bundle.manifest or {}),
+                visual_history_sha256=(bundle.manifest or {}).get("visual_history_sha256"),
+                visual_attempts_total=va_total,
+                visual_attempts_finished=va_finished,
+                visual_attempts_uncommitted=va_uncommitted,
+            )
+
+    # Normalize `first_attempts` to per-rid ordered list of `(version_key, entry)` so both
+    # legacy `dict[rid, entry]` and version-aware `dict[(rid, input_digest), entry]` work cleanly.
+    versions_by_rid = defaultdict(list)
+    for k, entry in (first_attempts or {}).items():
+        if isinstance(k, tuple) and len(k) == 2:
+            rid_k, dig_k = k
+        else:
+            rid_k = k
+            dig_k = (entry or {}).get("input_digest")
+        versions_by_rid[rid_k].append(((rid_k, dig_k), entry))
+
+    signals = attempt_signals or {}
+    applied_ver_map = applied_by_version or {}
 
     first_total = Counter()
     by_category = defaultdict(Counter)
@@ -170,105 +216,196 @@ def visual_funnel_and_pv(
                 eligible=0,
                 quality_passed=0,
                 sent=0,
+                visual_failed=0,
+                model_answered=0,
                 answered=0,
                 applied=0,
+                not_applied=0,
                 admission_reasons=Counter(),
                 visual_reasons=Counter(),
                 projection_reasons=Counter(),
             )
 
-    for row in planned.get("records", []):
+    planned_records = planned.get("records", [])
+    planned_ids = {r["id"] for r in planned_records}
+    distinct_versions = 0
+    for row in planned_records:
         rid = row["id"]
         layer = layers[row["layer"]]
-        first = first_attempts.get(rid)
+        ver_entries = versions_by_rid.get(rid) or [((rid, None), None)]
         has_image = images.get(rid, row.get("image", True))
         image_from_plan = int(rid not in images)
-        calls = (first or {}).get("calls") or {}
-        v_sent = int(bool(calls.get("calls9bVisual")))
-        status = (first or {}).get("status")
-        failed_step = (first or {}).get("failed_step")
-        # Items that failed before reaching visual decision and have an image are budgeted
-        # in the sensitivity upper bound (at most 1 V per item).
-        unknown_imaged = int(
-            bool(has_image)
-            and (first is None or (status == "failed" and failed_step in ("route", "text_extract", "image_fetch", None, "unknown")))
-        )
-        first_total.update(
-            n=1,
-            images=int(bool(has_image)),
-            v_sent=v_sent,
-            unknown_imaged=unknown_imaged,
-            image_from_plan=image_from_plan,
-        )
-        layer["first_n"] += 1
-        layer["first_V"] += v_sent
-        layer["first_V_unknown_imaged"] += unknown_imaged
-        layer["first_R_text"] += int(calls.get("calls4bText", 0))
-        layer["first_R_image"] += int(calls.get("calls4bImage", 0))
-        layer["first_T"] += int(calls.get("calls9bText", 0))
 
-        if not first:
-            continue
-        vis = first.get("visual") or {}
-        img_audit = vis.get("image") or {}
-        img_status = img_audit.get("status")
-        if img_status:
-            image_stats[f"status:{img_status}"] += 1
-        if img_audit.get("first_use"):
-            image_stats[f"first_use:{img_audit['first_use']}"] += 1
-        if img_audit.get("reused"):
-            image_stats["reused"] += 1
-        v_stage = vis.get("stage")
-        if v_stage:
-            image_stats[f"stage:{v_stage}"] += 1
+        for ver_key, first in ver_entries:
+            distinct_versions += 1
+            att_no = (first or {}).get("attempt")
+            sig = signals.get((rid, att_no)) if att_no is not None else (signals.get((rid, 1)) or {})
+            sig = sig or {}
+            calls = (first or {}).get("calls") or {}
+            v_sent = int(
+                bool(calls.get("calls9bVisual"))
+                or bool(sig.get("V_sent"))
+                or bool(sig.get("visual_sent"))
+            )
+            r_text = max(int(calls.get("calls4bText", 0)), int(sig.get("R_text_sent", 0)))
+            r_img = max(int(calls.get("calls4bImage", 0)), int(sig.get("R_image_sent", 0)))
+            t_sent = max(int(calls.get("calls9bText", 0)), int(sig.get("T_sent", 0)))
+            status = (first or {}).get("status") or ("uncommitted_prefix" if sig else None)
+            failed_step = (first or {}).get("failed_step")
+            # Items that failed BEFORE reaching V (and never sent V) with an image are budgeted
+            # in the sensitivity upper bound (at most 1 V per item). Never double-count if V was sent!
+            failed_before_v = (
+                (first is None and not v_sent)
+                or (
+                    status != "ok"
+                    and not v_sent
+                    and failed_step in ("route", "text_extract", "image_fetch", None, "unknown", "uncommitted_prefix")
+                )
+            )
+            unknown_imaged = int(bool(has_image) and failed_before_v)
+            first_total.update(
+                n=1,
+                images=int(bool(has_image)),
+                v_sent=v_sent,
+                v_failed=int(bool(v_sent) and status != "ok"),
+                unknown_imaged=unknown_imaged,
+                image_from_plan=image_from_plan,
+            )
+            layer["first_n"] += 1
+            layer["first_V"] += v_sent
+            layer["first_V_unknown_imaged"] += unknown_imaged
+            layer["first_R_text"] += r_text
+            layer["first_R_image"] += r_img
+            layer["first_T"] += t_sent
 
-        cat = first.get("category", "UNKNOWN")
-        by_category[cat].update(n=1, images=int(bool(has_image)), v_sent=v_sent, unknown_imaged=unknown_imaged)
-        if status != "ok" or cat not in (allowed_cells or {}):
-            continue
-        v_slots = vis.get("slots") or {}
-        applied_map = applied_by_rid.get(rid) or {}
-        missing_set = set(first.get("missing") or ()) | set(first.get("absent") or ())
-        for code in sorted(allowed_cells[cat]):
-            cell = cells[f"{cat}.{code}"]
-            cell["category_ok"] += 1
-            slot = v_slots.get(code) or {}
-            is_eligible = bool(slot.get("eligible"))
-            is_missing = code in missing_set or is_eligible
-            if is_missing:
-                cell["missing_before_visual"] += 1
-            if slot.get("reason"):
-                cell["admission_reasons"][slot["reason"]] += 1
-            if is_eligible:
-                cell["eligible"] += 1
-                if v_stage in ("visual", "completed") or v_sent:
-                    cell["quality_passed"] += 1
-                if v_sent:
-                    cell["sent"] += 1
-                    if slot.get("accepted"):
-                        cell["answered"] += 1
-                        app_info = applied_map.get(code) or {}
-                        if app_info.get("applied"):
-                            cell["applied"] += 1
-                        if app_info.get("projection_reason"):
-                            cell["projection_reasons"][app_info["projection_reason"]] += 1
-            if slot.get("visual_reason"):
-                cell["visual_reasons"][slot["visual_reason"]] += 1
+            if not first:
+                continue
+            vis = first.get("visual") or {}
+            img_audit = vis.get("image") or {}
+            img_status = img_audit.get("status")
+            if img_status:
+                image_stats[f"status:{img_status}"] += 1
+            if img_audit.get("first_use"):
+                image_stats[f"first_use:{img_audit['first_use']}"] += 1
+            if img_audit.get("reused"):
+                image_stats["reused"] += 1
+            v_stage = vis.get("stage")
+            if v_stage:
+                image_stats[f"stage:{v_stage}"] += 1
 
-    # Separate redo load from first-attempt pV denominator.
+            cat = first.get("category", "UNKNOWN")
+            funnel_cat = first.get("routed_category") if (cat == "FAILED" and first.get("routed_category")) else cat
+            by_category[funnel_cat].update(
+                n=1, images=int(bool(has_image)), v_sent=v_sent, unknown_imaged=unknown_imaged
+            )
+            if funnel_cat not in (allowed_cells or {}):
+                continue
+            v_slots = vis.get("slots") or {}
+            eligible_codes = set(vis.get("eligible_codes") or ())
+            if status != "ok" and not v_slots and not eligible_codes:
+                continue
+            applied_map = (
+                (applied_ver_map.get(ver_key) if ver_key in applied_ver_map else applied_by_rid.get(rid))
+                if status == "ok"
+                else {}
+            ) or {}
+            missing_set = set(first.get("missing") or ()) | set(first.get("absent") or ())
+            for code in sorted(allowed_cells[funnel_cat]):
+                cell = cells[f"{funnel_cat}.{code}"]
+                if status == "ok":
+                    cell["category_ok"] += 1
+                slot = v_slots.get(code) or {}
+                is_eligible = bool(slot.get("eligible")) or (code in eligible_codes)
+                is_missing = code in missing_set or is_eligible
+                if is_missing:
+                    cell["missing_before_visual"] += 1
+                if slot.get("reason"):
+                    cell["admission_reasons"][slot["reason"]] += 1
+                if is_eligible:
+                    cell["eligible"] += 1
+                    passed_quality = (v_stage in ("visual", "completed") or bool(v_sent)) and v_stage not in (
+                        "no_image",
+                        "size_gate_skipped",
+                        "low_sharpness",
+                        "image_fetch",
+                        "images_disabled",
+                        "completion_disabled",
+                    )
+                    if passed_quality:
+                        cell["quality_passed"] += 1
+                    if v_sent:
+                        cell["sent"] += 1
+                        if status != "ok":
+                            cell["visual_failed"] += 1
+                            err_reason = first.get("error") or vis.get("error_type") or "visual_failed"
+                            cell["visual_reasons"][err_reason] += 1
+                        else:
+                            cand = slot.get("candidate")
+                            v_reason = slot.get("visual_reason")
+                            if slot.get("accepted") or (
+                                cand is not None
+                                and v_reason
+                                not in (
+                                    "abstain_token",
+                                    "no_image",
+                                    "low_sharpness",
+                                    "size_gate_skipped",
+                                    "images_disabled",
+                                    "completion_disabled",
+                                    None,
+                                )
+                            ):
+                                cell["model_answered"] += 1
+                            if slot.get("accepted"):
+                                cell["answered"] += 1
+                                app_info = applied_map.get(code) or {}
+                                if app_info.get("applied"):
+                                    cell["applied"] += 1
+                                else:
+                                    cell["not_applied"] += 1
+                                    cell["projection_reasons"][
+                                        app_info.get("projection_reason") or "not_applied"
+                                    ] += 1
+                if slot.get("visual_reason"):
+                    cell["visual_reasons"][slot["visual_reason"]] += 1
+
+    # Separate redo load from first-attempt pV denominator using `(rid, input_digest)` version keys
+    # so a new input version of the same ID is NOT misclassified as a redo!
     redo_load = Counter()
     seen_first = set()
+    counted_signal_attempts = set()
     for e in all_attempts:
         rid = e.get("id")
-        if rid not in seen_first:
-            seen_first.add(rid)
+        ver_key = (rid, e.get("input_digest"))
+        att_no = e.get("attempt")
+        if att_no is not None:
+            counted_signal_attempts.add((rid, att_no))
+        if ver_key not in seen_first:
+            seen_first.add(ver_key)
             continue
         c = e.get("calls") or {}
+        sig = signals.get((rid, att_no)) if att_no is not None else {}
+        sig = sig or {}
         redo_load["attempts"] += 1
-        redo_load["R_text"] += int(c.get("calls4bText", 0))
-        redo_load["R_image"] += int(c.get("calls4bImage", 0))
-        redo_load["T"] += int(c.get("calls9bText", 0))
-        redo_load["V"] += int(c.get("calls9bVisual", 0))
+        redo_load["R_text"] += max(int(c.get("calls4bText", 0)), int(sig.get("R_text_sent", 0)))
+        redo_load["R_image"] += max(int(c.get("calls4bImage", 0)), int(sig.get("R_image_sent", 0)))
+        redo_load["T"] += max(int(c.get("calls9bText", 0)), int(sig.get("T_sent", 0)))
+        redo_load["V"] += max(int(c.get("calls9bVisual", 0)), int(sig.get("V_sent", 0)))
+
+    # Account for uncommitted/aborted attempts that emitted `send`/`receipt` without ever reaching `complete`.
+    for (rid, att_no), sig in sorted(signals.items()):
+        if (rid, att_no) in counted_signal_attempts:
+            continue
+        ver_key = (rid, sig.get("input_digest"))
+        if ver_key not in seen_first:
+            seen_first.add(ver_key)
+            continue
+        redo_load["attempts"] += 1
+        redo_load["uncommitted_attempts"] += 1
+        redo_load["R_text"] += int(sig.get("R_text_sent", 0))
+        redo_load["R_image"] += int(sig.get("R_image_sent", 0))
+        redo_load["T"] += int(sig.get("T_sent", 0))
+        redo_load["V"] += int(sig.get("V_sent", 0))
 
     n_first = first_total["n"]
     p_v = first_total["v_sent"] / n_first if n_first else None
@@ -282,11 +419,15 @@ def visual_funnel_and_pv(
     return dict(
         first_attempt=dict(
             **first_total,
+            distinct_ids=len(planned_ids),
+            distinct_versions=distinct_versions,
+            new_input_versions=max(0, distinct_versions - len(planned_ids)),
             pV=p_v,
             pV_upper=p_v_upper,
         ),
         redo_load=dict(redo_load),
         image_stats=dict(image_stats),
+        bundle_audit=bundle_audit,
         missing_profile=not allowed_cells,
         categories={
             cat: dict(

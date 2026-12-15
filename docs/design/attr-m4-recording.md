@@ -106,11 +106,13 @@ m4_cap run
 
 每段试次目录 `$M4_OUT/<段名>/0001/` 必须保留 `events.jsonl`、`events.db`、`store/product_intel.db`、`done.json`（及适用时的 `part-*.db`、`crash-part-*.db`、`round-*.json`、`watermarks.json`、`dup-notified.json`、`a10.json`、`A8.json`、`A9.json`）。`events.jsonl` 按单调钟 `m` 和 Unix 纪元 `t` 记录：
 
-- 尝试与请求串联：`job`、`block`、`position`、`input_digest`、`revision`、`attempt`、`step`（`route`/`text_extract`/`image_fetch`/`visual`）、`ordinal`、`receipt_ref`、`request_digest`、`schema_name`、`payload_has_image`、`pixels`。
-- 队列、资源槽与屏障：`queue`/`acquire`/`release`（含 `resource`、`capacity`、`active`、`peak`、`wait`、`hold`）、`block_wait`/`block_release`（全局 4 块上限）、`writer`/`writer_release`、`commit`（`barrier_s`、`groupingCpuMs`、`earlyGroupingCpuMs`、`ledgerCommitWallMs`、`walCheckpoints`、`visual_applied`）。
-- 响应与结果：`send`、`headers`、`end`、`http`、`input_tokens`、`output_tokens`、`visual_tokens`（仅端点实报时记录，缺证不填 0）、`finish_reason`、`truncated`、`complete`（含 `calls`、`image_triggered`、`visual` 逐槽决策）和 `archive`（含 `unknown`/`unsent`/`redo`）。
+- 尝试与请求串联：`job`、`block`、`position`、`input_digest`、`revision`、`attempt`、`step`（`route`/`text_extract`/`image_fetch`/`visual`）、`ordinal`、`receipt_ref`、`request_digest`、`schema_name`、`payload_has_image`、`pixels`。同一 ID 的新 `input_digest` 按独立输入版本分别入首试分母与有效完成数，不误算作重做。
+- 队列、资源槽与屏障：`queue`/`acquire`/`release`（含 `resource`、`capacity`、`active`、`peak`、`wait`、`hold`）、`block_wait`/`block_release`（全局 4 块上限）、`writer`/`writer_release`、`commit`（`ids`、`input_digests`、`barrier_s`、`groupingCpuMs`、`earlyGroupingCpuMs`、`ledgerCommitWallMs`、`walCheckpoints`、`visual_applied`、`visual_applied_versions`）。正式容量流（`stock`/`daily`/`stress`/`insert`/`burst`/`interrupt`/`cycle`）按实际事件 `capacity` 与 `peak` 核验不超过正常 v4.2 调度器上限（`9B/4B <= 8`、`image <= 16`、`block <= 4`）；校准段 `c4`/`c8`/`c16` 单列报告。
+- 响应、无响应失败与未提交前缀：`send`、`headers`、`end`、`http`、`input_tokens`、`output_tokens`、`visual_tokens`（仅端点实报时记录，缺证不填 0）、`finish_reason`、`truncated`、`complete`（含 `calls`、`routed_category`、`image_triggered`、`visual` 逐槽决策）、`abort`、`unfinished` 和 `archive`（含 `unknown`/`unsent`/`redo`）。对有 `send` + `failed receipt`（或 `abort`）但无 HTTP `response` 的传输失败，账单按真实已发请求计入 `requests.types[kind]`、`busy`、首试 `pV` 及 15 格漏斗 `sent`/`visual_failed`，绝不把技术失败当作未发；漏斗严格拆分 `model_answered`、`answered`（视觉裁决通过）、`applied`（最终投影采用）与 `not_applied`（被文本/别名遮盖或保护规则拦截）；并同步核对 v2 `events.db` 的 `visual_attempts` 未提交前缀数。
 
-### 2.2 `calendar.json` 格式与硬件证据核对
+### 2.2 `calendar.json` 格式与硬件/双组证据核对
+
+双组外推禁止凭 `independent_endpoints: true` 布尔值或自由文本 `basis` 放行并行，必须提供可复算的 `dual_pair_evidence`：
 
 ```json
 {
@@ -126,6 +128,7 @@ m4_cap run
         "start": 1765760000,
         "end": 1765780000,
         "exclusive": true,
+        "price": 1.5,
         "service": "vllm-9b:18200 direct, tp=1, gpu-mem=0.65, log=/path/to/9b.log"
       },
       "4B": {
@@ -134,15 +137,67 @@ m4_cap run
         "start": 1765760000,
         "end": 1765780000,
         "exclusive": true,
+        "price": 1.5,
         "service": "vllm-4b:18201 direct, tp=1, gpu-mem=0.25, log=/path/to/4b.log"
       }
     }
   ],
-  "dual_pair_isolation": {
-    "independent_endpoints": true,
-    "shared_quota_limit": null,
-    "clock_error_s": 0.05,
-    "basis": "两组 A100+L4 各自独立部署 9B/4B，无共享代理或共用限额；单卡分次实测与本机共享段双流压测记录见附件"
+  "dual_pair_evidence": {
+    "phase_barrier": true,
+    "endpoints": {
+      "pair_0": {
+        "primary": "http://pair0-a100:18200/v1",
+        "secondary": "http://pair0-l4:18201/v1",
+        "card_9b": "gpu-a100-pair0",
+        "card_4b": "gpu-l4-pair0"
+      },
+      "pair_1": {
+        "primary": "http://pair1-a100:18200/v1",
+        "secondary": "http://pair1-l4:18201/v1",
+        "card_9b": "gpu-a100-pair1",
+        "card_4b": "gpu-l4-pair1"
+      }
+    },
+    "shared_quota": {
+      "concurrency_limit": null,
+      "blocks_global": 4,
+      "blocks_per_job": 2,
+      "writer_slots": 1,
+      "image_slots": 16,
+      "rate_limits": {}
+    },
+    "isolated_batches": [
+      {
+        "stream": "stock",
+        "lane": "both",
+        "batch_n": 256,
+        "wall_s": 64.0,
+        "source_stage": "stock",
+        "source_events_sha256": "<segment-stock.json 中的 sha256>",
+        "phases": [
+          {"kind": "prep", "domain": "shared", "duration_s": 5.0, "barrier": true},
+          {"kind": "T", "domain": "model", "duration_s": 30.0, "barrier": true},
+          {"kind": "vprep", "domain": "shared", "duration_s": 4.0, "barrier": true},
+          {"kind": "V", "domain": "model", "duration_s": 21.0, "barrier": true},
+          {"kind": "commit", "domain": "shared", "duration_s": 4.0, "barrier": true}
+        ]
+      }
+    ],
+    "shared_contention": {
+      "mode": "dual_stream_replay",
+      "sample_items": 512,
+      "single_stream_shared_s": 13.0,
+      "dual_stream_shared_s": 26.0,
+      "scan_contention_factor": 1.0,
+      "scan_handover_overhead_s": 0.0,
+      "observed_peak_blocks": 4,
+      "observed_peak_writer": 1,
+      "covers_burst": true,
+      "covers_slow_image": true,
+      "covers_lock_wait": true,
+      "covers_scan_and_insert": true,
+      "evidence_sha256": "<双流共享竞争实测报告 SHA-256>"
+    }
   },
   "population": 609049,
   "layers": {
@@ -152,9 +207,13 @@ m4_cap run
   "scan_basis": "开发允许域两轮 PK 实查行数与全库行数线性外推依据",
   "backlog_source": "录制起算日实时欠账核对记录",
   "carry": 0,
+  "clock_error_s": 0.05,
+  "scan_downtime_s": 0,
+  "scan_start_delay_s": 0,
   "visual_basis": "正式 v4.2 混合流实测最大合法输入/输出长度与大像素覆盖说明",
   "visual_input": 1200,
   "visual_output": 240,
+  "visual_pixels": 200704,
   "extra_seconds": {
     "maintenance": 0,
     "retry": 0,
@@ -165,18 +224,20 @@ m4_cap run
 }
 ```
 
-**硬件证据核对与缺口说明**：
+**硬件、排程与条件达标核对口径**：
 
-1. **物理卡并集卡时**：同卡共驻（`shared_a100`，`9B.id == 4B.id`）只按物理卡时间区间并集计一次卡时，不重复计费；异卡（`a100_l4`）分别计 A100 与 L4 并集卡时。`exclusive` 必须有独立服务日志或 nvidia-smi 独占凭据，否则计入 `shared_hours` 并标缺口。
-2. **双组隔离凭据**：`dual_pair_isolation.independent_endpoints` 与 `basis` 缺失时，双组外推自动退回保守串行并标 `未证实`；若存在共享名额上限（如 `shared_quota_limit: 1`），排程引擎强制按实际名额串行，绝不对在途时长折半。
-3. **已知可登记缺口**：若仅单会话完成录制（缺第二真实换卡会话），`sessions` 缺连续跨会话间隙样本，成本账按规格 §7 照实报告缺口，并给出 `normal`/`short` 敏感性与可容忍换卡次数/空窗上界；真实换卡实测留至 M5 正式回填前。
+1. **就绪区间覆盖、物理卡并集与费率校验**：每段非扫描实录必须完全落在对应会话的**就绪区间** `[ready, end]` 内（`ready > span.start` 直接判缺口）。同卡共驻（`shared_a100`，`9B.id == 4B.id`）只按物理卡并集计一次卡时；同卡跨会话重叠会被显式拦截并同时报告 `raw_hours` / `overlap_hours` 与并集 `hours`；同卡费率须非负有限且跨会话一致，缺部分费率时不生成伪总价。
+2. **单物理会话与禁止同卡换址冒充换卡**：若仅单次物理会话完成录制，账单按规格 §7 明确报告缺口（真实换卡留至 M5 正式回填前补测），并输出 `margin_only` 及 `gap_600s`/`gap_1800s`/`gap_3600s` 参数化中断敏感性与可容忍换卡次数。若两次会话使用相同物理卡 ID（仅换 URL/端口或重启），账单明确拒绝将其算作真实换卡（`real_card_swaps == 0`），绝不掩盖换卡缺口。
+3. **可复算双组隔离与退回串行**：`dual_pair_evidence` 须同时满足（a）`pair_0` 与 `pair_1` 的主副端点和物理卡完全不相交；（b）`shared_quota.concurrency_limit` 为 `null` 或 `>= 2`、`blocks_global <= 4`、`blocks_per_job <= 2`、`writer_slots == 1`；（c）各容量流均有 `isolated_batches`，其 `source_events_sha256` 与对应 `segment-<name>.json` 的 `sha256` 一致，且声明的 `model` 时长不超过原始实录非共享/GPU 并集上界、`shared` 时长不低于原始共享操作下界、总时长不低估原始慢窗；（d）`shared_contention` 覆盖突发、慢图、锁等待及核漏/增量插队且 `observed_peak_blocks <= 4`、`observed_peak_writer == 1`。任一项缺失、矛盾或 `concurrency_limit == 1` 时，双组自动退回保守串行并判 `未证实`。
+4. **M4 核漏、大像素、无重复计费与条件达标前提**：M4 要求计划与实测相邻全扫开扫间隔均 `>= 43200s`（禁用 M3 提前开扫特批），`F` 与 `P` 计入同跑竞争系数、交接开销及停机/扫描间隔；正式 `V` 须覆盖 `visual_pixels`（默认 `200704 px`）且无缺像素记录；`extra_seconds`（含 `blocking`、`maintenance` 等）在 S1、S2 容量与 S2 `T_scheduled` 中均只计一次，绝不重复叠加。仅当全部实测段完整、正常调度器资源上限合规、真实跨物理卡换卡与可复算 `dual_pair_evidence` 齐全、全部 `batch_windows` 回算（`backcheck`）通过且 S1（含 7 日到达时序同跑）与 S2（容量及 `P+F+T`）均未超预算时，双组方可判 `条件达标`（仅限已覆盖负载范围，非无条件保证）。
 
-### 2.3 单卡分次测量方法（§11.3）
+### 2.3 主对话单卡分次实测与离线复算方法（§11.3）
 
-在仅有单张 A100 时，按两步获取两组条件外推所需的全部原始依据：
+在仅有单张 A100 时，按既定批准条件分三步生成并复算 `calendar.json`：
 
-1. **独立模型批测量**：在独占单张 A100（18200/18201 直连，无共享代理）上，按固定商品分路依次运行两组混合批（或完整 `stock`/`daily`/`stress` 流），记录每批从放行到排空的 `wall`、物理卡 `(send, end)` 并集 `gpu_union` 以及共享操作区间 `shared_ops`；账单按 `u_shared = min(wall, max(wall - gpu_union, shared_ops))`、`u_model = wall - u_shared` 保守分解，并对全部实测窗、慢窗与重做窗做覆盖回算（`backcheck`），任何低估直接阻断。
-2. **共享宿主段双流竞争实测**：使用已录制的 `events.db` 或定时回放驱动，在 `india` 本机以双倍并发/双工作流同时压测共享源读、图床下载、前置与最终归组 CPU、票据写锁、SQLite 单写与 WAL 检查点（含 `insert` 突发与维护锁），将实测最慢共享段耗时与时钟误差 `clock_error_s` 写入 `calendar.json`，验证共享段串加界覆盖双流竞争。
+1. **汇总单卡原始批窗口与摘要**：先执行 `bill --segments stock,daily,stress,insert,burst` 产出各段 `segment-<name>.json`，直接读取其中的 `sha256`、`batch_windows`（含每窗 `wall`、`gpu_union`、`gpu_4b_union`、`gpu_9b_union`、`gpu_t_union`、`gpu_v_union`、`shared_ops`、`u_shared`、`u_model`）及 `resources`（核对 `9B/4B <= 8`、`image <= 16`、`block <= 4`），按实测相位填写入 `dual_pair_evidence.isolated_batches`（单卡分次同构填 `lane: "both"`；若按分路分别测量两批异构流则分别填 `lane: "pair_0"` 与 `lane: "pair_1"`）。
+2. **本机双流共享竞争实测（零额外 GPU）**：在 `india` 本机以已录制的 `events.db` 或本地回环定时端点驱动双并发工作流，同时压测共享 MySQL 源读、图床下载、前置与最终归组 CPU、票据写锁、SQLite 单写、WAL 检查点及 `insert`/核漏竞争，核验全局块峰值 `<= 4`、单写峰值 `== 1`，将实测样本数、单/双流共享段耗时、核漏竞争系数/交接开销及报告 SHA-256 写入 `dual_pair_evidence.shared_contention`（若双流共享耗时超过单流 2 倍，账单自动按实测比值上浮共享段与 `F`）。
+3. **离线全量复算与自检**：执行 `.venv/bin/python -m scripts.m3_capacity bill --work-dir "$M4_OUT" --calendar "$M4_OUT/calendar.json"`，核查 `cost.json` 中 `inputs.dual_pair_evidence_audit.verified`、`inputs.calibration`（与正式流分离）、`inputs.stream_bounds.<stream>.backcheck`、`S1.concurrent_timeline`、`S2.per_item_timeline` 与 `evidence_gaps`。若当前仅单次物理会话，保留照实报告的换卡缺口与参数化敏感性，真实换卡在 M5 正式回填前补测。
 
 ---
 
@@ -272,7 +333,7 @@ run_projection cand "$CAND"
 使用全新空目录，零外网、零 GPU、零真实数据，全链路验证真实 `ProductIntelService` 录制 → 暂停/续录 → 禁网回放 → 分段排程成本账与 A8/A9/A10：
 
 ```bash
-# M4 v4.2 一键合成回环（14 段正式流、503/500/计划暂停、ReplayBundle 续录、4类变更 cycle + 重复通知、禁网回放、分段排程账单）
+# M4 v4.2 一键合成回环（14 段正式流、503/500/计划暂停、ReplayBundle 续录、4类变更 cycle + 重复通知、禁网回放、可复算分段排程账单与缺证反例校验）
 PYTHONHASHSEED=0 .venv/bin/python -m scripts.m3_capacity smoke --visual \
   --work-dir /tmp/m4-capacity-smoke --m2-release /tmp/m25perf/candidate.json
 

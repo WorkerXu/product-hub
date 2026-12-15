@@ -493,6 +493,8 @@ def observe(svc, bundle, log, concurrency, on_commit):
             attrs = result.get("attributes", {})
             calls = result.get("calls") or {}
             visual = _compact_visual_trace((result.get("trace") or {}).get("visual"))
+            route_trace = (result.get("trace") or {}).get("route")
+            routed_category = route_trace.get("category") if isinstance(route_trace, dict) else None
             fields = dict(
                 status=result["status"],
                 error=result.get("errorType"),
@@ -509,6 +511,8 @@ def observe(svc, bundle, log, concurrency, on_commit):
                 ],
                 early_group_cpu_ms=round(entry.get("earlyGroupingCpuNs", 0) / 1_000_000, 3),
             )
+            if routed_category is not None:
+                fields["routed_category"] = routed_category
             if visual is not None:
                 fields["visual"] = visual
             log("complete", **fields)
@@ -521,15 +525,25 @@ def observe(svc, bundle, log, concurrency, on_commit):
         cp = kwargs["checkpoint"]
         run = cp.run
         visual_applied = {}
+        visual_applied_versions = []
+        pos_digests = [p.input_digest for p in cp.positions]
+        digest_by_rid = {p.rid: p.input_digest for p in cp.positions}
         for r in result:
             v = (r.get("trace") or {}).get("visual") if isinstance(r, dict) else None
             if isinstance(v, dict) and isinstance(v.get("slots"), dict):
-                visual_applied[r["recordId"]] = {
+                slot_map = {
                     code: dict(applied=bool(s.get("applied")), projection_reason=s.get("projectionReason"))
                     for code, s in v["slots"].items()
                     if isinstance(s, dict)
                 }
-        extra = dict(visual_applied=visual_applied) if visual_applied else {}
+                visual_applied[r["recordId"]] = slot_map
+                visual_applied_versions.append(
+                    dict(id=r["recordId"], input_digest=digest_by_rid.get(r["recordId"]), slots=slot_map)
+                )
+        extra = {}
+        if visual_applied:
+            extra["visual_applied"] = visual_applied
+            extra["visual_applied_versions"] = visual_applied_versions
         log(
             "commit",
             job=run.job_id,
@@ -539,6 +553,7 @@ def observe(svc, bundle, log, concurrency, on_commit):
             dataset=run.params["scope"]["datasetName"],
             block=run.block,
             ids=[p.rid for p in cp.positions],
+            input_digests=pos_digests,
             barrier_start=barrier_start,
             barrier_end=barrier_end,
             barrier_s=barrier_end - barrier_start,
