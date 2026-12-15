@@ -264,7 +264,8 @@ class Segment:
             try:
                 for tick, batch in batches.items():
                     await asyncio.sleep(max(0, begin + tick / 10 - time.monotonic()))
-                    self.enqueue(batch)
+                    for page in chunks(batch):
+                        self.enqueue(page)
                     if not worker or worker.done():
                         if worker:
                             await worker
@@ -429,7 +430,9 @@ class Segment:
                 if self.is_visual and len(self.ids) >= 6:
                     # M4 §11.4 controlled experiment: missed-callback insert, rewrite,
                     # cacheRefs change, and image URL/order change committed atomically.
-                    all_rows = self.source.read_emitted_ids(self.ids[1:])
+                    all_rows = {}
+                    for page in chunks(self.ids[1:]):
+                        all_rows.update(self.source.read_emitted_ids(page))
                     binding = self.profile.bindings_by_dataset.get(ds) or {}
                     image_fields = list(binding.get("imageFields") or ["image_url"])
                     img_target = self.ids[3]
@@ -753,10 +756,13 @@ class Segment:
         self.pid = bootstrap(self.svc, self.args, MODELS)
         self.profile, self.release, self.config, self.settings = self.scheduler.context(self.pid)
         self.is_visual = self.profile.visual_contract is not None
+        # V4.2 calibrates job concurrency under the service's shared endpoint limits.
+        model_slots = self.scheduler.pool.MODEL_SLOTS if self.is_visual else self.n
         log(
             "open",
             segment=self.name,
             concurrency=self.n,
+            model_slots=model_slots,
             protocol="m4_v4.2" if self.is_visual else "m3_v4.1",
             schema_version=self.profile.schema_version,
             planning_release=self.release.release_id,
@@ -774,7 +780,7 @@ class Segment:
         bundle = self._open_bundle()
         log.observe_bundle(bundle)
         try:
-            with observe(self.svc, bundle, log, self.n, self.committed):
+            with observe(self.svc, bundle, log, model_slots, self.committed):
                 log("begin", **log.disk(self.store))
                 try:
                     repair = self.folder / "repair.json"

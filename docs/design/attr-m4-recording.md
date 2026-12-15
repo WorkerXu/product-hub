@@ -57,7 +57,7 @@ m4_cap run --segments cold,warm,c4,c8,c16
 .venv/bin/python -m scripts.m3_capacity bill --work-dir "$M4_OUT" --segments cold,warm,c4,c8,c16
 ```
 
-核对生成的 `segment-cold.json` … `segment-c16.json` 中的 `counts.over_calls == 0`、`counts.payload_image_violations == 0`、`requests.types.V.ok > 0`、`visual_funnel.first_attempt.pV` 和 `concurrency.json` 选出的最优并发。
+核对生成的 `segment-cold.json` … `segment-c16.json` 中的 `counts.get("over_calls", 0) == 0`、`counts.get("payload_image_violations", 0) == 0`、`requests.types.V.ok > 0`、`visual_funnel.first_attempt.pV` 和 `concurrency.json` 选出的作业并发。4/8/16 表示每份作业的并发，两个模型各自的全局配额沿用正式服务 Resources.MODEL_SLOTS。核 open.model_slots 和每次 acquire.capacity，单作业并发不能扩大端点配额。供试跑的旧版本 5783418 调整过端点配额，正式测量用修复后的新计划。
 
 ### 1.3 正式全段录制（接续同一冻结目录）
 
@@ -182,31 +182,36 @@ m4_cap run
 
 ## 3. 正式规模对照命令（S3 / S4 / S5）
 
+在 india 的隔离归档目录执行，使用独立空目录。S4 使用 M3 同一份四源只读导出，设置环境变量 SCALE_RECORDS 指向其实际路径。按正式清单 SHA-256 锁定 100000 个唯一 ID 与原序。每 32 件一个作业，带步骤票据与持久检查点，逐块记录前置文本投影、分组和账本合计 CPU，计时含冷启动与最终 WAL 检查点，计时结束后独立核 A10。禁图对照沿用 M3 的输入条件，带图组用同一份数据及合成图、模拟模型核视觉增量。两组分别保留原结果。以下命令在预算断言失败时仍会留下报告供核对。
+
 ```bash
 PROFILE="$M4_OUT/profile.json"
 REL="$M4_RELEASE"
+export PYTHONPATH="$PWD:$PWD/actuator/src" PYTHONHASHSEED=0
+scale_out=$(mktemp -d /root/attr-dev/m4-scale.XXXXXXXX)
+echo "$scale_out"
 
 # S3 四档（1/5/10/20 万组）× 四类负载（启用 M3 条件提交检查点）+ 20 万组 S5
 PYTHONHASHSEED=0 .venv/bin/python -m product_intel.offline_eval \
   --engine v4 --mode mock --profile-json "$PROFILE" --m2-release "$REL" \
   --s3-tier-benchmark --s3-m3-checkpoints --s3-tiers 10000,50000,100000,200000 \
   --s3-chunks-per-workload 20 --chunk-size 32 --wal-synchronous FULL \
-  --work-dir /tmp/m4-s3-bench --keep-work-dir --output /tmp/m4-s3-bench/report.json
+  --work-dir "$scale_out/tier" --keep-work-dir --output "$scale_out/s3.json"
 
-# S4 十万条正式规模集（单进程禁网，3125 块持久写库 + A10 核对，总 CPU <= 900s）
-PYTHONHASHSEED=0 .venv/bin/python -m product_intel.offline_eval \
-  --engine v4 --mode mock --profile-json "$PROFILE" --m2-release "$REL" \
-  --records-jsonl /root/attr-dev/scale_100k.jsonl --images \
-  --chunk-size 32 --concurrency 16 --wal-synchronous FULL \
-  --work-dir /tmp/m4-s4-100k --keep-work-dir --include-chunks \
-  --output /tmp/m4-s4-100k/report.json
-.venv/bin/python -m tools.attr_eval.cli export-sqlite \
-  --db /tmp/m4-s4-100k/product_intel.db --out-ledger /tmp/m4-s4-100k/ledger.json
+# S4 单进程，单作业并发 1，3125 块。各输出目录含 s4.json 和 a10.json。
+: "${SCALE_RECORDS:?请指定已导出的规模集 JSONL}"
+sha256sum /root/attr-scale/scale_ids.json "$SCALE_RECORDS"
+for mode in no-images images; do
+  unshare --net .venv/bin/python -m scripts.m3_capacity.scale \
+    --profile-json "$PROFILE" --m2-release "$REL" \
+    --record-ids /root/attr-scale/scale_ids.json --records-jsonl "$SCALE_RECORDS" \
+    "--$mode" --work-dir "$scale_out/$mode"
+done
 
 # S5 二十万组真实 FastAPI 浏览/筛选（<=50ms）与全库 q 搜索（排除已合并 <=200ms，默认 <=600ms）
 PYTHONHASHSEED=0 .venv/bin/python -m product_intel.offline_eval \
-  --engine v4 --s5-benchmark-only --preseeded-work-dir /tmp/m4-s3-bench \
-  --s5-page-size 50 --s5-trials 10 --output /tmp/m4-s5-report.json
+  --engine v4 --s5-benchmark-only --preseeded-work-dir "$scale_out/tier" \
+  --s5-page-size 50 --s5-trials 10 --output "$scale_out/s5.json"
 ```
 
 ---
@@ -217,7 +222,7 @@ PYTHONHASHSEED=0 .venv/bin/python -m product_intel.offline_eval \
 
 ### 4.1 独立验收冷回放与 A1–A7 / A10 / A12 逐格计分（授权侧）
 
-每套集合（`sealed_r5` 429 件、`confirm_v1/sealed_r3` 193 件、`a12_v1` 146 件）各换两个 `PYTHONHASHSEED`（例如 `0` 和 `1`）与空目录执行两次并核对逐件语义、预测 JSONL 和 `groups.json` 逐字节一致：
+每套集合（`sealed_r5` 排除已曝光后 429 件、`confirm_v1/sealed_r3` 193 件、`a12_v1` 146 件）各换两个 `PYTHONHASHSEED`（例如 `0` 和 `1`）与空目录执行两次。核对逐件语义和预测 JSONL 逐字节一致。独立建库的 profile_id 和 physical_group_id 由 SQLite 工作库分配，组索引按逻辑组码、作用域、状态、命中数、成员、发布版本及摘要核对；父发布外键按本库安装历史另验，原快照的 parentReleaseId 须一致。
 
 ```bash
 LEX=docs/attr-vocab/v3.0.9

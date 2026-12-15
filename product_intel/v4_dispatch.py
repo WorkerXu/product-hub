@@ -88,10 +88,12 @@ class BlockSlots:
 
 
 class Resources:
+    MODEL_SLOTS = 8
+
     def __init__(self, service):
         self.service = service
-        self.primary = asyncio.Semaphore(8)
-        self.secondary = asyncio.Semaphore(8)
+        self.primary = asyncio.Semaphore(self.MODEL_SLOTS)
+        self.secondary = asyncio.Semaphore(self.MODEL_SLOTS)
         self.image_slots = asyncio.Semaphore(16)
         self.blocks = BlockSlots()
         self.images = None

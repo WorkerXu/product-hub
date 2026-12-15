@@ -313,6 +313,8 @@ def record(args):
             save(done, dict(concurrency=n, revision=args.revision, events_sha256=sha(folder / "events.jsonl")))
         if name == "consistency":
             score(folder, args)
+    if is_visual and {"c4", "c8", "c16"} <= set(names):
+        calibrate(root, args.concurrency)
     report(root, args.calendar, args.profile_json)
 
 
