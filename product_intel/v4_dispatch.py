@@ -12,6 +12,7 @@ import httpx
 from . import v4_attempts as attempts, v4_jobs as jobs
 from .image_prep import acquire_and_prepare_image
 from .model_client import ModelClient, ModelTruncationError
+from .replay_bundle import current_logical_call
 from .replay_errors import ModelClientError, ReplayError
 from .v4_engine import _extract_single_v4_m1, v4_input
 from .v4_fault_injection import fault_record_scope
@@ -167,15 +168,17 @@ class Resources:
                 if not self.pending_probes:
                     self.gate.set()
 
-    async def extract(self, profile, raw, client, *, run=None, pos=None, generation=None, planning_release=None):
+    async def extract(self, profile, raw, client, *, run=None, pos=None, generation=None, planning_release=None,
+                      use_images=True, allow_visual_routing=True, allow_visual_completion=True):
         ds = raw.get("datasetName") or ""
         binding = profile.bindings_by_dataset.get(ds, {})
-        record = v4_input(raw, binding)
+        record = v4_input(raw, binding, use_images=use_images)
         record["sourceDataset"] = ds
         item_client = ItemClient(self, client, run, pos, generation)
         entry = await _extract_single_v4_m1(
             compiled=profile, record=record, model_client=item_client, http_client=self.images,
-            planning_release=planning_release,
+            planning_release=planning_release, use_images=use_images,
+            allow_visual_routing=allow_visual_routing, allow_visual_completion=allow_visual_completion,
             sem_primary=self.primary, sem_secondary=self.secondary, strict_image_faults=True,
             job_id=run.job_id if run else None, fault_controller=self.fault_controller,
         )
@@ -196,6 +199,7 @@ class ItemClient:
         self.generation = generation
         self.store = resources.service.store
         self.replay_bundle = client.replay_bundle
+        self.replay_mode = client.replay_mode
 
     def has_secondary_model(self):
         return self.client.has_secondary_model()
@@ -223,16 +227,19 @@ class ItemClient:
     async def chat_completion(self, **kwargs):
         await self.pool.gate.wait()
         tier = kwargs["tier"]
-        step = "route" if tier == "advanced" else "text_extract"
+        step = current_logical_call().removeprefix("v4.") or ("route" if tier == "advanced" else "text_extract")
+        on_send = kwargs.pop("before_send", None)
         receipt = None
         prior = self.pos.prior_failure if self.run else None
-        if (tier == "default" and prior and prior["inputDigest"] == self.pos.input_digest
+        if (step == "text_extract" and prior and prior["inputDigest"] == self.pos.input_digest
                 and prior.get("whitespaceRun") and prior["references"].get(step)):
             kwargs["frequency_penalty"] = attempts.WHITESPACE_PENALTY[prior["failureCount"]]
 
         def before_send(request_digest):
             nonlocal receipt
             receipt = self.register(step, "4B" if tier == "advanced" else "9B", request_digest)
+            if on_send:
+                on_send(request_digest)
 
         try:
             result = await self.client.chat_completion(**kwargs, before_send=before_send)
@@ -243,7 +250,7 @@ class ItemClient:
             probe = exc.error_type in ("timeout", "transport_error") or (code or 0) >= 500
             if code == 503:
                 self.pool.interrupt("model_503")
-            run_length = exc.whitespace_run if tier == "default" and isinstance(exc, ModelTruncationError) else 0
+            run_length = exc.whitespace_run if step == "text_extract" and isinstance(exc, ModelTruncationError) else 0
             self.finish(receipt, tier, code=code, error=exc.error_type, whitespace_run=run_length)
             if probe and not self.pool.outage:
                 await self.pool.probe(self.client, retry=True)
@@ -262,6 +269,6 @@ class ItemClient:
             except Exception:
                 self.finish(receipt, "image", error="image_fetch_failed")
                 raise
-            error = "image_fetch_failed" if result.branch == "failed" else None
+            error = "image_fetch_failed" if result.branch == "failed" and result.status != "size_gate_skipped" else None
             self.finish(receipt, "image", code=result.httpStatus, error=error)
             return result

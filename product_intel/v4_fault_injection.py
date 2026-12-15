@@ -30,7 +30,9 @@ from typing import Any, Iterator
 
 import httpx
 
+from product_intel.mock_model import synthetic_image_response
 from product_intel.model_client import ModelClient
+from product_intel.replay_bundle import current_logical_call
 from product_intel.v4_extractor import _extract_structured_candidates, _has_unconsumed_text
 from product_intel.v4_profile import CompiledV4Profile
 from product_intel.v4_router import extract_record_fields, route_cpu
@@ -74,7 +76,7 @@ class V4FaultEntry:
     fault_type: str
     scope: str = "record"
     attr_code: str | None = None
-    target_stage: str | None = None  # "route" | "text_extract" | "image_fetch" | None
+    target_stage: str | None = None  # route, text_extract, visual or image_fetch
 
 
 @dataclass(slots=True)
@@ -93,6 +95,8 @@ class V4FaultPlan:
             }
             if ent.attr_code is not None:
                 row["attr_code"] = ent.attr_code
+            if ent.target_stage:
+                row["target_stage"] = ent.target_stage
             injections.append(row)
         out: dict[str, Any] = {
             "schema_version": "attr-fault-manifest-v3",
@@ -176,7 +180,9 @@ class V4FaultController:
 
     def peek_llm_fault(self, record_id: str | None) -> V4FaultEntry | None:
         ent = self.get_entry(record_id)
-        if ent is None or ent.fault_type not in LLM_FAULT_TYPES:
+        if ent is None or ent.fault_type not in LLM_FAULT_TYPES or self.was_fired(record_id):
+            return None
+        if ent.target_stage and current_logical_call() != f"v4.{ent.target_stage}":
             return None
         return ent
 
@@ -194,7 +200,9 @@ class V4FaultController:
 
     def peek_image_fault(self, record_id: str | None) -> V4FaultEntry | None:
         ent = self.get_entry(record_id)
-        if ent is None or ent.fault_type not in IMAGE_FAULT_TYPES:
+        if ent is None or ent.fault_type not in IMAGE_FAULT_TYPES or self.was_fired(record_id):
+            return None
+        if ent.target_stage not in (None, "image_fetch", current_logical_call().removeprefix("v4.")):
             return None
         return ent
 
@@ -355,22 +363,6 @@ class FaultInjectingTransport(httpx.AsyncBaseTransport):
             await self._inner.aclose()
 
 
-_SYNTHETIC_OK_PNG_BYTES: bytes | None = None
-
-
-def _get_synthetic_ok_png_bytes() -> bytes:
-    """Lazily generate a valid 128x128 RGB PNG for offline mock non-faulted image fetches."""
-    global _SYNTHETIC_OK_PNG_BYTES
-    if _SYNTHETIC_OK_PNG_BYTES is None:
-        from io import BytesIO
-        from PIL import Image
-
-        buf = BytesIO()
-        Image.new("RGB", (128, 128), color=(180, 180, 180)).save(buf, format="PNG")
-        _SYNTHETIC_OK_PNG_BYTES = buf.getvalue()
-    return _SYNTHETIC_OK_PNG_BYTES
-
-
 class FaultInjectingImageTransport(httpx.AsyncBaseTransport):
     """httpx image transport wrapper that deterministically injects image_fetch_failed faults."""
 
@@ -388,12 +380,7 @@ class FaultInjectingImageTransport(httpx.AsyncBaseTransport):
         if ent is not None:
             return httpx.Response(503, text=f"Injected A11 image_fetch_failed (503) for '{rid}'", request=request)
         if self._inner is None:
-            return httpx.Response(
-                200,
-                content=_get_synthetic_ok_png_bytes(),
-                headers={"content-type": "image/png"},
-                request=request,
-            )
+            return synthetic_image_response(request)
         return await self._inner.handle_async_request(request)
 
     async def aclose(self) -> None:

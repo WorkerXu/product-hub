@@ -145,7 +145,7 @@ class VisualTextEvidence:
         return self.states
 
 
-def _admission(slot, evidence, raw, projected):
+def check_visual_admission(slot, evidence, raw, projected):
     code = slot.code
     m1 = raw["attributes"].get(code) or {}
     text = projected["attributes"].get(code) or {}
@@ -205,7 +205,7 @@ def plan_visual_admission(compiled, release, result, field_texts, binding):
         )
         cpu_ns = thread_time_ns() - start
     for slot in slots:
-        decision = _admission(slot, states.get(slot.code, {}), result, projection or result)
+        decision = check_visual_admission(slot, states.get(slot.code, {}), result, projection or result)
         plan["slots"][slot.code] = decision
         if decision["eligible"]:
             plan["eligibleCodes"].append(slot.code)

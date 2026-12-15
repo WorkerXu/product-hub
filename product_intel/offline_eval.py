@@ -42,7 +42,7 @@ from typing import Any, Iterable, Iterator, Literal
 import httpx
 
 from product_intel.llm_replay import ENV_LLM_REPLAY_DB
-from product_intel.mock_model import MockModelTransport
+from product_intel.mock_model import MockModelTransport, synthetic_image_response
 from product_intel.model_client import ModelClient
 from product_intel.replay_bundle import (
     REPLAY_BUNDLE_FORMAT_VERSION,
@@ -56,7 +56,8 @@ from product_intel.schemas import DEFAULT_MODEL_SETTINGS
 from product_intel.service import ProductIntelService, extract_text_and_images_from_record
 from product_intel.store import ProductIntelStore
 from product_intel.v3_engine import run_batch_v3
-from product_intel.v4_engine import _compact_v4_semantic_result, run_batch_v4, v4_input
+from product_intel.v4_engine import _check_visual_run, _compact_v4_semantic_result, run_batch_v4, v4_input
+from product_intel.v4_visual_completion import visual_protocol
 from product_intel.v4_export import (
     export_v4_group_index_from_sqlite,
     export_v4_predictions_jsonl,
@@ -199,6 +200,9 @@ def _normalize_record_entry(
     require_id: bool = False,
 ) -> dict[str, Any]:
     extra: dict[str, Any] = {}
+    for key in ("ruleId", "cacheRefs", "effectiveImages"):
+        if key in raw:
+            extra[key] = raw[key]
     if isinstance(raw.get("images"), list):
         extra["images"] = [str(x).strip() for x in raw["images"] if str(x or "").strip()]
     raw_exp_shas = raw.get("expectedImageSha256ByIndex")
@@ -1270,6 +1274,7 @@ async def run_offline_eval_v4(
     v4_profile_dir: str | Path | None = None,
     profile_bundle: dict[str, Any] | None = None,
     m2_release_path: str | Path | dict[str, Any] | CompiledM2Release | None = None,
+    visual_plan_release: str | Path | dict[str, Any] | CompiledM2Release | None = None,
     replay_db_path: str | Path | None = None,
     record_db_path: str | Path | None = None,
     replay_format: Literal["auto", "v1", "v2"] = "v2",
@@ -1485,6 +1490,25 @@ async def run_offline_eval_v4(
         elif m2_release_path is not None:
             compiled_m2 = load_m2_release(m2_release_path, profile=compiled)
 
+        _check_visual_run(compiled, compiled_m2, persist_result)
+        planning = compiled_m2
+        switches = dict(useSecondary=bool(use_secondary), includeImages=bool(use_images), engine="v4")
+        if visual_plan_release is not None:
+            if not compiled.visual_contract:
+                raise ValueError("--visual-plan-release requires v4.2")
+            planning = (visual_plan_release if isinstance(visual_plan_release, CompiledM2Release)
+                        else load_m2_release(visual_plan_release, profile=compiled))
+            _check_visual_run(compiled, planning, persist_result)
+        if compiled.visual_contract:
+            switches.update(
+                visualCompletion=visual_protocol(compiled), visualContractDigest=compiled.visual_contract.digest,
+                planningReleaseId=planning.release_id, planningReleaseDigest=planning.release_digest,
+            )
+        if active_bundle is not None and mode == "replay":
+            recorded = active_bundle.manifest.get("switches") or {}
+            if (compiled.visual_contract or "visualCompletion" in recorded) and switches != recorded:
+                raise ReplayIntegrityError("Visual replay protocol, switches or planning release mismatch")
+
         setup_compile_wall_sec = time.perf_counter() - t_s4_wall0
         setup_compile_cpu_sec = time.process_time() - t_s4_cpu0
 
@@ -1507,7 +1531,10 @@ async def run_offline_eval_v4(
 
         def _norm_to_v4_input(norm: dict[str, Any]) -> dict[str, Any]:
             binding = compiled.bindings_by_dataset.get(norm["datasetName"]) or {}
-            return v4_input(norm, binding, use_images=use_images)
+            record = v4_input(norm, binding, use_images=use_images)
+            if compiled.visual_contract and mode == "replay" and "effectiveImages" in norm:
+                record["expectedImages"] = norm["effectiveImages"]
+            return record
 
         def _make_chunk_iterator() -> Iterator[list[dict[str, Any]]]:
             if records_jsonl is not None:
@@ -1556,6 +1583,8 @@ async def run_offline_eval_v4(
             mock_transport: httpx.AsyncBaseTransport = (
                 transport if transport is not None else MockModelTransport(record_requests=False)
             )
+            if image_transport is None:
+                effective_image_transport = httpx.MockTransport(synthetic_image_response)
             if fault_controller is not None:
                 mock_transport = FaultInjectingTransport(mock_transport, fault_controller)
                 effective_image_transport = FaultInjectingImageTransport(image_transport, fault_controller)
@@ -1708,12 +1737,15 @@ async def run_offline_eval_v4(
                         model_client=model_client,
                         concurrency=concurrency,
                         allow_visual_routing=use_images,
+                        allow_visual_completion=use_images,
+                        use_images=use_images,
                         store=store if persist_result else None,
                         persist_result=persist_result,
                         image_transport=effective_image_transport,
                         fault_controller=fault_controller,
                         strict_image_faults=strict_image_faults,
                         m2_release=compiled_m2,
+                        planning_release=planning,
                         compact_trace=True,
                         seed_declared_groups=(chunk_idx == 0 and compiled_m2 is not None and preseeded_work_dir is None),
                         max_chunk_size=chunk_sz,
@@ -1829,16 +1861,12 @@ async def run_offline_eval_v4(
                 bundle_seal = active_bundle.seal_manifest(
                     expected_record_ids=expected_ids,
                     config_digest=sha256_json(compiled.digests),
-                    prompt_digest=sha256_json(compiled.digests),
+                    prompt_digest=sha256_json(switches.get("visualCompletion", compiled.digests)),
                     models={
                         "defaultModel": default_model_name,
                         "advancedModel": advanced_model_name if use_secondary else None,
                     },
-                    switches={
-                        "useSecondary": bool(use_secondary),
-                        "includeImages": bool(use_images),
-                        "engine": "v4",
-                    },
+                    switches=switches,
                     prep_params=dict(compiled.pixel_params or {}),
                 )
             elif active_bundle is not None and active_bundle.mode == "replay" and strict_manifest_records:
@@ -1858,6 +1886,7 @@ async def run_offline_eval_v4(
             await model_client.aclose()
             if active_bundle is not None:
                 active_bundle.close()
+                active_bundle = None
 
         if pred_out_path is not None:
             exp_set = {str(x) for x in expected_ids}
@@ -2082,6 +2111,8 @@ async def run_offline_eval_v4(
             report["chunks"] = chunk_records
         return report
     finally:
+        if active_bundle is not None:
+            active_bundle.close()
         if store is not None:
             store.close()
         if auto_temp and not keep_work_dir:
@@ -2408,6 +2439,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--engine", choices=["v3", "v4"], default="v3", help="Engine version to run (default: v3).")
     p.add_argument("--v4-profile-dir", help="V4 profile config directory (default: product_intel/profiles/v4).")
     p.add_argument("--m2-release", help="Path to frozen V4 M2 release JSON snapshot (rules, equivalence table, lexicon binding).")
+    p.add_argument("--visual-plan-release", help="V4.2 planning release for reproducing the original visual request.")
+    p.add_argument("--dry-run", action="store_true", help="V4 trial with logical groups and no item or ledger writes.")
     p.add_argument("--export-predictions", help="Optional output path for attr-eval v2/v3 prediction JSONL (v4).")
     p.add_argument("--export-group-index", help="Optional output path for V4 group catalog & per-item memberships JSON (v4).")
     p.add_argument("--mode", choices=["replay", "mock", "record"], default="mock", help="Model mode: replay, mock, or record.")
@@ -2743,6 +2776,8 @@ def main(argv: list[str] | None = None) -> int:
                 v4_profile_dir=args.v4_profile_dir,
                 profile_bundle=profile_snapshot,
                 m2_release_path=args.m2_release,
+                visual_plan_release=args.visual_plan_release,
+                persist_result=not args.dry_run,
                 replay_db_path=args.replay_db,
                 record_db_path=args.record_db,
                 replay_format=args.replay_format,

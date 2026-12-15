@@ -58,6 +58,7 @@ class ImageAcquireResult:
     originalSize: tuple[int, int] | None = None
     httpStatus: int | None = None
     errorMessage: str | None = None
+    sharpness: float | None = None
 
 
 def _resize_to_pixel_budget(
@@ -107,10 +108,10 @@ def decode_rgb_image(raw_bytes: bytes) -> Image.Image:
         return Image.alpha_composite(background, rgba).convert("RGB")
 
 
-def compute_sharpness_score(image: Image.Image) -> float:
-    """Fast pure-Pillow edge-variance sharpness metric on a normalized 256px grayscale view."""
+def compute_sharpness_score(image: Image.Image, thumb_px: int = 256) -> float:
+    """Edge variance of the oriented original, before model resizing or encoding."""
     thumb = image.convert("L")
-    thumb.thumbnail((256, 256), Image.Resampling.BILINEAR)
+    thumb.thumbnail((thumb_px, thumb_px), Image.Resampling.BILINEAR)
     edges = thumb.filter(ImageFilter.FIND_EDGES)
     stat = ImageStat.Stat(edges)
     return round(float(stat.var[0] if stat.var else 0.0), 2)
@@ -405,6 +406,7 @@ async def acquire_and_prepare_image(
     failure_branch: str = "fallback_text_only",
     logical_call: str | None = None,
     expected_raw_sha256: str | None = None,
+    sharpness_thumb_px: int | None = None,
 ) -> ImageAcquireResult:
     """Unified image fetch + decode + size-gate + encode with full v2 record/replay support.
 
@@ -424,13 +426,21 @@ async def acquire_and_prepare_image(
         "output_format": fmt,
         "jpeg_quality": int(jpeg_quality),
     }
+    if sharpness_thumb_px is not None:
+        prep_params["sharpness_thumb_px"] = sharpness_thumb_px
     prep_params_hash = sha256_json(prep_params)
     ctx = get_active_replay_context()
+    sealed_sha = ctx.expected_image_sha256_by_index.get(image_index) if ctx else None
+    if sealed_sha and expected_raw_sha256 and sealed_sha != expected_raw_sha256:
+        raise ReplayInputConflictError("Inconsistent expected image SHA-256")
+    expected_sha = expected_raw_sha256 or sealed_sha
 
     # Replay path: strictly offline, consumes recorded event, verifies blobs, never re-encodes!
     if ctx is not None and ctx.mode == "replay":
         ev = ctx.consume_event(expected_kind="image", logical_call=logical_call)
         p = ev.payload
+        if sharpness_thumb_px is not None and p.get("ref_sha256") != sha256_json(str(ref).strip()):
+            raise ReplayInputConflictError("Visual image reference differs from the recorded source")
         if int(p.get("image_index", -1)) != int(image_index):
             raise ReplayIntegrityError(
                 f"Replay image_index mismatch for record '{ctx.record_id}': "
@@ -451,16 +461,25 @@ async def acquire_and_prepare_image(
 
         # Always verify stored raw blob when present (catches corrupted blob even on decode_error / size_gate_skipped!)
         if raw_sha:
-            ctx.bundle.read_blob_verified(str(raw_sha))
-            expected_sha = expected_raw_sha256
-            if expected_sha is None:
-                expected_sha = ctx.expected_image_sha256_by_index.get(int(image_index))
+            raw_bytes, _ = ctx.bundle.read_blob_verified(str(raw_sha))
             if expected_sha and str(raw_sha) != str(expected_sha):
                 raise ReplayInputConflictError(
                     f"Replayed image raw SHA-256 conflicts with expected input SHA-256 for record '{ctx.record_id}' "
                     f"idx={image_index}: expected={expected_sha}, recorded={raw_sha}."
                 )
 
+        sharpness = p.get("sharpness")
+        if sharpness_thumb_px is not None and rec_status in ("attached", "size_gate_skipped"):
+            if not raw_sha or not orig_sz:
+                raise ReplayIntegrityError("Incomplete visual image evidence")
+            try:
+                original = decode_rgb_image(raw_bytes)
+            except Exception as exc:
+                raise ReplayIntegrityError("Recorded visual original is undecodable") from exc
+            if original.size != orig_sz or (min(orig_sz) < min_short_edge_px) != (rec_status == "size_gate_skipped"):
+                raise ReplayIntegrityError("Inconsistent original image size or gate")
+            if type(sharpness) not in (float, int) or sharpness != compute_sharpness_score(original, sharpness_thumb_px):
+                raise ReplayIntegrityError("Inconsistent original image sharpness")
         if rec_status != "attached":
             return ImageAcquireResult(
                 status=rec_status,
@@ -471,6 +490,7 @@ async def acquire_and_prepare_image(
                 originalSize=orig_sz,
                 httpStatus=int(p["http_status"]) if p.get("http_status") is not None else None,
                 errorMessage=str(p.get("error_message") or rec_status),
+                sharpness=sharpness,
             )
 
         if not proc_sha:
@@ -485,6 +505,14 @@ async def acquire_and_prepare_image(
                 f"Replay attached image event missing processed_size for record '{ctx.record_id}' idx={image_index}."
             )
         proc_w, proc_h = int(proc_sz_raw[0]), int(proc_sz_raw[1])
+        if sharpness_thumb_px is not None:
+            try:
+                with Image.open(io.BytesIO(proc_bytes)) as sent:
+                    if (sent.size != (proc_w, proc_h) or sent.format != fmt or proc_w * proc_h > max_pixels
+                            or proc_mime != Image.MIME[fmt]):
+                        raise ReplayIntegrityError("Inconsistent processed visual image")
+            except (OSError, ValueError) as exc:
+                raise ReplayIntegrityError("Recorded processed image is undecodable") from exc
         encoded_b64 = base64.b64encode(proc_bytes).decode("ascii")
         reconstructed = PreparedImage(
             index=int(image_index),
@@ -504,13 +532,11 @@ async def acquire_and_prepare_image(
             rawSha256=str(raw_sha) if raw_sha else None,
             processedSha256=str(proc_sha),
             originalSize=orig_sz or (proc_w, proc_h),
+            sharpness=sharpness,
         )
 
     # Live / Record path
     clean_ref = str(ref or "").strip()
-    expected_sha = expected_raw_sha256
-    if expected_sha is None and ctx is not None:
-        expected_sha = ctx.expected_image_sha256_by_index.get(int(image_index))
 
     def _finish(
         *,
@@ -528,6 +554,7 @@ async def acquire_and_prepare_image(
         http_status: int | None = None,
         error_type: str | None = None,
         error_message: str | None = None,
+        sharpness: float | None = None,
     ) -> ImageAcquireResult:
         if ctx is not None and ctx.mode == "record":
             ctx.stage_event(
@@ -551,6 +578,8 @@ async def acquire_and_prepare_image(
                     "processed_size": [int(proc_size[0]), int(proc_size[1])] if proc_size else None,
                     "prep_params_hash": prep_params_hash,
                     "prep_params": prep_params,
+                    **({"sharpness": sharpness, "ref_sha256": sha256_json(clean_ref)}
+                       if sharpness_thumb_px is not None else {}),
                 },
             )
         return ImageAcquireResult(
@@ -562,6 +591,7 @@ async def acquire_and_prepare_image(
             originalSize=orig_size,
             httpStatus=http_status,
             errorMessage=error_message,
+            sharpness=sharpness,
         )
 
     # 1. Fetch raw bytes
@@ -569,7 +599,7 @@ async def acquire_and_prepare_image(
         raw_bytes = await load_image_bytes(clean_ref, http_client=http_client, timeout=timeout)
     except ReplayError:
         raise
-    except httpx.TimeoutException as exc:
+    except (httpx.TimeoutException, TimeoutError) as exc:
         return _finish(
             status="download_timeout",
             branch=failure_branch,
@@ -611,6 +641,8 @@ async def acquire_and_prepare_image(
             error_message=str(exc),
         )
 
+    if sharpness_thumb_px is not None and len(raw_bytes) > MAX_DOWNLOAD_BYTES:
+        return _finish(status="download_too_large", branch=failure_branch, error_type="download_too_large")
     if not raw_bytes:
         return _finish(
             status="download_empty",
@@ -635,6 +667,7 @@ async def acquire_and_prepare_image(
     # 2. Decode raw bytes (keep raw bytes recorded even if decoding fails!)
     try:
         rgb = decode_rgb_image(raw_bytes)
+        sharpness = compute_sharpness_score(rgb, sharpness_thumb_px) if sharpness_thumb_px is not None else None
     except Exception as exc:
         return _finish(
             status="decode_error",
@@ -651,7 +684,8 @@ async def acquire_and_prepare_image(
     if min_short_edge_px > 0 and min(orig_size) < int(min_short_edge_px):
         return _finish(
             status="size_gate_skipped",
-            branch=failure_branch,
+            branch="skipped" if sharpness_thumb_px is not None else failure_branch,
+            sharpness=sharpness,
             raw_sha=raw_sha,
             raw_mime=raw_mime,
             raw_len=len(raw_bytes),
@@ -661,16 +695,23 @@ async def acquire_and_prepare_image(
         )
 
     # 4. Encode processed bytes sent to model
-    prep = encode_pil_image(
-        rgb,
-        index=image_index,
-        source_ref=clean_ref[:200],
-        budget_mode=budget_mode,
-        max_pixels=max_pixels,
-        min_pixels=min_pixels,
-        output_format=fmt,
-        jpeg_quality=jpeg_quality,
-    )
+    try:
+        prep = encode_pil_image(
+            rgb,
+            index=image_index,
+            source_ref=clean_ref[:200],
+            budget_mode=budget_mode,
+            max_pixels=max_pixels,
+            min_pixels=min_pixels,
+            output_format=fmt,
+            jpeg_quality=jpeg_quality,
+        )
+    except (OSError, ValueError) as exc:
+        return _finish(
+            status="encode_error", branch=failure_branch, raw_sha=raw_sha, raw_mime=raw_mime,
+            raw_len=len(raw_bytes), orig_size=orig_size, error_type="encode_error",
+            error_message=str(exc), sharpness=sharpness,
+        )
     proc_bytes = _decode_data_url(prep.dataUrl)
     proc_sha = prep.sha256
     if ctx is not None and ctx.mode == "record":
@@ -688,6 +729,7 @@ async def acquire_and_prepare_image(
         proc_len=len(proc_bytes),
         orig_size=prep.originalSize,
         proc_size=prep.processedSize,
+        sharpness=sharpness,
     )
 
 

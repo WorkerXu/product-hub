@@ -76,13 +76,12 @@ def extraction_config(compiled, *, models, request, images):
     if compiled.visual_contract:
         from .v4_extractor import build_v4_text_extract_prompt_and_schema
         from .v4_router import build_v4_route_prompt_and_schema
+        from .v4_visual_completion import visual_protocol
 
-        # Freeze admission separately from the later image execution protocol.
         # The release belongs in each plan, never in the item input identity.
         config.update(
             visualContractDigest=compiled.visual_contract.digest,
-            visualCompletion=dict(version=compiled.visual_contract.version, stage="admission",
-                                  pixelParams=dict(compiled.pixel_params)),
+            visualCompletion=visual_protocol(compiled),
             fieldContractsDigest=digest(compiled.bindings_by_dataset),
             routeTemplateDigest=digest(build_v4_route_prompt_and_schema(compiled)),
             textTemplateDigests={

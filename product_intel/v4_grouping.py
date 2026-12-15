@@ -46,6 +46,9 @@ from product_intel.v4_parsers import (
     parse_decimal_measure,
 )
 from product_intel.v4_profile import CompiledBranch, CompiledV4Profile
+from product_intel.v4_visual_admission import check_visual_admission
+from product_intel.v4_visual_completion import decide_visual_slot
+from product_intel.v4_visual_config import validate_visual_release
 
 
 # Purely structural alphanumeric grade/fineness/alloy/karat/generation token regex (zero domain words)
@@ -342,6 +345,18 @@ def _build_concept_group_entry(
     if atom_value is not None:
         entry["value"] = atom_value
     return entry
+
+
+def _official_scalar_group(release, code, granularity, parents, representative, surface, normalized):
+    group = _build_concept_group_entry(
+        attr_code=code, granularity=granularity, ordered_parents=parents,
+        rep_concept_id=representative.concept_id, canonical_name=representative.canonical_label,
+        alias_scope_key=format_scope_key(parents), raw_alias=surface, normalized_alias=normalized,
+        rule_kind="official",
+    )
+    if release.is_declared_group(code, group["scopeKey"], group["groupCode"]):
+        group["declaredInReleaseId"] = release.release_id
+    return group
 
 
 def _build_open_group_entry(
@@ -1490,7 +1505,6 @@ def project_v4_text(
                         # Cross-brand M1 leak invalidated under verified brand -> fall through to Case 4!
                         slot_status = "missing"
                     else:
-                        eff_scope_key = format_scope_key(eff_parents)
                         raw_surf_clean = val_str
                         norm_surf = lex.normalize(val_str, attr_code=code) or lex.normalize(rep_ent.canonical_label, attr_code=code)
                         raw_v_orig = slot.get("rawValue")
@@ -1503,19 +1517,9 @@ def project_v4_text(
                                     if raw_lk_rep == rep_cid and raw_lk.normalized_key:
                                         raw_surf_clean = raw_v_clean
                                         norm_surf = raw_lk.normalized_key
-                        g_ent = _build_concept_group_entry(
-                            attr_code=code,
-                            granularity=gran,
-                            ordered_parents=eff_parents,
-                            rep_concept_id=rep_cid,
-                            canonical_name=rep_ent.canonical_label,
-                            alias_scope_key=eff_scope_key,
-                            raw_alias=raw_surf_clean,
-                            normalized_alias=norm_surf,
-                            rule_kind="official",
+                        g_ent = _official_scalar_group(
+                            m2_release, code, gran, eff_parents, rep_ent, raw_surf_clean, norm_surf,
                         )
-                        if m2_release.is_declared_group(code, g_ent["scopeKey"], g_ent["groupCode"]):
-                            g_ent["declaredInReleaseId"] = m2_release.release_id
                         groups_out[code] = g_ent
                         resolved_parent_ids[code] = rep_cid
                         if code == "brand":
@@ -1996,6 +2000,92 @@ def project_v4_text(
     return out
 
 
+def _visual_group(release, attr, value, concept_id, text):
+    code = attr["code"]
+    representative = release.resolve_concept(concept_id)
+    granularity = _attr_granularity(attr)
+    if not representative or not _passes_protected_feature_guard(
+        attr_code=code, granularity=granularity, raw_surface=value,
+        target_concept_id=representative.concept_id, m2_release=release,
+        extra_res=release.protected_feature_res.get(code, ()),
+    ):
+        return None
+    brand = text["canonicalBrand"]
+    restricted, _ = _surface_violates_brand_only(
+        attr_code=code, slot={"rawValue": value, "value": value},
+        rep_cid=representative.concept_id, rep_ent=representative, brand_rep_cid=brand,
+        brand_conflicted=text["attributes"].get("brand", {}).get("status") == "unverifiable",
+        m2_release=release,
+    )
+    if restricted:
+        return None
+    scope = attr.get("scopeAttrCodes") or ()
+    if representative.brand_scopes:
+        if brand not in {release.resolve_representative_concept_id(b) for b in representative.brand_scopes}:
+            return None
+        scope = ("brand",)
+    parents = []
+    for parent in scope:
+        group = text["groups"].get(parent)
+        if not isinstance(group, dict) or group.get("isPendingOov"):
+            return None
+        parents.append((parent, group.get("targetConceptId") or group["groupCode"]))
+    return _official_scalar_group(
+        release, code, granularity, tuple(parents), representative,
+        value, release.lexicon.normalize(value, attr_code=code),
+    )
+
+
+def project_visual_evidence(compiled, release, raw, text):
+    """Overlay accepted observations on a complete text projection. Never mutate either input."""
+    plan = (raw.get("trace") or {}).get("visual")
+    contract = compiled.visual_contract
+    if not contract or not plan or raw["status"] != "ok":
+        return text
+    validate_visual_release(contract, release)
+    if plan["contractDigest"] != contract.digest or plan["version"] != contract.version:
+        raise ValueError("Visual evidence contract mismatch")
+    if plan["stage"] != "completed":
+        return text
+    category = raw["category"]
+    branch = compiled.branches_by_category[category]
+    attrs = dict(text["attributes"])
+    groups = dict(text["groups"])
+    decisions = {code: dict(data) for code, data in plan["slots"].items()}
+    for slot in contract.branches[category]:
+        code = slot.code
+        decision = decisions[code]
+        if not decision.get("accepted"):
+            continue
+        checked = decide_visual_slot(
+            slot, plan["subject"], decision["answer"], plan["image"]["processedSize"],
+            compiled.pixel_params["minTargetBoxShortEdgePx"],
+        )
+        if (not decision["eligible"] or code not in plan["eligibleCodes"]
+                or any(decision[key] != value for key, value in checked.items())):
+            raise ValueError("Inconsistent visual evidence")
+        value = checked["candidate"]
+        cid = checked["conceptId"]
+        current = check_visual_admission(slot, decision["evidence"], raw, text)
+        if not current["eligible"]:
+            decision.update(applied=False, projectionReason=current["reason"])
+            continue
+        group = _visual_group(release, branch.effective_attrs_by_code[code], value, cid, text)
+        if group is None:
+            decision.update(applied=False, projectionReason="scope_or_protection")
+            continue
+        attrs[code] = dict(
+            code=code, status="ok", source="image", sourceField="", span="", rawValue=value,
+            value=value, values=[value], conceptId=cid,
+            parsedValue={"evidenceRef": f"trace.visual.slots.{code}"},
+            _m1OriginalSlot=raw["attributes"][code],
+        )
+        groups[code] = group
+        decision.update(applied=True, projectionReason="image")
+    trace = dict(text["trace"], visual=dict(plan, slots=decisions))
+    return dict(text, attributes=attrs, groups=groups, trace=trace)
+
+
 def apply_v4_m2_grouping(
     *,
     compiled: CompiledV4Profile,
@@ -2004,7 +2094,8 @@ def apply_v4_m2_grouping(
     field_texts: Mapping[str, str],
     binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return project_v4_text(
+    text = project_v4_text(
         compiled=compiled, m2_release=m2_release, item_result=item_result,
         field_texts=field_texts, binding=binding,
     )
+    return project_visual_evidence(compiled, m2_release, item_result, text)

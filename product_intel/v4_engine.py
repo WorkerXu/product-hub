@@ -19,6 +19,7 @@ from product_intel.extractor import compute_content_hash
 from product_intel.model_client import ModelClient, ModelClientError, ModelReplayMissError
 from product_intel.replay_bundle import (
     ReplayError,
+    ReplayInputConflictError,
     get_active_replay_context,
     logical_call_scope,
     sha256_json,
@@ -27,12 +28,14 @@ from product_intel.store import ProductIntelStore
 from product_intel.v4_checkpoint import Checkpoint
 from product_intel.v4_extractor import extract_branch_attributes_v4
 from product_intel.v4_fault_injection import V4FaultController, fault_record_scope
-from product_intel.v4_grouping import apply_v4_m2_grouping
+from product_intel.v4_grouping import apply_v4_m2_grouping, project_visual_evidence
+from product_intel.v4_images import FirstImage
 from product_intel.v4_ledger import DEFAULT_MAX_CHUNK_SIZE, build_v4_item_key, commit_v4_chunk
 from product_intel.v4_m2_release import CompiledM2Release
 from product_intel.v4_profile import CompiledV4Profile
 from product_intel.v4_router import extract_record_fields, route_record_v4
 from product_intel.v4_visual_admission import plan_visual_admission
+from product_intel.v4_visual_completion import complete_visual, skip_visual
 from product_intel.v4_visual_config import validate_visual_release
 
 
@@ -101,8 +104,14 @@ def v4_input(norm, binding, *, use_images=True) -> dict[str, Any]:
         "item": payload if isinstance(payload, dict) else None,
         "images": merged_imgs if use_images else [],
     }
-    if "expectedImageSha256ByIndex" in norm:
-        v4_rec_in["expectedImageSha256ByIndex"] = norm["expectedImageSha256ByIndex"]
+    if not use_images:
+        # Bindings can discover more references in the payload after this step.
+        v4_rec_in["useImages"] = False
+    for key in ("expectedImageSha256ByIndex", "ruleId", "cacheRefs"):
+        if key in norm:
+            v4_rec_in[key] = norm[key]
+    v4_rec_in["explicitImages"] = list(explicit_imgs)
+    v4_rec_in["explicitText"] = norm.get("text") or ""
     return v4_rec_in
 
 
@@ -129,13 +138,15 @@ async def _extract_single_v4_m1(
     sem_primary: asyncio.Semaphore | None = None,
     sem_secondary: asyncio.Semaphore | None = None,
     allow_visual_routing: bool = True,
+    allow_visual_completion: bool | None = None,
+    use_images: bool = True,
     job_id: str | None = None,
     fault_controller: V4FaultController | None = None,
     strict_image_faults: bool = False,
     capture_m1_semantic_digest: bool = False,
     planning_release: CompiledM2Release | None = None,
 ) -> dict[str, Any]:
-    """Run M1 routing + structured/text extraction without persisting to SQLite.
+    """Extract M1 and optional V4.2 side evidence without committing any item or group.
 
     Returns an internal bundle dict:
         {
@@ -159,6 +170,12 @@ async def _extract_single_v4_m1(
     field_texts, nested_kv, images, content_hash = prepare_fields(
         compiled, record, binding, bmeta
     )
+    if compiled.visual_contract and "expectedImages" in record and record["expectedImages"] != images:
+        raise ReplayInputConflictError("Effective image order differs from the recorded input")
+    use_images = use_images and record.get("useImages", True)
+    if allow_visual_completion is None:
+        # Existing callers disabled all image use with the sole routing flag.
+        allow_visual_completion = allow_visual_routing
     raw_item = record.get("item") if isinstance(record.get("item"), dict) else None
     raw_exp_img_shas = record.get("expectedImageSha256ByIndex")
     if raw_exp_img_shas is None:
@@ -172,10 +189,14 @@ async def _extract_single_v4_m1(
         if isinstance(raw_exp_img_shas, dict)
         else None
     )
-    calls_4b = 0
-    calls_4b_text = 0
-    calls_4b_image = 0
-    calls_9b_text = 0
+    first_image = FirstImage(
+        compiled, images, model_client, http_client,
+        expected_sha=(expected_img_shas or {}).get(0), strict=strict_image_faults,
+    )
+    plan = None
+    projection = None
+    cpu_ns = 0
+    result = None
     call_tracker: dict[str, int] = {
         "calls9bText": 0,
         "calls9bVisual": 0,
@@ -186,6 +207,8 @@ async def _extract_single_v4_m1(
     failed_step: str | None = None
 
     bundle = getattr(model_client, "replay_bundle", None)
+    if compiled.visual_contract and getattr(model_client, "replay_mode", "off") != "off" and not bundle:
+        raise ValueError("v4.2 requires a v2 recording or replay bundle")
     need_scope = bundle is not None and get_active_replay_context() is None
     if need_scope:
         if not record_id:
@@ -196,7 +219,16 @@ async def _extract_single_v4_m1(
             "payload": raw_item if isinstance(raw_item, dict) else {"text": record.get("text") or ""},
             "images": list(images),
         }
-        if not isinstance(raw_item, dict) and record.get("text"):
+        if compiled.visual_contract:
+            frozen_input.update(
+                images=list(record.get("explicitImages", record.get("images") or [])),
+                text=record.get("explicitText", record.get("text") or ""),
+                effectiveImages=images,
+            )
+            for key in ("ruleId", "cacheRefs"):
+                if key in record:
+                    frozen_input[key] = record[key]
+        elif not isinstance(raw_item, dict) and record.get("text"):
             frozen_input["text"] = str(record.get("text") or "")
         if expected_img_shas is not None:
             frozen_input["expectedImageSha256ByIndex"] = {str(k): v for k, v in expected_img_shas.items()}
@@ -213,12 +245,10 @@ async def _extract_single_v4_m1(
     def _build_failed_result(exc: ModelClientError) -> dict[str, Any]:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         err_type = getattr(exc, "error_type", "client_error")
-        err_msg = str(exc)
-        eff_calls_4b = max(calls_4b, int(call_tracker.get("calls4b", 0)))
-        eff_calls_4b_text = max(calls_4b_text, int(call_tracker.get("calls4bText", 0)))
-        eff_calls_4b_image = max(calls_4b_image, int(call_tracker.get("calls4bImage", 0)))
-        eff_calls_9b_text = max(calls_9b_text, int(call_tracker.get("calls9bText", 0)))
-
+        err_msg = err_type if compiled.visual_contract else str(exc)
+        trace = {}
+        if compiled.visual_contract and result is not None:
+            trace = result["trace"]
         return {
             "recordId": record_id,
             "sourceDataset": source_dataset,
@@ -231,17 +261,13 @@ async def _extract_single_v4_m1(
             "errorType": err_type,
             "failedStep": failed_step or "unknown",
             "errorMessage": err_msg,
-            "calls": {
-                "calls9bText": eff_calls_9b_text,
-                "calls9bVisual": 0,
-                "calls4b": eff_calls_4b,
-                "calls4bText": eff_calls_4b_text,
-                "calls4bImage": eff_calls_4b_image,
-            },
+            "calls": call_tracker,
             "spanStats": {"checked": 0, "directHit": 0, "fallbackHit": 0, "rejected": 0, "byAttr": {}},
             "contentHash": content_hash,
             "latencyMs": elapsed_ms,
             "trace": {
+                **trace,
+                **({"httpStatus": getattr(exc, "status_code", None)} if compiled.visual_contract else {}),
                 "engine": "v4",
                 "profileDigests": compiled.digests,
                 "jobId": job_id,
@@ -261,15 +287,20 @@ async def _extract_single_v4_m1(
             "m1SemanticDigest": None,
         }
         if compiled.visual_contract:
-            plan, projection, cpu_ns = plan_visual_admission(compiled, planning_release, res_obj, field_texts, binding)
-            res_obj["trace"]["visual"] = plan
+            visual = plan
+            if visual is None:
+                visual, _, _ = plan_visual_admission(compiled, planning_release, res_obj, field_texts, binding)
+            if res_obj["status"] == "failed":
+                skip_visual(visual, res_obj["failedStep"])
+                visual["errorType"] = res_obj["errorType"]
+            visual["image"] = first_image.audit
+            res_obj["trace"]["visual"] = visual
             entry["earlyGroupingCpuNs"] = cpu_ns
-            if projection is not None:
+            res_obj["latencyMs"] = round((time.perf_counter() - t0) * 1000, 2)
+            if projection is not None and res_obj["status"] == "ok":
+                projection["latencyMs"] = res_obj["latencyMs"]
                 entry["textProjection"] = projection
                 entry["projectionKey"] = _projection_key(compiled, planning_release, entry)
-            res_obj["latencyMs"] = round((time.perf_counter() - t0) * 1000, 2)
-            if projection is not None:
-                projection["latencyMs"] = res_obj["latencyMs"]
         if capture_m1_semantic_digest:
             entry["m1SemanticDigest"] = sha256_json(_compact_v4_semantic_result(res_obj))
         return entry
@@ -291,13 +322,13 @@ async def _extract_single_v4_m1(
                     model_client=model_client,
                     http_client=http_client,
                     sem_secondary=sem_secondary,
-                    allow_visual_routing=allow_visual_routing,
+                    allow_visual_routing=use_images and allow_visual_routing,
+                    first_image=first_image,
                     strict_image_faults=strict_image_faults,
                     call_tracker=call_tracker,
                 )
-                calls_4b = int(route_res.get("calls4b") or 0)
-                calls_4b_text = int(route_res.get("calls4bText") or 0)
-                calls_4b_image = int(route_res.get("calls4bImage") or 0)
+                for key in ("calls4b", "calls4bText", "calls4bImage"):
+                    call_tracker[key] = route_res[key]
                 category = str(route_res["category"])
 
                 # Stage 2: Branch selection & single-pass structured + 9B pure-text extraction
@@ -340,7 +371,7 @@ async def _extract_single_v4_m1(
                             sem_primary=sem_primary,
                             call_tracker=call_tracker,
                         )
-                    calls_9b_text = int(extract_res.get("calls9bText") or 0)
+                    call_tracker["calls9bText"] = extract_res["calls9bText"]
                     node_path = [
                         {"nodeId": compiled.root_node_id, "name": "root", "depth": 0},
                         {
@@ -363,13 +394,7 @@ async def _extract_single_v4_m1(
                     "groups": {},
                     "oovEvidences": extract_res.get("oovEvidences") or [],
                     "matchedNodePath": node_path,
-                    "calls": {
-                        "calls9bText": calls_9b_text,
-                        "calls9bVisual": 0,
-                        "calls4b": calls_4b,
-                        "calls4bText": calls_4b_text,
-                        "calls4bImage": calls_4b_image,
-                    },
+                    "calls": call_tracker,
                     "spanStats": extract_res["spanStats"],
                     "contentHash": content_hash,
                     "latencyMs": elapsed_ms,
@@ -381,6 +406,17 @@ async def _extract_single_v4_m1(
                     },
                 }
 
+                if compiled.visual_contract:
+                    plan, projection, cpu_ns = plan_visual_admission(
+                        compiled, planning_release, result, field_texts, binding,
+                    )
+                    result["trace"]["visual"] = plan
+                    failed_step = "visual"
+                    await complete_visual(
+                        compiled, result, first_image, model_client, sem_primary,
+                        enabled=allow_visual_completion, use_images=use_images,
+                    )
+
                 # Record pre-M2 M1 semantic result into v2 replay bundle (per M2 design §7.1)
                 entry = _pack(result)
                 if replay_ctx is not None and bundle is not None and bundle.mode == "record":
@@ -391,6 +427,8 @@ async def _extract_single_v4_m1(
             except (ReplayError, ModelReplayMissError):
                 raise
             except ModelClientError as exc:
+                if compiled.visual_contract and exc.error_type == "image_fetch_failed":
+                    failed_step = "image_fetch"
                 if (
                     replay_ctx is not None
                     and bundle is not None
@@ -421,7 +459,7 @@ def _check_visual_run(compiled, release, persist):
     if compiled.visual_contract:
         validate_visual_release(compiled.visual_contract, release)
         if persist:
-            raise ValueError("v4.2 admission is a dry run until visual execution and persistence are available")
+            raise ValueError("v4.2 supports dry runs only until visual persistence is available")
 
 
 def finalize_and_persist_v4_chunk(
@@ -461,7 +499,7 @@ def finalize_and_persist_v4_chunk(
         res = ent["result"]
         if (compiled.visual_contract and ent.get("textProjection") is not None
                 and ent["projectionKey"] == _projection_key(compiled, m2_release, ent)):
-            res = ent["textProjection"]
+            res = project_visual_evidence(compiled, m2_release, res, ent["textProjection"])
         elif m2_release is not None:
             res = apply_v4_m2_grouping(
                 compiled=compiled,
@@ -544,26 +582,31 @@ async def run_single_v4(
     sem_primary: asyncio.Semaphore | None = None,
     sem_secondary: asyncio.Semaphore | None = None,
     allow_visual_routing: bool = True,
+    allow_visual_completion: bool | None = None,
+    use_images: bool = True,
     store: ProductIntelStore | None = None,
     persist_result: bool = False,
     job_id: str | None = None,
     fault_controller: V4FaultController | None = None,
     strict_image_faults: bool = False,
     m2_release: CompiledM2Release | None = None,
+    planning_release: CompiledM2Release | None = None,
     compact_trace: bool = False,
     seed_declared_groups: bool = False,
 ) -> dict[str, Any]:
-    """Run V4 single-record path: M1 route & extract -> unified M2 grouping & ledger writer."""
+    """Run one V4 record through extraction and the unified final projection."""
     _check_visual_run(compiled, m2_release, persist_result)
     ent = await _extract_single_v4_m1(
         compiled=compiled,
-        planning_release=m2_release,
+        planning_release=planning_release or m2_release,
         record=record,
         model_client=model_client,
         http_client=http_client,
         sem_primary=sem_primary,
         sem_secondary=sem_secondary,
         allow_visual_routing=allow_visual_routing,
+        allow_visual_completion=allow_visual_completion,
+        use_images=use_images,
         job_id=job_id,
         fault_controller=fault_controller,
         strict_image_faults=strict_image_faults,
@@ -580,6 +623,33 @@ async def run_single_v4(
     return final_items[0]
 
 
+def summarize_calls(results):
+    """Count sends on successful and failed records alike."""
+    calls_9b_text = sum(int((r.get("calls") or {}).get("calls9bText") or 0) for r in results)
+    calls_9b_visual = sum(int((r.get("calls") or {}).get("calls9bVisual") or 0) for r in results)
+    calls_4b = sum(int((r.get("calls") or {}).get("calls4b") or 0) for r in results)
+    calls_4b_text = sum(int((r.get("calls") or {}).get("calls4bText") or 0) for r in results)
+    calls_4b_image = sum(int((r.get("calls") or {}).get("calls4bImage") or 0) for r in results)
+    cpu_routed = sum(
+        1 for r in results
+        if r["status"] == "ok" and ((r.get("trace") or {}).get("route") or {}).get("method") == "cpu"
+    )
+
+    denom = max(1, len(results))
+    return {
+        "calls9bText": calls_9b_text,
+        "calls9bVisual": calls_9b_visual,
+        "calls9bTotal": calls_9b_text + calls_9b_visual,
+        "avg9bPerItem": round((calls_9b_text + calls_9b_visual) / denom, 4),
+        "calls4bTotal": calls_4b,
+        "calls4bText": calls_4b_text,
+        "calls4bImage": calls_4b_image,
+        "avg4bPerItem": round(calls_4b / denom, 4),
+        "cpuRoutedCount": cpu_routed,
+        "cpuRoutedRate": round(cpu_routed / denom, 4),
+    }
+
+
 async def run_batch_v4(
     *,
     compiled: CompiledV4Profile,
@@ -587,6 +657,8 @@ async def run_batch_v4(
     model_client: ModelClient,
     concurrency: int = 8,
     allow_visual_routing: bool = True,
+    allow_visual_completion: bool | None = None,
+    use_images: bool = True,
     store: ProductIntelStore | None = None,
     persist_result: bool = False,
     job_id: str | None = None,
@@ -594,6 +666,7 @@ async def run_batch_v4(
     fault_controller: V4FaultController | None = None,
     strict_image_faults: bool = False,
     m2_release: CompiledM2Release | None = None,
+    planning_release: CompiledM2Release | None = None,
     compact_trace: bool = True,
     seed_declared_groups: bool = False,
     max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
@@ -621,53 +694,28 @@ async def run_batch_v4(
     t_ext_wall0 = time.perf_counter()
     t_ext_cpu0 = time.process_time()
 
-    if getattr(model_client, "replay_mode", "off") == "replay" or not allow_visual_routing:
-        # Strictly offline / no-image path: never instantiate httpx.AsyncClient!
+    needs_images = use_images and (allow_visual_routing or (compiled.visual_contract and allow_visual_completion))
+    if getattr(model_client, "replay_mode", "off") == "replay" or not needs_images:
+        image_pool = nullcontext()
+    else:
+        image_pool = httpx.AsyncClient(
+            timeout=20.0, follow_redirects=True, trust_env=False,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            transport=image_transport if image_transport is not None else getattr(model_client, "image_transport", None),
+        )
+    async with image_pool as http_client:
         tasks = [
             _extract_single_v4_m1(
-                compiled=compiled,
-                planning_release=m2_release,
-                record=rec,
-                model_client=model_client,
-                http_client=None,
-                sem_primary=sem_primary,
-                sem_secondary=sem_secondary,
-                allow_visual_routing=allow_visual_routing,
-                job_id=job_id,
-                fault_controller=fault_controller,
-                strict_image_faults=strict_image_faults,
-                capture_m1_semantic_digest=capture_m1_semantic_digest,
+                compiled=compiled, planning_release=planning_release or m2_release, record=rec,
+                model_client=model_client, http_client=http_client,
+                sem_primary=sem_primary, sem_secondary=sem_secondary,
+                allow_visual_routing=allow_visual_routing, allow_visual_completion=allow_visual_completion,
+                use_images=use_images, job_id=job_id, fault_controller=fault_controller,
+                strict_image_faults=strict_image_faults, capture_m1_semantic_digest=capture_m1_semantic_digest,
             )
             for rec in records
         ]
         extracted_entries = list(await asyncio.gather(*tasks))
-    else:
-        client_kwargs: dict[str, Any] = {
-            "timeout": 20.0,
-            "follow_redirects": True,
-            "limits": httpx.Limits(max_connections=32, max_keepalive_connections=16),
-        }
-        if image_transport is not None:
-            client_kwargs["transport"] = image_transport
-        async with httpx.AsyncClient(**client_kwargs) as http_client:
-            tasks = [
-                _extract_single_v4_m1(
-                    compiled=compiled,
-                    planning_release=m2_release,
-                    record=rec,
-                    model_client=model_client,
-                    http_client=http_client,
-                    sem_primary=sem_primary,
-                    sem_secondary=sem_secondary,
-                    allow_visual_routing=allow_visual_routing,
-                    job_id=job_id,
-                    fault_controller=fault_controller,
-                    strict_image_faults=strict_image_faults,
-                    capture_m1_semantic_digest=capture_m1_semantic_digest,
-                )
-                for rec in records
-            ]
-            extracted_entries = list(await asyncio.gather(*tasks))
 
     extract_wall_ms = round((time.perf_counter() - t_ext_wall0) * 1000.0, 3)
     extract_cpu_ms = round((time.process_time() - t_ext_cpu0) * 1000.0, 3)
@@ -691,16 +739,6 @@ async def run_batch_v4(
     succeeded = sum(1 for r in results if r["status"] == "ok")
     failed = total - succeeded
 
-    calls_9b_text = sum(int((r.get("calls") or {}).get("calls9bText") or 0) for r in results)
-    calls_9b_visual = sum(int((r.get("calls") or {}).get("calls9bVisual") or 0) for r in results)
-    calls_4b = sum(int((r.get("calls") or {}).get("calls4b") or 0) for r in results)
-    calls_4b_text = sum(int((r.get("calls") or {}).get("calls4bText") or 0) for r in results)
-    calls_4b_image = sum(int((r.get("calls") or {}).get("calls4bImage") or 0) for r in results)
-    cpu_routed = sum(
-        1 for r in results
-        if r["status"] == "ok" and ((r.get("trace") or {}).get("route") or {}).get("method") == "cpu"
-    )
-
     span_checked = 0
     span_direct = 0
     span_fallback = 0
@@ -717,24 +755,12 @@ async def run_batch_v4(
             for k in ("checked", "directHit", "fallbackHit", "rejected"):
                 dst[k] += int(st.get(k) or 0)
 
-    denom = max(1, total)
     return {
         "items": results,
         "totalItems": total,
         "succeededItems": succeeded,
         "failedItems": failed,
-        "callStats": {
-            "calls9bText": calls_9b_text,
-            "calls9bVisual": calls_9b_visual,
-            "calls9bTotal": calls_9b_text + calls_9b_visual,
-            "avg9bPerItem": round((calls_9b_text + calls_9b_visual) / denom, 4),
-            "calls4bTotal": calls_4b,
-            "calls4bText": calls_4b_text,
-            "calls4bImage": calls_4b_image,
-            "avg4bPerItem": round(calls_4b / denom, 4),
-            "cpuRoutedCount": cpu_routed,
-            "cpuRoutedRate": round(cpu_routed / denom, 4),
-        },
+        "callStats": summarize_calls(results),
         "spanStats": {
             "checked": span_checked,
             "directHit": span_direct,

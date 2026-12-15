@@ -14,18 +14,11 @@ from typing import Any
 
 import httpx
 
-from product_intel.store import ProfileMaintenanceError
-from product_intel.v4_jobs import Conflict
-from product_intel.image_prep import (
-    acquire_and_prepare_image,
-    decode_rgb_image,
-    encode_pil_image,
-    load_image_bytes,
-    record_image_not_attempted,
-)
-from product_intel.model_client import ModelClient, ModelClientError, ModelReplayMissError
+from product_intel.image_prep import record_image_not_attempted
+from product_intel.model_client import ModelClient, ModelClientError
+from product_intel.v4_images import FirstImage
 from product_intel.parsers import normalize_alias_key
-from product_intel.replay_bundle import ReplayError, get_active_replay_context, logical_call_scope
+from product_intel.replay_bundle import get_active_replay_context, logical_call_scope
 from product_intel.v4_compiled_rules import (
     CompiledBindingMeta,
     CompiledRouteIndex,
@@ -44,17 +37,6 @@ _NESTED_SEG_SPLIT_RE = re.compile(r"[;；\n]+")
 _NESTED_KV_RE = re.compile(r"^([^:：]{1,32})\s*[:：]\s*(.+)$")
 _THRESHOLD_CLAUSE_SPLIT_RE = re.compile(r"[,，;；\n/／]+")
 _THRESHOLD_NUM_UNIT_RE = re.compile(r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*([A-Za-z][A-Za-z0-9]*|[\u4e00-\u9fff]+)?")
-_IMAGE_FETCH_FAULT_STATUSES = frozenset(
-    {
-        "download_timeout",
-        "download_http_error",
-        "download_transport_error",
-        "download_empty",
-        "download_too_large",
-        "decode_error",
-        "file_not_found",
-    }
-)
 
 
 def _extract_max_converted_measure(
@@ -1182,6 +1164,7 @@ async def route_record_v4(
     sem_secondary: asyncio.Semaphore | None = None,
     allow_visual_routing: bool = True,
     strict_image_faults: bool = False,
+    first_image: FirstImage | None = None,
     call_tracker: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Execute V4 primary sale-object routing: CPU first, at most ONE 4B call on ambiguity."""
@@ -1199,7 +1182,7 @@ async def route_record_v4(
         }
 
     # V4 budget invariant: ambiguous routing MUST use the secondary 4B model and never
-    # silently fall back to the primary 9B model (at most 1x 4B and 1x 9B per record).
+    # silently fall back to the primary 9B model.
     if not model_client.has_secondary_model():
         raise ModelClientError(
             "Secondary 4B routing model is unavailable; refusing to fall back to primary 9B model.",
@@ -1207,6 +1190,8 @@ async def route_record_v4(
         )
 
     sys_prompt, schema = build_v4_route_prompt_and_schema(compiled)
+    if compiled.visual_contract and compiled.route_attr.get("imagePolicy") != "on_ambiguous":
+        allow_visual_routing = False
     use_image = bool(allow_visual_routing and cpu_res.get("needImage") and images)
     image_used = False
     image_note: str | None = None
@@ -1237,84 +1222,31 @@ async def route_record_v4(
 
     with logical_call_scope("v4.route"):
         if use_image:
-            from product_intel.v4_fault_injection import (
-                get_active_fault_controller,
-                get_active_fault_record_id,
-            )
-
-            fault_ctrl = get_active_fault_controller()
-            fault_rid = get_active_fault_record_id()
-            record_has_image_fault = bool(
-                fault_ctrl is not None and fault_ctrl.peek_image_fault(fault_rid) is not None
-            )
-            eff_strict_image_faults = bool(strict_image_faults or record_has_image_fault)
-            if record_has_image_fault and (
-                http_client is None or not str(images[0]).startswith(("http://", "https://"))
-            ):
-                assert fault_ctrl is not None
-                fault_ctrl.consume_image_fault(fault_rid, via="router_image_gate")
-                raise ModelClientError(
-                    f"Injected A11 image_fetch_failed fault for record '{fault_rid}'",
-                    error_type="image_fetch_failed",
-                )
-
-            max_px = int(compiled.pixel_params.get("maxModelPixels") or (256 * 28 * 28))
-            min_short = int(compiled.pixel_params.get("minOriginalShortEdgePx") or 100)
-            try:
-                acquire = getattr(model_client, "acquire_image", acquire_and_prepare_image)
-                acq = await acquire(
-                    images[0],
-                    image_index=0,
-                    http_client=http_client,
-                    timeout=15.0,
-                    budget_mode="standard",
-                    max_pixels=max_px,
-                    min_pixels=0,
-                    min_short_edge_px=min_short,
-                    output_format="JPEG",
-                    jpeg_quality=88,
-                    failure_branch="failed" if eff_strict_image_faults else "fallback_text_only",
-                    logical_call="v4.route",
-                )
-                image_raw_sha256 = acq.rawSha256
-                image_processed_sha256 = acq.processedSha256
-                if acq.status == "attached" and acq.prepared is not None:
-                    prep = acq.prepared
-                    img_hide = base_hide_source_cat or (source_is_mixed and cpu_res.get("reason") == "no_sale_object_text")
-                    img_listing_str = _build_listing(img_hide)
-                    user_content = [
-                        {"type": "image_url", "image_url": {"url": prep.dataUrl}},
-                        {
-                            "type": "text",
-                            "text": (
-                                "Look carefully at the product image FIRST to identify the actual physical item being sold (never copy brand/model into saleObject), then combine with the listing text to choose the exact declared category.\n"
-                                f"Product listing:\n{img_listing_str}"
-                            ),
-                        },
-                    ]
-                    image_used = True
-                    image_note = f"attached({prep.processedSize[0]}x{prep.processedSize[1]})"
-                elif acq.status == "size_gate_skipped" and acq.originalSize is not None:
-                    image_note = f"skipped_small_image({acq.originalSize[0]}x{acq.originalSize[1]})"
-                else:
-                    if eff_strict_image_faults and acq.status in _IMAGE_FETCH_FAULT_STATUSES:
-                        raise ModelClientError(
-                            f"Image fetch failed ({acq.status}): {acq.errorMessage or acq.status}",
-                            error_type="image_fetch_failed",
-                        )
-                    image_note = f"image_load_error({acq.errorMessage or acq.status})"
-                    user_content = f"Product listing:\n{_build_listing(base_hide_source_cat)}"
-            except (ReplayError, ModelReplayMissError, ModelClientError, ProfileMaintenanceError, Conflict):
-                raise
-            except Exception as exc:
-                if eff_strict_image_faults:
-                    raise ModelClientError(
-                        f"Image fetch exception: {exc}",
-                        error_type="image_fetch_failed",
-                    ) from exc
-                # Image unavailable or corrupted: fall back to text-only routing.
-                image_note = f"image_load_error({exc})"
-                user_content = f"Product listing:\n{_build_listing(base_hide_source_cat)}"
+            if first_image is None:
+                first_image = FirstImage(compiled, images, model_client, http_client, strict=strict_image_faults)
+            acq = await first_image.get("route")
+            image_raw_sha256 = acq.rawSha256
+            image_processed_sha256 = acq.processedSha256
+            if acq.status == "attached" and acq.prepared is not None:
+                prep = acq.prepared
+                img_hide = base_hide_source_cat or (source_is_mixed and cpu_res.get("reason") == "no_sale_object_text")
+                img_listing_str = _build_listing(img_hide)
+                user_content = [
+                    {"type": "image_url", "image_url": {"url": prep.dataUrl}},
+                    {
+                        "type": "text",
+                        "text": (
+                            "Look carefully at the product image FIRST to identify the actual physical item being sold (never copy brand/model into saleObject), then combine with the listing text to choose the exact declared category.\n"
+                            f"Product listing:\n{img_listing_str}"
+                        ),
+                    },
+                ]
+                image_used = True
+                image_note = f"attached({prep.processedSize[0]}x{prep.processedSize[1]})"
+            elif acq.status == "size_gate_skipped" and acq.originalSize is not None:
+                image_note = f"skipped_small_image({acq.originalSize[0]}x{acq.originalSize[1]})"
+            else:
+                image_note = f"image_load_error({acq.errorMessage or acq.status})"
         elif get_active_replay_context() is not None:
             reason = (
                 "visual_disabled"
@@ -1328,14 +1260,17 @@ async def route_record_v4(
                 logical_call="v4.route",
             )
 
-        async def _invoke_4b() -> Any:
+        def sent(_digest):
             if call_tracker is not None:
                 call_tracker["calls4b"] = int(call_tracker.get("calls4b", 0)) + 1
                 if image_used:
                     call_tracker["calls4bImage"] = int(call_tracker.get("calls4bImage", 0)) + 1
                 else:
                     call_tracker["calls4bText"] = int(call_tracker.get("calls4bText", 0)) + 1
+
+        async def _invoke_4b() -> Any:
             return await model_client.chat_completion(
+                before_send=sent,
                 static_system_prompt=sys_prompt,
                 user_content=user_content,
                 tier="advanced",

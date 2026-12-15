@@ -2370,10 +2370,13 @@ async def extract_branch_attributes_v4(
         listing_str = format_listing_for_prompt(prompt_fields)
         user_msg = f"Product listing:\n{listing_str}"
 
-        async def _invoke_9b() -> Any:
+        def sent(_digest):
             if call_tracker is not None:
                 call_tracker["calls9bText"] = int(call_tracker.get("calls9bText", 0)) + 1
+
+        async def _invoke_9b() -> Any:
             return await model_client.chat_completion(
+                before_send=sent,
                 static_system_prompt=sys_prompt,
                 user_content=user_msg,
                 tier="default",

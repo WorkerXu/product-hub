@@ -18,7 +18,7 @@ import math
 from pathlib import Path
 import re
 import time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import httpx
 
@@ -247,18 +247,28 @@ def _validate_value_against_schema(val: Any, schema: dict[str, Any], path: str =
                 _validate_value_against_schema(item, item_schema, f"{path}[{idx}]")
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ModelSchemaError("Duplicate key in strict model response.")
+        result[key] = value
+    return result
+
+
 def parse_json_strict(
     text: str,
     *,
     response_format: dict[str, Any] | None = None,
     required_keys: list[str] | None = None,
+    validator: Callable[[Any], None] | None = None,
 ) -> Any:
     """Strictly parse raw JSON with zero auto-repair and validate required keys/schema."""
     if not isinstance(text, str) or not text.strip():
         raise ModelJsonParseError("Empty model output; strict JSON parse failed.")
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(text, object_pairs_hook=_unique_object if validator else None)
+    except (ValueError, RecursionError) as exc:
         raise ModelJsonParseError(f"Strict JSON parse failed: {exc}") from exc
 
     if required_keys:
@@ -274,6 +284,8 @@ def parse_json_strict(
         if isinstance(schema, dict):
             _validate_value_against_schema(parsed, schema, "$")
 
+    if validator is not None:
+        validator(parsed)
     return parsed
 
 
@@ -350,6 +362,9 @@ class ModelClient:
     ) -> None:
         self._settings = settings or DEFAULT_MODEL_SETTINGS
         self._transport = transport
+        self.image_transport = (
+            transport if isinstance(transport, httpx.MockTransport) else getattr(transport, "image_transport", None)
+        )
         self._pool_transport = bool(pool_transport)
         self._shared_client: httpx.AsyncClient | None = None
         self._replay_store: LLMReplayStore | None = None
@@ -593,6 +608,7 @@ class ModelClient:
         required_json_keys: list[str] | None = None,
         before_send=None,
         frequency_penalty: float | None = None,
+        strict_json_validator: Callable[[Any], None] | None = None,
     ) -> ChatCompletionResult:
         cfg, resolved_tier = self._resolve_chat_endpoint(tier, override=endpoint_override)
         model = str(cfg.get("model") or "").strip()
@@ -717,7 +733,7 @@ class ModelClient:
             assert client is not None
             try:
                 resp = await client.post(url, headers=headers, json=req_payload, timeout=timeout)
-            except httpx.TimeoutException as exc:
+            except (httpx.TimeoutException, TimeoutError) as exc:
                 err_msg = f"Timeout calling model endpoint {url}: {exc}"
                 if recording_v2 and active_ctx is not None:
                     active_ctx.stage_event(
@@ -738,7 +754,7 @@ class ModelClient:
                         },
                     )
                 raise ModelTimeoutError(err_msg) from exc
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, OSError) as exc:
                 err_msg = f"Failed to call model endpoint {url}: {exc}"
                 if recording_v2 and active_ctx is not None:
                     active_ctx.stage_event(
@@ -832,12 +848,16 @@ class ModelClient:
                         status_code=status_code,
                     )
                 try:
-                    data = json.loads(resp_text)
+                    data = json.loads(resp_text, object_pairs_hook=_unique_object if strict_json_validator else None)
+                except ModelSchemaError:
+                    raise
                 except Exception as exc:
                     raise ModelJsonParseError(f"Invalid JSON response from model endpoint: {exc}") from exc
 
                 if not isinstance(data, dict):
                     raise ModelJsonParseError("Model response payload is not a JSON object.")
+                if strict_json_validator and data.get("usage") is not None and not isinstance(data["usage"], dict):
+                    raise ModelSchemaError("Model usage is not an object.")
                 choices = data.get("choices") or []
                 if not isinstance(choices, list) or not choices:
                     raise ModelClientError("Model response contained no choices.", error_type="schema_error")
@@ -874,6 +894,7 @@ class ModelClient:
                                 final_content,
                                 response_format=active_response_format,
                                 required_keys=required_json_keys,
+                                validator=strict_json_validator,
                             )
                             if expect_json
                             else None
