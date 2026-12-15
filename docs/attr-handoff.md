@@ -141,7 +141,11 @@
      - 三套集合在 base 与 cand 上的 preds.jsonl 和 f7c492e 逐字节相同；ledger 用 cmp_ledger 比对，差异为 0。
      - A12 候选：精度 138/142，召回 138/145。与 M1 逐条比，只有 3 条「双C」变为 MISSING（/root/attr-dev/diff_m1m2_eeead15.py）。
      - 发布与回滚演练逐组一致，A10 增量校验通过。
-   - 下一步：派 Sol 做 M3 正式验收（第 7 步）。
+   - **（约 03:55 UTC）已派 Sol 做 M3 正式验收**：模型 codex eshetang/gpt-6.2-sol，xhigh，isolation 为 shared。
+     - taskId：node:delegated-task:command%3Amcp%3A4a3b229f-7c02-4766-8589-70dab18d7ae7%3Adelegate-task%3A121c354e-9115-43d2-81d4-f8d258df2ed5。
+     - 说明按「依据 / 证据 / 重点核查 / 禁止 / 交付」五段写成。要求 Sol 对三项证据缺口逐项判定是「已接受的已知限制」还是「阻断」，需要用户拍板的单列。
+     - 输出写到 Sol 自己的目录（india 上是 /root/attr-accept-m3-<时间戳>/），不覆盖主对话的结果。
+     - 结果出来后：通过就记入规格 §7，进入 M4；不通过就按止损规则定点修。
 1. **等 scan 第 2 轮跑完**：PID 926135 退出即表示完成；也可以看 `m3-full2.log` 的尾部，或 `scan/0001/round-2.json` 是否生成。
 2. **把 scan 段并进修复目录**：
    - 把 `m3-capacity-smoke/scan/` 复制到 `m3-capacity-repair/scan/`。两个目录的 plan.json 摘要相同，都是 5c980a24…。
