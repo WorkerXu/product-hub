@@ -4,6 +4,7 @@ import asyncio
 import json
 import shutil
 import signal
+import sqlite3
 import time
 from collections import defaultdict
 from contextlib import closing
@@ -16,9 +17,10 @@ from backend.store import DesktopStore
 from product_intel import v4_jobs as jobs
 from product_intel import v4_windows as windows
 from product_intel.replay_bundle import ReplayBundle
-from product_intel.service import ProductIntelService
+from product_intel.service import ProductIntelService, extract_text_and_images_from_record
 from product_intel.v4_attempts import RETRY_ROUNDS, manual_review
 from product_intel.v4_dispatch import auto_scope
+from product_intel.v4_engine import bind_visual_bundle
 from product_intel.v4_ledger import commit_v4_chunk
 from product_intel.v4_m2_release import load_m2_release
 from product_intel.v4_profile import import_v4_bundle_to_store
@@ -26,7 +28,7 @@ from tools.attr_eval.adapter_product_intel import export_ledger_snapshot_from_sq
 from tools.attr_eval.score import score_a10
 
 from .evidence import DEBT_QUERY
-from .source import DATASETS, LimitedSource, TimedSource, ids_hash, read, save
+from .source import DATASETS, LimitedSource, TimedSource, ids_hash, read, save, sha
 from .trace import Trace, observe, size
 from .visual import run_visual
 
@@ -347,6 +349,47 @@ class Segment:
         self.scopes = [s for s in self.scopes if s["datasetName"] == ds]
         self.svc.desktop_store = self.source = TimedSource(local, self.log)
 
+    def _mutate_image_payload(self, ds, target_rid, all_rows):
+        """Mutate image URL order or URL list using ONLY valid URLs from the allowed controlled set."""
+        binding = self.profile.bindings_by_dataset.get(ds) or {}
+        image_fields = list(binding.get("imageFields") or ["image_url"])
+        target_payload = json.loads(json.dumps(all_rows[target_rid]["payload"]))
+        _, target_imgs = extract_text_and_images_from_record(target_payload, text_fields=["title"], image_fields=image_fields)
+
+        # Collect distinct valid URLs from the controlled set (never fabricate unreachable external URLs).
+        other_urls = []
+        for rid, row in all_rows.items():
+            if rid == target_rid:
+                continue
+            _, imgs = extract_text_and_images_from_record(row["payload"], text_fields=["title"], image_fields=image_fields)
+            for u in imgs:
+                if u and u not in target_imgs and u not in other_urls:
+                    other_urls.append(u)
+
+        if len(target_imgs) >= 2:
+            swapped = [target_imgs[1], target_imgs[0], *target_imgs[2:]]
+            for f in image_fields:
+                target_payload.pop(f, None)
+            list_field = "image_urls" if "image_urls" in image_fields else image_fields[0]
+            target_payload[list_field] = swapped
+            return target_payload, "order_swapped"
+        if len(target_imgs) == 1 and other_urls:
+            if "image_urls" in image_fields:
+                for f in image_fields:
+                    target_payload.pop(f, None)
+                target_payload["image_urls"] = [other_urls[0], target_imgs[0]]
+                return target_payload, "url_and_order_changed"
+            target_payload[image_fields[0]] = other_urls[0]
+            return target_payload, "url_replaced"
+        if target_imgs:
+            for f in image_fields:
+                target_payload.pop(f, None)
+            return target_payload, "url_removed"
+        if other_urls:
+            target_payload[image_fields[0]] = other_urls[0]
+            return target_payload, "url_added"
+        return target_payload, "unchanged"
+
     async def cycle(self):
         # Only the isolated SQLite copy changes. Changing rule identity under a wildcard
         # binding changes the input digest without changing any model prompt or payload.
@@ -383,21 +426,122 @@ class Segment:
         await self.drain_inbox()
         with closing(local._connect()) as db:
             if db.execute("SELECT 1 FROM emitted_records WHERE dataset_name='held'").fetchone():
-                db.execute(
-                    """UPDATE emitted_records SET dataset_name=?,rule_id='new',emitted_at='2000-01-01'
-                              WHERE id IN (?,?)""",
-                    (ds, *self.ids[:2]),
-                )
-                db.commit()
-                self.log(
-                    "injection",
-                    inserted=self.ids[0],
-                    rewritten=self.ids[1],
-                    callback=False,
-                    source="controlled_sqlite_commit",
-                )
+                if self.is_visual and len(self.ids) >= 6:
+                    # M4 §11.4 controlled experiment: missed-callback insert, rewrite,
+                    # cacheRefs change, and image URL/order change committed atomically.
+                    all_rows = self.source.read_emitted_ids(self.ids[1:])
+                    binding = self.profile.bindings_by_dataset.get(ds) or {}
+                    image_fields = list(binding.get("imageFields") or ["image_url"])
+                    img_target = self.ids[3]
+                    for cand_rid in self.ids[3:]:
+                        _, cimgs = extract_text_and_images_from_record(
+                            all_rows[cand_rid]["payload"], text_fields=["title"], image_fields=image_fields
+                        )
+                        if len(cimgs) >= 2:
+                            img_target = cand_rid
+                            break
+                    else:
+                        for cand_rid in self.ids[3:]:
+                            _, cimgs = extract_text_and_images_from_record(
+                                all_rows[cand_rid]["payload"], text_fields=["title"], image_fields=image_fields
+                            )
+                            if cimgs:
+                                img_target = cand_rid
+                                break
+                    cache_rid = self.ids[2]
+                    old_refs = list(all_rows[cache_rid].get("cacheRefs") or [])
+                    new_refs = [*old_refs, dict(key="m4-cycle-cache-v2", seq=len(old_refs) + 1)]
+                    mutated_payload, img_kind = self._mutate_image_payload(ds, img_target, all_rows)
+                    db.execute(
+                        """UPDATE emitted_records SET dataset_name=?,rule_id='new',emitted_at='2000-01-01'
+                                  WHERE id IN (?,?)""",
+                        (ds, self.ids[0], self.ids[1]),
+                    )
+                    db.execute(
+                        """UPDATE emitted_records SET cache_refs_json=?,emitted_at='2000-01-01' WHERE id=?""",
+                        (json.dumps(new_refs, ensure_ascii=False), cache_rid),
+                    )
+                    db.execute(
+                        """UPDATE emitted_records SET payload_json=?,emitted_at='2000-01-01' WHERE id=?""",
+                        (json.dumps(mutated_payload, ensure_ascii=False), img_target),
+                    )
+                    db.commit()
+                    source_commit_t = time.time()
+                    self.log(
+                        "injection",
+                        inserted=self.ids[0],
+                        rewritten=self.ids[1],
+                        cache_refs_changed=cache_rid,
+                        image_changed=img_target,
+                        image_mutation_kind=img_kind,
+                        targets=[self.ids[0], self.ids[1], cache_rid, img_target],
+                        source_commit_t=source_commit_t,
+                        callback=False,
+                        source="controlled_sqlite_commit",
+                    )
+                else:
+                    db.execute(
+                        """UPDATE emitted_records SET dataset_name=?,rule_id='new',emitted_at='2000-01-01'
+                                  WHERE id IN (?,?)""",
+                        (ds, *self.ids[:2]),
+                    )
+                    db.commit()
+                    self.log(
+                        "injection",
+                        inserted=self.ids[0],
+                        rewritten=self.ids[1],
+                        callback=False,
+                        source="controlled_sqlite_commit",
+                    )
         await self.scan(2)
         await self.drain_inbox()
+        if self.is_visual and len(self.ids) >= 6:
+            await self.retry()
+            # Controlled identical duplicate callback notification on already-settled records.
+            # Must hit cache 100% with zero new model calls and zero new image fetches.
+            settled_rows = self.query(
+                """SELECT source_record_id FROM pi_items
+                   WHERE source_record_id IN (?,?) AND last_attempt_status='completed'""",
+                (self.ids[1], self.ids[2]),
+            )
+            dup_ids = [r["source_record_id"] for r in settled_rows]
+            if dup_ids and not (self.folder / "dup-notified.json").exists():
+                before_calls = sum(
+                    json.loads(r["job_params_json"]).get("attemptCount", 0)
+                    for r in self.query("SELECT job_params_json FROM pi_jobs WHERE v4_kind IS NOT NULL")
+                )
+                dup_records = self.source.read_emitted_ids(dup_ids)
+                tickets = []
+                groups = defaultdict(list)
+                for rid in dup_ids:
+                    r = dup_records[rid]
+                    groups[r["datasetName"], r["ruleId"]].append(r)
+                for (gds, grule), recs in groups.items():
+                    with patch.object(self.scheduler, "notify"):
+                        t_ids = self.svc.on_records_persisted(
+                            dataset_name=gds,
+                            rule_id=grule,
+                            record_ids=[r["id"] for r in recs],
+                            items=[r["payload"] for r in recs],
+                        )
+                    tickets.extend(t_ids)
+                await self.drain_inbox()
+                after_calls = sum(
+                    json.loads(r["job_params_json"]).get("attemptCount", 0)
+                    for r in self.query("SELECT job_params_json FROM pi_jobs WHERE v4_kind IS NOT NULL")
+                )
+                cache_hits = sum(
+                    (self.store.get_job(tid) or {}).get("cacheHitCount", 0) for tid in tickets
+                )
+                dup_info = dict(
+                    ids=dup_ids,
+                    tickets=tickets,
+                    cache_hits=cache_hits,
+                    new_attempt_calls=after_calls - before_calls,
+                    passed=cache_hits == len(dup_ids) and after_calls == before_calls,
+                )
+                save(self.folder / "dup-notified.json", dup_info)
+                self.log("duplicate_notification", **dup_info)
 
     async def workload(self):
         if self.name == "cycle":
@@ -425,6 +569,8 @@ class Segment:
                     override = False
             return
         if self.name == "visual":
+            if self.is_visual:
+                raise ValueError("Legacy M3 visual probe segment is disabled in M4 v4.2")
             if not await run_visual(self.svc, self.profile, self.rows, self.log, self.n):
                 raise Paused("V endpoint unavailable")
         elif self.name in ("consistency", "interrupt"):
@@ -432,20 +578,25 @@ class Segment:
                 records = {}
                 for batch in chunks(self.ids):
                     records.update(self.source.read_emitted_ids(batch))
+                items_payload = []
+                for rid in self.ids:
+                    rec = records[rid]
+                    item_obj = dict(
+                        recordId=rid,
+                        sourceDataset=rec["datasetName"],
+                        ruleId=rec["ruleId"],
+                        item=rec["payload"],
+                        cacheRefs=rec["cacheRefs"],
+                    )
+                    for extra_k in ("text", "images", "expectedImageSha256ByIndex"):
+                        if extra_k in rec:
+                            item_obj[extra_k] = rec[extra_k]
+                    items_payload.append(item_obj)
                 await self.svc.process_batch(
                     profile_id=self.pid,
                     engine="v4",
                     concurrency=self.n,
-                    items=[
-                        dict(
-                            recordId=rid,
-                            sourceDataset=records[rid]["datasetName"],
-                            ruleId=records[rid]["ruleId"],
-                            item=records[rid]["payload"],
-                            cacheRefs=records[rid]["cacheRefs"],
-                        )
-                        for rid in self.ids
-                    ],
+                    items=items_payload,
                 )
         elif self.name in ("daily", "stress"):
             await self.incremental(self.rows)
@@ -526,6 +677,40 @@ class Segment:
             self.check_jobs()
             self.log("retry_end", round=number)
 
+    def _open_bundle(self):
+        partials = sorted(self.folder.glob("part-*.db"))
+        if self.is_visual:
+            if self.path.exists():
+                # Hard-exit / crash recovery: preserve an immutable forensic snapshot
+                # of the raw unsealed SQLite bundle before continuing attempts.
+                crash_no = len(list(self.folder.glob("crash-part-*.db"))) + 1
+                backup = self.folder / f"crash-part-{crash_no:04d}.db"
+                with closing(sqlite3.connect(str(self.path))) as src, closing(sqlite3.connect(str(backup))) as dst:
+                    src.backup(dst)
+                self.log("crash_recovery", backup=backup.name, backup_sha256=sha(backup))
+                bundle = ReplayBundle.open_for_record(self.path)
+            elif partials:
+                # 3A ReplayBundle protocol: verify the sealed partial and fork a fresh writable copy,
+                # keeping the original partial bundle, all attempts and uncommitted prefixes intact.
+                with closing(ReplayBundle.open_readonly(partials[-1], verify=True)) as ro:
+                    if "visual_run" in ro.manifest:
+                        bundle = ro.resume_visual_recording(self.path)
+                    else:
+                        tmp = self.folder / "resume.tmp"
+                        shutil.copyfile(partials[-1], tmp)
+                        tmp.replace(self.path)
+                        bundle = ReplayBundle.open_for_record(self.path)
+            else:
+                bundle = ReplayBundle.open_for_record(self.path)
+            if self.name != "scan":
+                bind_visual_bundle(bundle, self.profile, self.release, self.settings, images=True)
+            return bundle
+        if partials and not self.path.exists():
+            tmp = self.folder / "resume.tmp"
+            shutil.copyfile(partials[-1], tmp)
+            tmp.replace(self.path)
+        return ReplayBundle.open_for_record(self.path)
+
     def seal(self, bundle, paused):
         db = bundle._open_rw()
         observed = {r[0]: r[1] for r in db.execute("SELECT record_id,attempt_id FROM record_commits")}
@@ -533,18 +718,30 @@ class Segment:
         if not paused and set(expected) != set(observed):
             raise ValueError(f"v2 manifest mismatch {len(expected)} expected, {len(observed)} observed")
         order = [rid for rid in expected if rid in observed]
-        manifest = bundle.seal_manifest(
-            expected_record_ids=order,
-            models=MODELS,
-            config_digest=jobs.digest(self.config),
-            prep_params=self.profile.pixel_params,
-            switches=dict(engine="v4", strict=True, images=True, secondary=True, visual=self.name == "visual"),
-            extra=dict(part=self.log.part, partial=paused, attempts=observed),
-        )
+        if self.is_visual and bundle.visual_run is not None:
+            manifest = bundle.seal_manifest(
+                expected_record_ids=order,
+                extra=dict(
+                    part=self.log.part,
+                    partial=paused,
+                    attempts=observed,
+                    protocol="m4_v4.2",
+                    config_digest_jobs=jobs.digest(self.config),
+                ),
+            )
+        else:
+            manifest = bundle.seal_manifest(
+                expected_record_ids=order,
+                models=MODELS,
+                config_digest=jobs.digest(self.config),
+                prep_params=self.profile.pixel_params,
+                switches=dict(engine="v4", strict=True, images=True, secondary=True, visual=self.name == "visual"),
+                extra=dict(part=self.log.part, partial=paused, attempts=observed),
+            )
         self.log("sealed", **manifest)
         if paused:
-            # Keep the sealed partial intact. A copy-on-resume keeps v2 attempt numbers
-            # monotone, and record_commits selects a whole attempt (never spliced events).
+            # Keep the sealed partial intact. Resume uses ReplayBundle.resume_visual_recording
+            # for v4.2 (or copy-on-resume for v4.1), preserving every attempt and prefix.
             bundle.close()
             self.path.rename(self.folder / f"part-{self.log.part:04d}.db")
 
@@ -553,10 +750,17 @@ class Segment:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, self.interrupt)
+        self.pid = bootstrap(self.svc, self.args, MODELS)
+        self.profile, self.release, self.config, self.settings = self.scheduler.context(self.pid)
+        self.is_visual = self.profile.visual_contract is not None
         log(
             "open",
             segment=self.name,
             concurrency=self.n,
+            protocol="m4_v4.2" if self.is_visual else "m3_v4.1",
+            schema_version=self.profile.schema_version,
+            planning_release=self.release.release_id,
+            planning_release_digest=self.release.release_digest,
             models=MODELS,
             session=self.args.session,
             revision=self.args.revision,
@@ -565,16 +769,9 @@ class Segment:
             free=shutil.disk_usage(self.folder).free,
             **log.disk(self.store),
         )
-        partials = sorted(self.folder.glob("part-*.db"))
-        if partials and not self.path.exists():
-            tmp = self.folder / "resume.tmp"
-            shutil.copyfile(partials[-1], tmp)
-            tmp.replace(self.path)
-        self.pid = bootstrap(self.svc, self.args, MODELS)
-        self.profile, _, self.config, _ = self.scheduler.context(self.pid)
         bindings = self.config["bindings"]
         self.scopes = [auto_scope(b, bindings) for b in bindings if b["autoTrigger"]]
-        bundle = ReplayBundle.open_for_record(self.path)
+        bundle = self._open_bundle()
         log.observe_bundle(bundle)
         try:
             with observe(self.svc, bundle, log, self.n, self.committed):
@@ -633,6 +830,9 @@ class Segment:
         except Paused as exc:
             self.seal(bundle, True)
             log("pause", reason=str(exc), jobs=self.leaves(), **log.disk(self.store))
+            raise
+        except BaseException as exc:
+            log("fatal", error=type(exc).__name__, message=str(exc), jobs=self.leaves(), **log.disk(self.store))
             raise
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM):

@@ -135,3 +135,166 @@ def exhausted_failures(folder, finish, retries, failures):
     elif debt["n"]:
         pending = True
     return dict(manual=manual, pending=pending)
+
+
+def visual_funnel_and_pv(
+    planned,
+    first_attempts,
+    all_attempts,
+    applied_by_rid,
+    layers,
+    allowed_cells,
+    bundle_path,
+):
+    """M4 §11.2 formal visual accounting: first-attempt pV denominator, redo load, and 15-cell funnel."""
+    images = {}
+    if bundle_path and bundle_path.is_file():
+        with closing(ReplayBundle.open_readonly(bundle_path, verify=True)) as bundle:
+            for r in bundle.load_frozen_input_records():
+                if "effectiveImages" in r:
+                    images[r["id"]] = bool(r["effectiveImages"])
+                elif "images" in r:
+                    images[r["id"]] = bool(r["images"])
+
+    first_total = Counter()
+    by_category = defaultdict(Counter)
+    image_stats = Counter()
+    cells = {}
+    for cat, codes in sorted((allowed_cells or {}).items()):
+        for code in sorted(codes):
+            cells[f"{cat}.{code}"] = dict(
+                category=cat,
+                attr=code,
+                category_ok=0,
+                missing_before_visual=0,
+                eligible=0,
+                quality_passed=0,
+                sent=0,
+                answered=0,
+                applied=0,
+                admission_reasons=Counter(),
+                visual_reasons=Counter(),
+                projection_reasons=Counter(),
+            )
+
+    for row in planned.get("records", []):
+        rid = row["id"]
+        layer = layers[row["layer"]]
+        first = first_attempts.get(rid)
+        has_image = images.get(rid, row.get("image", True))
+        image_from_plan = int(rid not in images)
+        calls = (first or {}).get("calls") or {}
+        v_sent = int(bool(calls.get("calls9bVisual")))
+        status = (first or {}).get("status")
+        failed_step = (first or {}).get("failed_step")
+        # Items that failed before reaching visual decision and have an image are budgeted
+        # in the sensitivity upper bound (at most 1 V per item).
+        unknown_imaged = int(
+            bool(has_image)
+            and (first is None or (status == "failed" and failed_step in ("route", "text_extract", "image_fetch", None, "unknown")))
+        )
+        first_total.update(
+            n=1,
+            images=int(bool(has_image)),
+            v_sent=v_sent,
+            unknown_imaged=unknown_imaged,
+            image_from_plan=image_from_plan,
+        )
+        layer["first_n"] += 1
+        layer["first_V"] += v_sent
+        layer["first_V_unknown_imaged"] += unknown_imaged
+        layer["first_R_text"] += int(calls.get("calls4bText", 0))
+        layer["first_R_image"] += int(calls.get("calls4bImage", 0))
+        layer["first_T"] += int(calls.get("calls9bText", 0))
+
+        if not first:
+            continue
+        vis = first.get("visual") or {}
+        img_audit = vis.get("image") or {}
+        img_status = img_audit.get("status")
+        if img_status:
+            image_stats[f"status:{img_status}"] += 1
+        if img_audit.get("first_use"):
+            image_stats[f"first_use:{img_audit['first_use']}"] += 1
+        if img_audit.get("reused"):
+            image_stats["reused"] += 1
+        v_stage = vis.get("stage")
+        if v_stage:
+            image_stats[f"stage:{v_stage}"] += 1
+
+        cat = first.get("category", "UNKNOWN")
+        by_category[cat].update(n=1, images=int(bool(has_image)), v_sent=v_sent, unknown_imaged=unknown_imaged)
+        if status != "ok" or cat not in (allowed_cells or {}):
+            continue
+        v_slots = vis.get("slots") or {}
+        applied_map = applied_by_rid.get(rid) or {}
+        missing_set = set(first.get("missing") or ()) | set(first.get("absent") or ())
+        for code in sorted(allowed_cells[cat]):
+            cell = cells[f"{cat}.{code}"]
+            cell["category_ok"] += 1
+            slot = v_slots.get(code) or {}
+            is_eligible = bool(slot.get("eligible"))
+            is_missing = code in missing_set or is_eligible
+            if is_missing:
+                cell["missing_before_visual"] += 1
+            if slot.get("reason"):
+                cell["admission_reasons"][slot["reason"]] += 1
+            if is_eligible:
+                cell["eligible"] += 1
+                if v_stage in ("visual", "completed") or v_sent:
+                    cell["quality_passed"] += 1
+                if v_sent:
+                    cell["sent"] += 1
+                    if slot.get("accepted"):
+                        cell["answered"] += 1
+                        app_info = applied_map.get(code) or {}
+                        if app_info.get("applied"):
+                            cell["applied"] += 1
+                        if app_info.get("projection_reason"):
+                            cell["projection_reasons"][app_info["projection_reason"]] += 1
+            if slot.get("visual_reason"):
+                cell["visual_reasons"][slot["visual_reason"]] += 1
+
+    # Separate redo load from first-attempt pV denominator.
+    redo_load = Counter()
+    seen_first = set()
+    for e in all_attempts:
+        rid = e.get("id")
+        if rid not in seen_first:
+            seen_first.add(rid)
+            continue
+        c = e.get("calls") or {}
+        redo_load["attempts"] += 1
+        redo_load["R_text"] += int(c.get("calls4bText", 0))
+        redo_load["R_image"] += int(c.get("calls4bImage", 0))
+        redo_load["T"] += int(c.get("calls9bText", 0))
+        redo_load["V"] += int(c.get("calls9bVisual", 0))
+
+    n_first = first_total["n"]
+    p_v = first_total["v_sent"] / n_first if n_first else None
+    p_v_upper = (first_total["v_sent"] + first_total["unknown_imaged"]) / n_first if n_first else None
+
+    for cell in cells.values():
+        cell["admission_reasons"] = dict(cell["admission_reasons"])
+        cell["visual_reasons"] = dict(cell["visual_reasons"])
+        cell["projection_reasons"] = dict(cell["projection_reasons"])
+
+    return dict(
+        first_attempt=dict(
+            **first_total,
+            pV=p_v,
+            pV_upper=p_v_upper,
+        ),
+        redo_load=dict(redo_load),
+        image_stats=dict(image_stats),
+        missing_profile=not allowed_cells,
+        categories={
+            cat: dict(
+                **cnt,
+                pV=cnt["v_sent"] / cnt["n"] if cnt["n"] else None,
+                pV_upper=(cnt["v_sent"] + cnt["unknown_imaged"]) / cnt["n"] if cnt["n"] else None,
+            )
+            for cat, cnt in sorted(by_category.items())
+        },
+        cells=cells,
+    )
