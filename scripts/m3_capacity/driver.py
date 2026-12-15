@@ -81,16 +81,20 @@ def chunks(rows, n=256):
 
 
 class Segment:
-    def __init__(self, name, plan, folder, args, allowed_ids, concurrency):
+    trace_type = Trace
+
+    def __init__(self, name, plan, folder, args, allowed_ids, concurrency, *, source=None):
         self.name, self.folder, self.args = name, folder, args
         self.rows = plan["records"]
         self.ids = [r["id"] for r in self.rows] or allowed_ids
         if ids_hash(self.ids) != plan["order_sha256"] or not set(self.ids) <= set(allowed_ids):
             raise ValueError("Frozen order or allowed scope mismatch")
-        self.log = Trace(folder)
+        self.log = self.trace_type(folder)
         self.n = concurrency
         self.log("setup", segment=name)
-        if args.fixture:
+        if source is not None:
+            base = source
+        elif args.fixture:
             base = FixtureSource(args.fixture)
             base.ids = self.ids
         else:

@@ -378,6 +378,9 @@ class Scheduler:
                 self._check(generation)
                 if retries >= 3 or self._stop(run, "retry_block", retry_block=True) != "running":
                     raise
+                # A discarded failure no longer has a live ticket. Re-read the
+                # committed streak before taking a redo slot for this key.
+                saved = {k: v for k, v in saved.items() if v["result"]["status"] != "failed"}
                 retries += 1
                 await asyncio.sleep(.02 * retries)
                 run = jobs.read_run(self.store, run.job_id)

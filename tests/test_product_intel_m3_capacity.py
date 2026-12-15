@@ -396,3 +396,119 @@ def test_repair_reuses_sealed_parent_once(tmp_path, name):
     args.revision = "changed"
     with pytest.raises(ValueError, match="same revision"):
         repair_directory(args, name, plan)
+
+
+def test_recording_requires_exact_v2_allowlist(tmp_path, monkeypatch):
+    path = tmp_path / "allowed_ids_v2.json"
+    monkeypatch.setattr(source, "ALLOWED_PATH", path)
+    monkeypatch.setattr(source, "ALLOWED_COUNT", 2)
+    with pytest.raises(ValueError, match="requires"):
+        source.allowed(tmp_path / "v1.json")
+    source.save(path, {"record_ids": ["b", "b"]})
+    monkeypatch.setattr(source, "ALLOWED_SHA", source.sha(path))
+    with pytest.raises(ValueError, match="manifest"):
+        source.allowed(path)
+    source.save(path, {"record_ids": ["b", "a"]})
+    with pytest.raises(ValueError, match="SHA-256"):
+        source.allowed(path)
+    monkeypatch.setattr(source, "ALLOWED_SHA", source.sha(path))
+    assert source.allowed(path) == ["a", "b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exhaust", [False, True])
+async def test_isolated_9b_redo_from_legacy_recording(tmp_path, monkeypatch, exhaust):
+    from product_intel import v4_attempts
+    from scripts.m3_capacity import driver, redo, smoke
+    from test_product_intel_v4_m2_phase_c import _build_synthetic_bundle
+    from test_product_intel_v4_m3 import DS, populate
+    from test_product_intel_v4_scheduler import item, setup, snapshot
+
+    svc, pid = setup(tmp_path)
+    monkeypatch.setattr(driver, "RELEASE", svc.v4.context(pid)[1].release_digest)
+    monkeypatch.setattr(driver, "DATASETS", (DS,))
+    local = svc.desktop_store
+    populate(local, 7)
+    with closing(local._connect()) as db, db:
+        for i in range(7):
+            db.execute("UPDATE emitted_records SET payload_json=? WHERE id=?", (json.dumps(item(i)), f"i{i:04}"))
+    await svc.close()
+    svc.store.close()
+    old = tmp_path / "original"
+    old.mkdir()
+    out = tmp_path / "isolated"
+    out.mkdir()
+    args = SimpleNamespace(original=old, work_dir=out, profile_json=old / "profile.json", verify=False,
+                           m2_release=tmp_path / "release.json", fixture=tmp_path / "source", session="fixture",
+                           record_db="events.db", revision="synthetic", secondary_url="http://offline.invalid/v1")
+    source.save(args.profile_json, _build_synthetic_bundle(tmp_path / "synth_lex"))
+    source.save(args.m2_release, snapshot(tmp_path, "base"))
+    ids = [f"i{i:04}" for i in range(7)]
+    manifest = tmp_path / "allowed_ids_v2.json"
+    source.save(manifest, dict(record_ids=ids[:6]))
+    monkeypatch.setattr(source, "ALLOWED_PATH", manifest)
+    monkeypatch.setattr(source, "ALLOWED_COUNT", 6)
+    monkeypatch.setattr(source, "ALLOWED_SHA", source.sha(manifest))
+    original_response = smoke.generate_mock_chat_response
+    requests = []
+
+    def respond(body):
+        requests.append(body)
+        result = original_response(body)
+        text = body["messages"][-1]["content"]
+        if item(6)["title"] not in text and ("frequency_penalty" not in body or
+                (item(0)["title"] in text and (exhaust or body["frequency_penalty"] == .25))):
+            result["choices"][0].update(finish_reason="length", message=dict(content='{"x":' + "\n" * 43000))
+            result["usage"]["completion_tokens"] = 1536
+        return result
+
+    monkeypatch.setattr(smoke, "generate_mock_chat_response", respond)
+    with smoke.endpoint([]) as model, monkeypatch.context() as legacy:
+        legacy.setattr(v4_attempts, "WHITESPACE_PENALTY", {1: None, 2: None})
+        args.primary_url = args.secondary_url = model + "/v1"
+        for name, group in [("stock", ids[:5] + [ids[6]]), ("insert", [ids[5]])]:
+            folder = old / name / "0002"
+            folder.mkdir(parents=True)
+            plan = dict(records=[dict(id=rid, ds=DS) for rid in group], order_sha256=source.ids_hash(group))
+            await driver.Segment("stock", plan, folder, args, ids, 4).run()
+            source.save(folder / "done.json", dict(concurrency=4, events_sha256=source.sha(folder / "events.jsonl")))
+    assert len(requests) == 19
+    before = {p: source.sha(p) for p in old.rglob("*") if p.is_file()}
+    requests.clear()
+    args.secondary_url = "http://offline.invalid/v1"
+    with closing(local._connect()) as db, db:
+        db.execute("""UPDATE emitted_records SET cache_refs_json='[{"key":"new"}]'""")
+    monkeypatch.setattr(source, "LimitedSource", lambda group, log: local)
+    with smoke.endpoint([503]) as model, pytest.raises(SystemExit) as pause:
+        args.primary_url = model + "/v1"
+        await redo.execute(args)
+    assert pause.value.code == 75
+    with smoke.endpoint([]) as model:
+        args.primary_url = model + "/v1"
+        if exhaust:
+            with pytest.raises(SystemExit) as failed:
+                await redo.execute(args)
+            assert failed.value.code == 1
+        else:
+            await redo.execute(args)
+    report = source.read(out / "redo.json")
+    assert all(r["model"] == MODELS["9B"] and r["frequency_penalty"] in (.25, .5) for r in requests)
+    assert len(requests) >= 7 and any(r["frequency_penalty"] == .5 for r in requests)
+    assert sum(s["good"] for s in report["stages"].values()) == 6 - int(exhaust)
+    if exhaust:
+        stock = report["stages"]["stock"]
+        assert stock["manual"][0]["failureCount"] == 3 and stock["debt"]["n"] == 1
+        assert stock["failed"] == [dict(id=ids[0])]
+        assert stock["items"][ids[0]]["final_commit"] is None
+        assert len(stock["items"][ids[0]]["retries"]) == 2
+        return
+    for stage in report["stages"].values():
+        assert stage["a10"]["status"] == "pass" and not stage["manual"] and not stage["failed"]
+        for row in stage["items"].values():
+            assert row["final_commit"] and row["original_to_success_s"] >= row["redo_to_success_s"] > 0
+            assert all(f["legacy"] != f["with_cache_refs"] for f in row["original"])
+    args.verify = True
+    monkeypatch.setattr(source, "LimitedSource", None)
+    await redo.execute(args)
+    assert source.read(out / "redo.json") == report
+    assert before == {p: source.sha(p) for p in old.rglob("*") if p.is_file()}

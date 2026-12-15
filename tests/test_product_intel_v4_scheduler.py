@@ -435,9 +435,84 @@ async def test_preflight_limit_cancel_and_late_503(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_scan_redos_link_receipts_and_cache_ref_edit_releases_manual(tmp_path):
-    from product_intel.v4_fault_injection import _build_llm_fault_outcome
+async def test_whitespace_redo_is_durable_and_local_to_previous_failure(tmp_path):
+    endpoint = Endpoint()
+    svc, pid = setup(tmp_path, transport=endpoint)
+    send = endpoint.handle_async_request
+    requests = {i: [] for i in range(4)}
 
+    async def truncate(request):
+        if request.method != "POST":
+            return await send(request)
+        body = json.loads(request.content)
+        assert request.url.host == "primary"
+        i = next(n for n in requests if item(n)["title"] in body["messages"][-1]["content"])
+        requests[i].append(body)
+        if len(requests[i]) == 3 and i != 0:
+            return await send(request)
+        reason, content = ("length", '{"key":' + "\n" * 21000 + "   " + "\n" * 21000)
+        if i == 1 or (i == 3 and len(requests[i]) == 2):
+            content = " " * 127
+        if i == 2:
+            reason, content = "stop", " " * 256
+        return httpx.Response(200, json={"choices": [{"finish_reason": reason, "message": {"content": content}}]})
+
+    endpoint.handle_async_request = truncate
+    for round_number in range(3):
+        result = await svc.process_batch(profile_id=pid, items=[entry(i) for i in requests], concurrency=4)
+        assert result["failedItems"] == (4 if round_number < 2 else 1)
+        calls = svc.store.get_job(result["jobId"])["jobParams"]["attempts"]
+        assert len([c for c in calls.values() if c["status"] == "failed"]) == result["failedItems"]
+        if round_number == 0:
+            assert {c["recordId"]: c.get("whitespaceRun") for c in calls.values()} == {
+                "i0000": 42003, "i0001": None, "i0002": None, "i0003": 42003,
+            }
+            await svc.close()
+            svc.store.close()
+            svc = reopen(tmp_path, endpoint)
+    assert [m["recordId"] for m in v4_attempts.manual_review(svc.store, pid)] == ["i0000"]
+    for i, bodies in requests.items():
+        assert [b.pop("frequency_penalty", None) for b in bodies] == {
+            0: [None, .25, .5], 1: [None] * 3, 2: [None] * 3, 3: [None, .25, None],
+        }[i]
+        assert bodies[0] == bodies[1] == bodies[2]
+        assert bodies[0]["max_completion_tokens"] == 1536
+        assert bodies[0]["response_format"]["json_schema"]["strict"]
+    await svc.close()
+    svc.store.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_whitespace_failures_recheck_committed_streak(tmp_path):
+    svc, pid = setup(tmp_path)
+    endpoint = svc._transport
+    send = endpoint.handle_async_request
+    barrier = asyncio.Barrier(2)
+    penalties = []
+
+    async def simultaneous(request):
+        if request.method == "POST":
+            penalties.append(json.loads(request.content).get("frequency_penalty"))
+            if len(penalties) <= 2:
+                await asyncio.wait_for(barrier.wait(), timeout=5)
+                return httpx.Response(200, json={"choices": [
+                    {"finish_reason": "length", "message": {"content": "\n" * 40000}},
+                ]})
+        return await send(request)
+
+    endpoint.handle_async_request = simultaneous
+    results = await asyncio.gather(*(svc.process_batch(profile_id=pid, items=[entry(0)]) for _ in range(2)))
+    assert penalties == [None, None, .25]
+    assert sum(r["succeededItems"] for r in results) == 1
+    calls = [c for r in results for c in svc.store.get_job(r["jobId"])["jobParams"]["attempts"].values()]
+    assert sorted(c["committed"] for c in calls if c["status"] == "failed") == [False, True]
+    assert not query(svc.store, "SELECT 1 FROM pi_v4_inbox WHERE kind IN ('manual','retry_state')")
+    await svc.close()
+    svc.store.close()
+
+
+@pytest.mark.asyncio
+async def test_scan_redos_link_receipts_and_cache_ref_edit_releases_manual(tmp_path):
     svc, pid = setup(tmp_path)
     store, source = svc.store, svc.desktop_store
     populate(source, 1)
@@ -452,8 +527,11 @@ async def test_scan_redos_link_receipts_and_cache_ref_edit_releases_manual(tmp_p
 
     async def truncate(request):
         if request.method == "POST":
-            calls.append(request.url)
-            return _build_llm_fault_outcome("truncation", request)
+            calls.append(json.loads(request.content).get("frequency_penalty"))
+            if len(calls) <= 3:
+                return httpx.Response(200, json={"choices": [
+                    {"finish_reason": "length", "message": {"content": "\n" * 4096}},
+                ]})
         return await send(request)
 
     endpoint.handle_async_request = truncate
@@ -474,12 +552,12 @@ async def test_scan_redos_link_receipts_and_cache_ref_edit_releases_manual(tmp_p
     assert previous in manual["references"].values()
     assert not query(store, "SELECT 1 FROM pi_v4_inbox WHERE kind IN ('queued','execution')")
 
-    endpoint.handle_async_request = send
     with closing(source._connect()) as db, db:
         db.execute("UPDATE emitted_records SET cache_refs_json=?", ('[{"key":"new"}]',))
     await svc.v4.poll(force=True)
     await svc.v4.drain()
     assert not v4_attempts.manual_review(store, pid)
+    assert calls == [None, .25, .5, None]
     assert not windows.watermarks(store, scope)["debts"]
     assert query(store, "SELECT status,v4_row_version FROM pi_items") == [
         dict(status="completed", v4_row_version=4)]

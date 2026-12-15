@@ -18,7 +18,7 @@ export M3_RELEASE=/root/attr-dev/m2_r309/rel_m2_309_cand_v1.4cd2f3c.json
 m3_record() {
     .venv/bin/python -m scripts.m3_capacity run \
       --work-dir "$M3_OUT" --m2-release "$M3_RELEASE" \
-      --allowed-ids /root/attr-dev/allowed_ids_v1.json \
+      --allowed-ids /root/attr-dev/allowed_ids_v2.json \
       --engine v4 --mode record --replay-format v2 --record-db events.db \
       --use-secondary --images --strict-image-faults --chunk-size 32 --include-chunks \
       --rounds 2 --scan-interval 43200 "$@"
@@ -26,82 +26,15 @@ m3_record() {
 m3_record
 ```
 
-默认由 3.0.9 生成完整 profile.json。已有快照可传 --profile-json。入口验证候选编译摘要 9198399f…8f5e。仅当开发清单 SHA-256 与阶段 2 固定值一致且包含 492,453 个唯一 ID 才打开 MySQL。读连接使用只读会话，先核 transaction_read_only。所有源 SQL 在取数前限定 BINARY id IN，最终重读再次核 ID。脚本调用 DesktopStore 的窗口、分页及 ID 读法，跳过远端初始化与建表。所有写入都在工作目录内。
+默认由 3.0.9 生成完整 profile.json。已有快照可传 --profile-json。入口验证候选编译摘要 9198399f…8f5e。新计划、录制、续跑及补录仅接受 /root/attr-dev/allowed_ids_v2.json，492,300 个唯一 ID，文件 SHA-256 d2d991c6c435de5b9dc068426204d0c6e650ba5546904d98d6767c242ee6bf32。校验通过后才打开 MySQL。旧 v1 计划及其已批录制保留供离线核验。读连接使用只读会话，先核 transaction_read_only。所有源 SQL 在取数前限定 BINARY id IN，最终重读再次核 ID。脚本调用 DesktopStore 的窗口、分页及 ID 读法，跳过远端初始化与建表。所有写入都在工作目录内。
 
 命令先打印 plan.json 和每段顺序摘要，再开始计时。预先生成清单可把 run 换成 plan，参数保持一致。默认 CLI 的 --scan-interval 为 0，连扫便于快速校准。上面的正式命令将两轮目标开扫间隔设为 43,200 秒，等待期间无需卡，账上使用实际 s₂ − s₁。扫描用共享主键行程，开发冷库首次扫会把缺基线项全部持久交接，保留欠账、扫描边界、检查行数、计划、字节数与耗时。单独的 cycle 段跑有基线的受控漏回调和差异结清。两者均计入证据。
 
-### 2026-12-15 已批偏差，india 原目录提前开扫第二轮
+### 2026-12-15 已批提前开扫与旧补录
 
-用户批准提前执行第 2 轮全扫，交 Sol 核验。只提前这一轮。计划仍为 348f028、2 轮、间隔 43,200 秒。计划开扫时刻取第 1 轮 start 加 43,200 秒。两套 S2 及其 actual、high 均取 P = max(实测相邻开扫最大间隔, 43,200 秒)。常规录制沿用实测间隔。
+348f028 计划第 2 轮提前开扫，核 scan/0001/events.jsonl 的 scan_start、scan_end 和 round-2.json 的 deviation（planned_start、actual_start、ref、revision）。两套 S2 及其 actual、high 均取 P = max(实测相邻开扫最大间隔, 43,200 秒)。常规录制沿用实测间隔。旧修复试次的来源、原编号、时序摘要、并发、配置及版本查 repair.json。用 replay 和 bill 在副本离线复核。
 
-主对话在已合入本改动的本机 product-hub 根目录用 Bash 执行。先核实 PID、原工作目录和等待事件，向 926135 发一次 SIGINT。348f028 的等待循环每秒检查一次暂停，封存 part-*.db，写 pause，打印 PAUSED scan，复算完成后以 **75** 退出。新 SSH 会话无法 wait 原进程取得退出码，以下核对进程退出、暂停记录、分包和锁释放。
-
-```bash
-set -euo pipefail
-ssh india bash -se <<'STOP'
-set -o pipefail
-out=/root/attr-dev/m3-capacity-smoke
-trial="$out/scan/0001"
-ps -p 926135 -o args= | grep -F 'm3wrap.py run' | grep -F -- "--work-dir $out"
-test -f "$trial/round-1.json"
-test ! -e "$trial/round-2.json"
-tail -n 1 "$trial/events.jsonl" | grep -F '"event":"scan_due"' | grep -F '"number":2'
-kill -INT 926135
-while kill -0 926135 2>/dev/null; do sleep 1; done
-grep -F 'PAUSED scan:' /root/attr-dev/m3-full2.log | tail -n 1
-tail -n 1 "$trial/events.jsonl" | grep -F '"event":"pause"' | cut -c1-120
-ls "$trial"/part-*.db
-flock -n "$out/.lock" true
-STOP
-```
-
-确认暂停后，部署实际 HEAD 到独立目录。沿用冻结的 profile、发布文件、白名单、并发和其他计时参数。scan 只读 MySQL，用 CPU 扫描。下面的 wait 等待本次新进程并返回其退出码。
-
-```bash
-set -euo pipefail
-rev=$(git rev-parse HEAD)
-ssh india "mkdir -p /root/attr-dev/m3-code-$rev"
-git archive --format=tar "$rev" | ssh india "tar -xf - -C /root/attr-dev/m3-code-$rev"
-ssh india bash -s -- "$rev" <<'RUN'
-set -euo pipefail
-umask 077
-export M3_REVISION="$1" PYTHONHASHSEED=0 M3_SESSION=india-scan-02
-cd "/root/attr-dev/m3-code-$M3_REVISION"
-export PYTHONPATH="$PWD/actuator/src" PRODUCT_INTEL_V4_LEXICON_DIR="$PWD/docs/attr-vocab/v3.0.9"
-export M3_MYSQL_SOCKET=/var/run/mysqld/mysqld.sock M3_MYSQL_USER=root
-out=/root/attr-dev/m3-capacity-smoke
-py=/opt/product-hub/.venv/bin/python
-read -r arrival maintenance db < <("$py" - "$out/plan.json" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f:
-    frozen = json.load(f)["identity"]
-print(frozen["arrival_seconds"], frozen["maintenance"], frozen["record_db"])
-PY
-)
-log=/root/attr-dev/m3-scan-02.log
-nohup "$py" -u -m scripts.m3_capacity run --segments scan \
-  --work-dir "$out" --profile-json "$out/profile.json" \
-  --m2-release /root/attr-dev/m2_r309/rel_m2_309_cand_v1.4cd2f3c.json \
-  --allowed-ids /root/attr-dev/allowed_ids_v1.json --record-db "$db" \
-  --rounds 2 --scan-interval 43200 --arrival-seconds "$arrival" --maintenance "$maintenance" \
-  --scan-start-now --deviation-ref '2026-12-15 用户裁定，M3 第 2 轮全扫提前执行，S2 的 P 至少按 43200 秒核算' \
-  </dev/null >>"$log" 2>&1 &
-pid=$!
-echo "scan pid=$pid log=$log"
-status=0
-wait "$pid" || status=$?
-tail -n 14 "$log"
-exit "$status"
-RUN
-```
-
-预期日志依次出现 plan（原摘要 5c980a24…）、record scan、scan 2 due、scan 2 start now、S2 已批偏差，P 按计划值保守核算、scan deviation 和两套排程。若实测约 30,600 秒，应看到 P_planned 43200.0 P 43200.0。成功退出码为 0。原目录缺正式日历时仍会列证据缺口。
-
-核对 scan/0001/events.jsonl 的 scan_start、scan_end 和 round-2.json 中相同的 deviation，含 planned_start、actual_start、ref、revision。open 事件和 done.json 的 revision 是本次部署 SHA。若中途再次暂停，用同一份代码和同一引用重跑第二个命令块。已开扫轮次沿用原边界和时间，同一引用仅能提前一轮。该参数组合限定 run --segments scan 续跑，和 --repair、--rerun 互斥。跨修订仅兼容原 348f028 计划。
-
-合并证据后也用本次部署的代码执行 bill。将 cost.json 的 S2 和 spec.S2 中的 deviations、P_measured、P_planned、P、P_basis 连同两轮原始时间交 Sol。本次 P 的复核按上述已批偏差执行。
-
-### 下一步，仅重录有基线的受控核漏
+### 单独录制有基线的受控核漏
 
 主对话在新代码目录沿用上面的环境变量、端点和 m3_record 函数。使用新的 M3_OUT 和实际会话名，有 Git 的部署让程序读取 HEAD，代码副本设置 M3_REVISION 为本次提交。只执行下列命令，保留原试次和全域扫描。退出 75 后用同一目录、同一提交重跑第一条录制命令。
 
@@ -142,18 +75,29 @@ m3_record
 - 改样本量先换新 M3_OUT，示例为 m3_record --segments stock --size stock=4096 --concurrency 8。--size 可重复，consistency 固定 100 个唯一 ID。scan 缺省覆盖全部允许 ID。缩小规模时保留缺口。
 - 每次试次目录为 M3_OUT/段名/四位序号。保留 events.jsonl、events.db、store/product_intel.db、done.json，另有 round-*.json、watermarks.json、a10.json、A8.json、A9.json 及 cold-*/{B,I,P} 等适用文件。events.jsonl 采用 Unix 秒 t、单调秒 m、进程片段 part 和逐 ID 尝试号。读页、源重读、收件和交接、队列、写锁、请求登记、HTTP 首响应头与读完、usage、图像、分块、WAL、覆盖范围、维护与恢复均可回查。首响应头时刻只表征 HTTP 首响应。v2 保留原图和送模字节、原序输入、响应、异常与逐次事件。
 
-### 续用 348f028 已完成的录制
+### 定向补录原存量 5 条、插入 1 条
 
-等原录制全部结束后，在新代码目录使用上面的 m3_record 函数，M3_OUT 指向完整录制的可写副本，沿用原清单、发布、并发、扫描间隔和到达参数。M3_REVISION 填本次部署的实际提交，M3_SESSION 和两个端点填本次实值。跨部署目录时将公开词表路径指向当前代码的同版词表。
+在 india 本次代码目录执行。使用新隔离目录，M3_REVISION 填部署完整 SHA，M3_SESSION 填实际会话名，M3_PRIMARY_URL 指向真实 9B。只探测 9B 的 /models，派发前核对原请求摘要，额外端点、取图或其他模型请求会中止。记录实际卡型、物理卡、启动/就绪/结束时间及服务配置，L4 实耗单列。
 
 ```bash
-export PRODUCT_INTEL_V4_LEXICON_DIR="$PWD/docs/attr-vocab/v3.0.9"
-m3_record --repair --segments stock,insert,cycle,visual
-.venv/bin/python -m scripts.m3_capacity replay --work-dir "$M3_OUT" --segments stock,insert,cycle,visual
-.venv/bin/python -m scripts.m3_capacity bill --work-dir "$M3_OUT" --calendar "$M3_OUT/calendar.json"
+export PYTHONHASHSEED=0 PYTHONPATH="$PWD/actuator/src" PRODUCT_INTEL_V4_LEXICON_DIR="$PWD/docs/attr-vocab/v3.0.9"
+export M3_MYSQL_SOCKET=/var/run/mysqld/mysqld.sock M3_MYSQL_USER=root
+py=/opt/product-hub/.venv/bin/python
+out=/root/attr-dev/m3-9b-redo-v2
+"$py" -m scripts.m3_capacity.redo record --work-dir "$out"
 ```
 
---repair 专用于 348f028 冻结计划。它核对计划、已封试次的时序和回放摘要，在新编号中续用失败段的库和日志，仅重做剩余失败 ID。旧 retry.json 计为第一轮。无失败的业务段直接复用。旧 visual 缺少结构化输出约束，整段用新编号重录。退出 75 时换址后重复同一条 --repair 命令，已完成的修复会跳过。repair.json 记录原编号、时序摘要、并发、配置和新代码版本。各段沿用同一份 plan.json。
+默认从 /root/attr-dev/m3-capacity-repair 的 stock/0002 和 insert/0002 按终态失败筛选。每段先验 v2 成员，再按 ID 只读 MySQL。按原序比对 payload，在原作业配置下分别计算忽略 cacheRefs 的 legacy 与计入引用的 with_cache_refs。只接收同摘要三次已交失败、三次同请求、纯 9B 文本及 length 连续长空白。用原首轮响应禁网重放到新库，核原请求摘要和首败票据。新库配置含独立绑定 ID，其 isolated_digest 单列。两段对照完成后才开放真实重做。首次回放耗时单独留在 SQLite 尝试中。原试次、原库和原总账始终只读。
+
+退出 75 时恢复 9B，更新端点与会话，原提交、原目录重跑 record。强退也用同一命令。两轮耗尽时写报告并退出 1，保留 manual 和欠账。两段全部成功、欠账清零、A10 通过且禁网回放一致时退出 0。离线复算沿用原始录制、v2 和候选发布，用冻结源快照和实际提交时钟，执行下列命令。
+
+```bash
+"$py" -m scripts.m3_capacity.redo verify --work-dir "$out"
+```
+
+- 核 recording/plan.json 的 identity、source、controls.first 与三次原始失败明细。逐件对照 recording/段/0001 下 events.jsonl、events.db 的全部 record_events、store/product_intel.db 的作业票据和 manual。redo.json 列出每轮解码参数、提交时刻、全部归档、A10、剩余失败和债务。原明细和补录明细分别保存。
+- 补录成本按 redo.json 的 active_s（活动秒）、wall_s（各段含暂停秒数之和）、spans、gaps、requests 复核，含未交重做。真实卡时按物理卡日历区间求并集，端点 busy 仅为请求占用。核原容量时保留已计入的三次旧故障，补录的独立测量另列。
+- 逐条时延用 final_commit 减原始 first_observation.t 得 original_to_success_s，含跨会话等待。首次观察取原时序最早读到、收件或开始抽取，来源见 event。redo_to_success_s 只计补录开始后至提交。成功发生在隔离库，原人工项仍在原库。对两套原账各取 T′ = max(T, 最长 original_to_success_s)，复核 P + F + T′ ≤ 86,400 秒。仍失败、缺首次观察或缺最终提交时逐条证明有缺口。源实际提交时刻未知时保留未知，单独核受控 cycle 的源提交至入账。
 
 ### 排卡参考
 
@@ -177,7 +121,7 @@ m3_record --repair --segments stock,insert,cycle,visual
 
 冻结按排序后的允许 ID 每 4096 个限定一个主键区间，保留逐 ID 二进制白名单，仅读 id、dataset_name、payload_json、emitted_at、record_index。来源品类取父类、类目或腕表之家来源提示，记录实际路由迁移。存量按来源和来源品类比例系统抽样，稀疏层优先。清单锁定各绑定 K 序，并行完成序见逐块日志。daily 用 emitted_at 排序和模拟投递节奏，源提交真值仅取 cycle 的隔离 SQLite COMMIT。实际 M1 输入正文来自同一允许记录。判版由引擎按有序 URL 和源 cacheRefs 执行，旧参数 --source-image-versions 仅作兼容。源引用未变的图床换图在 S2 保证范围外。
 
-每个输入摘要最多另开两轮终态失败清单。重做与初次抽取共用请求配置，逐次失败保留在原作业，redoOf 关联上次失败票据。清单和轮次同事务入队，断点接回未提交块。成本账 stages.<段>.retries 按轮列出件数、成功恢复数、最终失败数和活动秒数。整窗已含重做实耗，S2.T 还核对 T_retry 和首次发现至成功提交的时延上界。耗尽后查 inputs.manual_review 和 S1/S2.per_item_blockers，原库可查 pi_v4_inbox 中 kind='manual' 的 payload_json。核实同摘要失败和欠账归属后单列人工项，保留逐条成功入账缺口。新摘要自动清出旧清单。
+每个输入摘要最多另开两轮终态失败清单。前一次同摘要已提交的 9B 文本失败须同时有 finish_reason=length、连续至少 128 个空白字符（含混排换行、制表和空格），才在下一轮加 frequency_penalty。第 1、2 轮分别用 0.25、0.5，保持严格 JSON Schema、原提示、温度和 1,536 token 预算。其他故障沿用首轮配置。逐次失败保留在原作业，redoOf 关联上次失败票据。清单和轮次同事务入队，断点接回未提交块。成本账 stages.<段>.retries 按轮列出件数、成功恢复数、最终失败数和活动秒数。整窗已含重做实耗，S2.T 还核对 T_retry 和首次发现至成功提交的时延上界。耗尽后查 inputs.manual_review 和 S1/S2.per_item_blockers，原库可查 pi_v4_inbox 中 kind='manual' 的 payload_json。核实同摘要失败和欠账归属后单列人工项，保留逐条成功入账缺口。新摘要自动清出旧清单。
 
 visual 通过 V4 的合并看图入口使用三个虚构白名单槽，一次请求携带主图、目标区域、观察枚举和严格 JSON Schema。框、可见性、混淆标志和枚举必填。合法弃权计服务完成，格式错误保留失败。仅成功响应的实际 usage 用于输入、输出覆盖，配额上限不能证明生成长度。探测结果仅用于容量账。
 

@@ -9,6 +9,7 @@ from product_intel.store import ProductIntelStore, ProfileMaintenanceError
 from product_intel.v4_jobs import Conflict, Run, add_debt, digest, encode, load_job, running, write
 
 RETRY_ROUNDS = 2
+WHITESPACE_PENALTY = {1: 0.25, 2: 0.5}
 
 
 def previous_failure(conn, row, stream_key):
@@ -44,8 +45,10 @@ def update_failures(conn, checkpoint, statuses, current, now):
             _save_failure(conn, run, prior)
         elif prior and not pos.skip and run.params["kind"] == "scan" and prior["inputDigest"] != pos.input_digest:
             # Retain the reset across a crash before the handoff, even on A → B → A.
-            _save_failure(conn, run, dict(prior, inputDigest=pos.input_digest, failureCount=0,
-                                          lastError=None, lastJobId=None, failedAt=now, references={}))
+            reset = dict(prior, inputDigest=pos.input_digest, failureCount=0,
+                         lastError=None, lastJobId=None, failedAt=now, references={})
+            reset.pop("whitespaceRun", None)
+            _save_failure(conn, run, reset)
 
 
 def _record_failure(conn, run, pos, current, now):
@@ -56,12 +59,17 @@ def _record_failure(conn, run, pos, current, now):
     count = 1
     if previous and previous["inputDigest"] == pos.input_digest:
         count += previous["failureCount"]
-    refs = {call["step"]: f"{ticket}/{key}" for ticket, data in current.items()
-            for key, call in data["calls"].items()
-            if call["itemKey"] == pos.key and call["status"] == "failed" and call["inputDigest"] == pos.input_digest}
+    failed = {call["step"]: (f"{ticket}/{key}", call) for ticket, data in current.items()
+              for key, call in data["calls"].items()
+              if call["itemKey"] == pos.key and call["status"] == "failed" and call["inputDigest"] == pos.input_digest}
+    refs = {step: ref for step, (ref, _) in failed.items()}
     data = dict(itemId=row["id"], itemKey=pos.key, recordId=pos.rid, datasetName=pos.dataset,
                 inputDigest=pos.input_digest, failureCount=count, lastError=row["last_attempt_error"],
                 lastJobId=run.job_id, failedAt=now, references=refs)
+    if "text_extract" in failed:
+        _, call = failed["text_extract"]
+        if call["role"] == "9B" and call["errorType"] == "truncation" and call.get("whitespaceRun"):
+            data["whitespaceRun"] = call["whitespaceRun"]
     _save_failure(conn, run, data)
 
 
@@ -134,7 +142,7 @@ def register(store, run: Run, *, position, step, ordinal, item_key, revision, in
 
 
 def finish(store, run, receipt, *, status, http_status=None, error_type=None, tier=None,
-           transport=None, pause_reason=None):
+           transport=None, pause_reason=None, whitespace_run=0):
     """Record a parsed outcome or a positively confirmed withdrawal. First receipt wins."""
     if status not in ("ok", "failed", "unsent"):
         raise ValueError("Invalid receipt status")
@@ -153,6 +161,8 @@ def finish(store, run, receipt, *, status, http_status=None, error_type=None, ti
                     transport=transport, finishedAt=utc_now_iso())
         if status == "failed":
             call["failedStep"] = call["step"]
+            if whitespace_run:
+                call["whitespaceRun"] = whitespace_run
         if pause_reason:
             data.setdefault("reason", pause_reason)
         _save(conn, run, ticket, data)

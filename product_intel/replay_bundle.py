@@ -123,6 +123,15 @@ class RecordReplayContext:
     def current_logical_call(self) -> str:
         return self.logical_call_stack[-1] if self.logical_call_stack else "default"
 
+    def recorded_frequency_penalty(self) -> float | None:
+        """A selected whole attempt may be a redo replayed into an empty store."""
+        if self.mode != "replay" or self._replay_cursor >= len(self._replay_events):
+            return None
+        event = self._replay_events[self._replay_cursor]
+        if event.event_kind != "llm":
+            return None
+        return event.payload.get("frequency_penalty")
+
     def next_attempt_seq(self, event_kind: str, logical_call: str) -> int:
         key = (event_kind, logical_call)
         val = self._attempt_counters.get(key, 0)
