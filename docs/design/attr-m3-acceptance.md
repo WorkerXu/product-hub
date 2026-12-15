@@ -1,6 +1,6 @@
 # M3 冻结与独立验收
 
-验收对象为 product-hub **e4573bab9313a17f1a7ce54e09f4f59ca641dd3a**。按[冻结规格 §§2、3、6、7](../attr-spec.md)和[M3 方案 §§8、9、11、12](attr-m3-design.md)复验。GPT-6.2 Sol 在独立环境先保存原始输出，再逐项给出实测值、外推前提、结论和证据缺口。第 7 节是实现侧自测。正式成本账待主对话补齐，封存集由授权侧复核。
+验收对象为 product-hub **e4573bab9313a17f1a7ce54e09f4f59ca641dd3a**。代码终版是 **eeead152c64568708ca2752a2dad8be80884ca3c**，它在 e4573ba 上增加了已批准的提前开扫改动 15bc3c2，成本账和全扫续跑都用这一版。此后的提交只改文档。按[冻结规格 §§2、3、6、7](../attr-spec.md)和[M3 方案 §§8、9、11、12](attr-m3-design.md)复验。GPT-6.2 Sol 在独立环境先保存原始输出，再逐项给出实测值、外推前提、结论和证据缺口。第 7 节是实现侧自测。正式成本账已由主对话补齐，见第 4 节回填栏；封存集由授权侧复核。
 
 ## 1. 规格与证据索引
 
@@ -199,8 +199,21 @@ PY
 
 | 配置 | S1 墙钟 / 余量 | S2 墙钟 / 余量 | P、F、T、总时延 / 余量 | 卡时、磁盘、人工与证据缺口 |
 |---|---|---|---|---|
-| 单 A100 共卡 | 待填，已知超线 | 待填 | 待填 | 待填 |
-| 2 A100 + 2 L4 条件外推 | 待填 | 待填 | 待填 | 待填 |
+| 单 A100 共卡 | 753,836 秒 / −149,036 秒，超线约 41.4 小时（pure 737,409，high 1,097,021） | 3,041 秒 / 83,359 秒（actual 2,816，high 3,511） | P 43,200（实测 31,660，按已批偏差取计划值）、F 524（实测最大 420，按 609,049/487,532 外推）、T 2,117（T_observed 1,423，T_retry 125，含启动 694）、总时延 45,841 / 40,559 秒。受控最大时延 55.2 秒（修复目录 cycle） | 卡时 23.81 小时（同一物理卡，按并集）；磁盘需 71.9 GB，余 63.2 GB；人工清单 stock 5、insert 1；verdict 未证实 |
+| 2 A100 + 2 L4 条件外推 | 430,781 秒 / 174,019 秒，约 48.3 小时（pure 418,681，high 552,529） | 2,423 秒 / 83,977 秒（actual 2,390，high 2,627） | 同上，P、F、T 与总时延不折半：45,841 / 40,559 秒 | 同上；verdict 未证实 |
+
+正式回填（主对话，2026-12-15 UTC）：
+
+- 代码与目录：bill 用 eeead15（e4573ba 加已批提前开扫 15bc3c2）运行，india 目录 /root/attr-dev/m3-code-eeead152c64568708ca2752a2dad8be80884ca3c，环境变量为 PYTHONHASHSEED=0、PYTHONPATH=$PWD/actuator/src、PRODUCT_INTEL_V4_LEXICON_DIR=$PWD/docs/attr-vocab/v3.0.9，解释器 /opt/product-hub/.venv/bin/python。录制目录 /root/attr-dev/m3-capacity-repair，日志 /root/attr-dev/m3-bill-v2.log。
+- 摘要：plan.json 5c980a24…6b4d32d，profile.json 1ee5823a…b965447，calendar.json 0c4633d1…f9b4df1，cost.json bcf3a990…0ede5ce0。上一版失真日历和总账另存为 calendar.v1-distorted.json、cost.v1-distorted.json。
+- scan 合并：smoke 目录的 scan/ 原样复制进修复目录，两目录 plan.json 摘要相同。两轮各 487,532 条全覆盖，F 为 305.1 秒和 419.8 秒，examined 1,588,309 行，missing_plan_rows 为 0。两轮都把全部记录判为差异，原因是冷扫描库没有已处理基线，所以跨时段源变更量没有测到。有基线的核漏证据见 m3-cycle-baseline-01（独立复算命令在上文）。
+- 日历：Colab 运行时 v3-a100，GPU-a4f7db6c-ddca-d944-f382-d81c1b3aee5a，A100-SXM4-40GB。uptime 显示 2026-12-14T03:55:19Z 开机。9B（vLLM，pid 794）从 v3-a100.log 看 04:02:31 就绪，4B（pid 2488）从 v3-4b.log 看 04:06:53 就绪，startup 694 秒。写日历时这张卡仍在运行，所以 end 截在写入时刻。三个逻辑会话标签（india-a100-01、02-readdress、03-repair）共用这一个物理区间，因此 bill 如实列出「缺连续跨会话样本」。中断段实测的是换址，不是换卡。
+- 当期分层：/root/attr-dev/census_m3_20261215.json，在 2026-12-15 03:36:38 UTC 只读统计四个 V4 数据集的全部行。分层键由 source.metadata 生成，与 plan.json 用的是同一段代码。population 为 609,049，共 14 层。
+- 剩余三项证据缺口，均为已知限制，不是遗漏：
+  - V 生成长度：M4 的 token 目标尚未定，visual_input 和 visual_output 留 0。
+  - 有基线核漏：旧修复计划没有 source_image_versions，按上文要求另出示独立循环报告。
+  - 真实跨会话换卡：本次没有发生回收。
+- 逐条入账：stock 终态失败 5 条、insert 1 条，转人工清单。按用户裁定，这些不阻断容量结论，但阻断「逐条成功入账」的证明。
 
 ## 5. 不退化清单
 
