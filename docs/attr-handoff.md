@@ -1,6 +1,6 @@
 # 全品类属性抽取与分组：主对话交接文档
 
-更新时间为 2026-12-15 11:34 UTC。新派任务与 Colab 按需用卡见 §1。M4 当前断点见 §§3.6、3.9–3.10。真卡录制前先核 §3.2。
+更新时间为 2026-12-15 11:50 UTC。**换模接手先读 §§1、3.11**。目前在 M4 阶段 4，开发复测输入已锁定，两次申请 A100 均返回 HTTP 503。GPU 全部释放，用量 0.00/hr。只在实际需要推理时按需申请。
 
 ---
 
@@ -58,7 +58,7 @@
 | M2 归一、分组、账本、A12 | 通过（2026-12-14，用户放宽 S5 后裁定） | 引擎 4cd2f3c；词表 3.0.9；基础发布 rel_m2_309_base（摘要 a1f09d6a…）；候选发布 rel_m2_309_cand_v1（摘要 9198399f…，含 247 条已批准别名） |
 | M2.5 网页批量审核页 | 通过（2026-12-14，Sol 复验） | 8b6e550 |
 | M3 增量、并发、断点回填 | 通过（2026-12-15，用户接受本次 S3/S4 尾延迟） | 引擎 42f0222，复验包 e5400f4，裁定 129ea95 |
-| **M4 看图补全（A5）** | **3B 返工已合入，开发调试组录制完成，正在修复图文别名冲突** | 3B 校准 b21f9c1，返工合入 7317356 |
+| **M4 看图补全（A5）** | **图文冲突已修复，三槽提示已合入，16 件复测及 63 件留出待真卡** | 开发复测版 6bb67a9，见 §3.11 |
 | M5 上线 | 未开始 | — |
 
 仓库：`product-hub`。工作树 `/home/ubuntu/.t3/worktrees/agent/t3-8f0dd596-b1940bd2866c9ef8/product-hub`，分支 `t3/8f0dd596`，尚未推送。
@@ -111,7 +111,7 @@
 
 ### 3.6 M4 当前断点
 
-1. 设计 7d6bba7，容量修订 754e848 合入 1703440，Terra 复审记录 7652f93。阶段 2 合入 e8a60d5，3A 合入 a6feaf3，3B 返工合入 7317356。图文别名修复 45c7293 合入 f5599cb，调试组 64 件已复用响应包完成落库复核，详见 §3.10。当前并行任务为 [M4 开发校准 · 收紧表盘与鞋面观察提示（Neon）](t3-thread://v2/f3ce4067-0748-4161-bdab-8cbed9ba50c5/thread:delegated-task:command%3Amcp%3Af91129c4-a314-4826-a28a-6eca570d02c2%3Adelegate-task%3A0620ebf3-c480-479d-8b5c-f27b26297dda) 和 [M4 容量取证 · 离线双流共享资源实测工具（Neon）](t3-thread://v2/f3ce4067-0748-4161-bdab-8cbed9ba50c5/thread:delegated-task:command%3Amcp%3Af91129c4-a314-4826-a28a-6eca570d02c2%3Adelegate-task%3Aa9c346b9-52ee-4c2d-b706-85164d862895)。下一步复测提示影响范围、锁定配置后跑独立留出。按需申请 Colab，独立验收预留 Carbon 新会话。
+1. 设计 7d6bba7，容量修订 754e848 合入 1703440，Terra 复审记录 7652f93。阶段 2 合入 e8a60d5，3A 合入 a6feaf3，3B 返工合入 7317356。图文别名修复 45c7293 合入 f5599cb，调试组 64 件已复用响应包完成落库复核，详见 §3.10。提示校准 c75ff28 合入 e890776，主对话补正四形提示为 6bb67a9。当前接点见 §3.11，独立验收预留 Carbon 新会话。
 2. A5 按品类 × 属性查看 tools/attr_eval/score.py 的 cells。可判样本至少 10 条时逐格查精度 ≥90%，少于 10 条只报数。覆盖率单列，缺预测和不可判定要如实列出。总评状态可能掩盖单格无预测。按规格 §1.2 核全部 6 个品类 15 个允许视觉槽，关注分槽证据、文本优先及启用看图后的 S1/S2 实际成本。
 3. 新开发录制只用 allowed_ids_v2.json。已只读核对旧 dev_pool_v4.json 的 195 个 ID 均在 v2 之外。盲测只在既有封存完成后由授权侧按冻结输入和程序录制。设计和实现仅用公开规格、虚构材料和允许范围的开发数据。
 4. aece9ba 已按 Terra 意见澄清两项既有规则。表带按公开附录 R2.2 和当前配置，图上仅金属、皮革、橡胶、织物，具体规格须有文本或结构化依据。主对话按规格 §§4、6、7 和 M0 §§6–7，在独立受限目录先核签封和排除项，再为既定正式范围录制新包。设计和实现方隔离，开发清单严禁混入封存 ID。
@@ -153,6 +153,37 @@
 - 开发调试诊断见上述各目录 audit.json、diagnostic.json。自然 24 件可判 26 槽，答 20 对 19。加抽 36 件可判 34 槽，答 30 对 27。无图 4 件视觉池无作答，三层 MISSING 误填均 0。共 42 次 V，83 个请求槽，采用 60 槽，其中可判视觉池 50 槽。五金色可判 11、答 3 对 3，另外 8 个框过小。表盘颜色 2/4、形状 7/8、鞋色 5/6，均低于 10 个可判样本。服装款式无视觉池，首饰款式支持数 0。错答集中于反差小盘、偏色和内圈透视、鞋底饰边混入主体。另有源标题指向手镯的隐藏式腕表路由分歧，三个腕表槽均不可判。留出组尚未送模。
 - 节约积分的复测流程。先把新 SHA 归档部署到 india，进入归档设置 M3_REVISION、PYTHONPATH。令 scripts=/root/attr-dev/m4-3b-7317356/dev-cpu-audit。在 CPU 运行 unshare --net /opt/product-hub/.venv/bin/python "$scripts/prepare.py" "$scripts/新批次名"，校验 v2、原录制、标注锁、契约和实际旧请求差异。预计 16 件受影响，余 48 件沿用旧预测作开发对照。正式容量另用最终版完整实录。
 - 本机命令为 attr-colab-run -- python3 /tmp/m4-cost-audit.s1z2WYsP/direct.py 完整SHA 新批次名 debug。由 direct.py 实取物理卡 UUID 和启动时间，前台运行 india 的 gpu-only.sh，按轮保存 before/after 指标。已在 CPU 验脚本及模拟参数，真卡启停待实际推理任务验证。释放后禁网回放，再用 target-audit.py 开发集目录 录制目录 回放目录、compare.py 录制目录 回放目录 核对。提示冻结后才执行 holdout，留出禁反调。旧版 dev-run.sh 含历史硬件信息，后续使用新入口。
+
+---
+
+### 3.11 换模接手清单（2026-12-15 11:50 UTC）
+
+**当前状态**
+
+- 用户刚要求换模型交接，已停止本轮真卡重试。主工作树与分支见 §2，仅本地提交。当前开发代码固定为 `6bb67a90b8e4998d467f3049d7dae76de5a7c0aa`，交接文档的后续提交不能替换这批输入绑定的 SHA。india 已验归档并展开在 /root/attr-dev/m4-code- 加上述完整 SHA，Python 为 /opt/product-hub/.venv/bin/python。
+- 尚待回传的独立工作树任务为 [M4 容量取证 · 离线双流共享资源实测工具（Neon）](t3-thread://v2/f3ce4067-0748-4161-bdab-8cbed9ba50c5/thread:delegated-task:command%3Amcp%3Af91129c4-a314-4826-a28a-6eca570d02c2%3Adelegate-task%3Aa9c346b9-52ee-4c2d-b706-85164d862895)。原任务完成会通知主对话，沿用原任务；不要轮询、打断或重复派发。交付时审查基线 f5599cb 的差异，关注真实双流时序、资源上限与单写、缺证和模拟输入隔离，复核后本地合并。可用已完成的 b21f9c1 校准 c16 做 CPU 试跑。该工具独立于本批真卡复测。
+- Neon 的三槽改动仅涉及腕表盘色、内缘形状、鞋面主色。主对话发现“其余形状弃权”易误伤圆形和酒桶形，6bb67a9 补齐四形描述，复跑提示与视觉裁决 88 项全过。视觉契约 ad4b5efd3c3c81e33d25276f50c37e3d057a791e3257452495dda248f1860241，bundleDigest 6e13e6258eca2eba92accf2e4b02029b9d6223fb7ba2dbdecbe61938acfe7394。旧包继续用各自 profile.json。
+- india 的 /root/attr-dev/m4-3b-7317356/dev-cpu-audit/r2-6bb67a9 是本轮私有工作目录。prepare.py 已核允许集 v2、标签锁、发布、输入、图摘要和实际请求差异。旧 42 个 V 中 16 个请求改变，定向重跑这 16 件，其他 48 件仅作开发对照。留出 63 件已锁定。debug、holdout 两目录均只有 identity.json、profile.json、input.jsonl，均未送模。identity.json 摘要依次为 8d4a9eec388e9ddf58e9809a3045fbf1d5ff2027c48919258260c9256c19c9d6 和 7397201de4528846b945782c97137c9ceacabdc022ebc337e123076e75d6c5c1。复用现有目录，prepare.py 带目录参数会新建目录。
+- 本机 11:45、11:47 UTC 的两次前台启动均在分配 v3-a100 时返回 503，未进入 india 录制。11:50 已核 v3-a100、v3-l4-2 均释放，使用率 0.00/hr，两个守护均 inactive，无后台补卡或重试。按需包装器通过模拟，尚待真实成功启停。旧日志在 ~/.local/state/infra-util/tunnels/fleet_keeper.log。
+
+**下一步按顺序执行**
+
+1. 在本机检查上面的目录与版本，确认目标段仍未录制、18200/18201 可用，再前台运行下面的命令。已锁定本轮提示，两段可连续共用一张卡。若已有一段成功，只传剩余段。端点或落库失败先查对应 record.log、record.db、before/after 和已提交响应，按 §3.10 复用证据，避免重复送模。申请 503 时按当前任务退避，主机自动补卡保持关闭。
+
+```bash
+rev=6bb67a90b8e4998d467f3049d7dae76de5a7c0aa
+runner=/home/ubuntu/.local/state/infra-util/tunnels/attr-m4-direct-6bb67a9.py
+COLAB_CLI_ASSIGN_RETRIES=1 COLAB_CLI_RETRY_BACKOFF=30 attr-colab-run -- python3 "$runner" "$rev" r2-6bb67a9 debug holdout
+```
+
+2. runner 为 §3.10 的 direct.py 持久副本，SHA-256 926f42e2914dc5c4bf98a6afbd01165140df33bd938cb3f42f2cb8f4badf4b3b。自动取物理卡 UUID、启动时间并直连，调用 gpu-only.sh。任务退出后查 colab-serve status 和 usage 确认释放。随后本机执行下列命令，回放在 india 禁网 CPU 中完成。
+
+```bash
+ssh india bash /root/attr-dev/m4-3b-7317356/dev-cpu-audit/r2-6bb67a9/replay.sh debug holdout
+```
+
+3. replay.sh 和 metrics-audit.py 已通过语法检查，尚待真实新包验证。按模型事件对账服务端请求、token 和图片摘要，核两种子语义、预测、别名、逻辑组与 A10。查看各段 replay-1931/score.log、audit.json、diagnostic.json 和 debug/replay-1931/comparison.json，按 §3.6 逐格核对并如实写覆盖损失。control-64 仅是旧包脚本自检的符号链接目录，旧 identity 缺 profile_sha 导致自检 KeyError，旧包原件保留。新版 identity 有该字段。留出只作验证，禁止据此反调配置。
+4. 开发验证后按设计 §§10–12 和录制手册锁定最终代码，重建正式容量计划。14 段真实录制、双流共享竞争、独占证据、两轮全扫、S1/S2 成本和逐条时延、S3–S5 规模复核仍待做。全扫间隔 43200 秒，单独用 CPU 跑。正式封存 429、193、146 与百件先验签，再由授权侧独立录制，交未参与实现的 Carbon 新会话验收。M4 尚未通过，M5 未开始。遇到规格冲突、超预算或止损按 §1 交用户裁定。
 
 ---
 
