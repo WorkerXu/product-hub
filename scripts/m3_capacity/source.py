@@ -11,12 +11,15 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 from backend.store import DesktopStore
 from product_intel.service import extract_text_and_images_from_record
 
-ALLOWED_SHA = "695d4ac7a09668fe130aff0de209ff240f7bb166a9d95a560af17ba3d7974a2b"
+ALLOWED_PATH = Path("/root/attr-dev/allowed_ids_v2.json")
+ALLOWED_SHA = "d2d991c6c435de5b9dc068426204d0c6e650ba5546904d98d6767c242ee6bf32"
+ALLOWED_COUNT = 492300
 SEED = 20261214
 SIZES = dict(
     cold=16,
@@ -58,13 +61,17 @@ def ids_hash(ids):
 
 
 def allowed(path):
+    if path != ALLOWED_PATH or path.resolve() != ALLOWED_PATH:
+        raise ValueError(f"Recording requires {ALLOWED_PATH}")
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != ALLOWED_SHA:
-        raise ValueError("allowed_ids_v1.json SHA-256 mismatch")
-    ids = sorted(json.loads(raw)["record_ids"])
-    if len(ids) != 492453 or len(set(ids)) != len(ids):
+        raise ValueError("allowed_ids_v2.json SHA-256 mismatch")
+    manifest = json.loads(raw)
+    ids = manifest["record_ids"] if isinstance(manifest, dict) else manifest
+    if (not isinstance(ids, list) or len(ids) != ALLOWED_COUNT
+            or not all(isinstance(rid, str) and rid for rid in ids) or len(set(ids)) != len(ids)):
         raise ValueError("Wrong development manifest")
-    return ids
+    return sorted(ids)
 
 
 def mysql():

@@ -16,7 +16,7 @@ from product_intel.v4_profile import load_v4_bundle_from_dir
 from scripts.verify_m3_cold import LEX
 
 from .driver import Paused, Segment
-from .source import SIZES, allowed, freeze, ids_hash, read, save, sha
+from .source import ALLOWED_PATH, ALLOWED_SHA, SIZES, allowed, freeze, ids_hash, read, save, sha
 
 LEGACY_REVISION = "348f028243c75e0f3c4217266f1d9cebac94b8ca"
 
@@ -31,7 +31,7 @@ def parser():
         "--source-image-versions", action="store_true",
         help="Accepted for compatibility. Ordered URLs and cacheRefs are always versioned by the engine.",
     )
-    p.add_argument("--allowed-ids", type=Path, default=Path("/root/attr-dev/allowed_ids_v1.json"))
+    p.add_argument("--allowed-ids", type=Path, default=ALLOWED_PATH)
     p.add_argument("--primary-url", default=os.getenv("M3_PRIMARY_URL", "http://127.0.0.1:18000/v1"))
     p.add_argument("--secondary-url", default=os.getenv("M3_SECONDARY_URL", "http://127.0.0.1:18001/v1"))
     p.add_argument("--session", default=os.getenv("M3_SESSION", "unknown"))
@@ -177,11 +177,11 @@ def record(args):
         raise ValueError("Intervals and round count must be positive")
     if not args.m2_release:
         raise ValueError("--m2-release required")
+    ids = args.fake_ids if args.fixture else allowed(args.allowed_ids)
     if not args.profile_json:
         args.profile_json = root / "profile.json"
         if not args.profile_json.exists() and not args.scan_start_now:
             save(args.profile_json, load_v4_bundle_from_dir(lexicon_dir=LEX))
-    ids = args.fake_ids if args.fixture else allowed(args.allowed_ids)
     identity = dict(
         allowed=ids_hash(ids),
         fixture=bool(args.fixture),
@@ -195,6 +195,8 @@ def record(args):
         maintenance=args.maintenance,
         source_image_versions=True,
     )
+    if not args.fixture:
+        identity["allowed_file_sha256"] = ALLOWED_SHA
     args.revision = identity["commit"]
     if args.repair and (args.action != "run" or not path.exists() or "scan" in names):
         raise ValueError("Use run --repair --segments with completed non-scan trials")

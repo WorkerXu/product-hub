@@ -204,6 +204,9 @@ def canonicalize_chat_request(payload: dict[str, Any]) -> dict[str, Any]:
         "logprobs": bool(payload.get("logprobs", False)),
         "top_logprobs": int(payload["top_logprobs"]) if payload.get("top_logprobs") else 0,
     }
+    # Absent on original requests. Even a null key would invalidate existing hashes.
+    if "frequency_penalty" in payload:
+        sampling["frequency_penalty"] = _norm_float(payload["frequency_penalty"])
     return {
         "v": 1,
         "model": str(payload.get("model") or "").strip(),

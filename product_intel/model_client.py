@@ -77,11 +77,19 @@ class ModelSchemaError(ModelClientError):
         super().__init__(message, error_type="schema_error")
 
 
+def long_whitespace_run(content: Any) -> int:
+    """Count a single degenerate run, never the sum of normal JSON indentation."""
+    if not isinstance(content, str):
+        return 0
+    return max(map(len, re.findall(r"\s{128,}", content)), default=0)
+
+
 class ModelTruncationError(ModelClientError):
     """Raised when generation stops with finish_reason='length' or empty/unclosed answer."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, length_content: Any = None) -> None:
         super().__init__(message, error_type="truncation")
+        self.whitespace_run = long_whitespace_run(length_content)
 
 
 @dataclass(slots=True)
@@ -584,6 +592,7 @@ class ModelClient:
         strict_mode: bool = False,
         required_json_keys: list[str] | None = None,
         before_send=None,
+        frequency_penalty: float | None = None,
     ) -> ChatCompletionResult:
         cfg, resolved_tier = self._resolve_chat_endpoint(tier, override=endpoint_override)
         model = str(cfg.get("model") or "").strip()
@@ -628,6 +637,11 @@ class ModelClient:
         status_code = None
         active_response_format = response_format
         last_error: Exception | None = None
+        ctx = get_active_replay_context()
+        if (self._replay_mode == "replay" and ctx and frequency_penalty is None
+                and ctx.current_logical_call == "v4.text_extract" and resolved_tier == "default"):
+            frequency_penalty = ctx.recorded_frequency_penalty()
+        penalty = {} if frequency_penalty is None else {"frequency_penalty": frequency_penalty}
 
         max_attempts = 1 if (strict_mode or not retry_on_truncation) else 2
         client: httpx.AsyncClient | None = None
@@ -716,6 +730,7 @@ class ModelClient:
                             "canonical_request_json": canonical_req_json,
                             "image_refs": img_refs,
                             "outcome": "timeout",
+                            **penalty,
                             "http_status": None,
                             "response_text": "",
                             "error_type": "timeout",
@@ -736,6 +751,7 @@ class ModelClient:
                             "canonical_request_json": canonical_req_json,
                             "image_refs": img_refs,
                             "outcome": "transport_error",
+                            **penalty,
                             "http_status": None,
                             "response_text": "",
                             "error_type": "transport_error",
@@ -757,6 +773,7 @@ class ModelClient:
                         "canonical_request_json": canonical_req_json,
                         "image_refs": img_refs,
                         "outcome": "http_response",
+                        **penalty,
                         "http_status": status_code,
                         "response_text": resp_text,
                         "error_type": None,
@@ -787,6 +804,7 @@ class ModelClient:
                     top_logprobs=top_logprobs,
                     temperature_override=temperature_override,
                 )
+                payload.update(penalty)
 
                 if before_send is not None:
                     before_send(compute_chat_request_hash(payload)[0])
@@ -837,7 +855,8 @@ class ModelClient:
                 try:
                     if finish_reason == "length":
                         raise ModelTruncationError(
-                            f"Generation truncated (finish_reason='length') at max_completion_tokens={attempt_tokens}."
+                            f"Generation truncated (finish_reason='length') at max_completion_tokens={attempt_tokens}.",
+                            length_content=raw_content,
                         )
                     if strict_mode and finish_reason and finish_reason not in ("stop",):
                         raise ModelTruncationError(

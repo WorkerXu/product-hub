@@ -11,7 +11,7 @@ import httpx
 
 from . import v4_attempts as attempts, v4_jobs as jobs
 from .image_prep import acquire_and_prepare_image
-from .model_client import ModelClient
+from .model_client import ModelClient, ModelTruncationError
 from .replay_errors import ModelClientError, ReplayError
 from .v4_engine import _extract_single_v4_m1, v4_input
 from .v4_fault_injection import fault_record_scope
@@ -212,18 +212,22 @@ class ItemClient:
                                      role=role, request_digest=request_digest, origin=origin, record_id=p.rid,
                                      redo_of=redo)
 
-    def finish(self, receipt, tier, *, code=None, error=None, reason=None):
+    def finish(self, receipt, tier, *, code=None, error=None, reason=None, whitespace_run=0):
         if receipt:
             attempts.finish(self.store, self.run, receipt, status="failed" if error else "ok",
                             http_status=code, tier=tier, error_type=error,
                             transport=self.client.replay_mode if self.client.replay_mode != "off" else "http",
-                            pause_reason=reason)
+                            pause_reason=reason, whitespace_run=whitespace_run)
 
     async def chat_completion(self, **kwargs):
         await self.pool.gate.wait()
         tier = kwargs["tier"]
         step = "route" if tier == "advanced" else "text_extract"
         receipt = None
+        prior = self.pos.prior_failure if self.run else None
+        if (tier == "default" and prior and prior["inputDigest"] == self.pos.input_digest
+                and prior.get("whitespaceRun") and prior["references"].get(step)):
+            kwargs["frequency_penalty"] = attempts.WHITESPACE_PENALTY[prior["failureCount"]]
 
         def before_send(request_digest):
             nonlocal receipt
@@ -238,7 +242,8 @@ class ItemClient:
             probe = exc.error_type in ("timeout", "transport_error") or (code or 0) >= 500
             if code == 503:
                 self.pool.interrupt("model_503")
-            self.finish(receipt, tier, code=code, error=exc.error_type)
+            run_length = exc.whitespace_run if tier == "default" and isinstance(exc, ModelTruncationError) else 0
+            self.finish(receipt, tier, code=code, error=exc.error_type, whitespace_run=run_length)
             if probe and not self.pool.outage:
                 await self.pool.probe(self.client, retry=True)
             raise
