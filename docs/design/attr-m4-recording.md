@@ -245,7 +245,32 @@ m4_cap run --segments consistency,stock,daily,stress,burst,insert,interrupt,cycl
 
 1. **汇总单卡原始批窗口与摘要**：先执行 `bill --segments stock,daily,stress,insert,burst` 产出各段 `segment-<name>.json`，直接读取其中的 `sha256`、`batch_windows`（含每窗 `wall`、`gpu_union`、`gpu_4b_union`、`gpu_9b_union`、`gpu_t_union`、`gpu_v_union`、`shared_ops`、`u_shared`、`u_model`）及 `resources`（核对 `9B/4B <= 8`、`image <= 16`、`block <= 4`），按实测相位填写入 `dual_pair_evidence.isolated_batches`（单卡分次同构填 `lane: "both"`；若按分路分别测量两批异构流则分别填 `lane: "pair_0"` 与 `lane: "pair_1"`）。
 2. **本机双流共享竞争实测（零额外 GPU）**：在 `india` 本机以已录制的 `events.db` 或本地回环定时端点驱动双并发工作流，同时压测共享 MySQL 源读、图床下载、前置与最终归组 CPU、票据写锁、SQLite 单写、WAL 检查点及 `insert`/核漏竞争，核验全局块峰值 `<= 4`、单写峰值 `== 1`，将实测样本数、单/双流共享段耗时、核漏竞争系数/交接开销及报告 SHA-256 写入 `dual_pair_evidence.shared_contention`（若双流共享耗时超过单流 2 倍，账单自动按实测比值上浮共享段与 `F`）。
-3. 将双流实测报告保存到日历同目录的 `shared-contention.json`，顶层包含 shared_contention 中除 evidence_sha256 外的各个测量字段，另保留运行命令与原始时序索引。将文件实际 SHA-256 写入日历的 evidence_sha256。账单会复核文件摘要与各测量字段，缺失或不符则退回串行并报告未证实。
+3. 将双流实测报告保存到日历同目录的 `shared-contention.json`，顶层包含 shared_contention 中除 evidence_sha256 外的各个测量字段，另保留运行命令与原始时序索引。将文件实际 SHA-256 写入日历的 evidence_sha256。账单会复核文件摘要与各测量字段，缺失或不符则退回串行并报告未证实。可执行入口为 `python -m scripts.m3_capacity.contention`（先核验 `plan`/`profile`/`release`/`done`/`events.jsonl`/v2 `events.db` 与允许清单再读记录；未实测的外网图床慢图与外部 MySQL 保持缺口，严禁冒充实测）：
+
+```bash
+# 2.3a 正式模式禁网小试（如已完成校准 c16）或存量 stock 本机定时回放，产出 shared-contention.json 与独立原始日志
+unshare --net .venv/bin/python -m scripts.m3_capacity.contention \
+  --work-dir "$M4_OUT" --segment c16 --driver timed_replay \
+  --allowed-ids /root/attr-dev/allowed_ids_v2.json \
+  --output "$M4_OUT/shared-contention-c16.json"
+
+unshare --net .venv/bin/python -m scripts.m3_capacity.contention \
+  --work-dir "$M4_OUT" --segment stock --sample-items 512 --driver timed_replay \
+  --allowed-ids /root/attr-dev/allowed_ids_v2.json \
+  --output "$M4_OUT/shared-contention.json"
+
+# 2.3b india 只读 MySQL 并发源读与全扫竞争实测（仍禁止外网模型/图床请求；外网慢图/限流另附 --external-evidence 核验）
+.venv/bin/python -m scripts.m3_capacity.contention \
+  --work-dir "$M4_OUT" --segment stock --sample-items 512 --driver timed_replay --source mysql \
+  --allowed-ids /root/attr-dev/allowed_ids_v2.json \
+  --output "$M4_OUT/shared-contention.json"
+
+# 2.3c 完全禁网独立复算与篡改/越额/缺证核验（输出 ok=true 后再将 shared-contention.sha256 写入 calendar.json）
+unshare --net .venv/bin/python -m scripts.m3_capacity.contention \
+  --recompute "$M4_OUT/shared-contention.json"
+```
+
+   本机无真实数据时仅限用 `--synthetic` 对本地合成回环产物做非正式烟测（产物显式标 `synthetic=true`、`formal_eligible=false`，禁止写入正式日历）。
 4. **离线全量复算与自检**：执行 `.venv/bin/python -m scripts.m3_capacity bill --work-dir "$M4_OUT" --calendar "$M4_OUT/calendar.json"`，核查 `cost.json` 中 `inputs.dual_pair_evidence_audit.verified`、`inputs.calibration`（与正式流分离）、`inputs.stream_bounds.<stream>.backcheck`、`S1.concurrent_timeline`、`S2.per_item_timeline` 与 `evidence_gaps`。若当前仅单次物理会话，保留照实报告的换卡缺口与参数化敏感性，真实换卡在 M5 正式回填前补测。
 
 ---
