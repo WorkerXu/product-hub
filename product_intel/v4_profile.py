@@ -268,7 +268,9 @@ def load_v4_bundle_from_dir(
     overlay = None
     if "baseProfile" in manifest:
         overlay = manifest
-        if set(overlay) != {"schemaVersion", "baseProfile", "globalConfig", "imageConfigs", "branchImageConfigs"}:
+        required_keys = {"schemaVersion", "baseProfile", "globalConfig", "imageConfigs", "branchImageConfigs"}
+        optional_keys = {"disabledVisualSlots"}
+        if not (required_keys <= set(overlay) <= (required_keys | optional_keys)):
             raise V4ProfileValidationError("Unexpected visual profile fields")
         base_file = (base / overlay["baseProfile"]).resolve()
         base = base_file.parent

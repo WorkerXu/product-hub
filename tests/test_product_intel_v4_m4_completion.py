@@ -198,7 +198,7 @@ async def test_all_cells_protocol_and_grouping(profile, release):
         for s in slots:
             assert rejected["trace"]["visual"]["slots"][s.code]["visualReason"] in ("negative_rule", "observation_conflict")
             assert s.code not in rejected["groups"]
-    assert (cells, positives, abstentions) == (15, 165, 16)
+    assert (cells, positives, abstentions) == (12, 131, 19)
 
 
 @pytest.mark.parametrize("change,reason", [
@@ -213,7 +213,8 @@ async def test_independent_rejection(profile, release, change, reason):
     assert result["status"] == "ok"
     assert result["trace"]["visual"]["slots"]["color"]["visualReason"] == reason
     assert result["attributes"]["color"]["status"] == "missing"
-    assert result["attributes"]["hardware_color"]["source"] == result["attributes"]["bag_style"]["source"] == "image"
+    assert result["attributes"]["bag_style"]["source"] == "image"
+    assert result["attributes"]["hardware_color"]["status"] == "missing"
 
 
 @pytest.mark.parametrize("subject", ["ambiguous", "unclear", "mismatch"])
@@ -333,8 +334,8 @@ async def test_disabled_routing_global_switch_and_legacy(profile, release):
 async def test_alias_priority_and_reprojection(profile, release):
     rules = [dict(ruleId="blue", attrCode="color", surface="云星", targetConceptId="color_blue")]
     approved = compile_m2_release(dict(releaseId="other", approvedRules=rules), profile=profile)
-    result, bodies, _ = await trial(profile, approved, record=listing(title="云星 双肩包"))
-    assert schema(bodies[-1])["schema"]["required"] == ["subject", "hardware_color"]
+    result, bodies, _ = await trial(profile, approved, record=listing(title="云星"))
+    assert schema(bodies[-1])["schema"]["required"] == ["subject", "bag_style"]
     assert result["attributes"]["color"]["value"] == "蓝色"
     assert result["attributes"]["color"]["m2RuleFilled"]
     assert result["trace"]["visual"]["slots"]["color"]["reason"] == "approved_alias"
@@ -610,7 +611,7 @@ async def test_no_text_call_and_unauthorized_write(profile, release):
     structured, bodies, _ = await trial(profile, release, record=raw)
     assert [schema(b)["name"] for b in bodies] == [SCHEMA_NAME]
     assert structured["calls"] == dict(calls4b=0, calls4bImage=0, calls4bText=0, calls9bText=0, calls9bVisual=1)
-    assert schema(bodies[0])["schema"]["required"] == ["subject", "dial_color", "strap_material"]
+    assert schema(bodies[0])["schema"]["required"] == ["subject", "strap_material"]
     no_text = listing()
     del no_text["item"]["title"]
     result, bodies, _ = await trial(profile, release, record=no_text)
