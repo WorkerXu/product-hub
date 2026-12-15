@@ -1,6 +1,6 @@
 # M3 冻结与独立验收
 
-首验基线为 product-hub **eeead152c64568708ca2752a2dad8be80884ca3c**，含提前开扫改动 15bc3c2。首验 HEAD 38bbe52，首验后裁定见 79d9680。按[冻结规格 §§2、3、6、7](../attr-spec.md)和[M3 方案 §§8、9、11、12](attr-m3-design.md)复验。GPT-6.2 Sol 在独立环境先保存原始输出，再逐项给出实测值、外推前提、结论和证据缺口。第 4 节保留首验账和复验补证，第 7 节是实现侧自测。封存集由授权侧复核。
+本轮复验引擎为 **42f0222a955b7f0eb5a582deadead2a5fdb6ff7a**，含 Astra 修复 42d2389。首验基线为 product-hub **eeead152c64568708ca2752a2dad8be80884ca3c**，含提前开扫改动 15bc3c2。首验 HEAD 38bbe52，首验后裁定见 79d9680。按[冻结规格 §§2、3、6、7](../attr-spec.md)和[M3 方案 §§8、9、11、12](attr-m3-design.md)复验。GPT-6.2 Sol 在独立环境先保存原始输出，再逐项给出实测值、外推前提、结论和证据缺口。第 4 节保留首验账和复验补证，第 7 节是实现侧自测。封存集由授权侧复核。
 
 ## 1. 规格与证据索引
 
@@ -227,6 +227,35 @@ Sol 首验报告在 india 的 /root/attr-accept-m3-20261215.8j6BlVKo/report.md�
 - 逐条 S2 另受 40558.628 秒余量约束，核最坏连续窗口内累计排队、空窗和补录增量，日工作量与单条时延分别复算。受控源从真实提交时刻起计时，原插入段保留实际收件时间和提交证据，区分补录实验与原作业。
 - 用户批准真实换卡延至 M5 正式回填前实测。需记录实际可用周期、回收时刻、双端就绪时间、未交块重做与双组吞吐后重算。原账单 A100 仍超线 149036.150 秒。
 
+### 首次返工后的补录与复算（42f0222）
+
+india 代码在 /root/attr-dev/m3-code-42f0222a955b7f0eb5a582deadead2a5fdb6ff7a。原录制及总账保留，隔离补录目录 /root/attr-dev/m3-9b-redo-v2，核对目录 /root/attr-dev/m3-check-42f0222。原账按 §3 在副本上禁网重跑，15 段回放通过，cost.json 仅各段路径变化，A8、A9 各 32/32，三库各 398 组，A10 通过。
+
+补录按[录制手册](attr-m3-step5-recording.md)先核允许清单 v2、原始请求哈希、旧输入与带 cacheRefs 的新输入，再禁网复现首轮。原始 18 次均为 9B 文本请求，HTTP 200、length 截断、输出 1536 tokens，最长连续空白 41508–44740 字符。相同输入上，前次已提交的文本调用出现 length 且有至少 128 个连续空白字符时，重做才加 frequency_penalty，第一轮 0.25、第二轮 0.5。逐条核原始请求、两次重做的参数与失败票据。
+
+| 补录段 | 实发 9B | 成功 | 转人工 / 欠账 | A10 | 墙钟秒 | 首次观察至提交最大秒数（已成功） |
+|---|---|---|---|---|---|---|
+| stock | 6 | 4/5 | 1 / 1 | 20 组通过 | 125.339 | 42652.814 |
+| insert | 1 | 1/1 | 0 / 0 | 10 组通过 | 24.335 | 39774.152 |
+
+- 12 月 15 日 05:18:51–05:21:21 UTC，v3-l4-2 的 NVIDIA L4、vLLM 0.35.0、同款 9B。物理卡与会话记录在核对目录 l4.json。两段合计 149.674 秒（0.04158 卡时），启动至截账 3.03665 卡时。每次补录都按实计时。原计划摘要 5c980a24…，补录计划 774464fd…，补录报告 SHA-256 22a0943ecc8d74923e22d14fa23cd9b8780559510ccaf73853d4affc68868ba4。
+- 存量余下 1 条仍有两次截断，最长连续空白分别为 11414 和 16439 字符。两轮已耗尽，保留人工项、欠账和原始故障。补录 record 及副本 verify 均退出 1，两段语义回放一致，两个 redo.json 逐字节一致。此项缺少成功提交时间，按规格 §7，原始失败和重做都计成本，单列逐条成功的缺口。补录库与原库分别出示。
+- 插入项首次读到为 12 月 14 日 18:18:26.789 UTC，隔离库提交为 12 月 15 日 05:21:20.941 UTC。重做开始至提交 24.329 秒。用包含两次实验间等待的 T 计算，P + F + T = 43200 + 524.474 + 39774.152 = 83498.626 秒，余量 2901.374 秒。再计入已成功的存量样本取最慢值，合计 86377.289 秒，余量 22.711 秒。未成功项无有限时延。原段缺真实源写入时刻，受控提交另核 cycle。
+- 附加成本敏感性分析保留原账全部耗时，按原段唯一件数将两段 L4 实耗额外计入。周增量成本取 125.338930 × 609049 / 3072 + 7 × 24.335323 × 1000 / 256 = 25514.882 秒。单卡基线加此成本为 779351.032 秒，超线 174551.032 秒。双组条件外推 456296.342 秒，余量 148503.658 秒，按上面的 24 小时会话假设换卡 5 次，每次空窗加重做最多 29700.73 秒，扣重做后空窗最多 29674.04 秒。双组日工作量外推 2517.747 秒。该估算依赖样本触发率，真实双组吞吐和换卡在 M5 回填前实测。
+- 复算时按 §3 核原包，另将补录目录复制到新目录后执行下列命令。核对目录的 reconcile.py 读取副本与原账、补录账和 l4.json，输出可对照 sensitivity.json。Sol 独立核逐条及成本结论。
+
+```bash
+check=/root/attr-dev/m3-check-42f0222
+trial=/root/attr-dev/m3-9b-redo-v2
+cp -a --reflink=auto "$trial" "$out/redo"
+status=0
+unshare --net "$py" -m scripts.m3_capacity.redo verify --work-dir "$out/redo" || status=$?
+test "$status" -eq 1
+cmp "$trial/redo.json" "$out/redo/redo.json"
+PYTHONPATH="$PWD:$PWD/actuator/src" unshare --net "$py" "$check/reconcile.py" > "$out/sensitivity.json"
+cmp "$check/sensitivity.json" "$out/sensitivity.json"
+```
+
 ## 5. 不退化清单
 
 ### 正式发布和历史基线
@@ -258,6 +287,11 @@ Sol 首验报告在 india 的 /root/attr-accept-m3-20261215.8j6BlVKo/report.md�
 "$py" scripts/v4_review_cli.py rollback --store-dir "$work" --release-id rel_m2_309_base \
   --chunk-size 32 --operator m3-accept --reason "M3 rollback" --out-report "$work/rollback.json"
 ```
+
+### 42f0222 主对话回归
+
+- 137 项专项通过，覆盖 tests/test_product_intel_m3_capacity.py、test_product_intel_v4_scheduler.py、test_product_intel_v4_m3.py、test_product_intel_replay_v2.py 和 test_product_intel_eval_infra.py。
+- india 的 /root/attr-dev/m2_final_42f0222.log 与 /root/attr-runs/m2-eval-{base309,cand309v1}-42f0222。两发布摘要一致，6 份预测与 eeead15 逐字节相同，所有评分 metrics 相同，账本零差异。确认集综合评分退出 2（A5），A12 专集综合评分退出 2（A1、A2、A4、A5、A7），均与基线一致，按 §5 各套适用指标核查。A12 候选精度 138/142，召回 138/145，串组 0，可比对 40。三套发布、回滚各一次，等价检查 6/6 通过。
 
 ### S3、S4、S5 本地回归
 
