@@ -213,7 +213,7 @@ def test_three_slot_prompts_and_boundaries_general_and_bounded(current_profile):
     assert len(dial_shape.contrast_boundary) <= 60
     assert len(dial_shape.visual_prompt) <= 120
     combined_ds = dial_shape.contrast_boundary + dial_shape.visual_prompt
-    for token in ("完整正视内缘", "外壳", "轻微透视", "长宽近似", "方形", "矩形", "不确定"):
+    for token in ("完整正视内缘", "外壳", "轻微透视", "长宽近似", "圆形", "酒桶形", "方形", "矩形", "不确定"):
         assert token in combined_ds
     # Strictly no numeric thresholds or invented shape labels.
     assert re.search(r"\d", combined_ds) is None

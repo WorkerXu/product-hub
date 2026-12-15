@@ -3,7 +3,7 @@
 按[冻结规格 §§1–7](../attr-spec.md)和已复审通过的[M4 设计 §§8–12](attr-m4-design.md)执行。沿用现有 `scripts.m3_capacity` 的 `plan → run → replay → bill` 入口，默认保持 `v4.1`，通过显式 `--visual` 启用 `v4.2` 正式持久入口与真实联合视觉请求 `V`，禁用 M3 探测预留与提前开扫特批。
 
 - 正式模型全名：`tencent/WeMM-Ecom-9B-FP8`（主力 9B，直连端口 `18200`）与 `Qwen/Qwen3-VL-4B-Instruct-FP8`（副手 4B，直连端口 `18201`），关闭思考、温度 0、无共享代理。
-- 正式配置与词表：显式 `v4.2`（`product_intel/profiles/v4/visual`），词表 `3.0.9`（清单 SHA-256 `f445a96f2cff6ce1037173fa51705e2f626ec19205ab2491d85866b85dba6842`），视觉契约摘要 `f48f6529aab970ab3d9ae4a69e6f2bb8a14f734b379b1791728c41d1a46dfa33`。
+- 正式配置与词表：显式 `v4.2`（`product_intel/profiles/v4/visual`），词表 `3.0.9`（清单 SHA-256 `f445a96f2cff6ce1037173fa51705e2f626ec19205ab2491d85866b85dba6842`），视觉契约摘要 `ad4b5efd3c3c81e33d25276f50c37e3d057a791e3257452495dda248f1860241`。校准前的录制包（`f48f6529…`）用各包冻结的 profile.json 回放。
 - 批准候选发布：`rel_m2_309_cand_v1`，完整 `releaseDigest` 为 `9198399ff76d3c65aae29520fa2a78c8687ba7e6caaa8fc26454dcd143608f5e`；基础对照发布 `rel_m2_309_base`（`a1f09d6a…`）。
 - 开发录制范围：仅允许 `/root/attr-dev/allowed_ids_v2.json`（492,300 个唯一 ID，文件 SHA-256 `d2d991c6c435de5b9dc068426204d0c6e650ba5546904d98d6767c242ee6bf32`）。读源、重读、取图与全部重试均限域，校验失败直接拒绝连接 MySQL。
 
