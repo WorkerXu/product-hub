@@ -35,55 +35,12 @@ from product_intel.v4_profile import (
 from product_intel.v4_visual_completion import USER_PROMPT, build_joint_request, visual_protocol
 from product_intel.v4_visual_config import validate_visual_release
 from test_product_intel_v4_m4_completion import SCHEMA_NAME, URL, listing, png, schema, trial
+from test_product_intel_v4_m4_visual_abstention_schema import (
+    LEGACY_15CELL_F48F_DIGESTS as FROZEN_PRIOR_DIGESTS,
+    build_frozen_15cell_v42_bundle,
+)
 
 AFFECTED_SLOTS = {("腕表", "dial_color"), ("腕表", "dial_shape"), ("鞋靴", "color")}
-
-# Frozen pre-change contrastBoundary / visualPrompt for the 3 modified slots.
-FROZEN_PRIOR_TEXT = {
-    ("腕表", "dial_color"): {
-        "contrastBoundary": "排除圈口、指针、刻度、高光和贝母或铺镶本身。白银难分弃权。",
-        "visualPrompt": (
-            "判断表盘底色主色系（16个标准色或镂空/图案，不含贝母）：中央裸露机械齿轮/摆轮选「镂空」；"
-            "明显花卉/动物微绘选「图案」；珍珠母贝盘或镶钻盘按实际可见底色归入对应颜色大类；"
-            "白与银反光难分或遮挡偏色一律选「不确定」弃权。"
-        ),
-    },
-    ("腕表", "dial_shape"): {
-        "contrastBoundary": "只看正面完整内圈。外壳、透视变形与其他形状弃权。",
-        "visualPrompt": "仅按表盘内圈开口几何形状在标准形状中选择，其余形状或斜拍不清一律选「不确定」弃权。",
-    },
-    ("鞋靴", "color"): {
-        "contrastBoundary": "仅主鞋面，排除鞋底、饰条、鞋盒。左右同款可判，多配色不明弃权。",
-        "visualPrompt": "依据主体底色与分布，清晰多色拼接才可判拼色。",
-    },
-}
-
-FROZEN_PRIOR_DIGESTS = {
-    "logicConfigDigest": "c5599de42ac7fc9da20f172dd13a2d9cc0ee52a9d67840d1ea3c4f7103064805",
-    "extractionPolicyDigest": "0372dd6d41a153d044d714804aa645004ea60c79965cad3015513b97cf5b5033",
-    "vocabDigest": "6c263b1ea5dfad486428e39dbafa82c8876d75e8019f818e1dc6f71d047149f4",
-    "bundleDigest": "890dbcebb9f2963877637e2a518cdebe38a8ba98291fcb697ca3a5c10577f885",
-    "visualContractDigest": "f48f6529aab970ab3d9ae4a69e6f2bb8a14f734b379b1791728c41d1a46dfa33",
-}
-
-
-def _frozen_prior_bundle(current_bundle: dict) -> dict:
-    old = deepcopy(current_bundle)
-    for branch in old["branches"]:
-        cat = branch["routeCanonicalName"]
-        for attr in branch["attributes"]:
-            key = (cat, attr["code"])
-            if key in FROZEN_PRIOR_TEXT:
-                attr["imageConfig"].update(FROZEN_PRIOR_TEXT[key])
-    for attr in old["rootAttributes"]:
-        by_cat = (attr.get("imageConfig") or {}).get("byCategory")
-        if by_cat:
-            for cat, cfg in by_cat.items():
-                key = (cat, attr["code"])
-                if key in FROZEN_PRIOR_TEXT:
-                    cfg.update(FROZEN_PRIOR_TEXT[key])
-    old["digests"] = compute_bundle_digests(old)
-    return old
 
 
 @pytest.fixture(scope="module")
@@ -94,8 +51,15 @@ def current_bundle():
 
 
 @pytest.fixture(scope="module")
-def prior_bundle(current_bundle):
-    bundle = _frozen_prior_bundle(current_bundle)
+def prior_bundle():
+    bundle = build_frozen_15cell_v42_bundle("f48f6529")
+    validate_v4_bundle(bundle)
+    return bundle
+
+
+@pytest.fixture(scope="module")
+def calibrated_15cell_bundle():
+    bundle = build_frozen_15cell_v42_bundle("ad4b5efd")
     validate_v4_bundle(bundle)
     return bundle
 
@@ -111,6 +75,11 @@ def prior_profile(prior_bundle):
 
 
 @pytest.fixture(scope="module")
+def calibrated_15cell_profile(calibrated_15cell_bundle):
+    return compile_v4_bundle(calibrated_15cell_bundle)
+
+
+@pytest.fixture(scope="module")
 def synthetic_release(current_profile):
     return compile_m2_release({"releaseId": "synthetic-boundary-check"}, profile=current_profile)
 
@@ -120,26 +89,29 @@ def _slot_of(profile, category: str, code: str):
 
 
 def test_only_three_slots_affect_visual_requests_and_contracts(
-    current_bundle, prior_bundle, current_profile, prior_profile
+    calibrated_15cell_bundle, prior_bundle, calibrated_15cell_profile, prior_profile, current_profile
 ):
     # Sanity-check our frozen prior reconstruction matches the pre-change digests exactly.
     for key in ("logicConfigDigest", "extractionPolicyDigest", "vocabDigest", "bundleDigest"):
         assert prior_bundle["digests"][key] == FROZEN_PRIOR_DIGESTS[key]
     assert prior_profile.visual_contract.digest == FROZEN_PRIOR_DIGESTS["visualContractDigest"]
 
-    # Non-visual and invariant digests stay identical.
-    assert current_profile.digests["logicConfigDigest"] == prior_profile.digests["logicConfigDigest"]
-    assert current_profile.digests["vocabDigest"] == prior_profile.digests["vocabDigest"]
-    assert current_profile.digests["lexiconManifestSha256"] == prior_profile.digests["lexiconManifestSha256"]
-    assert current_bundle["globalConfig"] == prior_bundle["globalConfig"]
-    assert current_profile.pixel_params == prior_profile.pixel_params
-    assert current_profile.visual_contract.risk_tokens == prior_profile.visual_contract.risk_tokens
-    assert current_profile.visual_contract.manifest() == prior_profile.visual_contract.manifest()
+    # Non-visual and invariant digests stay identical across all v4.2 revisions.
+    for prof in (calibrated_15cell_profile, current_profile):
+        assert prof.digests["logicConfigDigest"] == prior_profile.digests["logicConfigDigest"]
+        assert prof.digests["vocabDigest"] == prior_profile.digests["vocabDigest"]
+        assert prof.digests["lexiconManifestSha256"] == prior_profile.digests["lexiconManifestSha256"]
+        assert prof.pixel_params == prior_profile.pixel_params
+        assert prof.visual_contract.risk_tokens == prior_profile.visual_contract.risk_tokens
 
-    # Visual policy/contract/bundle digests must reflect the 3 updated slots.
-    assert current_profile.digests["extractionPolicyDigest"] != prior_profile.digests["extractionPolicyDigest"]
-    assert current_profile.digests["bundleDigest"] != prior_profile.digests["bundleDigest"]
-    assert current_profile.visual_contract.digest != prior_profile.visual_contract.digest
+    assert calibrated_15cell_bundle["globalConfig"] == prior_bundle["globalConfig"]
+    assert calibrated_15cell_profile.visual_contract.manifest() == prior_profile.visual_contract.manifest()
+
+    # Visual policy/contract/bundle digests must reflect each revision.
+    assert calibrated_15cell_profile.digests["extractionPolicyDigest"] != prior_profile.digests["extractionPolicyDigest"]
+    assert calibrated_15cell_profile.digests["bundleDigest"] != prior_profile.digests["bundleDigest"]
+    assert calibrated_15cell_profile.visual_contract.digest != prior_profile.visual_contract.digest
+    assert current_profile.visual_contract.digest != calibrated_15cell_profile.visual_contract.digest
 
     # Route, text templates, and field contracts remain byte-for-byte identical.
     cfg_args = dict(models={"default": "m9", "advanced": "m4"}, request={"temperature": 0}, images=True)
@@ -149,20 +121,17 @@ def test_only_three_slots_affect_visual_requests_and_contracts(
     assert new_cfg["textTemplateDigests"] == old_cfg["textTemplateDigests"]
     assert new_cfg["fieldContractsDigest"] == old_cfg["fieldContractsDigest"]
 
-    # Full-category visual templates change only for 腕表 and 鞋靴.
-    new_proto = visual_protocol(current_profile)
+    # Historical 15-cell calibration changed only 腕表 and 鞋靴 templates (8/30 subsets).
+    cal_proto = visual_protocol(calibrated_15cell_profile)
     old_proto = visual_protocol(prior_profile)
-    changed_cats = {cat for cat in new_proto["templates"] if new_proto["templates"][cat] != old_proto["templates"][cat]}
+    changed_cats = {cat for cat in cal_proto["templates"] if cal_proto["templates"][cat] != old_proto["templates"][cat]}
     assert changed_cats == {"腕表", "鞋靴"}
 
-    # Every non-empty visual slot subset across all 6 categories (30 total):
-    # - JSON schema is 100% invariant across all 30 subsets.
-    # - Prompt/hash changes iff the subset intersects AFFECTED_SLOTS (8 changed, 22 identical).
     changed_subsets = []
     unchanged_subsets = []
-    min_px = current_profile.pixel_params["minTargetBoxShortEdgePx"]
-    risks = current_profile.visual_contract.risk_tokens
-    for category, new_slots in sorted(current_profile.visual_contract.branches.items()):
+    min_px = calibrated_15cell_profile.pixel_params["minTargetBoxShortEdgePx"]
+    risks = calibrated_15cell_profile.visual_contract.risk_tokens
+    for category, new_slots in sorted(calibrated_15cell_profile.visual_contract.branches.items()):
         old_slots = prior_profile.visual_contract.branches[category]
         for slot_new, slot_old in zip(new_slots, old_slots):
             assert slot_new.code == slot_old.code
@@ -200,8 +169,8 @@ def test_only_three_slots_affect_visual_requests_and_contracts(
     assert len(unchanged_subsets) == 22
 
 
-def test_three_slot_prompts_and_boundaries_general_and_bounded(current_profile):
-    dial_color = _slot_of(current_profile, "腕表", "dial_color")
+def test_three_slot_prompts_and_boundaries_general_and_bounded(calibrated_15cell_profile, current_profile):
+    dial_color = _slot_of(calibrated_15cell_profile, "腕表", "dial_color")
     assert len(dial_color.contrast_boundary) <= 80
     assert len(dial_color.visual_prompt) <= 160
     combined_dc = dial_color.contrast_boundary + dial_color.visual_prompt
@@ -209,22 +178,25 @@ def test_three_slot_prompts_and_boundaries_general_and_bounded(current_profile):
         assert token in combined_dc
     assert "勿仅取最大块底色" in dial_color.visual_prompt
 
-    dial_shape = _slot_of(current_profile, "腕表", "dial_shape")
+    dial_shape = _slot_of(calibrated_15cell_profile, "腕表", "dial_shape")
     assert len(dial_shape.contrast_boundary) <= 60
     assert len(dial_shape.visual_prompt) <= 120
     combined_ds = dial_shape.contrast_boundary + dial_shape.visual_prompt
     for token in ("完整正视内缘", "外壳", "轻微透视", "长宽近似", "圆形", "酒桶形", "方形", "矩形", "不确定"):
         assert token in combined_ds
-    # Strictly no numeric thresholds or invented shape labels.
     assert re.search(r"\d", combined_ds) is None
     assert "长方形" not in combined_ds
 
     shoe_color = _slot_of(current_profile, "鞋靴", "color")
-    assert len(shoe_color.contrast_boundary) <= 70
-    assert len(shoe_color.visual_prompt) <= 100
+    assert len(shoe_color.contrast_boundary) <= 90
+    assert len(shoe_color.visual_prompt) <= 180
     combined_sc = shoe_color.contrast_boundary + shoe_color.visual_prompt
-    for token in ("鞋面主体", "鞋底", "细滚边", "扣带附饰", "背景", "成片明确拼接", "拼色", "不确定"):
+    for token in (
+        "鞋面主体", "鞋底", "细滚边", "饰条", "背景", "成片明确拼接", "拼色",
+        "鞋底或细饰边异色", "暖反光色温难辨", "严禁混算为「拼色」", "不确定",
+    ):
         assert token in combined_sc
+    assert "玫瑰金色" not in shoe_color.concepts
 
 
 def test_sqlite_roundtrip_and_public_candidate_release(current_bundle, current_profile, tmp_path):
@@ -327,6 +299,7 @@ def test_sqlite_roundtrip_and_public_candidate_release(current_bundle, current_p
 )
 async def test_fictional_boundary_cases_end_to_end(
     current_profile,
+    calibrated_15cell_profile,
     synthetic_release,
     case_name,
     category,
@@ -335,13 +308,20 @@ async def test_fictional_boundary_cases_end_to_end(
     expected_values,
     expected_missing,
 ):
+    use_legacy_15 = category == "腕表" and bool({"dial_color", "dial_shape"} & set(slot_edits))
+    prof = calibrated_15cell_profile if use_legacy_15 else current_profile
+    rel = (
+        compile_m2_release({"releaseId": "synthetic-boundary-check"}, profile=prof)
+        if use_legacy_15
+        else synthetic_release
+    )
     rec = listing(category, **item_fields)
 
     def apply_edits(answer):
         for code, patch_map in slot_edits.items():
             answer[code].update(patch_map)
 
-    result, bodies, _ = await trial(current_profile, synthetic_release, record=rec, edit=apply_edits)
+    result, bodies, _ = await trial(prof, rel, record=rec, edit=apply_edits)
     assert result["status"] == "ok", case_name
     assert result["calls"]["calls9bVisual"] == 1
     visual_req = bodies[-1]
@@ -365,13 +345,13 @@ async def test_unaffected_single_slot_requests_match_prior_wire_hash(
     watch_rec = listing("腕表", properties_map={"表盘颜色": "蓝色", "表盘形状": "圆形"})
     # Shoe with upper color locked by text -> only shoe_style goes to V.
     shoe_rec = listing("鞋靴", properties_map={"颜色": "黑色"})
-    # Bag with all 3 slots missing -> unaffected category.
-    bag_rec = listing("箱包")
+    # Bag with color + hardware_color locked by text -> only bag_style goes to V.
+    bag_rec = listing("箱包", properties_map={"颜色": "黑色", "五金颜色": "无金属"})
 
     for rec, expected_slots in [
         (watch_rec, ["strap_material"]),
         (shoe_rec, ["shoe_style"]),
-        (bag_rec, ["color", "bag_style", "hardware_color"]),
+        (bag_rec, ["bag_style"]),
     ]:
         new_res, new_bodies, _ = await trial(current_profile, synthetic_release, record=rec)
         old_res, old_bodies, _ = await trial(prior_profile, prior_release, record=rec)

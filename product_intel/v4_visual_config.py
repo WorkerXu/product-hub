@@ -20,6 +20,7 @@ _IMAGE_KEYS = {
     "part", "targetRegion", "regionDescription", "contrastBoundary", "visualPrompt", "textEvidence",
     "valueField", "visualSchema", "abstainToken", "abstainTokens", "observationValueRules",
 }
+_BRANCH_OVERRIDABLE_IMAGE_KEYS = frozenset({"visualSchema", "abstainTokens", "observationValueRules"})
 _EXTRA_IMAGE_LIMIT = re.compile(r"pixel|sharpness|confidence|bbox|contrast|(?:area|variance|px)$", re.I)
 
 
@@ -76,17 +77,63 @@ def apply_image_configs(overlay, root, branches):
     """Expand shared definitions before digest, export and SQLite import, preserving inheritance."""
     definitions = overlay["imageConfigs"]
     overrides = overlay["branchImageConfigs"]
+    disabled_visual = overlay.get("disabledVisualSlots")
+    if disabled_visual is not None:
+        _require(isinstance(disabled_visual, dict), "Invalid disabledVisualSlots")
+    else:
+        disabled_visual = {}
     roots = {a["code"]: a for a in root}
-    _require(set(overrides) <= {b["routeCanonicalName"] for b in branches}, "Unknown visual branch")
+    route_codes = {
+        a["code"]
+        for a in root
+        if (a.get("groupingConfig") or {}).get("archetype") == "route"
+        or isinstance((a.get("parseConfig") or {}).get("routeConfig"), dict)
+    }
+    branch_names = {b["routeCanonicalName"] for b in branches}
+    _require(set(overrides) <= branch_names, "Unknown visual branch")
+    _require(set(disabled_visual) <= branch_names, "Unknown disabled visual branch")
     _require(set(definitions) == {code for attrs in overrides.values() for code in attrs},
              "Incomplete visual definitions")
     for branch in branches:
         category = branch["routeCanonicalName"]
         local = {a["code"]: a for a in branch["attributes"]}
-        for code, details in overrides.get(category, {}).items():
+        branch_overrides = overrides.get(category, {})
+        branch_disabled = disabled_visual.get(category)
+        if branch_disabled is not None:
+            _require(
+                isinstance(branch_disabled, list)
+                and all(map(_name, branch_disabled))
+                and len(set(branch_disabled)) == len(branch_disabled),
+                f"{category}: invalid disabledVisualSlots",
+            )
+            if branch_disabled:
+                _require(not branch.get("terminal", False), f"{category}: disabledVisualSlots on terminal branch")
+            _require(
+                not (set(branch_disabled) & set(branch_overrides)),
+                f"{category}: conflicting disabledVisualSlots and branchImageConfigs",
+            )
+            disabled_branch_attrs = set(branch.get("disabledAttrCodes") or ())
+            for code in branch_disabled:
+                _require(code in local or code in roots, f"{category}.{code}: unknown disabled visual slot")
+                _require(code not in disabled_branch_attrs, f"{category}.{code}: already disabled in branch")
+                _require(
+                    code not in route_codes and code != branch.get("routeAttrCode"),
+                    f"{category}.{code}: cannot disable route attribute visual slot",
+                )
+                if code in local:
+                    local[code]["imagePolicy"] = "never"
+                    local[code]["imageConfig"] = {}
+                else:
+                    cloned = deepcopy(roots[code])
+                    cloned["imagePolicy"] = "never"
+                    cloned["imageConfig"] = {}
+                    branch["attributes"].append(cloned)
+                    local[code] = cloned
+        for code, details in branch_overrides.items():
             _require(code in local or code in roots, f"{category}.{code}: unknown visual slot")
-            _require(not (definitions[code].keys() & details.keys()), f"{category}.{code}: conflicting definition")
-            config = {**deepcopy(definitions[code]), **details}
+            overlap = definitions[code].keys() & details.keys()
+            _require(overlap <= _BRANCH_OVERRIDABLE_IMAGE_KEYS, f"{category}.{code}: conflicting definition")
+            config = {**deepcopy(definitions[code]), **deepcopy(details)}
             if code in local:
                 local[code]["imageConfig"] = config
             else:
@@ -255,8 +302,9 @@ def _compile_slot(category, attr, domains, lex):
              f"{key}: invalid visual enum")
     enum = _tokens(spec["enum"], key)
     abstain = _tokens(config["abstainTokens"], key)
+    base_abstain = tuple(domain["abstainTokens"])
     _require(config["abstainToken"] == abstain[0] and set(abstain) <= set(enum)
-             and list(abstain) == domain["abstainTokens"]
+             and abstain[:len(base_abstain)] == base_abstain
              and not any(lex.lookup(code, t, category=category).matched for t in abstain),
              f"{key}: invalid abstention")
     concepts = {v: _exact_concept(lex, category, code, v) for v in enum if v not in abstain}

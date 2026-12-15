@@ -37,20 +37,17 @@ from product_intel.v4_visual_config import validate_visual_release
 
 
 CELLS = [
-    ("腕表", "dial_color", "dial", 18, "表盘颜色", "蓝色"),
-    ("腕表", "dial_shape", "dial", 4, "表盘形状", "椭圆形"),
     ("腕表", "strap_material", "strap", 4, "表带材质", "精钢"),
-    ("箱包", "color", "bag_body", 16, "颜色", "蓝色"),
+    ("箱包", "color", "bag_body", 15, "颜色", "蓝色"),
     ("箱包", "bag_style", "bag_body", 11, "包型", "双肩包"),
-    ("箱包", "hardware_color", "hardware", 7, "五金颜色", "无金属"),
-    ("首饰/饰品", "color", "jewelry_body", 16, "颜色", "灰色"),
+    ("首饰/饰品", "color", "jewelry_body", 15, "颜色", "灰色"),
     ("首饰/饰品", "jewelry_style", "jewelry_body", 7, "首饰款式", "手镯"),
     ("首饰/饰品", "gemstone", "jewelry_body", 1, "宝石", "无"),
-    ("服装", "color", "garment", 16, "颜色", "灰色"),
+    ("服装", "color", "garment", 15, "颜色", "灰色"),
     ("服装", "apparel_style", "garment", 18, "服装款式", "袜子"),
-    ("鞋靴", "color", "shoe", 16, "颜色", "灰色"),
+    ("鞋靴", "color", "shoe", 15, "颜色", "灰色"),
     ("鞋靴", "shoe_style", "shoe", 7, "鞋款", "板鞋"),
-    ("配饰", "color", "accessory_body", 16, "颜色", "灰色"),
+    ("配饰", "color", "accessory_body", 15, "颜色", "灰色"),
     ("配饰", "accessory_style", "accessory_body", 8, "配饰款式", "丝巾扣"),
 ]
 
@@ -136,18 +133,27 @@ async def test_cell(profile, release, category, code, part, count, label, value)
 
 def test_domain_and_versions(profile, bundle):
     contract = profile.visual_contract
-    assert len(contract.manifest()) == 15
+    assert len(contract.manifest()) == 12
     assert profile.lexicon.version == "3.0.9"
     assert contract.lexicon_sha256 == "f445a96f2cff6ce1037173fa51705e2f626ec19205ab2491d85866b85dba6842"
     assert set(contract.branches) == set(profile.target_categories)
+    disabled_expected = {("腕表", "dial_color"), ("腕表", "dial_shape"), ("箱包", "hardware_color")}
     for cat, slots in contract.branches.items():
-        assert {s.code for s in slots} == profile.lexicon.vision_allowed_for(cat)
-    by_code = {s.code: s for slots in contract.branches.values() for s in slots}
-    assert by_code["dial_shape"].concepts["矩形"] == "shape_rectangular"
-    assert set(by_code["strap_material"].concepts) == {"金属", "皮革", "橡胶", "织物"}
-    assert by_code["gemstone"].concepts == {"无": "gem_none"}
-    assert set(by_code["gemstone"].abstain_tokens) == {"见石未明", "不确定"}
-    assert all(cid.startswith("hw_") for cid in by_code["hardware_color"].concepts.values())
+        expected_codes = profile.lexicon.vision_allowed_for(cat) - {c for k, c in disabled_expected if k == cat}
+        assert {s.code for s in slots} == expected_codes
+    for cat, code in disabled_expected:
+        a = profile.branches_by_category[cat].effective_attrs_by_code[code]
+        assert a["imagePolicy"] == "never" and a["imageConfig"] == {}
+    by_cat_code = {(cat, s.code): s for cat, slots in contract.branches.items() for s in slots}
+    assert set(by_cat_code[("腕表", "strap_material")].concepts) == {"金属", "皮革", "橡胶", "织物"}
+    assert by_cat_code[("首饰/饰品", "gemstone")].concepts == {"无": "gem_none"}
+    assert set(by_cat_code[("首饰/饰品", "gemstone")].abstain_tokens) == {"见石未明", "不确定"}
+    for cat in ("箱包", "首饰/饰品", "服装", "鞋靴", "配饰"):
+        cslot = by_cat_code[(cat, "color")]
+        assert "玫瑰金色" not in cslot.concepts
+        assert len(cslot.concepts) == 15
+        assert cslot.abstain_tokens[:2] == ("不确定", "暖反光色温难辨")
+    assert by_cat_code[("鞋靴", "color")].abstain_tokens == ("不确定", "暖反光色温难辨", "鞋底或细饰边异色")
     assert len(profile.branches_by_category["腕表"].effective_attrs) == 18
     assert json.loads(json.dumps(bundle, ensure_ascii=False)) == bundle
 
@@ -169,7 +175,7 @@ def attr(b, cat, code):
 def test_bad_config(bundle, profile, release):
     def reject(mutator):
         b = changeable(bundle)
-        a = attr(b, "腕表", "dial_shape")
+        a = attr(b, "箱包", "bag_style")
         mutator(b, a, a["imageConfig"])
         with pytest.raises(V4ProfileValidationError):
             validate_v4_bundle(b)
@@ -193,7 +199,7 @@ def test_bad_config(bundle, profile, release):
         lambda b, a, i: a["parseConfig"].update(textOnly=True),
         lambda b, a, i: a["groupingConfig"].update(granularity="specific"),
         lambda b, a, i: a.update(sortOrder=True),
-        lambda b, a, i: branch(b, "腕表")["attributes"].append(a),
+        lambda b, a, i: branch(b, "箱包")["attributes"].append(a),
         lambda b, a, i: branch(b, "腕表").update(disabledAttrCodes=[]),
         lambda b, a, i: b["rootAttributes"][1].update(imagePolicy="on_missing", imageConfig=i),
         lambda b, a, i: b["rootAttributes"][0].update(imagePolicy="on_missing"),
@@ -202,19 +208,19 @@ def test_bad_config(bundle, profile, release):
         lambda b, a, i: i.update(targetRegion="strap"),
         lambda b, a, i: i.update(valueField="risk"),
         lambda b, a, i: i.update(minPixels=22),
-        lambda b, a, i: i.update(abstainToken="方形"),
-        lambda b, a, i: i.update(abstainTokens=["不确定", "圆形"]),
+        lambda b, a, i: i.update(abstainToken="手提包"),
+        lambda b, a, i: i.update(abstainTokens=["不确定", "手提包"]),
+        lambda b, a, i: i.update(abstainTokens=["额外弃权", "不确定"]),
         lambda b, a, i: i["visualSchema"]["properties"].update(bbox={"type": "number"}),
-        lambda b, a, i: i["visualSchema"]["properties"]["innerContour"].update(minimum=1),
+        lambda b, a, i: i["visualSchema"]["properties"]["bagStyle"].update(minimum=1),
         lambda b, a, i: i["observationValueRules"].pop(),
-        lambda b, a, i: i["observationValueRules"].append(dict(when={"observation": "unknown"}, value="方形")),
+        lambda b, a, i: i["observationValueRules"].append(dict(when={"observation": "unknown"}, value="手提包")),
         lambda b, a, i: i["observationValueRules"][2]["when"].update(minArea=100),
-        lambda b, a, i: i["observationValueRules"][2].update(value="椭圆形"),
+        lambda b, a, i: i["observationValueRules"][2].update(value="虚构包型"),
     ]:
         reject(change)
 
-    for cat, code, extra in [("腕表", "dial_shape", "椭圆形"), ("腕表", "strap_material", "精钢"),
-                             ("腕表", "dial_shape", "长方形"), ("首饰/饰品", "gemstone", "钻石")]:
+    for cat, code, extra in [("腕表", "strap_material", "精钢"), ("首饰/饰品", "gemstone", "钻石")]:
         b = changeable(bundle)
         config = attr(b, cat, code)["imageConfig"]
         config["visualSchema"]["properties"][config["valueField"]]["enum"].append(extra)
@@ -259,23 +265,16 @@ async def test_order_mask_and_fictional_cues(bundle, profile, tmp_path):
 
 
 @pytest.mark.parametrize("cat,code,title,eligible", [
-    ("腕表", "dial_color", "满钻盘", True),
-    ("腕表", "dial_color", "表盘颜色:未知", True),
-    ("腕表", "dial_color", "表盘:珍珠母贝", True),
-    ("腕表", "dial_color", "表盘:圆形", True),
-    ("腕表", "dial_color", "蓝色表圈", True),
-    ("腕表", "dial_color", "表盘颜色:雾星", False),
-    ("腕表", "dial_shape", "正面圆形表盘", False),
+    ("腕表", "dial_color", "满钻盘", False),
+    ("腕表", "dial_shape", "虚构新品", False),
     ("腕表", "strap_material", "精钢表壳", True),
     ("腕表", "strap_material", "表带:雾晶 表壳:银色", False),
     ("腕表", "strap_material", "雾晶表带", False),
     ("腕表", "strap_material", "怀表", False),
     ("腕表", "strap_material", "无表带", False),
     ("腕表", "strap_material", "腕表 钢带", False),
-    ("箱包", "hardware_color", "包身黑色", True),
-    ("箱包", "hardware_color", "五金颜色:未知", True),
-    ("箱包", "hardware_color", "五金:雾晶", False),
-    ("箱包", "hardware_color", "无五金", False),
+    ("箱包", "hardware_color", "包身黑色", False),
+    ("箱包", "hardware_color", "五金颜色:未知", False),
     ("箱包", "color", "五金银色", True),
     ("箱包", "color", "五金颜色:银色", True),
     ("箱包", "color", "内衬雾晶色", True),
@@ -295,15 +294,21 @@ async def test_context(profile, release, cat, code, title, eligible):
 
 
 async def test_grounding(profile, release):
-    async def check(title, span, value):
-        client = Client("腕表", dial_shape=dict(source_field="title", span=span, value=value))
+    async def check_bag(title, span, value):
+        client = Client("箱包", bag_style=dict(source_field="title", span=span, value=value))
+        result = await trial(profile, release, "箱包", client=client, title=title)
+        return result["trace"]["visual"]["slots"]["bag_style"]
+
+    async def check_strap(title, span, value):
+        client = Client("腕表", strap_material=dict(source_field="title", span=span, value=value))
         result = await trial(profile, release, "腕表", client=client, title=title)
-        return result["trace"]["visual"]["slots"]["dial_shape"]
-    assert (await check("雾晶", "雾晶", "圆形"))["reason"] == "rejected"
-    assert (await check("新品", "圆形", "圆形"))["reason"] == "ungrounded"
-    assert (await check("雾晶123", "雾晶123", "雾晶123"))["reason"] == "rejected"
-    assert (await check("表盘形状:未知", "未知", "未知"))["eligible"]
-    assert (await check("表壳方形", "方形", "方形"))["eligible"]
+        return result["trace"]["visual"]["slots"]["strap_material"]
+
+    assert (await check_bag("雾晶", "雾晶", "双肩包"))["reason"] == "rejected"
+    assert (await check_bag("新品", "双肩包", "双肩包"))["reason"] == "ungrounded"
+    assert (await check_bag("雾晶123", "雾晶123", "雾晶123"))["reason"] == "rejected"
+    assert (await check_bag("包型:未知", "未知", "未知"))["eligible"]
+    assert (await check_strap("精钢表壳", "精钢", "精钢"))["eligible"]
 
 
 async def test_alias_precedence_and_reprojection(profile, release):
@@ -354,12 +359,12 @@ async def test_conflict_alias_and_text_priorities(profile, release, bundle):
     assert plain["attributes"]["color"]["m2RuleId"] == "a"
 
     b = changeable(bundle)
-    attr(b, "腕表", "dial_shape")["parseConfig"].update(checkTextConflict=True, conflictMarksUnverifiable=True)
+    attr(b, "箱包", "bag_style")["parseConfig"].update(checkTextConflict=True, conflictMarksUnverifiable=True)
     alternate = compile_v4_bundle(b)
-    client = Client("腕表", dial_shape=dict(value="方形", source_field="title", span="方形"))
-    res = await trial(alternate, release, "腕表", client=client, title="方形表盘", properties_map={"表盘形状": "圆形"})
-    assert res["attributes"]["dial_shape"]["status"] == "unverifiable"
-    assert res["trace"]["visual"]["slots"]["dial_shape"]["reason"] == "conflict"
+    client = Client("箱包", bag_style=dict(value="托特包", source_field="title", span="托特包"))
+    res = await trial(alternate, release, "箱包", client=client, title="托特包", properties_map={"包型": "双肩包"})
+    assert res["attributes"]["bag_style"]["status"] == "unverifiable"
+    assert res["trace"]["visual"]["slots"]["bag_style"]["reason"] == "conflict"
 
     end = await trial(profile, release, "服装", title="拼色衬衫 蓝色")
     assert end["attributes"]["color"]["value"] == "蓝色"
@@ -392,15 +397,15 @@ async def test_no_evidence_no_upgrade_or_failure_fallback(profile, release):
         assert res["trace"]["visual"]["stage"] == stage
         assert res["calls"]["calls9bVisual"] == 0
         assert (res["status"] == "failed") == client.fail
-    entry = await _extract_single_v4_m1(compiled=profile, record=record(), model_client=Client("腕表"),
+    entry = await _extract_single_v4_m1(compiled=profile, record=record(), model_client=Client("首饰/饰品"),
                                         allow_visual_routing=False, planning_release=release)
     res = entry["result"]
-    del res["trace"]["extract"]["visualEvidence"]["dial_color"]
-    res["attributes"]["dial_shape"]["status"] = "unverifiable"
+    del res["trace"]["extract"]["visualEvidence"]["color"]
+    res["attributes"]["jewelry_style"]["status"] = "unverifiable"
     plan, _, _ = plan_visual_admission(profile, release, res, entry["fieldTexts"], entry["binding"])
-    assert plan["eligibleCodes"] == ["strap_material"]
-    assert plan["slots"]["dial_color"]["reason"] == "missing_evidence_audit"
-    assert plan["slots"]["dial_shape"]["eligible"] is False
+    assert plan["eligibleCodes"] == ["gemstone"]
+    assert plan["slots"]["color"]["reason"] == "missing_evidence_audit"
+    assert plan["slots"]["jewelry_style"]["eligible"] is False
 
 
 async def test_legacy(profile, release):
@@ -434,7 +439,7 @@ async def test_legacy(profile, release):
     assert batch["callStats"]["calls9bVisual"] == 0
     assert batch["ledgerStats"]["earlyGroupingCpuMs"] > 0
     assert batch["items"][0]["_m1SemanticDigest"]
-    assert batch["items"][0]["trace"]["visual"]["eligibleCodes"] == ["dial_color", "dial_shape", "strap_material"]
+    assert batch["items"][0]["trace"]["visual"]["eligibleCodes"] == ["strap_material"]
 
 
 async def test_api_and_sqlite_roundtrip(bundle, tmp_path):
@@ -479,7 +484,7 @@ async def test_api_and_sqlite_roundtrip(bundle, tmp_path):
                 engine=engine, persistResult=False,
             ))
             assert res.status_code == 200, res.text
-            assert res.json()["trace"]["visual"]["eligibleCodes"] == ["color", "hardware_color"]
+            assert res.json()["trace"]["visual"]["eligibleCodes"] == ["color"]
         with store._borrow_readonly_conn() as conn:
             assert not conn.execute("select 1 from pi_items").fetchone()
             assert not conn.execute("select 1 from pi_jobs").fetchone()

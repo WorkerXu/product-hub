@@ -778,4 +778,4 @@ def smoke_m4(args):
         assert result["manifest_complete"]
         assert result["comparable_attributes"] >= 30 or result["status"] == "unverifiable"
     assert read(root / "interrupt" / "0001" / "a10.json")["status"] == "pass"
-    print("smoke_m4 OK: v4.2 formal V, 15-cell funnel, ReplayBundle resume, 4-diff cycle + dup-notify, offline replay, A8/A9/A10, segmented S1/S2")
+    print("smoke_m4 OK: v4.2 formal V, per-cell funnel, ReplayBundle resume, 4-diff cycle + dup-notify, offline replay, A8/A9/A10, segmented S1/S2")

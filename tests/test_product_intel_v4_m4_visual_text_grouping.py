@@ -39,6 +39,7 @@ from product_intel.v4_visual_completion import SCHEMA_NAME
 from test_product_intel_v4_m2_phase_a import _assert_a10_pass
 from test_product_intel_v4_m2_phase_c import _preview_args
 from test_product_intel_v4_m4_completion import SETTINGS, URL, png
+from test_product_intel_v4_m4_visual_abstention_schema import build_frozen_15cell_v42_bundle
 
 DS = "std_sku_products"
 EQUIV_PATH = Path(__file__).resolve().parent.parent / "docs" / "attr-vocab" / "v3.0.9" / "equivalence.json"
@@ -145,45 +146,68 @@ def _snapshot_ledger_state(db_path: Path, profile_id: str) -> dict:
     return {"groups": groups, "aliases": aliases, "memberships": memberships}
 
 
-def test_all_165_visual_concepts_match_text_projection_and_scope_guards(profile, release_with_equiv):
-    """Every visual concept across all 15 cells produces the exact same group as text projection."""
-    total = 0
-    for category, slots in profile.visual_contract.branches.items():
-        branch = profile.branches_by_category[category]
-        empty_text = project_v4_text(
-            compiled=profile,
-            m2_release=release_with_equiv,
-            item_result={"recordId": "vis", "status": "ok", "category": category, "attributes": {}, "oovEvidences": []},
-            field_texts={},
+@pytest.fixture(scope="module")
+def legacy_15cell_bundle():
+    return build_frozen_15cell_v42_bundle("ad4b5efd")
+
+
+@pytest.fixture(scope="module")
+def legacy_15cell_profile(legacy_15cell_bundle):
+    return compile_v4_bundle(legacy_15cell_bundle)
+
+
+def test_all_visual_concepts_match_text_projection_and_scope_guards(profile, legacy_15cell_profile, release_with_equiv):
+    """Every visual concept across current 12 cells (131) and legacy 15 cells (165) matches text projection."""
+    for target_profile, expected_total in ((profile, 131), (legacy_15cell_profile, 165)):
+        rel = (
+            release_with_equiv
+            if target_profile is profile
+            else compile_m2_release(
+                {
+                    "releaseId": "syn-equiv-legacy",
+                    "equivalenceTablePath": str(EQUIV_PATH),
+                    "allowedEquivalenceExceptions": [["shape_rectangular", "shape_rectangle"]],
+                },
+                profile=target_profile,
+            )
         )
-        for slot in slots:
-            attr = branch.effective_attrs_by_code[slot.code]
-            for val, raw_cid in slot.concepts.items():
-                total += 1
-                lk = release_with_equiv.lexicon.lookup(slot.code, val, category=category)
-                assert lk.matched and lk.raw_concept_id == raw_cid
-                text_item = {
-                    "recordId": "txt",
-                    "status": "ok",
-                    "category": category,
-                    "attributes": {
-                        slot.code: {
-                            "code": slot.code,
-                            "status": "ok",
-                            "value": lk.canonical_label,
-                            "rawValue": val,
-                            "conceptId": lk.concept_id,
-                            "source": "text",
-                        }
-                    },
-                    "oovEvidences": [],
-                }
-                text_proj = project_v4_text(
-                    compiled=profile, m2_release=release_with_equiv, item_result=text_item, field_texts={}
-                )
-                vis_grp = _visual_group(release_with_equiv, attr, val, raw_cid, empty_text, category=category)
-                assert vis_grp == text_proj["groups"][slot.code], f"Mismatch on {category}.{slot.code}={val!r}"
-    assert total == 165
+        total = 0
+        for category, slots in target_profile.visual_contract.branches.items():
+            branch = target_profile.branches_by_category[category]
+            empty_text = project_v4_text(
+                compiled=target_profile,
+                m2_release=rel,
+                item_result={"recordId": "vis", "status": "ok", "category": category, "attributes": {}, "oovEvidences": []},
+                field_texts={},
+            )
+            for slot in slots:
+                attr = branch.effective_attrs_by_code[slot.code]
+                for val, raw_cid in slot.concepts.items():
+                    total += 1
+                    lk = rel.lexicon.lookup(slot.code, val, category=category)
+                    assert lk.matched and lk.raw_concept_id == raw_cid
+                    text_item = {
+                        "recordId": "txt",
+                        "status": "ok",
+                        "category": category,
+                        "attributes": {
+                            slot.code: {
+                                "code": slot.code,
+                                "status": "ok",
+                                "value": lk.canonical_label,
+                                "rawValue": val,
+                                "conceptId": lk.concept_id,
+                                "source": "text",
+                            }
+                        },
+                        "oovEvidences": [],
+                    }
+                    text_proj = project_v4_text(
+                        compiled=target_profile, m2_release=rel, item_result=text_item, field_texts={}
+                    )
+                    vis_grp = _visual_group(rel, attr, val, raw_cid, empty_text, category=category)
+                    assert vis_grp == text_proj["groups"][slot.code], f"Mismatch on {category}.{slot.code}={val!r}"
+        assert total == expected_total
 
     bag_branch = profile.branches_by_category["箱包"]
     bag_empty = project_v4_text(
@@ -331,7 +355,7 @@ def test_ledger_still_rejects_genuine_alias_conflict_within_chunk(tmp_path):
         store.close()
 
 
-async def test_same_chunk_cross_chunk_order_duplicates_negative_and_a10(tmp_path):
+async def test_same_chunk_cross_chunk_order_duplicates_negative_and_a10(tmp_path, legacy_15cell_bundle):
     """Same-chunk, cross-chunk, forward/reverse order, duplicates, negative hw_none, body vs hw, and A10."""
     gold_img = "https://synthetic.invalid/hw-gold"
     none_img = "https://synthetic.invalid/hw-none"
@@ -426,7 +450,7 @@ async def test_same_chunk_cross_chunk_order_duplicates_negative_and_a10(tmp_path
     async def run_variant(name: str, recs: list[dict], chunk_size: int, *, repeat_second_pass: bool = False):
         store = ProductIntelStore(tmp_path / name)
         try:
-            prof_row, compiled = import_v4_bundle_to_store(store, load_v4_bundle_from_dir(V4_VISUAL_PROFILE_DIR))
+            prof_row, compiled = import_v4_bundle_to_store(store, legacy_15cell_bundle)
             rel = compile_m2_release({"releaseId": "var-base"}, profile=compiled)
             gold_cue = _visual_cue(compiled, "箱包", "hardware_color", "金色")
             none_cue = _visual_cue(compiled, "箱包", "hardware_color", "无金属")
@@ -541,10 +565,10 @@ async def test_same_chunk_cross_chunk_order_duplicates_negative_and_a10(tmp_path
     assert same_fwd["groups"][("strap_material", "", metal_gc)]["hit_count"] == 2
 
 
-async def test_cold_replay_parity_and_no_network_for_hw_conflict_bundle(tmp_path, profile):
-    """Record a v2 bundle and cold-replay it offline into 32-item chunks with zero network calls."""
-    gold_cue = _visual_cue(profile, "箱包", "hardware_color", "金色")
-    none_cue = _visual_cue(profile, "箱包", "hardware_color", "无金属")
+async def test_cold_replay_parity_and_no_network_for_hw_conflict_bundle(tmp_path, legacy_15cell_bundle, legacy_15cell_profile):
+    """Record a frozen 15-cell v2 bundle and cold-replay it offline into 32-item chunks with zero network calls."""
+    gold_cue = _visual_cue(legacy_15cell_profile, "箱包", "hardware_color", "金色")
+    none_cue = _visual_cue(legacy_15cell_profile, "箱包", "hardware_color", "无金属")
     gold_url = "https://synthetic.invalid/cold-gold"
     none_url = "https://synthetic.invalid/cold-none"
     gold_png = png((400, 300), color="white")
@@ -602,7 +626,7 @@ async def test_cold_replay_parity_and_no_network_for_hw_conflict_bundle(tmp_path
     bundle_db = tmp_path / "m4_bundle.db"
     base_rel = {"releaseId": "cold-base"}
     opts = dict(
-        v4_profile_dir=V4_VISUAL_PROFILE_DIR,
+        profile_bundle=legacy_15cell_bundle,
         m2_release_path=base_rel,
         include_images=True,
         chunk_size=32,
@@ -660,13 +684,13 @@ async def test_cold_replay_parity_and_no_network_for_hw_conflict_bundle(tmp_path
     assert preds["cold-txt-gold"]["groups"]["hardware_color"] != preds["cold-txt-none"]["groups"]["hardware_color"]
 
 
-async def test_cpu_release_publish_reprojection_and_rollback_for_hardware_color(tmp_path, profile):
+async def test_cpu_release_publish_reprojection_and_rollback_for_hardware_color(tmp_path, legacy_15cell_bundle, legacy_15cell_profile):
     """CPU publish & rollback with approved hardware_color rules stay unified with text & visual groups."""
-    transport = _visual_override_transport(profile, {"*": {"hardware_color": ("箱包", "金色")}})
+    transport = _visual_override_transport(legacy_15cell_profile, {"*": {"hardware_color": ("箱包", "金色")}})
     svc = ProductIntelService(tmp_path, desktop_store=DesktopStore(tmp_path / "source"), transport=transport)
     store = svc.store
     try:
-        prof_row, compiled = import_v4_bundle_to_store(store, load_v4_bundle_from_dir(V4_VISUAL_PROFILE_DIR))
+        prof_row, compiled = import_v4_bundle_to_store(store, legacy_15cell_bundle)
         pid = prof_row["id"]
         store.update_settings(SETTINGS)
         base_doc = {"releaseId": "hw-base"}

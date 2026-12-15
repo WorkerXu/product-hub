@@ -9,77 +9,11 @@
       "riskTokens": ["clear", "unknown", "反光", "偏色", "透视", "区域不全", "主体混杂", "遮挡", "背景干扰"]
     }
   },
+  "disabledVisualSlots": {
+    "腕表": ["dial_color", "dial_shape"],
+    "箱包": ["hardware_color"]
+  },
   "imageConfigs": {
-    "dial_color": {
-      "valueField": "primaryHue",
-      "visualSchema": {
-        "type": "object",
-        "properties": {
-          "primaryHue": {
-            "type": "string",
-            "enum": [
-              "黑色",
-              "白色",
-              "灰色",
-              "蓝色",
-              "红色",
-              "粉色",
-              "紫色",
-              "绿色",
-              "黄色",
-              "橙色",
-              "棕色",
-              "米色",
-              "金色",
-              "玫瑰金色",
-              "银色",
-              "拼色",
-              "镂空",
-              "图案",
-              "不确定"
-            ]
-          }
-        }
-      },
-      "abstainToken": "不确定",
-      "abstainTokens": ["不确定"],
-      "observationValueRules": [
-        {"when": {"observation": "unknown"}, "abstain": true},
-        {"when": {"observation": "仅见镶嵌或贝母无法定底色"}, "abstain": true},
-        {"when": {"observation": "主体连续低明度近黑底"}, "value": "黑色"},
-        {"when": {"observation": "主体稳定高明度白底无金属反射"}, "value": "白色"},
-        {"when": {"observation": "主体中性灰阶底"}, "value": "灰色"},
-        {"when": {"observation": "主体蓝系底色连续"}, "value": "蓝色"},
-        {"when": {"observation": "主体红系底色连续"}, "value": "红色"},
-        {"when": {"observation": "主体浅粉调底色连续"}, "value": "粉色"},
-        {"when": {"observation": "主体紫系底色连续"}, "value": "紫色"},
-        {"when": {"observation": "主体绿系底色连续"}, "value": "绿色"},
-        {"when": {"observation": "主体黄系底色连续"}, "value": "黄色"},
-        {"when": {"observation": "主体橙系底色连续"}, "value": "橙色"},
-        {"when": {"observation": "主体棕褐底色连续"}, "value": "棕色"},
-        {"when": {"observation": "主体浅米暖中性底连续"}, "value": "米色"},
-        {"when": {"observation": "主体稳定黄金调金属底"}, "value": "金色"},
-        {"when": {"observation": "主体稳定粉金调金属底"}, "value": "玫瑰金色"},
-        {"when": {"observation": "主体冷银金属底且反光外仍可辨"}, "value": "银色"},
-        {"when": {"observation": "主体多种清晰色块并列或拼接"}, "value": "拼色"},
-        {"when": {"observation": "内圈盘面开孔可见机芯"}, "value": "镂空"},
-        {"when": {"observation": "内圈盘面以具象绘图为主"}, "value": "图案"}
-      ]
-    },
-    "dial_shape": {
-      "valueField": "innerContour",
-      "visualSchema": {"type": "object", "properties": {"innerContour": {"type": "string", "enum": ["圆形", "方形", "矩形", "酒桶形", "不确定"]}}},
-      "abstainToken": "不确定",
-      "abstainTokens": ["不确定"],
-      "observationValueRules": [
-        {"when": {"observation": "unknown"}, "abstain": true},
-        {"when": {"observation": "透视或仅外壳轮廓"}, "abstain": true},
-        {"when": {"observation": "完整正视内缘等径圆弧"}, "value": "圆形"},
-        {"when": {"observation": "完整正视内缘四直角等边"}, "value": "方形"},
-        {"when": {"observation": "完整正视内缘四直角长宽有别"}, "value": "矩形"},
-        {"when": {"observation": "完整正视内缘上下平直两侧外弧"}, "value": "酒桶形"}
-      ]
-    },
     "strap_material": {
       "valueField": "materialFamily",
       "visualSchema": {"type": "object", "properties": {"materialFamily": {"type": "string", "enum": ["金属", "皮革", "橡胶", "织物", "不确定"]}}},
@@ -101,21 +35,21 @@
         "properties": {
           "primaryColor": {
             "type": "string",
-            "enum": ["黑色", "白色", "灰色", "银色", "金色", "玫瑰金色", "蓝色", "绿色", "红色", "粉色", "紫色", "黄色", "橙色", "棕色", "米色", "拼色", "不确定"]
+            "enum": ["黑色", "白色", "灰色", "银色", "金色", "蓝色", "绿色", "红色", "粉色", "紫色", "黄色", "橙色", "棕色", "米色", "拼色", "不确定", "暖反光色温难辨"]
           }
         }
       },
       "abstainToken": "不确定",
-      "abstainTokens": ["不确定"],
+      "abstainTokens": ["不确定", "暖反光色温难辨"],
       "observationValueRules": [
         {"when": {"observation": "unknown"}, "abstain": true},
         {"when": {"observation": "仅见反光或配件着色"}, "abstain": true},
+        {"when": {"observation": "粉金或暖光金属反光致金红粉铜色温难辨"}, "abstain": true},
         {"when": {"observation": "主体连续低明度近黑底"}, "value": "黑色"},
         {"when": {"observation": "主体稳定高明度白底无金属反射"}, "value": "白色"},
         {"when": {"observation": "主体中性灰阶底"}, "value": "灰色"},
         {"when": {"observation": "主体冷银金属底且反光外仍可辨"}, "value": "银色"},
         {"when": {"observation": "主体稳定黄金调金属底"}, "value": "金色"},
-        {"when": {"observation": "主体稳定粉金调金属底"}, "value": "玫瑰金色"},
         {"when": {"observation": "主体蓝系底色连续"}, "value": "蓝色"},
         {"when": {"observation": "主体绿系底色连续"}, "value": "绿色"},
         {"when": {"observation": "主体红系底色连续"}, "value": "红色"},
@@ -152,26 +86,6 @@
         {"when": {"observation": "方正文件隔层与提把"}, "value": "公文包"},
         {"when": {"observation": "箱轮与伸缩拉杆"}, "value": "拉杆箱"},
         {"when": {"observation": "有盖硬质储物箱体无拉杆"}, "value": "收纳箱"}
-      ]
-    },
-    "hardware_color": {
-      "valueField": "hardwareColor",
-      "visualSchema": {
-        "type": "object",
-        "properties": {"hardwareColor": {"type": "string", "enum": ["金色", "银色", "玫瑰金色", "黑色", "灰色", "拼色", "无金属", "不确定"]}}
-      },
-      "abstainToken": "不确定",
-      "abstainTokens": ["不确定"],
-      "observationValueRules": [
-        {"when": {"observation": "unknown"}, "abstain": true},
-        {"when": {"observation": "装配区局部或投色"}, "abstain": true},
-        {"when": {"observation": "扣件稳定黄金调"}, "value": "金色"},
-        {"when": {"observation": "扣件稳定冷银调"}, "value": "银色"},
-        {"when": {"observation": "扣件稳定粉金调"}, "value": "玫瑰金色"},
-        {"when": {"observation": "扣件稳定黑调"}, "value": "黑色"},
-        {"when": {"observation": "扣件稳定枪灰调"}, "value": "灰色"},
-        {"when": {"observation": "多种金属色分别位于独立装配处"}, "value": "拼色"},
-        {"when": {"observation": "完整装配区全为皮或织物且无外露金属"}, "value": "无金属"}
       ]
     },
     "jewelry_style": {
@@ -305,38 +219,6 @@
   },
   "branchImageConfigs": {
     "腕表": {
-      "dial_color": {
-        "part": "dial",
-        "targetRegion": "dial",
-        "regionDescription": "inner watch dial face inside the bezel",
-        "contrastBoundary": "排除圈口、指针、刻度、阴影、高光和贝母或铺镶本身；多个稳定反差小盘属盘面拼色，小面积反射或虹彩受周边材质偏色难定底色及白银难分弃权。",
-        "visualPrompt": "判断表盘底色（16标准色或镂空/图案，不含贝母）：裸露齿轮/摆轮选「镂空」；明显具象微绘选「图案」；主底配多个稳定反差小盘（熊猫盘）或明确多色拼接选「拼色」，勿仅取最大块底色，指针/刻度/阴影不算拼色；贝母或镶钻盘按真实底色判，小面积反射、虹彩受周边材质偏色或白银难分选「不确定」弃权。",
-        "textEvidence": {
-          "labels": ["盘面底色", "表盘底色", "盘面色", "盘色"],
-          "patterns": [
-            "(?:表盘|盘面)(?:底色|颜色)?[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))",
-            "([\\w]{1,8}色|[红蓝绿灰黑白金银粉棕紫])(?:表盘|盘面|盘)"
-          ],
-          "ignoreValues": [
-            "(?:天然)?(?:珍珠母贝|珍珠贝母|贝母|母贝|满钻|密镶钻石?|钻石|镶钻|带钻|钻)(?:表盘|盘面|盘)?",
-            "(?:表盘|盘面)(?:满钻|镶钻|贝母|密镶钻石?)",
-            "(?:圆形|矩形|方形|长方形|酒桶形|枕形|椭圆形|八角形)(?:表盘|盘面|盘)?"
-          ],
-          "otherParts": ["表壳|表圈|表带|表链|表扣|指针|时标|刻度|表冠|外圈|表镜|表底|圈口"]
-        }
-      },
-      "dial_shape": {
-        "part": "dial",
-        "targetRegion": "dial",
-        "regionDescription": "inner watch dial glass contour",
-        "contrastBoundary": "只看完整正视内缘，排除外壳与表圈；轻微透视变形、长宽近似难辨方矩与其他外形一律弃权。",
-        "visualPrompt": "仅看完整正视的表盘内缘。等径圆弧选「圆形」，上下平直两侧外弧选「酒桶形」，四直角且四边明确等长选「方形」，四直角且长宽明显有别选「矩形」。轻微透视、斜拍、长宽近似难辨方矩、轮廓模糊或其余形状选「不确定」。",
-        "textEvidence": {
-          "labels": ["盘面形状", "内圈形状", "盘形"],
-          "patterns": ["([\\w]{1,6}形|圆|方|酒桶|椭圆|枕|八角)(?:表盘|盘面|盘)", "(?:表盘|内圈|盘面)[:： ]*(?:呈|为)?([\\w]{1,6}形|圆|方|酒桶|椭圆|枕|八角)"],
-          "otherParts": ["表壳|表圈|外壳"]
-        }
-      },
       "strap_material": {
         "part": "strap",
         "targetRegion": "strap",
@@ -362,8 +244,8 @@
         "part": "bag_body",
         "targetRegion": "main_body",
         "regionDescription": "primary body of the product excluding background, model skin, and small hardware",
-        "contrastBoundary": "仅包身外层，排除链扣、内衬、吊牌、包挂和背景。",
-        "visualPrompt": "依据主体底色与分布，清晰多色拼接才可判拼色。",
+        "contrastBoundary": "仅包身外层，排除链扣、内衬、吊牌、包挂和背景；粉金或暖光金属反光色温难辨弃权。",
+        "visualPrompt": "依据主体底色与分布在15标准色中判定（不含玫瑰金色），清晰多色拼接才可判拼色；粉金或暖光金属反光色温难辨选「暖反光色温难辨」弃权。",
         "textEvidence": {
           "labels": ["主色", "主体颜色", "外层颜色", "包身颜色", "包身色"],
           "patterns": ["(?<!颜)(?<!主)(?<!配)([\\w]{1,8}色)(?!号)", "包身[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))"],
@@ -377,22 +259,6 @@
         "contrastBoundary": "看轮廓、提手、带长及连接、轮杆与隔层。闭合外观不能推容量，携带方式不明弃权。",
         "visualPrompt": "仅依据可见结构与观察枚举判定，区分线索不足须弃权。",
         "textEvidence": {"labels": ["款型", "款式类型"], "patterns": ["(?:款式|款型|品类|类别|包型|鞋款)[:： ]+([\\w]+)"], "ignoreValues": ["箱包|包袋|包"]}
-      },
-      "hardware_color": {
-        "part": "hardware",
-        "targetRegion": "hardware",
-        "regionDescription": "bag metal clasps, buckles, zipper pulls, or chain hardware connectors",
-        "contrastBoundary": "看扣件、拉链头、链条连接件本体。排除包身投色与反光。仅完整装配区可判无金属。",
-        "visualPrompt": "仅依据可见结构与观察枚举判定，区分线索不足须弃权。",
-        "textEvidence": {
-          "labels": ["五金色", "扣件颜色", "金属配件颜色"],
-          "patterns": [
-            "(?:五金|包扣|锁扣|扣件|拉链头|链条|金属件)(?:颜色|为|是|呈|[:： ])*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色)|钯金|枪灰|浅金|淡金|香槟金)",
-            "((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色)|枪灰|钯金)(?:五金|包扣|锁扣|扣件|扣|拉链头|金属件|链条)"
-          ],
-          "otherParts": ["包身|外层|内衬"],
-          "negative": ["无五金|无金属|没有五金|不含五金|无外露金属"]
-        }
       }
     },
     "首饰/饰品": {
@@ -400,8 +266,8 @@
         "part": "jewelry_body",
         "targetRegion": "main_body",
         "regionDescription": "primary jewelry body excluding background and shadows",
-        "contrastBoundary": "仅主体表面，排除光斑、底座投影、皮肤。多金属色并列选拼色，禁推材质。",
-        "visualPrompt": "依据主体底色与分布，清晰多色拼接才可判拼色。",
+        "contrastBoundary": "仅主体表面，排除光斑、底座投影、皮肤；粉金或暖光金属反光色温难辨弃权，多金属色并列选拼色，禁推材质。",
+        "visualPrompt": "依据主体底色与分布在15标准色中判定（不含玫瑰金色），清晰多色拼接才可判拼色；粉金或暖光金属反光色温难辨选「暖反光色温难辨」弃权。",
         "textEvidence": {
           "labels": ["主色", "主体颜色", "外层颜色", "主体色"],
           "patterns": ["(?<!颜)(?<!主)(?<!配)([\\w]{1,8}色)(?!号)", "主体[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))"],
@@ -434,8 +300,8 @@
         "part": "garment",
         "targetRegion": "main_body",
         "regionDescription": "primary garment body excluding background and model skin",
-        "contrastBoundary": "仅所售衣物主体，排除肌肤、内搭、其他衣物和背景。",
-        "visualPrompt": "依据主体底色与分布，清晰多色拼接才可判拼色。",
+        "contrastBoundary": "仅所售衣物主体，排除肌肤、内搭、其他衣物和背景；粉金或暖光金属反光色温难辨弃权。",
+        "visualPrompt": "依据主体底色与分布在15标准色中判定（不含玫瑰金色），清晰多色拼接才可判拼色；暖光反光致色温难辨选「暖反光色温难辨」弃权。",
         "textEvidence": {
           "labels": ["主色", "主体颜色", "外层颜色", "衣身颜色", "衣身色"],
           "patterns": ["(?<!颜)(?<!主)(?<!配)([\\w]{1,8}色)(?!号)", "衣身[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))"],
@@ -456,8 +322,43 @@
         "part": "shoe",
         "targetRegion": "main_body",
         "regionDescription": "primary shoe upper body excluding sole, background, and small stripes",
-        "contrastBoundary": "仅看鞋面主体，排除鞋底、细滚边、饰条、扣带附饰、鞋盒与背景，勿混算成拼色；左右同款可判，多配色不明弃权。",
-        "visualPrompt": "仅依鞋面主体底色在16标准色中判定：只按鞋面主体成片明确拼接多色选「拼色」，鞋底、细滚边、扣带附饰或背景异色均不算拼色；遮挡偏色或配色不明选「不确定」弃权。",
+        "contrastBoundary": "仅看鞋面主体，排除鞋底、细滚边、饰条、扣带附饰、鞋盒与背景，勿混算成拼色；粉金或暖光反光及异色鞋底/细饰边难切分时弃权，多配色不明弃权。",
+        "visualPrompt": "仅依鞋面主体底色在15标准色中判定（不含玫瑰金色）：鞋面主体单一颜色清晰可辨时选对应单色观察；仅鞋面主体成片明确拼接多色选「拼色」；若异色鞋底、滚边或细饰条干扰难以切分单色与拼色须选「鞋底或细饰边异色」弃权，严禁混算为「拼色」；暖光反光难辨选「暖反光色温难辨」，其余遮挡偏色选「不确定」。",
+        "abstainTokens": ["不确定", "暖反光色温难辨", "鞋底或细饰边异色"],
+        "visualSchema": {
+          "type": "object",
+          "properties": {
+            "primaryColor": {
+              "type": "string",
+              "enum": [
+                "黑色", "白色", "灰色", "银色", "金色", "蓝色", "绿色", "红色",
+                "粉色", "紫色", "黄色", "橙色", "棕色", "米色", "拼色",
+                "不确定", "暖反光色温难辨", "鞋底或细饰边异色"
+              ]
+            }
+          }
+        },
+        "observationValueRules": [
+          {"when": {"observation": "unknown"}, "abstain": true},
+          {"when": {"observation": "仅见反光或配件着色"}, "abstain": true},
+          {"when": {"observation": "粉金或暖光金属反光致金红粉铜色温难辨"}, "abstain": true},
+          {"when": {"observation": "单色鞋面配异色鞋底或细饰边易混拼色"}, "abstain": true},
+          {"when": {"observation": "主体连续低明度近黑底"}, "value": "黑色"},
+          {"when": {"observation": "主体稳定高明度白底无金属反射"}, "value": "白色"},
+          {"when": {"observation": "主体中性灰阶底"}, "value": "灰色"},
+          {"when": {"observation": "主体冷银金属底且反光外仍可辨"}, "value": "银色"},
+          {"when": {"observation": "主体稳定黄金调金属底"}, "value": "金色"},
+          {"when": {"observation": "主体蓝系底色连续"}, "value": "蓝色"},
+          {"when": {"observation": "主体绿系底色连续"}, "value": "绿色"},
+          {"when": {"observation": "主体红系底色连续"}, "value": "红色"},
+          {"when": {"observation": "主体浅粉调底色连续"}, "value": "粉色"},
+          {"when": {"observation": "主体紫系底色连续"}, "value": "紫色"},
+          {"when": {"observation": "主体黄系底色连续"}, "value": "黄色"},
+          {"when": {"observation": "主体橙系底色连续"}, "value": "橙色"},
+          {"when": {"observation": "主体棕褐底色连续"}, "value": "棕色"},
+          {"when": {"observation": "主体浅米暖中性底连续"}, "value": "米色"},
+          {"when": {"observation": "主体多种清晰色块并列或拼接"}, "value": "拼色"}
+        ],
         "textEvidence": {
           "labels": ["主色", "主体颜色", "外层颜色", "鞋面颜色", "鞋面色"],
           "patterns": ["(?<!颜)(?<!主)(?<!配)([\\w]{1,8}色)(?!号)", "鞋面[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))"],
@@ -482,8 +383,8 @@
         "part": "accessory_body",
         "targetRegion": "main_body",
         "regionDescription": "primary body of the product excluding background, model skin, and small hardware",
-        "contrastBoundary": "仅所售配饰，眼镜只看镜框，排除镜片、搭配衣物与宿主物。",
-        "visualPrompt": "依据主体底色与分布，清晰多色拼接才可判拼色。",
+        "contrastBoundary": "仅所售配饰，眼镜只看镜框，排除镜片、搭配衣物与宿主物；粉金或暖光金属反光色温难辨弃权。",
+        "visualPrompt": "依据主体底色与分布在15标准色中判定（不含玫瑰金色），清晰多色拼接才可判拼色；粉金或暖光金属反光色温难辨选「暖反光色温难辨」弃权。",
         "textEvidence": {
           "labels": ["主色", "主体颜色", "外层颜色", "镜框颜色", "镜框色"],
           "patterns": ["(?<!颜)(?<!主)(?<!配)([\\w]{1,8}色)(?!号)", "镜框[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))"],
