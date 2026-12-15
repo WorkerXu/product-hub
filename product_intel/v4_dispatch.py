@@ -167,7 +167,7 @@ class Resources:
                 if not self.pending_probes:
                     self.gate.set()
 
-    async def extract(self, profile, raw, client, *, run=None, pos=None, generation=None):
+    async def extract(self, profile, raw, client, *, run=None, pos=None, generation=None, planning_release=None):
         ds = raw.get("datasetName") or ""
         binding = profile.bindings_by_dataset.get(ds, {})
         record = v4_input(raw, binding)
@@ -175,6 +175,7 @@ class Resources:
         item_client = ItemClient(self, client, run, pos, generation)
         entry = await _extract_single_v4_m1(
             compiled=profile, record=record, model_client=item_client, http_client=self.images,
+            planning_release=planning_release,
             sem_primary=self.primary, sem_secondary=self.secondary, strict_image_faults=True,
             job_id=run.job_id if run else None, fault_controller=self.fault_controller,
         )

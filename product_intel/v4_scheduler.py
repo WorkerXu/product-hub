@@ -39,7 +39,7 @@ class Scheduler:
     def source(self):
         return self.service.desktop_store
 
-    def context(self, pid, expected=None):
+    def context(self, pid, expected=None, *, trial=False):
         """Read profile, settings, field contract and release from the same WAL snapshot."""
         with self.store._borrow_readonly_conn() as conn:
             conn.execute("BEGIN")
@@ -50,6 +50,8 @@ class Scheduler:
                 bindings = jobs.bindings_for(conn, pid)
                 anchors = jobs.anchor_digest(conn, pid)
                 profile, release = self.service.review_context(conn, pid, contract=(jobs.digest(bindings), anchors))
+                if profile.visual_contract and not trial:
+                    raise jobs.Conflict("v4.2 admission currently supports dry runs only")
                 config = jobs.extraction_config(profile, models=models, images=True, request=dict(
                     strict=True, routeTokens=220, textTokens=1536, temperature=0, thinking=False,
                     lexicon=profile.lexicon.manifest_sha256, pixels=profile.pixel_params,
@@ -210,7 +212,7 @@ class Scheduler:
     async def explicit(self, pid, items, *, persist, bypass_cache=False, concurrency=16):
         if not 1 <= concurrency <= 64:
             raise ValueError("V4 concurrency must be between 1 and 64")
-        profile, _, config, settings = self.context(pid)
+        profile, planning, config, settings = self.context(pid, trial=not persist)
         records = []
         for item in items:
             ds = item.get("sourceDataset") or ""
@@ -240,12 +242,12 @@ class Scheduler:
             async def trial(raw):
                 async with sem:
                     return await self.pool.extract(self._profile_for(profile, raw, config), raw, client,
-                                                   generation=generation)
+                                                   generation=generation, planning_release=planning)
 
             for i in range(0, len(records), self.block_size):
                 async with self.pool.blocks.take(True):
                     entries = await self._gather(trial(r) for r in records[i:i + self.block_size])
-                    profile, release, _, _ = self.context(pid, config)
+                    profile, release, _, _ = self.context(pid, config, trial=True)
                     batch, _ = finalize_and_persist_v4_chunk(
                         compiled=profile, m2_release=release, extracted_entries=entries)
                     results.extend(batch)

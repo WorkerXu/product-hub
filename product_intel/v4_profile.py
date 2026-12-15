@@ -26,14 +26,18 @@ from product_intel.v4_compiled_rules import (
     compile_route_index,
 )
 from product_intel.v4_lexicon import V4PublicLexicon, load_v4_public_lexicon
+from product_intel.v4_visual_config import (
+    V4_VISUAL_PROFILE_DIR,
+    V4ProfileValidationError,
+    VisualContract,
+    apply_image_configs,
+    compile_visual_contract,
+    validate_visual_tree,
+)
 
 
 DEFAULT_V4_PROFILE_DIR = Path(__file__).resolve().parent / "profiles" / "v4"
 MAX_PIXEL_PARAMS = 5
-
-
-class V4ProfileValidationError(ValueError):
-    """Raised when a V4 profile bundle fails structural or semantic publish checks."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +92,7 @@ class CompiledV4Profile:
     route_prompt_schema: tuple[str, dict[str, Any]] | None = None
     vocab_aliases_by_group: dict[tuple[str, str, str], tuple[str, ...]] = field(default_factory=dict)
     vocab_loose_by_group: dict[tuple[str, str, str], tuple[str, ...]] = field(default_factory=dict)
+    visual_contract: VisualContract | None = None
 
 
 def _canonical_digest(obj: Any) -> str:
@@ -127,6 +132,7 @@ def compute_bundle_digests(bundle: dict[str, Any]) -> dict[str, str]:
                     "routeCanonicalName": b.get("routeCanonicalName"),
                     "sortOrder": int(b.get("sortOrder", 0)),
                     "terminal": bool(b.get("terminal", False)),
+                    **({"enabled": False} if bundle.get("schemaVersion") == "v4.2" and b.get("enabled") is False else {}),
                     "disabledAttrCodes": list(b.get("disabledAttrCodes") or []),
                 }
                 for b in (bundle.get("branches") or [])
@@ -228,6 +234,16 @@ def load_v4_bundle_from_dir(
     if not root_file.is_file():
         raise FileNotFoundError(f"V4 profile manifest not found: {root_file}")
     manifest = json.loads(root_file.read_text(encoding="utf-8"))
+    overlay = None
+    if "baseProfile" in manifest:
+        overlay = manifest
+        if set(overlay) != {"schemaVersion", "baseProfile", "globalConfig", "imageConfigs", "branchImageConfigs"}:
+            raise V4ProfileValidationError("Unexpected visual profile fields")
+        base_file = (base / overlay["baseProfile"]).resolve()
+        base = base_file.parent
+        manifest = json.loads(base_file.read_text(encoding="utf-8"))
+        manifest["schemaVersion"] = overlay["schemaVersion"]
+        manifest["globalConfig"].update(overlay["globalConfig"])
 
     global_cfg = deepcopy(manifest.get("globalConfig") or {})
     if lexicon_dir is not None:
@@ -241,6 +257,8 @@ def load_v4_bundle_from_dir(
         if not bf.is_file():
             raise FileNotFoundError(f"V4 branch file not found: {bf}")
         branches.append(json.loads(bf.read_text(encoding="utf-8")))
+    if overlay is not None:
+        apply_image_configs(overlay, manifest["rootAttributes"], branches)
 
     vocab_groups: list[dict[str, Any]] = []
     if isinstance(manifest.get("vocabGroups"), list):
@@ -312,6 +330,8 @@ def _expand_branch_effective_attrs(
     route_attr_code: str,
 ) -> list[dict[str, Any]]:
     disabled = {str(c).strip() for c in (branch.get("disabledAttrCodes") or []) if str(c).strip()}
+    if branch.get("enabled") is False:
+        return []
     merged: dict[str, dict[str, Any]] = {}
     for attr in root_attrs:
         code = str(attr.get("code") or "").strip()
@@ -328,6 +348,14 @@ def _expand_branch_effective_attrs(
             merged.pop(code, None)
             continue
         merged[code] = deepcopy(attr)
+    for attr in merged.values():
+        image = attr.get("imageConfig") or {}
+        if not isinstance(image, dict):
+            raise V4ProfileValidationError("Invalid imageConfig")
+        if "byCategory" in image:
+            if set(image) != {"byCategory"} or not isinstance(image["byCategory"], dict):
+                raise V4ProfileValidationError("Invalid inherited imageConfig")
+            attr["imageConfig"] = image["byCategory"].get(branch["routeCanonicalName"], {})
     return sorted(merged.values(), key=lambda a: (int(a.get("sortOrder", 0)), str(a.get("code", ""))))
 
 
@@ -337,10 +365,20 @@ def validate_v4_bundle(
     lexicon: V4PublicLexicon | None = None,
 ) -> None:
     """Validate structural integrity, visual permissions, public-lexicon alignment, scope cycles, and alias uniqueness."""
+    _validate_v4_bundle(bundle, lexicon)
+
+
+def _validate_v4_bundle(bundle, lexicon) -> VisualContract | None:
     if not isinstance(bundle, dict):
         raise V4ProfileValidationError("Profile bundle must be a dict.")
 
     global_cfg = bundle.get("globalConfig") or {}
+    schema = bundle.get("schemaVersion", "v4.1")
+    if schema not in ("v4.1", "v4.2") or ("visualCompletion" in global_cfg) != (schema == "v4.2"):
+        raise V4ProfileValidationError("Invalid schemaVersion or conflicting visualCompletion")
+    visual = schema == "v4.2"
+    if visual:
+        validate_visual_tree(bundle)
     lex = lexicon
     if lex is None and global_cfg.get("publicLexiconPath"):
         lex = load_v4_public_lexicon(global_cfg["publicLexiconPath"])
@@ -366,6 +404,8 @@ def validate_v4_bundle(
         root_codes.add(code)
         gcfg = attr.get("groupingConfig") or {}
         if gcfg.get("archetype") == "route" or isinstance((attr.get("parseConfig") or {}).get("routeConfig"), dict):
+            if visual and route_attr is not None:
+                raise V4ProfileValidationError("Multiple route attributes")
             route_attr = attr
 
     if route_attr is None:
@@ -387,6 +427,7 @@ def validate_v4_bundle(
         raise V4ProfileValidationError("Profile bundle must define branch nodes.")
 
     branch_names: set[str] = set()
+    effective = {}
     has_terminal = False
     for b in branches:
         cname = str(b.get("routeCanonicalName") or b.get("name") or "").strip()
@@ -410,7 +451,13 @@ def validate_v4_bundle(
         if cname not in target_cats:
             raise V4ProfileValidationError(f"Branch '{cname}' is not listed in routeConfig.targetCategories.")
 
+        if visual:
+            codes = [a.get("code") for a in b.get("attributes", [])]
+            if (len(codes) != len(set(codes)) or route_attr_code in codes or not all(codes)
+                    or b.get("routeAttrCode") != route_attr_code):
+                raise V4ProfileValidationError(f"Invalid branch attributes for {cname}")
         eff_attrs = _expand_branch_effective_attrs(root_attrs, b, route_attr_code)
+        effective[cname] = eff_attrs
         eff_codes = {str(a["code"]) for a in eff_attrs}
 
         # Validate per-attribute visual permission & dependency graph
@@ -424,7 +471,7 @@ def validate_v4_bundle(
                 raise V4ProfileValidationError(
                     f"Visual permission violation on '{cname}.{acode}': textOnly=true cannot have imagePolicy='{img_policy}'."
                 )
-            if lex is not None and img_policy != "never":
+            if not visual and lex is not None and img_policy != "never":
                 if cname in lex.vision_allowed_attributes and acode not in lex.vision_allowed_for(cname):
                     raise V4ProfileValidationError(
                         f"Visual permission violation on '{cname}.{acode}': not in public lexicon R2.2 image_allowed."
@@ -484,6 +531,8 @@ def validate_v4_bundle(
     if not has_terminal:
         raise V4ProfileValidationError(f"Missing terminal branch for '{terminal_cat}'.")
 
+    contract = compile_visual_contract(bundle, lex, route_attr, effective, _canonical_digest) if visual else None
+
     # Validate approved vocab: no alias conflict within same (attrCode, scopeKey)
     seen_alias_target: dict[tuple[str, str, str], tuple[str, str]] = {}
     seen_group_codes: set[tuple[str, str, str]] = set()
@@ -511,6 +560,7 @@ def validate_v4_bundle(
                     f"Alias conflict in ({ac}, scope='{sk}'): '{form}' maps to both '{prev[0]}' ({prev[1]}) and '{gc}' ({cn})."
                 )
             seen_alias_target[akey] = (gc, cn)
+    return contract
 
 
 def compile_v4_bundle(
@@ -525,8 +575,10 @@ def compile_v4_bundle(
     """Validate and compile a V4 bundle into fast immutable/in-memory lookup structures."""
     global_cfg_in = bundle.get("globalConfig") or {}
     lex = load_v4_public_lexicon(lexicon_dir or global_cfg_in.get("publicLexiconPath"))
-    validate_v4_bundle(bundle, lexicon=lex)
+    contract = _validate_v4_bundle(bundle, lex)
     digests = compute_bundle_digests(bundle)
+    if contract and contract.lexicon_sha256 != digests.get("lexiconManifestSha256"):
+        raise V4ProfileValidationError("Configured and actual lexicon manifests differ")
 
     global_cfg = deepcopy(global_cfg_in)
     unknown_set = {
@@ -663,6 +715,7 @@ def compile_v4_bundle(
         bindings_by_dataset=bindings_by_ds,
         vocab_by_attr_scope=vocab_by_attr_scope,
         approved_groups=approved_groups,
+        visual_contract=contract,
         lexicon=lex,
         compiled_route=compiled_route,
         vocab_aliases_by_group=vocab_aliases_by_group,
@@ -723,10 +776,22 @@ def import_v4_bundle_to_store(
         for b in (bundle.get("bindings") or [])
         if str(b.get("datasetName") or "").strip()
     }
+    # M2-backed jobs skip seeding the alias ledger. Keep the extraction
+    # vocabulary reproducible independently of that storage optimization.
+    global_cfg_imp = bundle.get("globalConfig") or {}
+    lex_path_imp = global_cfg_imp.get("publicLexiconPath")
+    lex_for_import = load_v4_public_lexicon(str(lex_path_imp)) if lex_path_imp else None
+    unseeded = {}
+    if bundle.get("schemaVersion") == "v4.2" and not import_vocab and bundle.get("vocabGroups"):
+        if bundle["vocabGroups"] == lex_for_import.export_vocab_groups():
+            unseeded["vocabFromLexicon"] = True
+        else:
+            unseeded["unseededVocabGroups"] = bundle["vocabGroups"]
     for a in root_attrs:
         pcfg = a.setdefault("parseConfig", {})
         if isinstance(pcfg.get("routeConfig"), dict) or (a.get("groupingConfig") or {}).get("archetype") == "route":
             pcfg["_v4Meta"] = {
+                **unseeded,
                 "schemaVersion": str(bundle.get("schemaVersion") or "v4.1"),
                 "globalConfig": deepcopy(bundle.get("globalConfig") or {}),
                 "fieldContractsByDataset": bindings_contracts,
@@ -738,13 +803,6 @@ def import_v4_bundle_to_store(
                 ],
             }
         store.upsert_attribute(pid, _store_attr_payload(root_nid, a))
-
-    # Resolve public lexicon once so route anchor groups (e.g. category) and vocab groups carry target_concept_id
-    lex_for_import = None
-    global_cfg_imp = bundle.get("globalConfig") or {}
-    lex_path_imp = global_cfg_imp.get("publicLexiconPath")
-    if lex_path_imp:
-        lex_for_import = load_v4_public_lexicon(str(lex_path_imp))
 
     # Create child tree nodes & upsert branch-specific attributes
     branch_node_ids: dict[str, str] = {}
@@ -764,7 +822,7 @@ def import_v4_bundle_to_store(
             new_group_canonical_name=cname,
             disabled_attr_codes=list(b.get("disabledAttrCodes") or []),
             sort_order=int(b.get("sortOrder", 0)),
-            enabled=True,
+            enabled=bundle.get("schemaVersion") != "v4.2" or b.get("enabled", True),
             target_concept_id=route_target_cid,
             value_type="concept" if route_target_cid else None,
         )
@@ -885,7 +943,7 @@ def _read_profile_bundle(conn, profile_id):
     attrs_rows = [
         dict(r)
         for r in conn.execute(
-            "SELECT * FROM pi_attributes WHERE profile_id = ? AND enabled = 1 ORDER BY sort_order ASC, code ASC",
+            "SELECT * FROM pi_attributes WHERE profile_id = ? ORDER BY sort_order ASC, code ASC",
             (profile_id,),
         ).fetchall()
     ]
@@ -940,7 +998,15 @@ def _read_profile_bundle(conn, profile_id):
         }
 
     attrs_by_node: dict[str, list[dict[str, Any]]] = {}
+    # A disabled child definition masks an inherited slot. Dropping the row
+    # would silently re-enable the parent when the snapshot is restored.
+    include_disabled = any(
+        (json.loads(row["parse_config_json"] or "{}").get("_v4Meta") or {}).get("schemaVersion") == "v4.2"
+        for row in attrs_rows if row["node_id"] == root_nid and row["enabled"]
+    )
     for row in attrs_rows:
+        if not include_disabled and not row["enabled"]:
+            continue
         attrs_by_node.setdefault(str(row.get("node_id") or root_nid), []).append(_row_to_attr(row))
 
     root_attrs = attrs_by_node.get(root_nid, [])
@@ -970,6 +1036,7 @@ def _read_profile_bundle(conn, profile_id):
                 "routeCanonicalName": cname,
                 "sortOrder": int(n.get("sort_order") or 0),
                 "terminal": cname in terminal_set,
+                **({"enabled": False} if include_disabled and not n.get("enabled") else {}),
                 "disabledAttrCodes": json.loads(n.get("disabled_attr_codes_json") or "[]"),
                 "attributes": attrs_by_node.get(nid, []),
             }
@@ -1030,6 +1097,11 @@ def _read_profile_bundle(conn, profile_id):
     }
     if v4_meta.get("digests"):
         bundle["publishedDigests"] = deepcopy(v4_meta["digests"])
+    if v4_meta.get("vocabFromLexicon"):
+        lexicon = load_v4_public_lexicon(bundle["globalConfig"]["publicLexiconPath"])
+        bundle["vocabGroups"] = lexicon.export_vocab_groups()
+    elif "unseededVocabGroups" in v4_meta:
+        bundle["vocabGroups"] = v4_meta["unseededVocabGroups"]
     return bundle
 
 

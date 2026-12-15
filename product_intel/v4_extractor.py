@@ -44,6 +44,7 @@ from product_intel.v4_parsers import (
 )
 from product_intel.v4_profile import CompiledBranch, CompiledV4Profile
 from product_intel.v4_router import format_listing_for_prompt
+from product_intel.v4_visual_admission import VisualTextEvidence
 
 
 _BRAND_RESOLVE_POLICY = compile_lexicon_policy(
@@ -1506,6 +1507,13 @@ def _parse_slot_value(
         compiled_parse=compiled_parse,
         use_lexicon_suffixes=use_lex_sfxs,
     )
+    # A dedicated key is itself the negative-evidence context. A bare
+    # negative in descriptive text still needs the normal span checks.
+    if (compiled.visual_contract and from_structured and compiled_parse
+            and res.get("warning") == "unbacked_negative_value"
+            and normalize_alias_key(str(raw_val)) in compiled_parse.allow_negative_values
+            and compiled.lexicon.lookup(code, raw_val, category=branch_cat).matched):
+        res = {"status": "ok", "value": nfkc_clean(raw_val)}
     if res["status"] != "ok" or not res.get("value"):
         return {"status": "missing", "value": None, "values": [], "parsedValue": None, "warning": res.get("warning")}
     if is_unknown_value(
@@ -2308,6 +2316,13 @@ async def extract_branch_attributes_v4(
         }
 
     raw_item = record.get("item") if isinstance(record.get("item"), dict) else None
+    visual = None
+    if compiled.visual_contract:
+        contracts = (binding or {}).get("fieldContracts") or {}
+        descriptive = set(contracts.get("descriptiveTextFields", ())) | set(contracts.get("labeledTextFields", ()))
+        visual = VisualTextEvidence(compiled, branch, field_texts, descriptive, _fold_fn_for(compiled))
+        if raw_item is not None:
+            raw_item = {k: v for k, v in raw_item.items() if k in field_texts}
     candidates, consumed_fields, rejected_struct_fields = _extract_structured_candidates(
         compiled, branch, raw_item, field_texts, nested_kv, binding
     )
@@ -2517,6 +2532,8 @@ async def extract_branch_attributes_v4(
                     source_field=src_field,
                     compiled_parse=cp,
                 )
+                if visual and code in visual.rules and raw_val is not None and parsed_single["status"] != "ok":
+                    visual.model_candidate(code, src_field, span, parsed_single.get("warning"))
                 if parsed_single["status"] == "unverifiable":
                     grounded_u, matched_u, _, _ = verify_span_in_fields(
                         span or str(raw_val or ""), src_field, field_texts, allow_fallback=True, fold_fn=fold_fn
@@ -2535,6 +2552,8 @@ async def extract_branch_attributes_v4(
                     )
                     if not grounded:
                         _bump_span(code, "rejected")
+                        if visual:
+                            visual.note(code, "ungrounded", g_reason, src_field)
                         audit_warnings.append({"attr": code, "reason": g_reason, "span": span, "sourceField": src_field, "value": raw_val})
                     elif not _value_consistent_with_span(
                         str(parsed_single["value"]),
@@ -2547,6 +2566,8 @@ async def extract_branch_attributes_v4(
                         compiled_parse=cp,
                     ):
                         _bump_span(code, "rejected")
+                        if visual:
+                            visual.rejected(code, matched_field or src_field, span, "value_inconsistent_with_span")
                         audit_warnings.append({"attr": code, "reason": "value_inconsistent_with_span", "span": span, "value": parsed_single["value"]})
                     else:
                         # If span itself contains an unverifiable slash range/pattern, mark unverifiable instead of truncating!
@@ -3137,6 +3158,16 @@ async def extract_branch_attributes_v4(
 
     # Pre-pass 1.9: enforce part/local-context and cross-attribute span guards BEFORE derivation & fallback scans
     # so rejected text slots never pollute derived slots and allow fallback scans to recover valid evidence.
+    def _reject_slot(code, slot, reason):
+        if visual:
+            visual.rejected(code, slot.get("sourceField", ""), slot.get("span", ""), reason)
+        return _make_missing_slot(code, reason=reason)
+
+    def _visual_exception(code, slot):
+        if visual and code in visual.rules and slot.get("source") in ("structured", "text"):
+            return visual.exception(code, slot.get("sourceField", ""), slot.get("span") or slot.get("rawValue"))
+        return None
+
     for attr in branch.effective_attrs:
         code = str(attr["code"])
         slot = final_attrs.get(code)
@@ -3154,9 +3185,11 @@ async def extract_branch_attributes_v4(
             compiled_parse=cp,
             folded_all_listing=folded_all_listing,
         )
+        if ok_ctx and (exception := _visual_exception(code, slot)):
+            ok_ctx, ctx_reason = False, exception
         if not ok_ctx:
             audit_warnings.append({"attr": code, "reason": ctx_reason, "value": slot.get("value"), "span": slot.get("span")})
-            final_attrs[code] = _make_missing_slot(code, reason=ctx_reason)
+            final_attrs[code] = _reject_slot(code, slot, ctx_reason)
     for attr in branch.effective_attrs:
         code = str(attr["code"])
         slot = final_attrs.get(code)
@@ -3168,14 +3201,14 @@ async def extract_branch_attributes_v4(
         )
         if not ok_xspan:
             audit_warnings.append({"attr": code, "reason": xspan_reason, "value": slot.get("value"), "span": slot.get("span")})
-            final_attrs[code] = _make_missing_slot(code, reason=xspan_reason)
+            final_attrs[code] = _reject_slot(code, slot, xspan_reason)
             continue
         ok_scope, scope_reason = _check_scope_attr_span_guard(
             code, slot, attr, compiled, branch, field_texts, final_attrs, binding, brand_cid, fold_fn=fold_fn
         )
         if not ok_scope:
             audit_warnings.append({"attr": code, "reason": scope_reason, "value": slot.get("value"), "span": slot.get("span")})
-            final_attrs[code] = _make_missing_slot(code, reason=scope_reason)
+            final_attrs[code] = _reject_slot(code, slot, scope_reason)
 
     def _run_derivations_and_coarse_canon() -> None:
         folded_all_txt = folded_all_listing
@@ -5068,27 +5101,31 @@ async def extract_branch_attributes_v4(
         ok_ctx, ctx_reason = _check_part_and_local_context(
             code, slot, attr, field_texts, all_listing_text, text_ctx_fields, fold_fn=fold_fn, compiled_parse=cp, folded_all_listing=folded_all_listing
         )
+        if ok_ctx and (exception := _visual_exception(code, slot)):
+            ok_ctx, ctx_reason = False, exception
         if not ok_ctx:
             audit_warnings.append({"attr": code, "reason": ctx_reason, "value": slot.get("value"), "span": slot.get("span")})
-            final_attrs[code] = _make_missing_slot(code, reason=ctx_reason)
+            final_attrs[code] = _reject_slot(code, slot, ctx_reason)
             continue
         ok_xspan, xspan_reason = _check_cross_attr_span_exclusion(slot, attr, final_attrs, field_texts, fold_fn=fold_fn, compiled_parse=cp)
         if not ok_xspan:
             audit_warnings.append({"attr": code, "reason": xspan_reason, "value": slot.get("value"), "span": slot.get("span")})
-            final_attrs[code] = _make_missing_slot(code, reason=xspan_reason)
+            final_attrs[code] = _reject_slot(code, slot, xspan_reason)
             continue
         ok_scope, scope_reason = _check_scope_attr_span_guard(
             code, slot, attr, compiled, branch, field_texts, final_attrs, binding, brand_cid, fold_fn=fold_fn
         )
         if not ok_scope:
             audit_warnings.append({"attr": code, "reason": scope_reason, "value": slot.get("value"), "span": slot.get("span")})
-            final_attrs[code] = _make_missing_slot(code, reason=scope_reason)
+            final_attrs[code] = _reject_slot(code, slot, scope_reason)
             continue
         slot_oovs: list[dict[str, Any]] = []
         norm_slot = _normalize_slot_with_lexicon(
             compiled, branch_cat, attr, slot, brand_cid=brand_cid, compiled_parse=cp, oov_out=slot_oovs
         )
         if norm_slot.get("status") != "ok":
+            if visual:
+                visual.rejected(code, slot.get("sourceField", ""), slot.get("span", ""), norm_slot.get("abstainReason"))
             # If a text/refined value failed lexicon normalization, fall back to a valid structured candidate when available
             cand_fb = candidates.get(code)
             if cand_fb and slot.get("source") != "structured" and cand_fb.get("status") == "ok":
@@ -5288,5 +5325,6 @@ async def extract_branch_attributes_v4(
             "unconsumedText": unconsumed,
             "llm9b": llm_trace,
             "auditWarnings": audit_warnings,
+            **({"visualEvidence": visual.finish(final_attrs, oov_evidences)} if visual else {}),
         },
     }

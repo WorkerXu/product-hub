@@ -32,6 +32,8 @@ from product_intel.v4_ledger import DEFAULT_MAX_CHUNK_SIZE, build_v4_item_key, c
 from product_intel.v4_m2_release import CompiledM2Release
 from product_intel.v4_profile import CompiledV4Profile
 from product_intel.v4_router import extract_record_fields, route_record_v4
+from product_intel.v4_visual_admission import plan_visual_admission
+from product_intel.v4_visual_config import validate_visual_release
 
 
 class _InjectedFaultAbort(Exception):
@@ -55,6 +57,7 @@ def _compact_v4_semantic_result(res: dict[str, Any]) -> dict[str, Any]:
         "errorType": res.get("errorType"),
         "failedStep": res.get("failedStep"),
         "routeMethod": route_trace.get("method"),
+        **({"visual": res["trace"]["visual"]} if "visual" in (res.get("trace") or {}) else {}),
         "imageNote": ((route_trace.get("trace") or {}).get("imageNote") if isinstance(route_trace.get("trace"), dict) else None),
         "imageProcessedSha256": (
             (route_trace.get("trace") or {}).get("imageProcessedSha256")
@@ -130,6 +133,7 @@ async def _extract_single_v4_m1(
     fault_controller: V4FaultController | None = None,
     strict_image_faults: bool = False,
     capture_m1_semantic_digest: bool = False,
+    planning_release: CompiledM2Release | None = None,
 ) -> dict[str, Any]:
     """Run M1 routing + structured/text extraction without persisting to SQLite.
 
@@ -144,6 +148,8 @@ async def _extract_single_v4_m1(
         }
     """
     t0 = time.perf_counter()
+    if compiled.visual_contract:
+        validate_visual_release(compiled.visual_contract, planning_release)
     record_id = _first_non_empty_str(record, ("recordId", "id", "record_id"))
     source_dataset = _first_non_empty_str(record, ("sourceDataset", "datasetName", "dataset_name", "source_dataset"))
     source_revision = _first_non_empty_str(record, ("sourceRevision", "source_revision")) or None
@@ -246,15 +252,27 @@ async def _extract_single_v4_m1(
         }
 
     def _pack(res_obj: dict[str, Any]) -> dict[str, Any]:
-        m1_dg = sha256_json(_compact_v4_semantic_result(res_obj)) if capture_m1_semantic_digest else None
-        return {
+        entry = {
             "result": res_obj,
             "fieldTexts": field_texts,
             "images": images,
             "binding": binding,
             "sourceRevision": source_revision,
-            "m1SemanticDigest": m1_dg,
+            "m1SemanticDigest": None,
         }
+        if compiled.visual_contract:
+            plan, projection, cpu_ns = plan_visual_admission(compiled, planning_release, res_obj, field_texts, binding)
+            res_obj["trace"]["visual"] = plan
+            entry["earlyGroupingCpuNs"] = cpu_ns
+            if projection is not None:
+                entry["textProjection"] = projection
+                entry["projectionKey"] = _projection_key(compiled, planning_release, entry)
+            res_obj["latencyMs"] = round((time.perf_counter() - t0) * 1000, 2)
+            if projection is not None:
+                projection["latencyMs"] = res_obj["latencyMs"]
+        if capture_m1_semantic_digest:
+            entry["m1SemanticDigest"] = sha256_json(_compact_v4_semantic_result(res_obj))
+        return entry
 
     fault_cm: Any = fault_record_scope(record_id, fault_controller) if fault_controller is not None else nullcontext()
 
@@ -364,10 +382,11 @@ async def _extract_single_v4_m1(
                 }
 
                 # Record pre-M2 M1 semantic result into v2 replay bundle (per M2 design §7.1)
+                entry = _pack(result)
                 if replay_ctx is not None and bundle is not None and bundle.mode == "record":
                     bundle.commit_record(replay_ctx, semantic_result=_compact_v4_semantic_result(result))
 
-                return _pack(result)
+                return entry
 
             except (ReplayError, ModelReplayMissError):
                 raise
@@ -381,11 +400,28 @@ async def _extract_single_v4_m1(
                 ):
                     raise _InjectedFaultAbort(exc) from exc
                 failed_result = _build_failed_result(exc)
+                entry = _pack(failed_result)
                 if replay_ctx is not None and bundle is not None and bundle.mode == "record":
                     bundle.commit_record(replay_ctx, semantic_result=_compact_v4_semantic_result(failed_result))
-                return _pack(failed_result)
+                return entry
     except _InjectedFaultAbort as abort_exc:
         return _pack(_build_failed_result(abort_exc.cause))
+
+
+def _projection_key(compiled, release, entry):
+    result = entry["result"]
+    return sha256_json([
+        compiled.digests["bundleDigest"], compiled.visual_contract.digest, release.release_digest,
+        result["recordId"], result["sourceDataset"], result["contentHash"], result["category"],
+        result["attributes"], result["oovEvidences"], list(entry["fieldTexts"].items()), entry["binding"],
+    ])
+
+
+def _check_visual_run(compiled, release, persist):
+    if compiled.visual_contract:
+        validate_visual_release(compiled.visual_contract, release)
+        if persist:
+            raise ValueError("v4.2 admission is a dry run until visual execution and persistence are available")
 
 
 def finalize_and_persist_v4_chunk(
@@ -407,6 +443,7 @@ def finalize_and_persist_v4_chunk(
     and dry-run (`persist_result=False`, which computes the exact same logical group codes
     without writing to SQLite).
     """
+    _check_visual_run(compiled, m2_release, persist_result)
     if checkpoint is not None:
         if not persist_result or store is None:
             raise ValueError("A checkpoint requires durable persistence")
@@ -419,9 +456,13 @@ def finalize_and_persist_v4_chunk(
     final_results: list[dict[str, Any]] = []
 
     t_grp_cpu0 = time.process_time()
+    early_ms = sum(ent.get("earlyGroupingCpuNs", 0) for ent in extracted_entries) / 1_000_000
     for ent in extracted_entries:
         res = ent["result"]
-        if m2_release is not None:
+        if (compiled.visual_contract and ent.get("textProjection") is not None
+                and ent["projectionKey"] == _projection_key(compiled, m2_release, ent)):
+            res = ent["textProjection"]
+        elif m2_release is not None:
             res = apply_v4_m2_grouping(
                 compiled=compiled,
                 m2_release=m2_release,
@@ -447,7 +488,7 @@ def finalize_and_persist_v4_chunk(
             }
         )
         final_results.append(res)
-    grouping_cpu_ms = round((time.process_time() - t_grp_cpu0) * 1000.0, 3)
+    grouping_cpu_ms = round((time.process_time() - t_grp_cpu0) * 1000.0 + early_ms, 3)
 
     ledger_stats: dict[str, Any] = {
         "committedItems": 0,
@@ -474,10 +515,11 @@ def finalize_and_persist_v4_chunk(
         )
 
     gl_wall_ms = round((time.perf_counter() - t_gl_wall0) * 1000.0, 3)
-    gl_cpu_ms = round((time.process_time() - t_gl_cpu0) * 1000.0, 3)
+    gl_cpu_ms = round((time.process_time() - t_gl_cpu0) * 1000.0 + early_ms, 3)
 
     stats = {
         **ledger_stats,
+        **({"earlyGroupingCpuMs": round(early_ms, 3)} if compiled.visual_contract else {}),
         "groupingCpuMs": grouping_cpu_ms,
         "groupingAndLedgerWallMs": gl_wall_ms,
         "groupingAndLedgerCpuMs": gl_cpu_ms,
@@ -512,8 +554,10 @@ async def run_single_v4(
     seed_declared_groups: bool = False,
 ) -> dict[str, Any]:
     """Run V4 single-record path: M1 route & extract -> unified M2 grouping & ledger writer."""
+    _check_visual_run(compiled, m2_release, persist_result)
     ent = await _extract_single_v4_m1(
         compiled=compiled,
+        planning_release=m2_release,
         record=record,
         model_client=model_client,
         http_client=http_client,
@@ -557,6 +601,7 @@ async def run_batch_v4(
     defer_wal_checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Run V4 extraction across a batch of records, then apply unified M2 grouping & chunk ledger commit."""
+    _check_visual_run(compiled, m2_release, persist_result)
     if getattr(model_client, "replay_bundle", None) is not None:
         seen_ids: set[str] = set()
         for idx, rec in enumerate(records):
@@ -581,6 +626,7 @@ async def run_batch_v4(
         tasks = [
             _extract_single_v4_m1(
                 compiled=compiled,
+                planning_release=m2_release,
                 record=rec,
                 model_client=model_client,
                 http_client=None,
@@ -607,6 +653,7 @@ async def run_batch_v4(
             tasks = [
                 _extract_single_v4_m1(
                     compiled=compiled,
+                    planning_release=m2_release,
                     record=rec,
                     model_client=model_client,
                     http_client=http_client,
@@ -701,7 +748,7 @@ async def run_batch_v4(
             "wallMs": wall_ms,
             "cpuMs": cpu_ms,
             "extractWallMs": extract_wall_ms,
-            "extractCpuMs": extract_cpu_ms,
+            "extractCpuMs": round(max(0, extract_cpu_ms - gl_stats.get("earlyGroupingCpuMs", 0)), 3),
             "groupingCpuMs": gl_stats["groupingCpuMs"],
             "ledgerCommitWallMs": gl_stats["ledgerCommitWallMs"],
             "ledgerCommitCpuMs": gl_stats["ledgerCommitCpuMs"],

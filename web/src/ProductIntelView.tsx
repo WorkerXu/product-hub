@@ -218,6 +218,7 @@ interface SubFieldDraft {
 }
 
 interface AttrFormDraft {
+  original?: PiAttributeDef;
   id?: string;
   nodeId?: string;
   adoptDiscoveryId?: string;
@@ -323,6 +324,7 @@ function attrToDraft(attr: PiAttributeDef, overrideNodeId?: string): AttrFormDra
 
   return {
     id: overrideNodeId ? undefined : attr.id,
+    original: attr,
     nodeId: overrideNodeId || attr.nodeId || undefined,
     isOverride: Boolean(overrideNodeId),
     code: attr.code,
@@ -362,7 +364,36 @@ function attrToDraft(attr: PiAttributeDef, overrideNodeId?: string): AttrFormDra
   };
 }
 
+function hasVisualContract(draft: AttrFormDraft): boolean {
+  const attr = draft.original;
+  return Boolean(attr?.imageConfig?.byCategory || attr?.imageConfig?.textEvidence ||
+    attr?.parseConfig?._v4Meta?.schemaVersion === "v4.2");
+}
+
 function buildAttributePayload(draft: AttrFormDraft): Record<string, unknown> {
+  const payload = serializeAttributeForm(draft);
+  const original = draft.original;
+  if (!original?.groupingConfig?.archetype) return payload;
+
+  // V4 owns additional rules and route metadata. Apply only edits to the
+  // fields represented by the form, including explicit removals.
+  const before = serializeAttributeForm(attrToDraft(original));
+  for (const key of ["parseConfig", "imageConfig", "groupingConfig"] as const) {
+    const merged = { ...original[key] };
+    for (const field of new Set([...Object.keys(before[key]), ...Object.keys(payload[key])])) {
+      if (JSON.stringify(before[key][field]) === JSON.stringify(payload[key][field])) continue;
+      if (field in payload[key]) merged[field] = payload[key][field];
+      else delete merged[field];
+    }
+    payload[key] = merged;
+  }
+  if (payload.extractionStrategy === original.extractionStrategy) {
+    return { ...payload, groupingMode: original.groupingMode };
+  }
+  return payload;
+}
+
+function serializeAttributeForm(draft: AttrFormDraft) {
   const parseConfig: Record<string, unknown> = {};
   const parseUnitConversions = () => {
     const raw = draft.unitConversionsText.trim();
@@ -4364,7 +4395,7 @@ export function ProductIntelView({
                     ))}
                   </StudioSelect>
                 </div>
-                {attrModal.imagePolicy !== "never" && (
+                {attrModal.imagePolicy !== "never" && !hasVisualContract(attrModal) && (
                   <div className="pi-field">
                     <label>视觉提示</label>
                     <input
@@ -4376,7 +4407,7 @@ export function ProductIntelView({
                   </div>
                 )}
               </div>
-              {attrModal.imagePolicy !== "never" && (
+              {attrModal.imagePolicy !== "never" && !hasVisualContract(attrModal) && (
                 <div className="pi-inline-toggles" style={{ marginTop: 8 }}>
                   <label className="pi-switch-label">
                     <span>需要 OCR 高像素预算</span>

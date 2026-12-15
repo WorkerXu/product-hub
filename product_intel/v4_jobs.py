@@ -70,9 +70,27 @@ def extraction_config(compiled, *, models, request, images):
             return [public_options(v) for v in value]
         return value
 
-    return dict(profileVersion=compiled.profile_version, digests=compiled.digests,
-                engine=compiled.schema_version, models=public_options(models),
-                request=public_options(request), images=images)
+    config = dict(profileVersion=compiled.profile_version, digests=compiled.digests,
+                  engine=compiled.schema_version, models=public_options(models),
+                  request=public_options(request), images=images)
+    if compiled.visual_contract:
+        from .v4_extractor import build_v4_text_extract_prompt_and_schema
+        from .v4_router import build_v4_route_prompt_and_schema
+
+        # Freeze admission separately from the later image execution protocol.
+        # The release belongs in each plan, never in the item input identity.
+        config.update(
+            visualContractDigest=compiled.visual_contract.digest,
+            visualCompletion=dict(version=compiled.visual_contract.version, stage="admission",
+                                  pixelParams=dict(compiled.pixel_params)),
+            fieldContractsDigest=digest(compiled.bindings_by_dataset),
+            routeTemplateDigest=digest(build_v4_route_prompt_and_schema(compiled)),
+            textTemplateDigests={
+                cat: digest(build_v4_text_extract_prompt_and_schema(branch, branch.effective_attrs))
+                for cat, branch in compiled.branches_by_category.items() if branch.effective_attrs
+            },
+        )
+    return config
 
 
 def check_scope(conn, scope, *, automatic=False):
