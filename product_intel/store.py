@@ -1912,6 +1912,22 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
 
             value_type = str(data.get("valueType") or (existing["value_type"] if existing is not None else "text"))
 
+            # Older attribute clients submit only their own form controls.
+            # Preserve declarative V4 rules (including the root snapshot) on
+            # partial edits. Full definitions can still replace individual rules.
+            if existing is not None and _json_loads(existing["grouping_config_json"], {}).get("archetype"):
+                data = dict(data)
+                for key, column in (("parseConfig", "parse_config_json"), ("imageConfig", "image_config_json"),
+                                    ("groupingConfig", "grouping_config_json")):
+                    if data.get(key) is not None:
+                        previous = _json_loads(existing[column], {})
+                        # JSON.stringify writes integral floats as integers. Reuse
+                        # unchanged subtrees so signed snapshot digests survive.
+                        for name, value in data[key].items():
+                            if name not in previous or previous[name] != value:
+                                previous[name] = value
+                        data[key] = previous
+
             has_explicit_strategy = "extractionStrategy" in data and data.get("extractionStrategy") is not None
             has_explicit_legacy = "groupingMode" in data and data.get("groupingMode") is not None
 

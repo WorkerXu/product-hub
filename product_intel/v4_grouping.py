@@ -32,6 +32,7 @@ from decimal import Decimal
 import re
 from typing import Any, Mapping
 
+from product_intel.parsers import normalize_alias_key
 from product_intel.v4_m2_release import (
     CompiledApprovedRule,
     CompiledM2Release,
@@ -559,6 +560,8 @@ def _scan_approved_rules_in_fields(
     text_ctx_fields: set[str] | frozenset[str],
     compiled_parse: Any = None,
     extracted_attrs: Mapping[str, Any] | None = None,
+    visual_evidence=None,
+    rule_conflicts: dict[str, list[str]] | None = None,
 ) -> tuple[CompiledApprovedRule, str, str, list[int]] | None:
     """Scan bound primary fields for exact approved rule surfaces (longest-first, non-overlapping).
 
@@ -768,6 +771,8 @@ def _scan_approved_rules_in_fields(
                             compiled_parse=compiled_parse,
                             folded_all_listing=folded_all_listing,
                         )
+                        if ok_ctx and visual_evidence is not None:
+                            ok_ctx = not visual_evidence.excludes_span(fold_fn(fk), fold_fn(raw_ft), fold_fn(verbatim))
                         if ok_ctx:
                             # Check adjacent protected token guard on specific/composite attributes
                             window_start = max(0, o_start - 8)
@@ -796,6 +801,8 @@ def _scan_approved_rules_in_fields(
     top_hits = [h for h in valid_hits if h[0] == top_prio]
     distinct_targets = {h[2].target_concept_id for h in top_hits}
     if len(distinct_targets) > 1:
+        if rule_conflicts is not None:
+            rule_conflicts[code] = sorted({h[2].rule_id for h in top_hits})
         return None
 
     _, _, best_rule, best_fk, best_verbatim, best_span_cp = top_hits[0]
@@ -952,7 +959,7 @@ def iter_multi_atoms(slot):
             yield str(raw).strip(), data.get("sourceField") or slot.get("sourceField") or ""
 
 
-def apply_v4_m2_grouping(
+def project_v4_text(
     *,
     compiled: CompiledV4Profile,
     m2_release: CompiledM2Release,
@@ -1009,6 +1016,9 @@ def apply_v4_m2_grouping(
     groups_out: dict[str, Any] = {}
     resolved_parent_ids: dict[str, str] = {}
     m2_rule_filled_attrs: list[str] = []
+    visual_rules = ({s.code: s.evidence for s in compiled.visual_contract.branches.get(category, ())}
+                    if compiled.visual_contract else {})
+    rule_conflicts: dict[str, list[str]] = {}
 
     # Track whether the release uses a different lexicon version/manifest than M1 (e.g. 3.0.8 vs 3.0.7)
     lexicon_changed = (
@@ -1029,6 +1039,10 @@ def apply_v4_m2_grouping(
         fields: list[str] = []
         seen: set[str] = set()
         extra_contract_fields: list[str] = []
+        if attr["code"] in visual_rules:
+            labels = visual_rules[attr["code"]].labels
+            extra_contract_fields.extend([*labeled_fields, "text"])
+            extra_contract_fields.extend(k for k in field_texts if normalize_alias_key(k.rsplit(".", 1)[-1]) in labels)
         if str(attr.get("code") or "") == "series":
             extra_contract_fields.extend(str(f) for f in (contracts.get("seriesFields") or []) if str(f))
         for f in (
@@ -1747,6 +1761,9 @@ def apply_v4_m2_grouping(
                 oov_rule_hits.sort(key=lambda x: (x[0], -len(x[1].normalized_surface), x[1].rule_id))
                 top_p = oov_rule_hits[0][0]
                 top_targets = {h[1].target_concept_id for h in oov_rule_hits if h[0] == top_p}
+                if len(top_targets) > 1 and code in visual_rules:
+                    rule_conflicts[code] = sorted({h[1].rule_id for h in oov_rule_hits if h[0] == top_p})
+                    continue
                 if len(top_targets) == 1:
                     _, matched_rule, win_ev = oov_rule_hits[0]
                     matched_field = str(win_ev.get("sourceField") or "")
@@ -1771,6 +1788,8 @@ def apply_v4_m2_grouping(
                     text_ctx_fields=text_ctx_fields,
                     compiled_parse=cp,
                     extracted_attrs={**raw_attrs, **attrs_out},
+                    visual_evidence=visual_rules.get(code),
+                    rule_conflicts=rule_conflicts if code in visual_rules else None,
                 )
                 if scan_hit is not None:
                     matched_rule, matched_field, matched_span, _span_cp = scan_hit
@@ -1972,4 +1991,20 @@ def apply_v4_m2_grouping(
     out["m2ReleaseId"] = m2_release.release_id
     out["m2ReleaseDigest"] = m2_release.release_digest
     out["m2RuleFilledAttrs"] = m2_rule_filled_attrs
+    if rule_conflicts:
+        out["m2RuleConflicts"] = rule_conflicts
     return out
+
+
+def apply_v4_m2_grouping(
+    *,
+    compiled: CompiledV4Profile,
+    m2_release: CompiledM2Release,
+    item_result: dict[str, Any],
+    field_texts: Mapping[str, str],
+    binding: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return project_v4_text(
+        compiled=compiled, m2_release=m2_release, item_result=item_result,
+        field_texts=field_texts, binding=binding,
+    )

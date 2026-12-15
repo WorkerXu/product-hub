@@ -134,6 +134,7 @@ class CompiledM2Release:
     allowed_equivalence_exceptions: tuple[tuple[str, str], ...] = ()
     cross_attr_collisions: tuple[Mapping[str, Any], ...] = ()
     r65_rule_sha256: str | None = None
+    visual_binding: tuple[str, str] | None = None
 
     def resolve_concept(self, concept_id: str | None) -> V4ConceptEntry | None:
         rep = self.resolve_representative_concept_id(concept_id)
@@ -1077,7 +1078,10 @@ def compile_m2_release(
         canonical_snapshot["profileConcepts"] = [definitions[k] for k in sorted(definitions)]
     release_digest = _sha256_json(canonical_snapshot)
 
-    return CompiledM2Release(
+    visual = getattr(profile, "visual_contract", None)
+    if visual and "releaseDigest" in release_doc and release_doc["releaseDigest"] != release_digest:
+        raise V4M2ReleaseError("Visual planning release digest mismatch")
+    release = CompiledM2Release(
         release_id=release_id,
         parent_release_id=parent_release_id,
         key_encoding_version=key_encoding_version,
@@ -1103,7 +1107,13 @@ def compile_m2_release(
         allowed_equivalence_exceptions=allowed_exc_sorted,
         cross_attr_collisions=cross_attr_collisions,
         r65_rule_sha256=lex.r65_rule_sha256,
+        visual_binding=(visual.digest, release_digest) if visual else None,
     )
+    if visual:
+        from .v4_visual_config import validate_visual_release
+
+        validate_visual_release(visual, release, compiling=True)
+    return release
 
 
 def load_m2_release(
