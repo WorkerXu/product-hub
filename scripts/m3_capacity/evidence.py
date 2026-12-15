@@ -5,12 +5,12 @@ from collections import Counter, defaultdict
 from contextlib import closing
 
 from product_intel.replay_bundle import ReplayBundle
+from product_intel.v4_attempts import RETRY_ROUNDS
 from product_intel.v4_profile import _expand_branch_effective_attrs
 
 from .source import read, sha
 
 
-RETRY_ROUNDS = 2
 DEBT_QUERY = """SELECT DISTINCT record_id AS id, json_extract(payload_json, '$.reason') AS reason,
     json_extract(payload_json, '$.inputDigest') AS input_digest
     FROM pi_v4_inbox WHERE kind='debt' ORDER BY record_id, reason, input_digest"""
@@ -89,14 +89,25 @@ def visual_demand(planned, service, layers, allowed, bundle_path):
 def exhausted_failures(folder, finish, retries, failures):
     """Only discount known terminal IDs from the *capacity* blocker, never the ledger."""
     manual = []
+    persisted = {r["recordId"]: r for r in finish.get("manual", [])}
     for row in finish["failed"]:
         rid = row["id"]
         attempts = failures.get(rid, [])
-        if retries.get(rid) != set(range(1, RETRY_ROUNDS + 1)) or len(attempts) != RETRY_ROUNDS + 1:
+        if "manual" in finish:
+            # A scan or a callback can supply a redo without a harness retry event.
+            state = persisted.get(rid)
+            if not state or state["failureCount"] != RETRY_ROUNDS + 1:
+                continue
+            attempts = [a for a in attempts if a.get("inputDigest") == state["inputDigest"]]
+        elif retries.get(rid) != set(range(1, RETRY_ROUNDS + 1)):
+            continue  # Older recordings have only explicit retry rounds and archived calls.
+        if len(attempts) != RETRY_ROUNDS + 1 or not attempts[0].get("inputDigest"):
             continue
-        if not attempts[0].get("inputDigest") or len({a.get("inputDigest") for a in attempts}) != 1:
+        if len({a.get("inputDigest") for a in attempts}) != 1:
             continue
-        manual.append(dict(id=rid, input_digest=attempts[0]["inputDigest"], errors=[a["errorType"] for a in attempts]))
+        errors = [a["errorType"] for a in attempts]
+        manual.append(dict(id=rid, input_digest=attempts[0]["inputDigest"], errors=errors,
+                           failure_count=len(attempts), last_error=persisted.get(rid, {}).get("lastError", errors[-1])))
 
     debt = finish["debt"]
     pending = len(finish["failed"]) != len(manual)
@@ -115,7 +126,9 @@ def exhausted_failures(folder, finish, retries, failures):
             pending = True
         for item in items:
             # A moved, unknown or uncommitted position can share a failed ID.
-            if item["reason"] not in ("arrival", "retry", "failed"):
+            if item["reason"] not in ("arrival", "retry", "failed", "difference"):
+                pending = True
+            if item["reason"] == "difference" and not item["input_digest"]:
                 pending = True
             if item["input_digest"] and expected.get(item["id"]) != item["input_digest"]:
                 pending = True

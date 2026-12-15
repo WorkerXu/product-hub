@@ -263,6 +263,7 @@ class DiscoveryAdoptRequest(BaseModel):
 
 class BatchRunItemInput(BaseModel):
     ruleId: str | None = None
+    cacheRefs: list[dict[str, Any]] = Field(default_factory=list)
     expectedImageSha256ByIndex: dict[str, str] | None = None
     recordId: str | None = None
     sourceDataset: str | None = None
@@ -283,6 +284,7 @@ class RunBatchRequest(BaseModel):
 
 class RunSingleRequest(BaseModel):
     profileId: str = Field(min_length=1)
+    cacheRefs: list[dict[str, Any]] = Field(default_factory=list)
     text: str = ""
     item: dict[str, Any] | None = None
     images: list[str] = Field(default_factory=list)

@@ -214,7 +214,8 @@ def advance_stream(conn, run, cursor, now):
     if params["kind"] == "scan" and eof:
         root, scope = params["rootJobId"], params["scope"]
         data = dict(start=params["started"], high=params["high"], end=now, finalJobId=run.job_id,
-                    scanned=cursor["scanned"], differences=cursor["differences"], handoffs=cursor["handoffs"])
+                    scanned=cursor["scanned"], differences=cursor["differences"], handoffs=cursor["handoffs"],
+                    manual=cursor["manual"])
         conn.execute("""INSERT INTO pi_v4_inbox(ticket_id,part_no,profile_id,binding_id,kind,created_at,
             payload_json,stream_key) VALUES(?,0,?,?,'scanned',?,?,?)""",
             (root, run.profile_id, scope["bindingId"], params["started"], encode(data), key))
@@ -252,6 +253,8 @@ def watermarks(store, scope, *, until=None):
             result["debts"] = [dict(r) for r in conn.execute("""SELECT record_id,MIN(created_at) first_seen,
                 COUNT(*) refs,group_concat(DISTINCT json_extract(payload_json,'$.reason')) reasons
                 FROM pi_v4_inbox WHERE stream_key=? AND kind='debt' GROUP BY record_id""", (key,))]
+            result["manual"] = [json.loads(r[0]) for r in conn.execute("""SELECT payload_json FROM pi_v4_inbox
+                WHERE stream_key=? AND kind='manual' ORDER BY created_at,ticket_id""", (key,))]
             return result
         finally:
             conn.rollback()

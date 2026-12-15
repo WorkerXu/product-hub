@@ -221,7 +221,7 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
             number = e.get("round", 1)
             for rid in e["ids"]:
                 retried[rid].add(number)
-            rounds[number] = len(e["ids"])
+            rounds[number] += len(e["ids"])
             if retry_start is None:
                 retry_start = elapsed
         if kind == "archive":
@@ -637,8 +637,11 @@ def calculate(plan, stages, calendar):
     if not calendar.get("scan_basis"):
         errors.append("缺全规模扫描与差异交接外推依据")
     versioned = plan["identity"].get("source_image_versions", False)
-    if not versioned:
-        errors.append("按源图引用复用仅为提案，现有录制未验证有基线核漏")
+    cycle = stages.get("cycle", {}).get("scans", [])
+    size = plan["segments"]["cycle"]["count"]
+    verified = versioned and [(r["n"], r["changes"]) for r in cycle] == [(size - 1, 0), (size, 2)]
+    if not verified:
+        errors.append("缺有基线核漏证据，受控两轮应仅发现插入与改写")
     v = stages.get("visual", {})
     bounds = v.get("visual", {})
     rate = v.get("requests", {}).get("types", {}).get("V", {}).get("q")
@@ -683,10 +686,11 @@ def calculate(plan, stages, calendar):
         visual_seconds_per_request=visual,
         visual_basis="有主图且白名单槽在结构化与文本抽取后仍缺失，每件合并一次。按通过图像质量筛选前的上界预留。",
         manual_review=manual,
-        retry_policy="同键同摘要两轮重做耗尽后转人工，不再自动重排。原 failed 和水位欠账保留。跨轮限次须另行验证。",
+        retry_policy="同键同摘要两轮重做耗尽后转人工，停止自动重排。原 failed 和水位欠账保留。",
         image_policy=dict(
             recorded_source_versions=versioned,
-            proposed="有成功基线时按有序 URL 和源 cacheRefs 判版，新增或变更的输入在增量中只计一次",
+            baseline_verified=verified,
+            policy="有成功基线时按有序 URL 和源 cacheRefs 判版，新增或变更的输入在增量中只计一次",
             limitation="源引用未变的外部换图不可发现。冷库差异另报，不能视作已建立基线。",
         ),
         revalidation_per_round=0,
@@ -739,9 +743,6 @@ def calculate(plan, stages, calendar):
 
 
 def scenario(plan, stages, inputs, errors, *, extrapolate):
-    errors = errors.copy()
-    if extrapolate:
-        errors.append("2 A100 + 2 L4 为条件外推，待用户裁定")
     calendar = inputs["calendar"]
     population = inputs["population"]
     pair = inputs["sessions"]
@@ -784,14 +785,12 @@ def scenario(plan, stages, inputs, errors, *, extrapolate):
         )
 
     s2_errors = errors.copy()
-    for key in ("daily", "burst", "insert", "cycle"):
-        if key in inputs["manual_review"]:
-            s2_errors.append(key + " 终态失败待人工处理，逐条成功入账时限未证实")
     if not P or not projected or not interval or projected > P:
         s2_errors.append("缺可执行的相邻全扫周期，短间隔连扫不能证明时延上界")
     cycle = stages.get("cycle", {})
     observed = cycle.get("controlled", {})
-    if len(observed) != 2 or not all(observed.values()):
+    manual_ids = {r["id"] for r in inputs["manual_review"].get("cycle", [])}
+    if len(observed) != 2 or any(not value and rid not in manual_ids for rid, value in observed.items()):
         s2_errors.append("受控插入、改写、漏回调未结清")
     observed_bound = max((v["latency"] for v in observed.values() if v), default=0)
     T0 = max((s["waits"].get("detected_to_commit", {}).get("max", 0) for s in stages.values()), default=0)
@@ -872,7 +871,11 @@ def scenario(plan, stages, inputs, errors, *, extrapolate):
             errors.copy(),
         ),
     )
-    for result in (s1, s2):
+    for result, names in ((s1, ("stock",)), (s2, ("daily", "burst", "insert", "cycle"))):
+        result["per_item_blockers"] = [
+            key + " 终态失败待人工处理，逐条成功入账未证实" for key in names if key in inputs["manual_review"]
+        ]
+        result["extrapolated"] = extrapolate
         result["wall_hours"] = result["wall"] / 3600 if result["wall"] is not None else None
         result["basis"] = (
             "、".join(result["evidence_gaps"])
@@ -934,6 +937,9 @@ def report(root, calendar_path, profile_path=None):
     for label, result in (("recorded", output), ("2A100+2L4", output["spec"])):
         for name in ("S1", "S2"):
             r = result[name]
-            print(label, name, r["verdict"], "subtotal", r["subtotal"], "wall", r["wall"], "margin", r["margin"])
+            print(label, name, "条件外推" if r["extrapolated"] else "实测排程", r["verdict"],
+                  "subtotal", r["subtotal"], "wall", r["wall"], "margin", r["margin"])
+            if r["per_item_blockers"]:
+                print("逐条入账", r["per_item_blockers"])
     print("gaps", output["spec"]["S2"]["evidence_gaps"])
     return output

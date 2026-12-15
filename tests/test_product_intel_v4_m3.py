@@ -323,7 +323,7 @@ def reopen_block(store, run):
     return release, block((store, source), run)
 
 
-def crash_writer(path, pipe, run, point):
+def crash_writer(path, pipe, run, point, failed=()):
     store = ProductIntelStore(path)
     release, cp = reopen_block(store, run)
     writer = store.get_v4_writer_conn()
@@ -342,10 +342,8 @@ def crash_writer(path, pipe, run, point):
     writer.set_trace_callback(trace)
     if point == "ack":
         store.record_v4_chunk_committed = lambda: barrier(pipe, point)
-    if point == "job":
-        submit(store, release, cp, inject_error_hook=lambda conn: barrier(pipe, point))
-    else:
-        submit(store, release, cp)
+    hook = (lambda conn: barrier(pipe, point)) if point == "job" else None
+    submit(store, release, cp, entries(cp, failed=failed), inject_error_hook=hook)
 
 
 def kill_at(proc, pipe, point):
@@ -746,7 +744,7 @@ def test_maintenance_reprojection_preserves_last_failure(env):
     audit(store, scope["profileId"])
 
 
-def test_empty_scan_duplicate_round_and_mutable_images(env):
+def test_empty_scan_duplicate_round_and_ordered_images(env):
     store, source, scope, config, release = env
     assert windows.watermarks(store, scope)["unknown"][0] is None
     assert finish_job(env, start(env, kind="scan"))["scanned"] == 0
@@ -762,8 +760,113 @@ def test_empty_scan_duplicate_round_and_mutable_images(env):
     assert windows.watermarks(store, scope)["processed"]["high"] == "i0000"
     config = dict(config, images=True)
     records = [dict(id="images", images=["url1", "url2"], expectedImageSha256ByIndex={"0": "sha"})]
-    for _ in range(2):
+    for expected in ("ok", "cached"):
         ticket = jobs.freeze_manifest(store, scope, records, config)
         run = jobs.claim(store, ticket, config)
         result = submit(store, release, block(env, run))
-        assert result["committedItems"] == 1 and result["outcomes"] == ["ok"]
+        assert result["committedItems"] == int(expected == "ok") and result["outcomes"] == [expected]
+
+
+def test_image_baseline_scan_and_incremental_intake(env):
+    store, source, scope, config, release = env
+    config["images"] = True
+    populate(source, 5)
+    urls = ["https://fixture.invalid/a", "https://fixture.invalid/b"]
+    with closing(source._connect()) as db, db:
+        db.execute("UPDATE emitted_records SET payload_json=?,cache_refs_json=?",
+                   (json.dumps(dict(title="A", image_url=urls)), '[{"key":"a"}]'))
+    assert finish_job(env, start(env, baseline=True))["succeeded"] == 5
+    assert finish_job(env, start(env, kind="scan"))["differences"] == 0
+    jobs.receive(store, scope, ["i0000"])
+    jid = jobs.admit_next(store, scope["profileId"], config)
+    assert finish_job(env, jobs.claim(store, jid, config))["cacheHits"] == 1
+    with closing(source._connect()) as db, db:
+        db.execute("UPDATE emitted_records SET cache_refs_json=? WHERE id='i0001'", ('[{"key":"b"}]',))
+        db.execute("UPDATE emitted_records SET payload_json=? WHERE id='i0002'",
+                   (json.dumps(dict(title="A", image_url=urls[::-1])),))
+        db.execute("UPDATE emitted_records SET payload_json=? WHERE id='i0003'",
+                   (json.dumps(dict(title="A", image_url=[urls[0], "https://fixture.invalid/c"])),))
+        db.execute("UPDATE emitted_records SET payload_json=? WHERE id='i0004'",
+                   (json.dumps(dict(title="B", image_url=urls)),))
+        db.execute("""INSERT INTO emitted_records
+            (id,run_id,rule_id,rule_name,node_id,dataset_name,record_index,payload_json,deliveries_json,emitted_at)
+            VALUES('insert','run','rule','name','node',?,0,'{}','[]','2000')""", (DS,))
+    scan = finish_job(env, start(env, kind="scan", force=True))
+    assert scan["differences"] == 5 and scan["handoffs"] == 1
+    jid = jobs.admit_next(store, scope["profileId"], config)
+    cp = block(env, jobs.claim(store, jid, config))
+    assert {p.rid for p in cp.needed.values()} == {"i0001", "i0002", "i0003", "i0004", "insert"}
+    with closing(source._connect()) as db, db:
+        db.execute("UPDATE emitted_records SET cache_refs_json='[]' WHERE id='i0001'")
+    with pytest.raises(jobs.Conflict, match="Source changed"):
+        submit(store, release, cp)
+    finish_job(env, cp.run)
+    assert finish_job(env, start(env, kind="scan", force=True))["differences"] == 0
+    audit(store, scope["profileId"])
+
+
+@pytest.mark.parametrize("point", ["job", "ack"])
+def test_manual_after_two_redos_sigkill_and_new_input(env, point):
+    store, source, scope, config, release = env
+    pid, rid = scope["profileId"], "i0000"
+    populate(source, 1)
+    finish_job(env, start(env, baseline=True))
+    change(source, rid, "B")
+    for count in range(1, 4):
+        scan = finish_job(env, start(env, kind="scan", force=True))
+        assert scan["differences"] == scan["handoffs"] == 1
+        jid = jobs.admit_next(store, pid, config)
+        run = jobs.claim(store, jid, config)
+        cp = block(env, run)
+        if count == 3:
+            proc, pipe = spawn(crash_writer, store, run, point, [rid])
+            kill_at(proc, pipe, point)
+            if point == "job":
+                assert not attempts.manual_review(store, pid)
+                attempts.stop(store, run, "exit", orphan=True)
+                run = jobs.claim(store, jobs.resume(store, jid, config), config)
+                cp = block(env, run)
+        batch = entries(cp, failed=[rid])
+        result = submit(store, release, cp, batch)
+        assert result["cursor"]["failed"] == 1 and result["outcomes"] == ["failed"]
+        assert submit(store, release, cp, batch)["replayed"]
+        with closing(store._connect()) as db:
+            state, = db.execute("SELECT payload_json FROM pi_v4_inbox WHERE kind IN ('retry_state','manual')")
+            assert json.loads(state[0])["failureCount"] == count
+        audit(store, pid)
+
+    with closing(ProductIntelStore(store.data_dir)) as fresh:
+        manual, = attempts.manual_review(fresh, pid)
+        assert manual["inputDigest"] == cp.positions[0].input_digest
+        assert manual["failureCount"] == 3 and "timeout" in manual["lastError"]
+        assert manual["recordId"] == rid
+    for _ in range(3):
+        scan = finish_job(env, start(env, kind="scan", force=True))
+        assert scan["manual"] == 1 and scan["differences"] == scan["handoffs"] == 0
+        assert jobs.admit_next(store, pid, config) is None
+    jobs.receive(store, scope, [rid])
+    callback = jobs.claim(store, jobs.admit_next(store, pid, config), config)
+    assert finish_job(env, callback)["outcomes"] == ["manual"]
+    marks = windows.watermarks(store, scope)
+    assert marks["manual"] == [manual] and marks["debts"] and not marks["processed"]
+    with closing(store._connect()) as db:
+        row = db.execute("SELECT * FROM pi_items").fetchone()
+        assert row["v4_row_version"] == 4 and row["last_attempt_status"] == "failed"
+        assert row["status"] == "completed" and json.loads(row["groups_json"])
+    # Older stores have only the failed item, its archived calls and unresolved debts.
+    with jobs.write(store) as db:
+        db.execute("DELETE FROM pi_v4_inbox WHERE kind='manual'")
+    legacy_scan = finish_job(env, start(env, kind="scan", force=True))
+    assert legacy_scan["manual"] == 1 and not legacy_scan["handoffs"]
+    restored, = attempts.manual_review(store, pid)
+    assert restored["failureCount"] == 3 and restored["inputDigest"] == manual["inputDigest"]
+    change(source, rid, "C")
+    assert finish_job(env, start(env, kind="scan", force=True))["differences"] == 1
+    assert not attempts.manual_review(store, pid)
+    run = jobs.claim(store, jobs.admit_next(store, pid, config), config)
+    cp = block(env, run)
+    assert cp.positions[0].input_digest != manual["inputDigest"]
+    assert submit(store, release, cp, entries(cp, value="C"))["outcomes"] == ["ok"]
+    marks = windows.watermarks(store, scope)
+    assert not marks["debts"] and marks["processed"] == marks["scanned"]
+    audit(store, pid)

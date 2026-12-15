@@ -74,15 +74,6 @@ def expose(source, records, offset):
              for i, r in enumerate(records, offset)])
 
 
-class FrozenSource(DesktopStore):
-    """Replay images cannot change. Version the references only in the offline source."""
-
-    def _row_to_emitted_record(self, row, **kwargs):
-        record = super()._row_to_emitted_record(row, **kwargs)
-        record["imageVersions"] = self.versions[record["id"]]
-        return record
-
-
 async def mixed_incremental(svc, source, folder, pid, rows, attach):
     first, last = rows[:50], rows[50:]
     expose(source, first, 0)
@@ -128,10 +119,7 @@ async def run(out, release_path, mode, existing=None, profile_json=None):
     bundle = ReplayBundle.open_for_record(path) if record else ReplayBundle.open_readonly(path, verify=True)
     rows = [fictional(i) for i in order] if record else bundle.load_frozen_input_records(record_ids=order)
     assert [r["id"] for r in rows] == order
-    source = FrozenSource(folder / "source") if existing else DesktopStore(folder / "source")
-    if existing:
-        source.versions = {r["id"]: {str(i): "frozen-v2" for i, _ in enumerate(r.get("images", []))}
-                           for r in rows}
+    source = DesktopStore(folder / "source")
     transport = Local()
     svc = ProductIntelService(folder, desktop_store=source, transport=transport)
     store = svc.store

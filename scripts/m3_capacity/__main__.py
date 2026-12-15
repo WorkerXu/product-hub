@@ -29,7 +29,7 @@ def parser():
     p.add_argument("--profile-json", type=Path)
     p.add_argument(
         "--source-image-versions", action="store_true",
-        help="New trials only: version bound image URLs and cache references in the capacity source adapter",
+        help="Accepted for compatibility. Ordered URLs and cacheRefs are always versioned by the engine.",
     )
     p.add_argument("--allowed-ids", type=Path, default=Path("/root/attr-dev/allowed_ids_v1.json"))
     p.add_argument("--primary-url", default=os.getenv("M3_PRIMARY_URL", "http://127.0.0.1:18000/v1"))
@@ -176,7 +176,7 @@ def record(args):
         arrival_seconds=args.arrival_seconds,
         maintenance=args.maintenance,
     )
-    if args.source_image_versions:
+    if not args.repair:
         identity["source_image_versions"] = True
     path = root / "plan.json"
     args.revision = identity["commit"]
