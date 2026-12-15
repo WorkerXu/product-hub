@@ -100,7 +100,7 @@
 
 ### 3.4 接下来要做的（按顺序）
 
-1. **（2026-12-15 更新）第 2 轮改为提前开扫**：用户已批偏差，见规格 §7。已派 Astra 给录制工具加「提前开扫」参数，并让成本账的 P 按 43,200 秒保守核算（任务「M3 容量编排：第 2 轮全扫提前开扫」）。Astra 交付后按它的录制手册：先让 PID 926135 安全暂停，再用新代码在原目录只跑 scan 段。之后做原第 1 步。
+1. **（2026-12-15 约 02:45 UTC 已执行）第 2 轮提前开扫**：Astra 的提前开扫改动 15bc3c2 已合入，主线现为 eeead15。已用 SIGINT 让 PID 926135 安全暂停，它以 operator_pause 退出，留下分包 part-0001.db，并释放了锁。新代码部署在 india 的 /root/attr-dev/m3-code-eeead15，用 --scan-start-now 在原目录 m3-capacity-smoke 里只续跑 scan 段，日志写到 /root/attr-dev/m3-scan-02.log。跑完后会生成 scan/0001/round-2.json，退出码 0，日志里应能看到「已批偏差，P 按计划值保守核算」。之后接下面第 2 步。注意：bill 必须用 m3-code-eeead15 运行，命令写法与第 4 步相同，只是改用这个目录，并额外设置 PYTHONPATH=$PWD/actuator/src。
 1. **等 scan 第 2 轮跑完**：PID 926135 退出即表示完成；也可以看 `m3-full2.log` 的尾部，或 `scan/0001/round-2.json` 是否生成。
 2. **把 scan 段并进修复目录**：
    - 把 `m3-capacity-smoke/scan/` 复制到 `m3-capacity-repair/scan/`。两个目录的 plan.json 摘要相同，都是 5c980a24…。
