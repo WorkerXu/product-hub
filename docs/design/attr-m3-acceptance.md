@@ -435,6 +435,8 @@ PY
 
 ### S4 正式数据与逐块 S3 留痕
 
+2026-12-15 用户裁定 M3 通过，进入 M4。本次 S3/S4 尾延迟仅作观察，免于重设计，免列为 M5 阻断。见[规格 §7](../attr-spec.md) 的 129ea95 记录。
+
 india 首验目录 /root/attr-accept-m3-20261215.8j6BlVKo，单独诊断目录 /root/attr-dev/s4-diag-01。复验目录 /root/attr-accept-m3-r2-MMpCJUPU，首轮输出在 scale/，确认轮在 s4-confirm-solo/scale/。四轮使用同一清单、同一份导出、相同 profile（1ee5823a…）及 s4.py（5f1371c1…），禁网单进程，CPU 总计 ≤900 秒、每个满块分组与账本 CPU ≤200 ms。验收后独立导账核 A10。
 
 | 轮次 | 成功件数 | CPU 秒 | 墙钟秒 | 3125 块最大 ms | A10 | scale/s4.json 摘要 |
