@@ -133,7 +133,10 @@ def register(store, run: Run, *, position, step, ordinal, item_key, revision, in
         call = dict(status="in_flight", position=position, step=step, ordinal=ordinal,
                     itemKey=item_key, recordId=record_id, sourceRevision=revision, inputDigest=input_digest,
                     role=role, requestDigest=request_digest, origin=origin, registeredAt=utc_now_iso())
-        previous = params.get("redo", {}).get(key) or redo_of
+        previous = params.get("redo", {}).get(key)
+        if params.get("redoInputs", {}).get(key, input_digest) != input_digest:
+            previous = None
+        previous = previous or redo_of
         if previous:
             call["redoOf"] = previous
         data["calls"][key] = call
@@ -142,7 +145,7 @@ def register(store, run: Run, *, position, step, ordinal, item_key, revision, in
 
 
 def finish(store, run, receipt, *, status, http_status=None, error_type=None, tier=None,
-           transport=None, pause_reason=None, whitespace_run=0):
+           transport=None, pause_reason=None, whitespace_run=0, image_status=None, consumer=None):
     """Record a parsed outcome or a positively confirmed withdrawal. First receipt wins."""
     if status not in ("ok", "failed", "unsent"):
         raise ValueError("Invalid receipt status")
@@ -159,6 +162,8 @@ def finish(store, run, receipt, *, status, http_status=None, error_type=None, ti
             status, pause_reason = "failed", "model_503"
         call.update(status=status, httpStatus=http_status, errorType=error_type, tier=tier,
                     transport=transport, finishedAt=utc_now_iso())
+        if image_status:
+            call.update(imageStatus=image_status, consumer=consumer)
         if status == "failed":
             call["failedStep"] = call["step"]
             if whitespace_run:
@@ -180,13 +185,18 @@ def archive(conn, params, outstanding, *, committed=False, discarded=()):
             params["attemptCount"] += 1
             if status in ("failed", "unknown"):
                 params["failures"] += 1
+            if params["config"].get("visualContractDigest"):
+                counts = params.setdefault("requestCounts", {}).setdefault(call["step"], {})
+                counts[status] = counts.get(status, 0) + 1
             retry = not committed or call["itemKey"] in discarded
             if retry or status != "ok" or "redoOf" in call:
                 params.setdefault("attempts", {})[ref] = dict(call, block=data["block"], committed=not retry)
             if not committed:
                 params.setdefault("redo", {})[key] = ref
+                params.setdefault("redoInputs", {})[key] = call["inputDigest"]
             else:
                 params.get("redo", {}).pop(key, None)
+                params.get("redoInputs", {}).pop(key, None)
         conn.execute("DELETE FROM pi_v4_inbox WHERE ticket_id=?", (ticket,))
 
 

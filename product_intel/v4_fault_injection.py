@@ -486,7 +486,7 @@ def build_a11_fault_plan(
         rid, ds, v4_rec = _extract_id_ds_payload(raw)
         if not rid:
             continue
-        binding = compiled.bindings_by_dataset.get(ds) if ds else None
+        binding = compiled.binding_for(ds, raw.get("ruleId")) if ds else None
         field_texts, nested_kv, rec_imgs = extract_record_fields(v4_rec, binding)
         all_imgs = [im for im in [*(v4_rec.get("images") or []), *rec_imgs] if im]
         cpu_res = route_cpu(compiled, v4_rec, field_texts, nested_kv, binding)

@@ -20,6 +20,7 @@ from product_intel.model_client import ModelClient, ModelClientError, ModelRepla
 from product_intel.replay_bundle import (
     ReplayError,
     ReplayInputConflictError,
+    ReplayIntegrityError,
     get_active_replay_context,
     logical_call_scope,
     sha256_json,
@@ -32,10 +33,10 @@ from product_intel.v4_grouping import apply_v4_m2_grouping, project_visual_evide
 from product_intel.v4_images import FirstImage
 from product_intel.v4_ledger import DEFAULT_MAX_CHUNK_SIZE, build_v4_item_key, commit_v4_chunk
 from product_intel.v4_m2_release import CompiledM2Release
-from product_intel.v4_profile import CompiledV4Profile
+from product_intel.v4_profile import CompiledV4Profile, scoped_profile
 from product_intel.v4_router import extract_record_fields, route_record_v4
 from product_intel.v4_visual_admission import plan_visual_admission
-from product_intel.v4_visual_completion import complete_visual, skip_visual
+from product_intel.v4_visual_completion import complete_visual, skip_visual, visual_protocol
 from product_intel.v4_visual_config import validate_visual_release
 
 
@@ -70,6 +71,41 @@ def _compact_v4_semantic_result(res: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def bind_visual_bundle(bundle, compiled, release, settings, *, images, routing=True, completion=True):
+    """Validate immutable extraction inputs separately from the final M2 projection."""
+    import platform
+    import PIL
+    from .v4_jobs import extraction_config
+
+    models = {role: settings[role].get("model") for role in ("defaultModel", "advancedModel")}
+    secondary = bool(settings["advancedModel"].get("enabled"))
+    if not secondary:
+        models["advancedModel"] = None
+    switches = dict(
+        useSecondary=secondary, includeImages=bool(images), engine="v4",
+        visualContractDigest=compiled.visual_contract.digest,
+        planningReleaseId=release.release_id, planningReleaseDigest=release.release_digest,
+    )
+    prefix_order = settings["defaultModel"].get("enablePrefixCacheOrdering", True)
+    options = dict(
+        routing=bool(images and routing), completion=bool(images and completion),
+        samplingDigest=sha256_json([(settings[role].get("samplingOverride") or {},
+                                    settings[role].get("enablePrefixCacheOrdering", prefix_order)) for role in models]),
+    )
+    key = (compiled.digests["bundleDigest"], models, switches, options)
+    if key == bundle.visual_run_key:
+        return
+    switches = dict(switches, visualCompletion=visual_protocol(compiled))
+    config = extraction_config(compiled, models={}, request={}, images=images)
+    bundle.bind_visual_run(dict(
+        config_digest=sha256_json(compiled.digests), prompt_digest=sha256_json(switches["visualCompletion"]),
+        switches=switches, models=models, prep_params=compiled.pixel_params,
+        routeTemplateDigest=config["routeTemplateDigest"], textTemplateDigests=config["textTemplateDigests"],
+        routeTokens=220, textTokens=1536, options=options, python=platform.python_version(), pillow=PIL.__version__,
+    ))
+    bundle.visual_run_key = key
+
+
 def _first_non_empty_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str:
     for key in keys:
         val = mapping.get(key)
@@ -79,6 +115,14 @@ def _first_non_empty_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str:
         if s:
             return s
     return ""
+
+
+def visual_binding(dataset, binding):
+    return dict(
+        datasetName=dataset, ruleId=binding.get("ruleId"),
+        textFields=binding.get("textFields") or [], imageFields=binding.get("imageFields") or [],
+        fieldContractsDigest=sha256_json(binding.get("fieldContracts") or {}),
+    )
 
 
 def v4_input(norm, binding, *, use_images=True) -> dict[str, Any]:
@@ -164,7 +208,12 @@ async def _extract_single_v4_m1(
     record_id = _first_non_empty_str(record, ("recordId", "id", "record_id"))
     source_dataset = _first_non_empty_str(record, ("sourceDataset", "datasetName", "dataset_name", "source_dataset"))
     source_revision = _first_non_empty_str(record, ("sourceRevision", "source_revision")) or None
-    binding = compiled.bindings_by_dataset.get(source_dataset) if source_dataset else None
+    binding = compiled.binding_for(source_dataset, record.get("ruleId")) if source_dataset else None
+    if "recordedBinding" in record and not binding:
+        binding = record["recordedBinding"]
+        compiled = scoped_profile(compiled, binding)
+    if binding and compiled.rule_bindings:
+        compiled = scoped_profile(compiled, binding)
     bmeta = compiled.compiled_route.bindings_meta.get(source_dataset) if (compiled.compiled_route is not None and source_dataset) else None
 
     field_texts, nested_kv, images, content_hash = prepare_fields(
@@ -211,6 +260,11 @@ async def _extract_single_v4_m1(
         raise ValueError("v4.2 requires a v2 recording or replay bundle")
     need_scope = bundle is not None and get_active_replay_context() is None
     if need_scope:
+        if compiled.visual_contract:
+            bind_visual_bundle(bundle, compiled, planning_release, model_client.settings, images=use_images,
+                               routing=allow_visual_routing, completion=allow_visual_completion)
+        elif "visualCompletion" in (bundle.manifest.get("switches") or {}):
+            raise ReplayIntegrityError("Visual replay requires a v4.2 profile")
         if not record_id:
             raise ValueError("Record is missing required id/recordId/record_id in record/replay mode.")
         frozen_input: dict[str, Any] = {
@@ -225,6 +279,8 @@ async def _extract_single_v4_m1(
                 text=record.get("explicitText", record.get("text") or ""),
                 effectiveImages=images,
             )
+            if binding:
+                frozen_input["effectiveBinding"] = visual_binding(source_dataset, binding)
             for key in ("ruleId", "cacheRefs"):
                 if key in record:
                     frozen_input[key] = record[key]
@@ -294,15 +350,24 @@ async def _extract_single_v4_m1(
                 skip_visual(visual, res_obj["failedStep"])
                 visual["errorType"] = res_obj["errorType"]
             visual["image"] = first_image.audit
-            res_obj["trace"]["visual"] = visual
+            res_obj["trace"].update(
+                visual=visual, calls=dict(call_tracker), bindingRuleId=(binding or {}).get("ruleId"),
+                visualEvidenceDigest=sha256_json(visual),
+            )
             entry["earlyGroupingCpuNs"] = cpu_ns
             res_obj["latencyMs"] = round((time.perf_counter() - t0) * 1000, 2)
             if projection is not None and res_obj["status"] == "ok":
                 projection["latencyMs"] = res_obj["latencyMs"]
                 entry["textProjection"] = projection
                 entry["projectionKey"] = _projection_key(compiled, planning_release, entry)
-        if capture_m1_semantic_digest:
+        verify = (compiled.visual_contract and need_scope and bundle.mode == "replay"
+                  and not (fault_controller and fault_controller.was_fired(record_id)))
+        if capture_m1_semantic_digest or verify:
             entry["m1SemanticDigest"] = sha256_json(_compact_v4_semantic_result(res_obj))
+        if verify:
+            recorded = bundle.get_recorded_semantic_result(record_id)
+            if not recorded or recorded["result_digest"] != entry["m1SemanticDigest"]:
+                raise ReplayIntegrityError(f"Visual replay semantic mismatch for {record_id}")
         return entry
 
     fault_cm: Any = fault_record_scope(record_id, fault_controller) if fault_controller is not None else nullcontext()
@@ -455,11 +520,11 @@ def _projection_key(compiled, release, entry):
     ])
 
 
-def _check_visual_run(compiled, release, persist):
+def _check_visual_run(compiled, release, persist, *, store=None):
     if compiled.visual_contract:
         validate_visual_release(compiled.visual_contract, release)
-        if persist:
-            raise ValueError("v4.2 supports dry runs only until visual persistence is available")
+        if persist and store is None:
+            raise ValueError("Visual persistence requires a store")
 
 
 def finalize_and_persist_v4_chunk(
@@ -481,7 +546,7 @@ def finalize_and_persist_v4_chunk(
     and dry-run (`persist_result=False`, which computes the exact same logical group codes
     without writing to SQLite).
     """
-    _check_visual_run(compiled, m2_release, persist_result)
+    _check_visual_run(compiled, m2_release, persist_result, store=store)
     if checkpoint is not None:
         if not persist_result or store is None:
             raise ValueError("A checkpoint requires durable persistence")
@@ -522,6 +587,7 @@ def finalize_and_persist_v4_chunk(
                 "images": ent["images"],
                 "sourceRevision": ent.get("sourceRevision"),
                 "inputDigest": ent.get("inputDigest"),
+                "m1OovEvidences": ent["result"].get("oovEvidences") if compiled.visual_contract else None,
                 "itemKey": ik,
             }
         )
@@ -595,7 +661,7 @@ async def run_single_v4(
     seed_declared_groups: bool = False,
 ) -> dict[str, Any]:
     """Run one V4 record through extraction and the unified final projection."""
-    _check_visual_run(compiled, m2_release, persist_result)
+    _check_visual_run(compiled, m2_release, persist_result, store=store)
     ent = await _extract_single_v4_m1(
         compiled=compiled,
         planning_release=planning_release or m2_release,
@@ -640,6 +706,11 @@ def summarize_calls(results):
         "calls9bText": calls_9b_text,
         "calls9bVisual": calls_9b_visual,
         "calls9bTotal": calls_9b_text + calls_9b_visual,
+        "imageFetchCount": sum(bool(r.get("calls") and
+                                    ((r.get("trace") or {}).get("visual") or {}).get("image", {}).get("firstUse"))
+                               for r in results),
+        "imageTriggeredCount": sum(bool((r.get("calls") or {}).get("calls4bImage")
+                                        or (r.get("calls") or {}).get("calls9bVisual")) for r in results),
         "avg9bPerItem": round((calls_9b_text + calls_9b_visual) / denom, 4),
         "calls4bTotal": calls_4b,
         "calls4bText": calls_4b_text,
@@ -674,7 +745,7 @@ async def run_batch_v4(
     defer_wal_checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Run V4 extraction across a batch of records, then apply unified M2 grouping & chunk ledger commit."""
-    _check_visual_run(compiled, m2_release, persist_result)
+    _check_visual_run(compiled, m2_release, persist_result, store=store)
     if getattr(model_client, "replay_bundle", None) is not None:
         seen_ids: set[str] = set()
         for idx, rec in enumerate(records):

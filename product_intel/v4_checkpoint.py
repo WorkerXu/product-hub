@@ -89,17 +89,25 @@ def input_digest(params, record):
             scope = select_binding(params["config"]["bindings"], record["datasetName"], record.get("ruleId")) or {}
         scope = {key: scope.get(key) or [] for key in ("textFields", "imageFields")}
         raw = {k: v for k, v in raw.items() if k not in ("images", "text") or v}
+    if params["config"].get("visualContractDigest"):
+        if not raw.get("ruleId"):
+            raw.pop("ruleId", None)
+        expected = raw.pop("expectedImageSha256ByIndex", None)
+        if expected:
+            raw["expectedImageSha256ByIndex"] = digest({str(int(k)): v.strip() for k, v in expected.items()})
     return digest([digest(params["config"]), digest(scope), raw], ordered=True)
 
 
-def versions(conn, profile_id, keys):
+def versions(conn, profile_id, keys, *, visual=False):
     if not keys:
         return {}
+    evidence = """, json_extract(trace_json,'$.visual.contractDigest') contract_digest,
+        json_extract(trace_json,'$.visualEvidenceDigest') evidence_digest""" if visual else ""
     rows = conn.execute(f"""SELECT item_key,id,v4_row_version,source_dataset,source_record_id,
         source_revision,v4_input_digest,v4_seen_revision,v4_seen_digest,status,last_attempt_status,
         last_success_release_id,last_attempt_error,last_attempt_at, CASE WHEN last_attempt_status='failed' THEN (
             SELECT payload_json FROM pi_v4_inbox WHERE ticket_id='failure:' || pi_items.id AND part_no=0
-        ) END AS failure_state FROM pi_items WHERE profile_id=? AND item_key IS NOT NULL
+        ) END AS failure_state {evidence} FROM pi_items WHERE profile_id=? AND item_key IS NOT NULL
         AND item_key!='' AND item_key IN ({','.join('?' for _ in keys)})""", [profile_id, *keys])
     return {r["item_key"]: r for r in rows}
 
@@ -139,6 +147,9 @@ def _position(params, record, key, row, after, release, failure):
                       and row["status"] == row["last_attempt_status"] == "completed"
                       and row["v4_input_digest"] == row["v4_seen_digest"] == value
                       and seen == encode(rev))
+        if params["config"].get("visualContractDigest"):
+            evidence = (evidence and row["contract_digest"] == params["config"]["visualContractDigest"]
+                        and bool(row["evidence_digest"]))
         cached = evidence and row["last_success_release_id"] == release[0]
         reproject = evidence and not cached
     return Position(key, rid, dataset, rev, value, tuple(row) if row else None, after, skip, cached, reproject, failure)
@@ -162,7 +173,7 @@ def prepare_block(store, run, records, *, source=None):
         keys.append(build_v4_item_key(source_dataset=ds, source_record_id=rid, content_hash=record.get("contentHash")))
     with store._borrow_readonly_conn() as conn:
         release = release_state(conn, run.profile_id, params["config"])
-        current = versions(conn, run.profile_id, keys)
+        current = versions(conn, run.profile_id, keys, visual="visualContractDigest" in params["config"])
         failures = {key: attempts.previous_failure(conn, row, params["streamKey"])
                     for key, row in current.items() if row["last_attempt_status"] == "failed" and row["v4_seen_digest"]}
     positions = []
@@ -208,7 +219,7 @@ def validate(conn, checkpoint, profile_id, profile_version, release, items):
     if row["profile_id"] != profile_id or run.profile_id != profile_id or cursor != run.cursor:
         raise Conflict("Stale checkpoint")
     for name, value in params.items():
-        if name not in ("attempts", "redo", "attemptCount", "failures") and value != run.params.get(name):
+        if name not in ("attempts", "redo", "redoInputs", "attemptCount", "failures", "requestCounts") and value != run.params.get(name):
             raise Conflict("Frozen job parameters changed")
     if len(checkpoint.positions) > BLOCK or not release or profile_version != params["config"]["profileVersion"]:
         raise Conflict("Invalid block or profile")
@@ -230,7 +241,7 @@ def validate(conn, checkpoint, profile_id, profile_version, release, items):
     if any(c["status"] == "in_flight" for t in current.values() for c in t["calls"].values()):
         raise Conflict("Unresolved request")
     keys = [p.key for p in checkpoint.positions]
-    latest = versions(conn, profile_id, keys)
+    latest = versions(conn, profile_id, keys, visual="visualContractDigest" in params["config"])
     for p in checkpoint.positions:
         stored = latest.get(p.key)
         if (tuple(stored) if stored else None) != p.baseline:
@@ -337,11 +348,19 @@ def advance(conn, checkpoint, state, items, now):
     if seal:
         status = "paused"
         cursor["reason"] = "segment"
+    used_images = 0
+    for entry in items:
+        calls = entry["result"].get("calls") or {}
+        used_images += int(bool(calls.get("calls4bImage") or calls.get("calls9bVisual")))
+        for name, count in calls.items():
+            cursor[name] = cursor.get(name, 0) + count
+    cursor["imageTriggeredCount"] = cursor.get("imageTriggeredCount", 0) + used_images
     updated = conn.execute("""UPDATE pi_jobs SET processed=processed+?,succeeded=succeeded+?,failed=failed+?,
+        image_triggered_count=image_triggered_count+?,
         skipped_count=skipped_count+?,cache_hit_count=cache_hit_count+?,resume_cursor_json=?,job_params_json=?,
         status=?,finished_at=?,v4_run_token=? WHERE id=? AND v4_run_token=? AND status='running'
         AND cancel_requested=0 AND resume_cursor_json=?""",
-        (processed, succeeded, failed, skipped, hits, encode(cursor), encode(params), status,
+        (processed, succeeded, failed, used_images, skipped, hits, encode(cursor), encode(params), status,
          now if eof or seal else None, None if eof or seal else run.token, run.job_id, run.token,
          row["resume_cursor_json"]))
     if updated.rowcount != 1:

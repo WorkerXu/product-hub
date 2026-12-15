@@ -2045,7 +2045,7 @@ def project_visual_evidence(compiled, release, raw, text):
     validate_visual_release(contract, release)
     if plan["contractDigest"] != contract.digest or plan["version"] != contract.version:
         raise ValueError("Visual evidence contract mismatch")
-    if plan["stage"] != "completed":
+    if not plan["slots"]:
         return text
     category = raw["category"]
     branch = compiled.branches_by_category[category]
@@ -2056,7 +2056,12 @@ def project_visual_evidence(compiled, release, raw, text):
         code = slot.code
         decision = decisions[code]
         if not decision.get("accepted"):
+            current = check_visual_admission(slot, decision["evidence"], raw, text)
+            reason = decision.get("visualReason", "unobserved") if current["eligible"] else current["reason"]
+            decision.update(applied=False, projectionReason=reason)
             continue
+        if plan["stage"] != "completed":
+            raise ValueError("Inconsistent visual evidence")
         checked = decide_visual_slot(
             slot, plan["subject"], decision["answer"], plan["image"]["processedSize"],
             compiled.pixel_params["minTargetBoxShortEdgePx"],

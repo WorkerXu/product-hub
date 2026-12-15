@@ -39,7 +39,7 @@ class Scheduler:
     def source(self):
         return self.service.desktop_store
 
-    def context(self, pid, expected=None, *, trial=False):
+    def context(self, pid, expected=None, *, trial=False, use_images=True):
         """Read profile, settings, field contract and release from the same WAL snapshot."""
         with self.store._borrow_readonly_conn() as conn:
             conn.execute("BEGIN")
@@ -50,9 +50,9 @@ class Scheduler:
                 bindings = jobs.bindings_for(conn, pid)
                 anchors = jobs.anchor_digest(conn, pid)
                 profile, release = self.service.review_context(conn, pid, contract=(jobs.digest(bindings), anchors))
-                if profile.visual_contract and not trial:
-                    raise jobs.Conflict("v4.2 currently supports dry runs only")
-                config = jobs.extraction_config(profile, models=models, images=True, request=dict(
+                if expected is not None:
+                    use_images = expected["images"]
+                config = jobs.extraction_config(profile, models=models, images=use_images, request=dict(
                     strict=True, routeTokens=220, textTokens=1536, temperature=0, thinking=False,
                     lexicon=profile.lexicon.manifest_sha256, pixels=profile.pixel_params,
                 ))
@@ -176,13 +176,11 @@ class Scheduler:
         return self.store.get_job(jid)
 
     async def resume(self, job, wait):
-        _, _, config, settings = self.context(job["profileId"])
         if not job.get("jobParams"):
             raise jobs.Conflict("Intake has not been admitted")
-        if job["jobParams"]["config"] != config:
-            raise jobs.Conflict("Extraction configuration changed")
+        _, _, config, settings = self.context(job["profileId"], job["jobParams"]["config"])
         if self.pool.outage and job["v4Kind"] != "scan":
-            if self.pool.model:
+            if self.pool.model and not self.pool.model.replay_bundle:
                 self.pool.retired.append(self.pool.model)
                 self.pool.model = None
             if not await self.pool.probe(self.pool.client(settings)):
@@ -192,8 +190,8 @@ class Scheduler:
         self.wake.set()
         return await self.run(jid, wait)
 
-    async def dataset(self, pid, dataset, rule, text_fields, image_fields, wait, **kwargs):
-        _, _, config, _ = self.context(pid)
+    async def dataset(self, pid, dataset, rule, text_fields, image_fields, wait, *, use_images=True, **kwargs):
+        _, _, config, _ = self.context(pid, use_images=use_images)
         bindings = config["bindings"]
         binding = select_binding(bindings, dataset, rule)
         if not rule and any(b["datasetName"] == dataset and b["ruleId"] for b in bindings):
@@ -209,10 +207,10 @@ class Scheduler:
         jid = await asyncio.to_thread(windows.start_window, self.store, self.source, scope, config, **kwargs)
         return await self.run(jid, wait)
 
-    async def explicit(self, pid, items, *, persist, bypass_cache=False, concurrency=16):
+    async def explicit(self, pid, items, *, persist, bypass_cache=False, concurrency=16, use_images=True):
         if not 1 <= concurrency <= 64:
             raise ValueError("V4 concurrency must be between 1 and 64")
-        profile, planning, config, settings = self.context(pid, trial=not persist)
+        profile, planning, config, settings = self.context(pid, trial=not persist, use_images=use_images)
         records = []
         for item in items:
             ds = item.get("sourceDataset") or ""
@@ -227,8 +225,12 @@ class Scheduler:
                 if not (raw["payload"] or raw["images"] or raw["text"].strip()):
                     raise ValueError("Missing stable input identity")
                 binding = selected.bindings_by_dataset.get(ds, {})
-                raw["contentHash"] = prepare_fields(selected, v4_input(raw, binding), binding, None)[-1]
+                raw["contentHash"] = prepare_fields(selected, v4_input(raw, binding, use_images=use_images), binding, None)[-1]
             records.append(raw)
+        if self.pool.model and self.pool.model.replay_bundle:
+            ids = {r["id"] for r in records}
+            if not all(ids) or len(ids) != len(records):
+                raise ValueError("Recording and replay require unique non-empty record IDs")
         if persist:
             jid = jobs.freeze_manifest(self.store, jobs.scope_for(pid, ""), records, config,
                                        bypass_cache=bypass_cache, concurrency=concurrency)
@@ -252,6 +254,7 @@ class Scheduler:
                     batch, _ = finalize_and_persist_v4_chunk(
                         compiled=profile, m2_release=release, extracted_entries=entries)
                     results.extend(batch)
+                    planning = release
             job = None
         response = dict(items=results, totalItems=len(records),
                         succeededItems=sum(r["status"] == "ok" for r in results),
@@ -292,7 +295,7 @@ class Scheduler:
             if job["status"] != "queued":
                 return job, results
             try:
-                _, _, config, settings = self.context(job["profileId"])
+                _, _, config, settings = self.context(job["profileId"], job["jobParams"]["config"])
                 run = jobs.claim(self.store, jid, config)
             except ProfileMaintenanceError:
                 return self.store.get_job(jid), results
@@ -342,7 +345,7 @@ class Scheduler:
                             await stack.enter_async_context(self.pool.blocks.take(incremental))
                             if retries:
                                 await stack.enter_async_context(self.conflicts)
-                            profile, _, _, _ = self.context(run.profile_id, run.params["config"])
+                            profile, planning, _, _ = self.context(run.profile_id, run.params["config"])
                             cp = prepare_block(self.store, run, page[:self.block_size], source=self.source)
                             work = [(cp, page)]
                             # Reserve a second contiguous block only for unbounded, disjoint work.
@@ -360,7 +363,7 @@ class Scheduler:
                                 if not await self.pool.probe(client):
                                     raise jobs.Conflict("Preflight failed")
                                 preflight = False
-                            await self._extract(work, profile, sem, client, generation, saved)
+                            await self._extract(work, profile, sem, client, generation, saved, planning)
                             self._check(generation)
                             for block, _ in work:
                                 block = replace(block, run=run)
@@ -390,7 +393,7 @@ class Scheduler:
                 await asyncio.sleep(.02 * retries)
                 run = jobs.read_run(self.store, run.job_id)
 
-    async def _extract(self, work, profile, sem, client, generation, saved):
+    async def _extract(self, work, profile, sem, client, generation, saved, planning):
         async def one(cp, p, raw):
             key = (p.key, p.input_digest)
             if key in saved:
@@ -409,12 +412,14 @@ class Scheduler:
                             (cp.run.profile_id, p.key, p.input_digest)).fetchone()
                     if not row:
                         raise jobs.Conflict("Lost extraction evidence")
-                    entry = restore_m1_entry(row, selected.bindings_by_dataset.get(p.dataset))
+                    entry = restore_m1_entry(row, compiled=selected)
                     entry["inputDigest"] = p.input_digest
                     saved[key] = entry
                 else:
-                    saved[key] = await self.pool.extract(selected, raw, client, run=cp.run, pos=p,
-                                                         generation=generation)
+                    saved[key] = await self.pool.extract(
+                        selected, raw, client, run=cp.run, pos=p, generation=generation,
+                        planning_release=planning, use_images=params["config"]["images"],
+                    )
 
         calls = []
         for cp, page in work:
@@ -456,6 +461,7 @@ class Scheduler:
             rows = conn.execute(f"""SELECT * FROM pi_items WHERE profile_id=? AND item_key IS NOT NULL
                 AND item_key!='' AND item_key IN ({','.join('?' for _ in keys)})""", [cp.run.profile_id, *keys])
             items = {r["item_key"]: r for r in rows}
+        emitted = set()
         for pos, status in zip(cp.positions, outcomes):
             row = items.get(pos.key)
             result = committed.get(pos.key)
@@ -465,6 +471,9 @@ class Scheduler:
             if result is None:
                 result = dict(self.store._row_to_item(row), recordId=pos.rid, status="ok",
                               category=row["routed_category"], calls={})
+            if pos.key in emitted:
+                result = dict(result, calls={})
+            emitted.add(pos.key)
             yield dict(result, profileId=cp.run.profile_id, profileVersion=cp.run.params["config"]["profileVersion"],
                        itemId=row["id"] if row else None, cacheHit=status == "cached")
 

@@ -459,6 +459,7 @@ def create_product_intel_router(
                 source_dataset=req.sourceDataset,
                 source_record_id=req.sourceRecordId,
                 engine=req.engine,
+                use_images=req.useImages,
                 rule_id=req.ruleId,
                 cache_refs=req.cacheRefs,
                 expected_image_sha256_by_index=req.expectedImageSha256ByIndex,
@@ -482,6 +483,7 @@ def create_product_intel_router(
                 raise ProfileMaintenanceError(req.profileId, str(mstate["maintenanceJobId"]))
             return await pi_service.process_batch(
                 engine=req.engine,
+                use_images=req.useImages,
                 bypass_cache=req.bypassCache,
                 profile_id=req.profileId,
                 items=[it.model_dump() for it in req.items],
@@ -652,6 +654,7 @@ def create_product_intel_router(
                 wait_for_completion=req.waitForCompletion,
                 trigger_source=req.triggerSource,
                 engine=req.engine,
+                use_images=req.useImages,
                 concurrency=req.concurrency,
             )
             return {"job": job}

@@ -358,6 +358,7 @@ class ProductIntelService:
         rule_id: str | None = None,
         cache_refs: list[dict[str, Any]] | None = None,
         expected_image_sha256_by_index=None,
+        use_images: bool = True,
     ) -> dict[str, Any]:
         """Select the engine before looking up any cached item."""
         profile = self.store.get_profile(profile_id)
@@ -373,7 +374,7 @@ class ProductIntelService:
                 dict(recordId=source_record_id, sourceDataset=source_dataset, text=text,
                      item=item, images=images, ruleId=rule_id, cacheRefs=cache_refs,
                      expectedImageSha256ByIndex=expected_image_sha256_by_index)
-            ], persist=persist_result, bypass_cache=bypass_cache, concurrency=1)
+            ], persist=persist_result, bypass_cache=bypass_cache, concurrency=1, use_images=use_images)
             if not result["items"]:
                 return result
             return dict(result["items"][0], jobId=result.get("jobId"))
@@ -513,7 +514,7 @@ class ProductIntelService:
             "trace": full_trace,
         }
 
-    async def process_batch(self, *, engine="auto", bypass_cache=False, **kwargs):
+    async def process_batch(self, *, engine="auto", bypass_cache=False, use_images=True, **kwargs):
         if engine == "auto":
             engine = self.store.get_settings()["engineMode"]
         if engine != "v4":
@@ -522,7 +523,8 @@ class ProductIntelService:
             raise ValueError("V4 requires the secondary route model")
         return await self.v4.explicit(kwargs["profile_id"], kwargs["items"],
                                       persist=kwargs.get("persist_result", True),
-                                      concurrency=kwargs.get("concurrency", 16), bypass_cache=bypass_cache)
+                                      concurrency=kwargs.get("concurrency", 16), bypass_cache=bypass_cache,
+                                      use_images=use_images)
 
     async def process_batch_v3(
         self,
@@ -1219,6 +1221,7 @@ class ProductIntelService:
         engine: str = "auto",
         concurrency: int = 16,
         baseline: bool = False,
+        use_images: bool = True,
     ) -> dict[str, Any]:
         self.store.get_profile(profile_id)
         if self.desktop_store is None:
@@ -1234,7 +1237,7 @@ class ProductIntelService:
                 profile_id, dataset_name, rule_id, text_fields, image_fields, wait_for_completion,
                 record_filter=normalized_filter, offset=offset, limit=limit, bypass_cache=bypass_cache,
                 lower=lower if any(v is not None for v in lower) else None,
-                concurrency=concurrency, baseline=baseline)
+                concurrency=concurrency, baseline=baseline, use_images=use_images)
         has_cursor_query = hasattr(self.desktop_store, "query_emitted_records_cursor")
         if (force_stream or normalized_filter) and not has_cursor_query:
             raise RuntimeError("Data Center store does not support cursor pagination.")
