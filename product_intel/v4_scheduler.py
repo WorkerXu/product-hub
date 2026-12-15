@@ -14,7 +14,7 @@ from .replay_errors import ReplayError
 from .store import ProfileMaintenanceError
 from .v4_checkpoint import confirmation, prepare_block
 from .v4_dispatch import Resources, auto_scope, model_contract, scoped_profile, select_binding
-from .v4_engine import finalize_and_persist_v4_chunk, prepare_fields, v4_input
+from .v4_engine import finalize_and_persist_v4_chunk, prepare_fields, summarize_calls, v4_input
 
 log = logging.getLogger(__name__)
 
@@ -51,7 +51,7 @@ class Scheduler:
                 anchors = jobs.anchor_digest(conn, pid)
                 profile, release = self.service.review_context(conn, pid, contract=(jobs.digest(bindings), anchors))
                 if profile.visual_contract and not trial:
-                    raise jobs.Conflict("v4.2 admission currently supports dry runs only")
+                    raise jobs.Conflict("v4.2 currently supports dry runs only")
                 config = jobs.extraction_config(profile, models=models, images=True, request=dict(
                     strict=True, routeTokens=220, textTokens=1536, temperature=0, thinking=False,
                     lexicon=profile.lexicon.manifest_sha256, pixels=profile.pixel_params,
@@ -242,7 +242,8 @@ class Scheduler:
             async def trial(raw):
                 async with sem:
                     return await self.pool.extract(self._profile_for(profile, raw, config), raw, client,
-                                                   generation=generation, planning_release=planning)
+                                                   generation=generation, planning_release=planning,
+                                                   use_images=config["images"])
 
             for i in range(0, len(records), self.block_size):
                 async with self.pool.blocks.take(True):
@@ -255,6 +256,8 @@ class Scheduler:
         response = dict(items=results, totalItems=len(records),
                         succeededItems=sum(r["status"] == "ok" for r in results),
                         failedItems=sum(r["status"] == "failed" for r in results))
+        if profile.visual_contract:
+            response["callStats"] = summarize_calls(results)
         if job:
             reason = "waitingMaintenance" if job.get("waitingMaintenance") else job["errorMessage"]
             response.update(jobId=job["id"], status=job["status"], resumeCursor=job["resumeCursor"],

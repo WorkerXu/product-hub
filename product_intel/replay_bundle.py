@@ -211,6 +211,12 @@ _ACTIVE_REPLAY_CONTEXT: ContextVar[RecordReplayContext | None] = ContextVar(
     "product_intel_active_replay_context",
     default=None,
 )
+_LOGICAL_CALL: ContextVar[str] = ContextVar("product_intel_logical_call", default="")
+
+
+def current_logical_call() -> str:
+    """Also identify the step when dispatching without a replay bundle."""
+    return _LOGICAL_CALL.get()
 
 
 def get_active_replay_context() -> RecordReplayContext | None:
@@ -219,16 +225,17 @@ def get_active_replay_context() -> RecordReplayContext | None:
 
 @contextmanager
 def logical_call_scope(name: str) -> Iterator[None]:
-    """Push a logical call identifier onto the active record's ContextVar stack (no-op when off)."""
+    """Share the same logical step with live dispatch, fault injection and replay."""
     ctx = _ACTIVE_REPLAY_CONTEXT.get()
-    if ctx is None:
-        yield
-        return
-    ctx.logical_call_stack.append(str(name))
+    token = _LOGICAL_CALL.set(name)
+    if ctx is not None:
+        ctx.logical_call_stack.append(str(name))
     try:
         yield
     finally:
-        ctx.logical_call_stack.pop()
+        _LOGICAL_CALL.reset(token)
+        if ctx is not None:
+            ctx.logical_call_stack.pop()
 
 
 def is_replay_bundle_v2_path(path: str | Path) -> bool:

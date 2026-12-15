@@ -749,6 +749,19 @@ def _mock_v4_text_joint_extraction(schema: dict[str, Any], sys_txt: str, user_tx
     return out
 
 
+def _mock_v4_visual(prompt):
+    rules = json.loads(next(line for line in prompt.splitlines() if line.startswith("{")))
+    answer = {"subject": "unique"}
+    for code, config in rules.items():
+        cue, value = next((k, v) for k, v in config["observations"].items() if v is not None)
+        answer[code] = {
+            "part": config["part"], "bbox": [0, 0, 1000, 1000],
+            "visible": True, "confused": False, "observation": cue, "risk": "clear",
+            config["valueField"]: value,
+        }
+    return answer
+
+
 def generate_mock_chat_response(payload: dict[str, Any]) -> dict[str, Any]:
     """Deterministically synthesize an OpenAI `/chat/completions` JSON response for `payload`."""
     model = str(payload.get("model") or "mock-model")
@@ -763,6 +776,8 @@ def generate_mock_chat_response(payload: dict[str, Any]) -> dict[str, Any]:
         answer_obj: Any = _mock_v4_route_classification(schema, sys_txt, user_txt)
     elif schema_name == "v4_text_joint_extraction" and isinstance(schema, dict):
         answer_obj = _mock_v4_text_joint_extraction(schema, sys_txt, user_txt)
+    elif schema_name == "v4_visual_joint_extraction_v1":
+        answer_obj = _mock_v4_visual(sys_txt or user_txt)
     elif schema_name == "route_classification" and isinstance(schema, dict):
         answer_obj = _mock_route_classification(schema, sys_txt, user_txt)
     elif schema_name == "joint_attribute_extraction" and isinstance(schema, dict):
@@ -823,6 +838,20 @@ def generate_mock_chat_response(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=1)
+def _synthetic_png():
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (128, 128), color=(180, 180, 180)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def synthetic_image_response(request):
+    return httpx.Response(200, content=_synthetic_png(), headers={"content-type": "image/png"}, request=request)
+
+
 class MockModelTransport(httpx.AsyncBaseTransport):
     """In-process deterministic httpx AsyncBaseTransport backed by `generate_mock_chat_response`."""
 
@@ -831,6 +860,7 @@ class MockModelTransport(httpx.AsyncBaseTransport):
         self.requests: list[dict[str, Any]] = []
         self._fault_injector = fault_injector
         self._record_requests = bool(record_requests)
+        self.image_transport = self
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.rstrip("/")
@@ -839,6 +869,8 @@ class MockModelTransport(httpx.AsyncBaseTransport):
                 200,
                 json={"object": "list", "data": [{"id": "mock-primary"}, {"id": "mock-secondary"}]},
             )
+        if request.method.upper() == "GET":
+            return synthetic_image_response(request)
         if request.method.upper() == "POST" and path.endswith("/chat/completions"):
             self.call_count += 1
             body = json.loads(request.content.decode("utf-8"))
