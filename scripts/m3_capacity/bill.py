@@ -8,8 +8,9 @@ from math import ceil, isfinite
 from statistics import median
 from zoneinfo import ZoneInfo
 
-from .evidence import exhausted_failures, visual_demand, visual_slots
-from .source import SIZES, read, save, sha
+from .bill_m4 import calculate_m4
+from .evidence import exhausted_failures, visual_demand, visual_funnel_and_pv, visual_slots
+from .source import M4_SIZES, SIZES, read, save, sha
 
 DAY = 86400
 WEEK = 7 * DAY
@@ -114,11 +115,14 @@ def calibrate(root, requested):
 def requests(rows, n):
     by_type = defaultdict(list)
     busy = defaultdict(list)
+    downloads = []
     for r in rows:
         role = r["role"]
         if role in ("4B", "9B"):
             busy[role].append((r["send"], r["end"]))
             by_type[r["kind"]].append(r)
+        elif role == "download":
+            downloads.append(r)
     detail = {}
     for kind, group in by_type.items():
         durations = [(r["send"], r["end"]) for r in group]
@@ -140,6 +144,10 @@ def requests(rows, n):
             good = sum(r["ok"] for r in group_bin)
             bins[key] = dict(n=len(group_bin), ok=good, busy=span, q=good / span if span else None)
         good = sum(r["ok"] for r in group)
+        vis_vals = [r["visual_tokens"] for r in group if r.get("visual_tokens") is not None]
+        in_vals = [r["input_tokens"] for r in group if r.get("input_tokens") is not None]
+        out_vals = [r["output_tokens"] for r in group if r.get("output_tokens") is not None]
+        finish_reasons = Counter(r.get("finish_reason") for r in group if r.get("finish_reason") is not None)
         detail[kind] = dict(
             n=len(group),
             ok=good,
@@ -148,30 +156,75 @@ def requests(rows, n):
             q=good / seconds(durations) if seconds(durations) else None,
             buckets=bins,
             service=distribution(b - a for a, b in durations),
-            queue=distribution(r["wait"] for r in group),
+            queue=distribution(r["wait"] for r in group if "wait" in r),
             input_per_1k=sum(r["input_tokens"] or 0 for r in group) * 1000 / max(1, n),
             output_per_1k=sum(r["output_tokens"] or 0 for r in group) * 1000 / max(1, n),
+            visual_tokens_per_1k=(sum(vis_vals) * 1000 / max(1, n)) if vis_vals else None,
+            visual_tokens_reported=len(vis_vals),
+            max_input=max(in_vals, default=0),
+            max_output=max(out_vals, default=0),
+            input_dist=distribution(in_vals),
+            output_dist=distribution(out_vals),
+            finish_reasons=dict(finish_reasons),
+            truncated=sum(bool(r.get("truncated") or r.get("finish_reason") == "length") for r in group),
+            http200_parse_failed=sum(r["http"] == 200 and not r["ok"] for r in group),
+            payload_image_violations=sum(bool(r.get("payload_image_violation")) for r in group),
             missing_usage=sum(r["ok"] and (r["input_tokens"] is None or r["output_tokens"] is None) for r in group),
         )
     union = seconds(busy["4B"] + busy["9B"])
+    dl_durations = [(r["send"], r["end"]) for r in downloads]
     return dict(
         types=detail,
         overlap=seconds(busy["4B"]) + seconds(busy["9B"]) - union,
         gpu_seconds_per_1k={k: seconds(v) * 1000 / max(1, n) for k, v in busy.items()},
         gpu_busy_seconds={k: seconds(v) for k, v in busy.items()},
+        downloads=dict(
+            n=len(downloads),
+            ok=sum(r["http"] == 200 for r in downloads),
+            bytes=sum(r.get("bytes", 0) for r in downloads),
+            busy=seconds(dl_durations),
+            service=distribution(b - a for a, b in dl_durations),
+        ),
     )
 
 
-def summarize(folder, planned, *, allowed=None, record_db=None):
+def _decompose_window(w_start, w_end, n_items, kind_label, gpu_intervals, shared_intervals):
+    wall = max(0.0, w_end - w_start)
+    gpu_u = seconds([(max(w_start, a), min(w_end, b)) for a, b in gpu_intervals if b > w_start and a < w_end])
+    shared_ops = seconds([(max(w_start, a), min(w_end, b)) for a, b in shared_intervals if b > w_start and a < w_end])
+    non_gpu = max(0.0, wall - gpu_u)
+    u_shared = min(wall, max(non_gpu, shared_ops))
+    u_model = max(0.0, wall - u_shared)
+    return dict(
+        kind=kind_label,
+        start=w_start,
+        end=w_end,
+        n=n_items,
+        wall=wall,
+        gpu_union=gpu_u,
+        shared_ops=shared_ops,
+        u_shared=u_shared,
+        u_model=u_model,
+        seconds_per_item=wall / n_items if n_items else None,
+    )
+
+
+def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
     counts = Counter()
     waits = defaultdict(list)
+    holds = defaultdict(list)
     begin = previous = finish = inject = None
     spans, gaps, responses, commits, scans, probes = [], [], [], [], [], []
     starts, detected, attempts = {}, {}, Counter()
     layers, joint, missing, slots = defaultdict(Counter), Counter(), Counter(), Counter()
     strata = {r["id"]: r["layer"] for r in planned["records"]}
     service = {}
+    first_attempts = {}
+    all_attempts = []
+    applied_by_rid = {}
     target_ids = {}
+    target_roles = {}
+    dup_notification = None
     peak_wal = peak_rss = total = 0
     ledger_start = 0
     offset = 0
@@ -180,9 +233,20 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
     retried = defaultdict(set)
     failures = defaultdict(list)
     rounds = Counter()
-    outcomes = {}
+    outcomes_legacy = {}
+    outcomes_by_ref = {}
+    outcomes_by_step = {}
+    receipt_steps_per_attempt = Counter()
+    unknown_archived = 0
+    unsent_receipts = 0
+    wal_checkpoints = 0
+    wal_checkpoint_ms = 0.0
+    gpu_elapsed_intervals = []
+    shared_elapsed_intervals = []
+    is_m4 = protocol == "m4_v4.2"
     active_start = None
     setup = None
+    maintenance_m = None
     for e in events(folder):
         kind = e["event"]
         t = e["t"]
@@ -191,6 +255,8 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
             setup = e
             continue
         if kind == "open":
+            if e.get("protocol") == "m4_v4.2" or e.get("schema_version") == "v4.2":
+                is_m4 = True
             opening = (setup or e)["t"]
             if previous:
                 gaps.append([previous["t"], opening])
@@ -202,6 +268,7 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
                     start=opening,
                     session=e["session"],
                     revision=e.get("revision"),
+                    protocol=e.get("protocol"),
                     primary=e["primary"],
                     secondary=e["secondary"],
                     concurrency=e["concurrency"],
@@ -228,29 +295,65 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
             call = e["call"]
             if call["status"] == "failed" and call.get("committed"):
                 failures[call["recordId"]].append(call)
+            if call["status"] == "unknown":
+                unknown_archived += 1
+            if call["status"] == "unsent":
+                unsent_receipts += 1
         if kind in ("retry_end", "end") and retry_start is not None:
             # Old trials had no retry_end. The active clock excludes inter-session gaps.
             timing["retry"] += elapsed - retry_start
             retry_start = None
         if kind == "response":
+            # Record active-elapsed intervals for conservative shared/model window decomposition.
+            send_el = offset + e["send"] - begin
+            end_el = offset + e["end"] - begin
+            if e["role"] in ("4B", "9B"):
+                gpu_elapsed_intervals.append((send_el, end_el))
+            elif e["role"] == "download":
+                shared_elapsed_intervals.append((send_el, end_el))
             # Preserve monotonic duration, align epochs across process restarts.
             for field in ("send", "end"):
                 e[field] += e["t"] - e["m"]
             responses.append(e)
         if kind == "receipt":
-            if e["tier"] in ("advanced", "default"):
+            status_val = e["status"]
+            ok_flag = status_val == "ok"
+            if status_val == "unsent":
+                unsent_receipts += 1
+            ref = e.get("receipt_ref") or ("/".join(e["receipt"]) if isinstance(e.get("receipt"), list) else None)
+            if ref:
+                outcomes_by_ref[ref] = ok_flag
+            step = e.get("step")
+            ordinal = e.get("ordinal") or 1
+            if step and e.get("id") is not None and e.get("attempt") is not None:
+                outcomes_by_step[(e["id"], e["attempt"], step, ordinal)] = ok_flag
+                if status_val != "unsent":
+                    receipt_steps_per_attempt[(e["id"], e["attempt"], step)] += 1
+            if e.get("tier") in ("advanced", "default"):
                 role = "4B" if e["tier"] == "advanced" else "9B"
-                outcomes[e["id"], e["attempt"], role] = e["status"] == "ok"
-            counts[e["status"] + "_receipt"] += 1
+                outcomes_legacy[e["id"], e["attempt"], role] = ok_flag
+            counts[status_val + "_receipt"] += 1
             if e.get("redo"):
                 counts["redo"] += 1
+            if "elapsed" in e and e["elapsed"] > 0:
+                shared_elapsed_intervals.append((max(0.0, elapsed - e["elapsed"]), elapsed))
+        if kind in ("register", "read", "prepared"):
+            if "elapsed" in e and e["elapsed"] > 0:
+                shared_elapsed_intervals.append((max(0.0, elapsed - e["elapsed"]), elapsed))
         if kind == "complete":
-            service[e["id"]] = e
+            if "visual" in e:
+                is_m4 = True
+            rid = e["id"]
+            if rid not in first_attempts:
+                first_attempts[rid] = e
+            all_attempts.append(e)
+            service[rid] = e
+            timing["early_group_cpu_reported"] += e.get("early_group_cpu_ms", 0) / 1000
         if kind == "image":
             counts[e["status"]] += 1
             timing["downloaded_bytes"] += e.get("raw_len", 0)
         if kind == "probe":
-            outcomes[e["id"], e["attempt"], "9B"] = e["status"] == "ok"
+            outcomes_legacy[e["id"], e["attempt"], "9B"] = e["status"] == "ok"
             probes.append(e)
         if kind == "read":
             counts["rows_read"] += len(e["ids"])
@@ -265,16 +368,36 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
             timing[kind] += e["elapsed"]
         if kind in ("writer", "acquire", "block_wait"):
             waits[e.get("role", kind)].append(e["wait"])
+        if kind in ("release", "block_release", "writer_release"):
+            hold_key = e.get("role") or ("block" if kind == "block_release" else "writer")
+            if "hold" in e:
+                holds[hold_key].append(e["hold"])
         if kind == "inbox":
             for rid in e["ids"]:
                 detected.setdefault(rid, t)
         if kind == "injection":
-            inject = t
-            target_ids = {e["inserted"]: None, e["rewritten"]: None}
+            inject = e.get("source_commit_t", t)
+            if e.get("targets"):
+                target_ids = {rid: None for rid in e["targets"]}
+                target_roles = {
+                    e.get("inserted"): "inserted",
+                    e.get("rewritten"): "rewritten",
+                    e.get("cache_refs_changed"): "cache_refs_changed",
+                    e.get("image_changed"): e.get("image_mutation_kind") or "image_changed",
+                }
+            else:
+                target_ids = {e["inserted"]: None, e["rewritten"]: None}
+                target_roles = {e["inserted"]: "inserted", e["rewritten"]: "rewritten"}
+        if kind == "duplicate_notification":
+            dup_notification = {k: v for k, v in e.items() if k not in ("event", "part", "t", "m")}
         if kind == "maintenance_begin":
             maintenance = t
+            maintenance_m = elapsed
         if kind == "maintenance_end":
             timing["maintenance"] += t - maintenance
+            if maintenance_m is not None:
+                shared_elapsed_intervals.append((maintenance_m, elapsed))
+                maintenance_m = None
         if kind == "insertion":
             counts["backlog_active"] += int(e["backlog_active"])
         if kind == "scan_start":
@@ -297,6 +420,16 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
             stats = e["stats"]
             timing["ledger"] += stats["ledgerCommitWallMs"] / 1000
             timing["group_cpu"] += stats["groupingCpuMs"] / 1000
+            timing["early_group_cpu"] += stats.get("earlyGroupingCpuMs", 0) / 1000
+            for cp_ev in stats.get("walCheckpoints") or ():
+                wal_checkpoints += 1
+                if isinstance(cp_ev, dict):
+                    wal_checkpoint_ms += float(cp_ev.get("wallMs") or cp_ev.get("elapsedMs") or 0.0)
+            barrier_s = e.get("barrier_s") or (stats.get("groupingAndLedgerWallMs", 0) / 1000)
+            if barrier_s > 0:
+                shared_elapsed_intervals.append((max(0.0, elapsed - barrier_s), elapsed))
+            if e.get("visual_applied"):
+                applied_by_rid.update(e["visual_applied"])
             ok = []
             for rid, outcome in zip(e["ids"], stats["outcomes"], strict=True):
                 counts[outcome] += 1
@@ -306,7 +439,12 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
                     if rid in detected:
                         waits["detected_to_commit"].append(t - detected.pop(rid))
                     if rid in target_ids:
-                        target_ids[rid] = dict(source=inject, committed=t, latency=t - inject)
+                        target_ids[rid] = dict(
+                            role=target_roles.get(rid),
+                            source=inject,
+                            committed=t,
+                            latency=t - inject,
+                        )
                     ok.append(rid)
             if e["kind"] != "scan":
                 commits.append((elapsed, ok))
@@ -323,19 +461,63 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
         previous = e
     if not finish:
         return dict(complete=False, spans=spans, gaps=gaps, counts=counts)
+
+    # Strict per-attempt call budget verification (never check only the last attempt!).
+    call_violations = []
+    for e in all_attempts:
+        c = e.get("calls") or {}
+        key = tuple(c.get(k, 0) for k in ("calls4bText", "calls4bImage", "calls9bText", "calls9bVisual"))
+        r_total = key[0] + key[1]
+        t_calls, v_calls = key[2], key[3]
+        img_fetches = receipt_steps_per_attempt.get((e.get("id"), e.get("attempt"), "image_fetch"), 0)
+        if is_m4:
+            over = r_total > 1 or t_calls > 1 or v_calls > 1 or (t_calls + v_calls) > 2 or img_fetches > 1
+        else:
+            over = r_total > 1 or t_calls > 1 or v_calls != 0 or img_fetches > 1
+        if over:
+            counts["over_calls"] += 1
+            call_violations.append(
+                dict(id=e.get("id"), attempt=e.get("attempt"), calls=c, image_fetches=img_fetches)
+            )
+
     for rid, e in service.items():
         c = e["calls"]
         key = tuple(c.get(k, 0) for k in ("calls4bText", "calls4bImage", "calls9bText", "calls9bVisual"))
         joint[str(key)] += 1
-        counts["over_calls"] += int(sum(key[:2]) > 1 or key[2] > 1 or key[3] != 0)
         layer = layers[strata[rid]]
         layer["n"] += 1
         layer["route/" + e["category"]] += 1
         layer.update(dict(zip(["R_text", "R_image", "T", "V"], key, strict=True)))
         slots.update(e["slots"])
         missing.update(e["absent"] + e["missing"])
+
+    # Exact receipt correlation (step/receipt_ref first; legacy role fallback only for pre-M4 logs).
+    http200_parse_failed = 0
     for r in responses:
-        r["ok"] = r["http"] == 200 and outcomes.get((r.get("id"), r.get("attempt"), r["role"]), False)
+        ref = r.get("receipt_ref")
+        step = r.get("step")
+        ordinal = r.get("ordinal") or 1
+        if ref and ref in outcomes_by_ref:
+            matched_ok = outcomes_by_ref[ref]
+        elif step and (r.get("id"), r.get("attempt"), step, ordinal) in outcomes_by_step:
+            matched_ok = outcomes_by_step[(r.get("id"), r.get("attempt"), step, ordinal)]
+        else:
+            matched_ok = outcomes_legacy.get((r.get("id"), r.get("attempt"), r["role"]), False)
+        r["ok"] = r["http"] == 200 and matched_ok
+        if r["role"] in ("4B", "9B") and r["http"] == 200 and not r["ok"]:
+            http200_parse_failed += 1
+        # Verify real image payload matches classified request kind (prevent leaking pixels to pure T).
+        if r["role"] in ("4B", "9B") and r.get("payload_has_image") is not None:
+            has_img = bool(r["payload_has_image"])
+            bad_img = (
+                (r["kind"] in ("T", "R_text") and has_img)
+                or (r["kind"] in ("V", "R_image") and not has_img)
+                or (r["kind"] in ("T", "R_text") and (r.get("pixels") or 0) > 0)
+            )
+            r["payload_image_violation"] = bad_img
+            if bad_img:
+                counts["payload_image_violations"] += 1
+
     last = active_start or 0
     seen = set()
     for timestamp, ids in commits:
@@ -354,18 +536,78 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
         total = len(final_probes)
         good = sum(e["status"] == "ok" for e in final_probes.values())
     steady = windows(commits, active_start or 0)
+    batch_windows = []
+    for s_win in steady:
+        batch_windows.append(
+            _decompose_window(
+                s_win["start"], s_win["end"], s_win["n"], "steady", gpu_elapsed_intervals, shared_elapsed_intervals
+            )
+        )
+    if good > 0 and elapsed > (active_start or 0):
+        batch_windows.append(
+            _decompose_window(
+                active_start or 0, elapsed, good, "whole", gpu_elapsed_intervals, shared_elapsed_intervals
+            )
+        )
+
     raw = sha(folder / "events.jsonl")
     if (folder / "done.json").exists() and read(folder / "done.json")["events_sha256"] != raw:
         raise ValueError(f"Timing digest mismatch in {folder}")
+
     triggers = None
+    funnel = None
+    bundle_file = folder / record_db if record_db else None
     if service and planned["records"]:
-        triggers = visual_demand(planned, service, layers, allowed or {}, folder / record_db if record_db else None)
+        if is_m4:
+            funnel = visual_funnel_and_pv(
+                planned, first_attempts, all_attempts, applied_by_rid, layers, allowed or {}, bundle_file
+            )
+        else:
+            triggers = visual_demand(planned, service, layers, allowed or {}, bundle_file)
+
+    resolution = exhausted_failures(folder, finish, retried, failures)
+    req_summary = requests(responses, good)
+    v_resps = [r for r in responses if r["kind"] == "V"]
+    visual_summary = (
+        dict(
+            ok=sum(r["ok"] for r in v_resps),
+            total=len(v_resps),
+            max_pixels=max((r.get("pixels") or 0 for r in v_resps if r["ok"]), default=0),
+            max_output=max((r["output_tokens"] or 0 for r in v_resps if r["ok"]), default=0),
+            max_input=max((r["input_tokens"] or 0 for r in v_resps if r["ok"]), default=0),
+            truncated=sum(bool(r.get("truncated") or r.get("finish_reason") == "length") for r in v_resps),
+        )
+        if is_m4
+        else dict(
+            ok=good,
+            upper=max((r["pixels"] for r in probes if r["upper"] and r["status"] == "ok"), default=0),
+            typical=sum(not r["upper"] and r["status"] == "ok" for r in probes),
+            max_output=max((r["output_tokens"] or 0 for r in v_resps if r["ok"]), default=0),
+            max_input=max((r["input_tokens"] or 0 for r in v_resps if r["ok"]), default=0),
+        )
+    )
+
     return dict(
         complete=True,
+        protocol="m4_v4.2" if is_m4 else "m3_v4.1",
         path=str(folder / "events.jsonl"),
         sha256=raw,
         counts=counts,
+        call_violations=call_violations,
+        accounting=dict(
+            succeeded_items=good,
+            technical_failed_items=len(finish["failed"]),
+            http200_parse_failed=http200_parse_failed,
+            unknown_in_flight=unknown_archived,
+            cached_commits=counts["cached"],
+            unsent_receipts=unsent_receipts,
+            redo_receipts=counts["redo"],
+            exhausted_manual=len(resolution["manual"]),
+            total_attempts=len(all_attempts),
+            first_attempts=len(first_attempts),
+        ),
         timing=timing,
+        wal=dict(checkpoints=wal_checkpoints, checkpoint_ms=round(wal_checkpoint_ms, 3)),
         spans=spans,
         gaps=gaps,
         active=elapsed,
@@ -374,8 +616,9 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
         unique=total,
         failed=finish["failed"],
         debt=finish["debt"],
-        resolution=exhausted_failures(folder, finish, retried, failures),
+        resolution=resolution,
         visual_triggers=triggers,
+        visual_funnel=funnel,
         retries=dict(
             rounds=rounds,
             unique=len(retried),
@@ -386,21 +629,18 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
         repeated=sum(v - 1 for v in attempts.values()),
         per_item=elapsed / good if good else None,
         steady=steady,
+        batch_windows=batch_windows,
         slow=max([elapsed / good] + [s["seconds_per_item"] for s in steady]) if good else None,
         waits={k: distribution(v) for k, v in waits.items()},
+        holds={k: distribution(v) for k, v in holds.items()},
         joint=joint,
         layers=layers,
         abstentions={k: dict(n=v, missing=missing[k], rate=missing[k] / v) for k, v in slots.items()},
-        requests=requests(responses, good),
+        requests=req_summary,
         scans=scans,
         controlled=target_ids,
-        visual=dict(
-            ok=good,
-            upper=max((r["pixels"] for r in probes if r["upper"] and r["status"] == "ok"), default=0),
-            typical=sum(not r["upper"] and r["status"] == "ok" for r in probes),
-            max_output=max((r["output_tokens"] or 0 for r in responses if r["kind"] == "V" and r["ok"]), default=0),
-            max_input=max((r["input_tokens"] or 0 for r in responses if r["kind"] == "V" and r["ok"]), default=0),
-        ),
+        duplicate_notification=dup_notification,
+        visual=visual_summary,
         disk=dict(
             growth=max(0, finish["db"] - ledger_start),
             wal_peak=peak_wal,
@@ -414,6 +654,8 @@ def summarize(folder, planned, *, allowed=None, record_db=None):
 def pair_calendar(data, stages, errors):
     """Co-resident models share one physical clock and one card-hour bill."""
     cards = defaultdict(list)
+    exclusive_cards = defaultdict(list)
+    shared_cards = defaultdict(list)
     periods = {}
     pricing = {}
     topology = data.get("topology")
@@ -438,6 +680,10 @@ def pair_calendar(data, stages, errors):
             if not c.get("service") or not c.get("exclusive"):
                 errors.append(f"{session} 服务配置或独占凭据不足")
             cards[c["id"]].append((a, b))
+            if c.get("exclusive"):
+                exclusive_cards[c["id"]].append((a, b))
+            else:
+                shared_cards[c["id"]].append((a, b))
             if "price" in c:
                 pricing[c["id"]] = c["price"]
             bounds.append((a, b))
@@ -466,10 +712,14 @@ def pair_calendar(data, stages, errors):
         gap = []
     lengths = [b - ready for a, ready, b in ordered]
     hours = {key: seconds(v) / 3600 for key, v in cards.items()}
+    excl_hours = {key: seconds(exclusive_cards[key]) / 3600 for key in cards}
+    shared_hours = {key: seconds(shared_cards[key]) / 3600 for key in cards}
     charges = {k: pricing[k] * v for k, v in hours.items() if k in pricing}
     return dict(
         topology=topology or "unknown",
         hours=hours,
+        exclusive_hours=excl_hours,
+        shared_hours=shared_hours,
         charges=charges,
         total_charge=sum(charges.values()) if charges and charges.keys() == hours.keys() else None,
         usable=lengths,
@@ -585,6 +835,8 @@ def schedule(parts, limit, calendar, redo, errors, latency=None):
 
 
 def calculate(plan, stages, calendar):
+    if plan.get("identity", {}).get("schema_version") == "v4.2":
+        return calculate_m4(plan, stages, calendar, pair_calendar)
     errors = []
     numeric = [
         calendar.get("population", 600000),
@@ -913,24 +1165,64 @@ def scenario(plan, stages, inputs, errors, *, extrapolate):
     return dict(unit_costs=dict(b_stock=bs, b_daily=bd, b_stress=stress), S1=s1, S2=s2)
 
 
-def report(root, calendar_path, profile_path=None):
+def report(root, calendar_path, profile_path=None, *, segments=None):
     if sha(root / "plan.json") != (root / "plan.sha256").read_text().strip():
         raise ValueError("Timing plan digest mismatch")
     plan = read(root / "plan.json")
+    is_m4 = plan.get("identity", {}).get("schema_version") == "v4.2"
     allowed = visual_slots(profile_path or root / "profile.json", plan["identity"]["profile"])
     calendar = read(calendar_path) if calendar_path else {}
+    valid_sizes = M4_SIZES if is_m4 else SIZES
+    protocol = "m4_v4.2" if is_m4 else "m3_v4.1"
     stages = {}
-    for name in SIZES:
+    for name in valid_sizes:
         folder = latest(root, name)
         if folder and (folder / "done.json").exists():
             stages[name] = summarize(
-                folder, plan["segments"][name], allowed=allowed, record_db=plan["identity"]["record_db"]
+                folder,
+                plan["segments"][name],
+                allowed=allowed,
+                record_db=plan["identity"]["record_db"],
+                protocol=protocol,
             )
+    if segments:
+        unknown = [s for s in segments if s not in valid_sizes]
+        if unknown:
+            raise ValueError(f"Unknown segment(s): {unknown}")
+        for name in segments:
+            if name in stages:
+                save(root / f"segment-{name}.json", stages[name])
+                st = stages[name]
+                pv = ((st.get("visual_funnel") or {}).get("first_attempt") or {}).get("pV")
+                print(
+                    "segment",
+                    name,
+                    "good",
+                    st["good"],
+                    "failed",
+                    len(st["failed"]),
+                    "active_s",
+                    round(st["active"], 3),
+                    "pV",
+                    round(pv, 4) if pv is not None else None,
+                    "over_calls",
+                    st["counts"]["over_calls"],
+                    flush=True,
+                )
     output = calculate(plan, stages, calendar)
-    output.update(
-        stages=stages,
-        plan_sha256=sha(root / "plan.json"),
-        formulas=dict(
+    formulas = (
+        dict(
+            protocol="m4_v4.2",
+            schedule="分段可执行排程：共享段全额串加，仅已证双组独立模型批并行；禁止在途折半与多下界最大值冒充上界",
+            u_decomp="u_shared=min(wall,max(wall-gpu_union,shared_ops)); u_model=max(0,wall-u_shared)",
+            pV="层内首试发 V 件数 / 层内全部首试件数（含无图与 V 前失败），重做负载单列",
+            S1="N 件全量回填 + 7天7000件增量 + carry + 14轮全扫 + 维护/重做/会话中断 <= 604800s",
+            S2_cap="rounds_per_day*F + (1000+carry)增量排程 + 额外开销 + 会话中断 <= 86400s",
+            S2_item="P=max(43200,实测最大开扫间隔,同跑排程上界)（禁M3特批）+ F_projected + T <= 86400s",
+            restart="A>J: n=max(0,ceil((W-A)/(A-J))), wall=L+W+n*(G+J), max_swaps=floor((budget-L-W)/(G+J))",
+        )
+        if is_m4
+        else dict(
             q="successful parsed requests / union(send, end) per class, input/output/pixel bins 512/128/50000",
             d="sum(layer weight * calls/item / q), d4=R_text+R_image, d9=T+V",
             pV="layer-weighted (imaged items with any eligible missing slot + imaged unknowns) / all; high reserves 1",
@@ -940,7 +1232,12 @@ def report(root, calendar_path, profile_path=None):
             W2="rounds_per_day*F + (1000 + carry)*b_daily + outside + gaps + redo",
             bound="P + F + T, L=D-F-T, short uses min usable and max simultaneous gap",
             restart="ceil(max(0,work-usable)/(usable-redo)), each adds gap + redo",
-        ),
+        )
+    )
+    output.update(
+        stages=stages,
+        plan_sha256=sha(root / "plan.json"),
+        formulas=formulas,
     )
     save(root / "cost.json", output)
     s2 = output["S2"]

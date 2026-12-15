@@ -10,7 +10,7 @@ import time
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -38,6 +38,7 @@ SIZES = dict(
     cycle=320,
     scan=0,
 )
+M4_SIZES = {k: v for k, v in SIZES.items() if k != "visual"}
 DATASETS = ("std_sku_products", "lxa_market_products", "ahs_unmapped_sku_products", "xbiao_watch_products")
 
 
@@ -296,7 +297,7 @@ def sampling(rows, counts):
         groups[r["layer"]].append(r)
     # Systematic sampling within strata, reserving the first slot for sparse strata.
     proportional = sorted((i / len(group), layer, i) for layer, group in groups.items() for i in range(len(group)))
-    stock = [groups[layer][i] for _, layer, i in proportional[: counts["stock"]]]
+    stock = [groups[layer][i] for _, layer, i in proportional[: counts.get("stock", 0)]]
     rng.shuffle(stock)
     stress = sorted(rows, key=lambda r: (r["image"], r["mixed"], r["fields"] <= 4, r["length"]), reverse=True)
     balanced = []
@@ -348,6 +349,18 @@ def freeze(root, ids, profile, sizes, identity, fixture=None):
         image_count=sum(r["image"] for r in rows),
         segments={},
     )
+    if identity.get("schema_version") == "v4.2":
+        by_ds = Counter(r["ds"] for r in rows)
+        plan["scope_audit"] = dict(
+            allowed_count=len(ids),
+            allowed_sha256=ids_hash(ids),
+            allowed_file_sha256=identity.get("allowed_file_sha256"),
+            eligible_count=len(rows),
+            datasets=dict(sorted(by_ds.items())),
+            empty_datasets=[ds for ds in DATASETS if not by_ds[ds]],
+            sparse_layers=sorted(layer for layer, cnt in layers.items() if cnt < 32),
+            fetched_at_utc=datetime.now(UTC).isoformat(),
+        )
     for name, n in sizes.items():
         records = selected.get(name, [])
         if name in ("stock", "cold", "warm", "c4", "c8", "c16", "burst"):
