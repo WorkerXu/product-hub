@@ -347,6 +347,33 @@ def _build_concept_group_entry(
     return entry
 
 
+def _effective_group_representative(
+    release: CompiledM2Release,
+    attr_code: str,
+    concept_id: str | None,
+) -> tuple[str, str] | None:
+    """Resolve canonical grouping `(rep_concept_id, canonical_label)` for `attr_code`."""
+    if not concept_id:
+        return None
+    lex = release.lexicon
+    retired = getattr(lex, "retired_concept_ids", frozenset()) or frozenset()
+    if concept_id in retired:
+        return None
+    rep_ent = release.resolve_concept(concept_id)
+    if rep_ent is None or rep_ent.concept_id in retired:
+        return None
+    if rep_ent.concept_id in lex.concepts:
+        mapped_cid, _ = lex._canonical_output_for(attr_code, rep_ent.concept_id)
+        if mapped_cid != rep_ent.concept_id:
+            if mapped_cid in retired:
+                return None
+            mapped_ent = release.resolve_concept(mapped_cid)
+            if mapped_ent is None or mapped_ent.concept_id in retired:
+                return None
+            rep_ent = mapped_ent
+    return rep_ent.concept_id, rep_ent.canonical_label
+
+
 def _official_scalar_group(release, code, granularity, parents, representative, surface, normalized):
     group = _build_concept_group_entry(
         attr_code=code, granularity=granularity, ordered_parents=parents,
@@ -1408,6 +1435,11 @@ def project_v4_text(
                         else:
                             rep_cid = None
                             rep_ent = None
+                    elif rep_cid in lex.concepts:
+                        eff_mapped = _effective_group_representative(m2_release, code, rep_cid)
+                        if eff_mapped is not None and eff_mapped[0] != rep_cid:
+                            rep_cid = eff_mapped[0]
+                            rep_ent = m2_release.resolve_concept(rep_cid)
 
                     if rep_cid is None or rep_ent is None:
                         if has_r65 or has_retired:
@@ -1806,15 +1838,22 @@ def project_v4_text(
                 if invalidated_orig_slot is not None
                 else (deepcopy(raw_attrs.get(code)) if isinstance(raw_attrs.get(code), Mapping) else None)
             )
+            eff_rule = _effective_group_representative(m2_release, code, matched_rule.target_concept_id)
+            rule_rep_cid = eff_rule[0] if eff_rule is not None else matched_rule.target_concept_id
+            rule_canon_name = (
+                eff_rule[1]
+                if (eff_rule is not None and eff_rule[0] != matched_rule.target_concept_id)
+                else matched_rule.target_canonical_name
+            )
             # Fill slot via M2 approved rule and mark explicitly for A2 regression breakdown! (Reviewer #1)
             attrs_out[code] = {
                 "code": code,
                 "status": "ok",
                 "rawValue": matched_raw,
-                "value": matched_rule.target_canonical_name,
-                "values": [matched_rule.target_canonical_name],
-                "conceptId": matched_rule.target_concept_id,
-                "parsedValue": matched_rule.target_canonical_name,
+                "value": rule_canon_name,
+                "values": [rule_canon_name],
+                "conceptId": rule_rep_cid,
+                "parsedValue": rule_canon_name,
                 "source": matched_source,
                 "sourceField": matched_field,
                 "span": matched_span,
@@ -1829,8 +1868,8 @@ def project_v4_text(
                 attr_code=code,
                 granularity=gran,
                 ordered_parents=matched_rule.target_ordered_parents,
-                rep_concept_id=matched_rule.target_concept_id,
-                canonical_name=matched_rule.target_canonical_name,
+                rep_concept_id=rule_rep_cid,
+                canonical_name=rule_canon_name,
                 alias_scope_key=matched_rule.alias_scope_key,
                 raw_alias=matched_rule.surface,
                 normalized_alias=matched_rule.normalized_surface,
@@ -1842,9 +1881,9 @@ def project_v4_text(
             if m2_release.is_declared_group(code, g_ent["scopeKey"], g_ent["groupCode"]):
                 g_ent["declaredInReleaseId"] = m2_release.release_id
             groups_out[code] = g_ent
-            resolved_parent_ids[code] = matched_rule.target_concept_id
+            resolved_parent_ids[code] = rule_rep_cid
             if code == "brand":
-                brand_rep_cid = matched_rule.target_concept_id
+                brand_rep_cid = rule_rep_cid
             continue
 
         # 4b2. If an M1 cross-brand leak was invalidated under a verified brand, re-check release lexicon under that verified brand
@@ -2000,30 +2039,53 @@ def project_v4_text(
     return out
 
 
-def _visual_group(release, attr, value, concept_id, text):
+def _visual_group(release, attr, value, concept_id, text, *, category=None):
     code = attr["code"]
-    representative = release.resolve_concept(concept_id)
+    cat = category or text.get("category")
+    lex = release.lexicon
+    retired = getattr(lex, "retired_concept_ids", frozenset()) or frozenset()
+    scoped = release.resolve_concept(concept_id)
+    if (not scoped or concept_id in retired or scoped.concept_id in retired
+            or code not in scoped.attributes
+            or (cat and scoped.concept_id not in lex._cat_allowed_cids_for(code, cat))):
+        return None
+    brand = text["canonicalBrand"]
+    brand_conflicted = text["attributes"].get("brand", {}).get("status") == "unverifiable"
+    hit = lex.lookup(code, value, category=cat, brand_concept_id=None if brand_conflicted else brand)
+    if not hit.matched or not hit.concept_id or hit.concept_id in retired:
+        return None
+    raw_hit_cid = hit.raw_concept_id or hit.concept_id
+    if release.resolve_representative_concept_id(raw_hit_cid) != scoped.concept_id:
+        return None
+    eff = _effective_group_representative(release, code, hit.concept_id)
+    if eff is None:
+        return None
+    representative = release.resolve_concept(eff[0])
+    if representative is None:
+        return None
     granularity = _attr_granularity(attr)
-    if not representative or not _passes_protected_feature_guard(
+    if not _passes_protected_feature_guard(
         attr_code=code, granularity=granularity, raw_surface=value,
         target_concept_id=representative.concept_id, m2_release=release,
         extra_res=release.protected_feature_res.get(code, ()),
     ):
         return None
-    brand = text["canonicalBrand"]
-    restricted, _ = _surface_violates_brand_only(
-        attr_code=code, slot={"rawValue": value, "value": value},
-        rep_cid=representative.concept_id, rep_ent=representative, brand_rep_cid=brand,
-        brand_conflicted=text["attributes"].get("brand", {}).get("status") == "unverifiable",
-        m2_release=release,
-    )
-    if restricted:
-        return None
-    scope = attr.get("scopeAttrCodes") or ()
-    if representative.brand_scopes:
-        if brand not in {release.resolve_representative_concept_id(b) for b in representative.brand_scopes}:
+    checked_ents = (scoped, representative) if scoped.concept_id != representative.concept_id else (representative,)
+    for ent in checked_ents:
+        restricted, _ = _surface_violates_brand_only(
+            attr_code=code, slot={"rawValue": value, "value": value},
+            rep_cid=ent.concept_id, rep_ent=ent, brand_rep_cid=brand,
+            brand_conflicted=brand_conflicted,
+            m2_release=release,
+        )
+        if restricted:
             return None
-        scope = ("brand",)
+    scope = tuple(attr.get("scopeAttrCodes") or ())
+    for ent in checked_ents:
+        if ent.brand_scopes:
+            if brand_conflicted or brand not in {release.resolve_representative_concept_id(b) for b in ent.brand_scopes}:
+                return None
+            scope = ("brand",)
     parents = []
     for parent in scope:
         group = text["groups"].get(parent)
@@ -2032,7 +2094,7 @@ def _visual_group(release, attr, value, concept_id, text):
         parents.append((parent, group.get("targetConceptId") or group["groupCode"]))
     return _official_scalar_group(
         release, code, granularity, tuple(parents), representative,
-        value, release.lexicon.normalize(value, attr_code=code),
+        value, hit.normalized_key or lex.normalize(value, attr_code=code),
     )
 
 
@@ -2075,7 +2137,7 @@ def project_visual_evidence(compiled, release, raw, text):
         if not current["eligible"]:
             decision.update(applied=False, projectionReason=current["reason"])
             continue
-        group = _visual_group(release, branch.effective_attrs_by_code[code], value, cid, text)
+        group = _visual_group(release, branch.effective_attrs_by_code[code], value, cid, text, category=category)
         if group is None:
             decision.update(applied=False, projectionReason="scope_or_protection")
             continue
