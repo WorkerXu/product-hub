@@ -15,6 +15,7 @@ from .v4_visual_config import VisualSlot
 SCHEMA_NAME = "v4_visual_joint_extraction_v1"
 MAX_TOKENS = 1536
 USER_PROMPT = "逐槽独立核验，严格按指定 JSON Schema 一次作答。"
+_JOINT_REQUEST_CACHE: dict[tuple, tuple[str, dict]] = {}
 
 
 def _enum(values):
@@ -24,6 +25,28 @@ def _enum(values):
 def build_joint_request(slots: tuple[VisualSlot, ...], risks, min_box_px):
     if not slots:
         raise ValueError("No eligible visual slots")
+    cache_key = (
+        tuple(
+            (
+                s.code,
+                s.part,
+                s.target_region,
+                s.region_description,
+                s.contrast_boundary,
+                s.visual_prompt,
+                s.value_field,
+                s.abstain_tokens,
+                tuple(s.observations.items()),
+                tuple(s.concepts),
+            )
+            for s in slots
+        ),
+        tuple(risks),
+        int(min_box_px),
+    )
+    cached = _JOINT_REQUEST_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     properties = {"subject": _enum(("unique", "ambiguous", "mismatch", "unclear"))}
     rules = {}
     for slot in slots:
@@ -58,9 +81,11 @@ def build_joint_request(slots: tuple[VisualSlot, ...], risks, min_box_px):
         "弃权仍须交齐字段。只输出 JSON 对象。\n"
         + json.dumps(rules, ensure_ascii=False, separators=(",", ":"))
     )
-    return prompt, dict(type="json_schema", json_schema=dict(
+    res = prompt, dict(type="json_schema", json_schema=dict(
         name=SCHEMA_NAME, strict=True, schema=_object(properties),
     ))
+    _JOINT_REQUEST_CACHE[cache_key] = res
+    return res
 
 
 def visual_protocol(compiled):

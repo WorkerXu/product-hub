@@ -60,7 +60,7 @@ class Scheduler:
                 config.update(bindings=bindings, anchors=anchors)
                 if expected is not None and config != expected:
                     raise jobs.Conflict("Extraction configuration changed")
-                actual = jobs.release_state(conn, pid, config)
+                actual = jobs.release_state(conn, pid, config, prechecked=True)
                 if actual != [release.release_id, release.release_digest]:
                     raise jobs.Conflict("Release snapshot mismatch")
                 return profile, release, config, settings

@@ -59,6 +59,9 @@ def scope_for(profile_id, dataset, *, rule_id=None, binding=None):
     return result
 
 
+_VISUAL_CONFIG_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+
 def extraction_config(compiled, *, models, request, images):
     """Pass the effective public request options, never connections or credentials."""
     def public_options(value):
@@ -74,21 +77,38 @@ def extraction_config(compiled, *, models, request, images):
                   engine=compiled.schema_version, models=public_options(models),
                   request=public_options(request), images=images)
     if compiled.visual_contract:
-        from .v4_extractor import build_v4_text_extract_prompt_and_schema
-        from .v4_router import build_v4_route_prompt_and_schema
-        from .v4_visual_completion import visual_protocol
+        ck = (
+            str(compiled.digests.get("bundleDigest") or ""),
+            compiled.visual_contract.digest,
+            encode(compiled.pixel_params),
+        )
+        vis_cached = _VISUAL_CONFIG_CACHE.get(ck)
+        if vis_cached is None:
+            from .v4_extractor import build_v4_text_extract_prompt_and_schema
+            from .v4_router import build_v4_route_prompt_and_schema
+            from .v4_visual_completion import visual_protocol
+
+            vis_cached = dict(
+                visualContractDigest=compiled.visual_contract.digest,
+                visualCompletion=visual_protocol(compiled),
+                fieldContractsDigest=digest([compiled.bindings_by_dataset,
+                                             [compiled.rule_bindings[k] for k in sorted(compiled.rule_bindings)]]),
+                routeTemplateDigest=digest(build_v4_route_prompt_and_schema(compiled)),
+                textTemplateDigests={
+                    cat: digest(build_v4_text_extract_prompt_and_schema(branch, branch.effective_attrs))
+                    for cat, branch in compiled.branches_by_category.items() if branch.effective_attrs
+                },
+            )
+            _VISUAL_CONFIG_CACHE[ck] = vis_cached
 
         # The release belongs in each plan, never in the item input identity.
+        vc = vis_cached["visualCompletion"]
         config.update(
-            visualContractDigest=compiled.visual_contract.digest,
-            visualCompletion=visual_protocol(compiled),
-            fieldContractsDigest=digest([compiled.bindings_by_dataset,
-                                         [compiled.rule_bindings[k] for k in sorted(compiled.rule_bindings)]]),
-            routeTemplateDigest=digest(build_v4_route_prompt_and_schema(compiled)),
-            textTemplateDigests={
-                cat: digest(build_v4_text_extract_prompt_and_schema(branch, branch.effective_attrs))
-                for cat, branch in compiled.branches_by_category.items() if branch.effective_attrs
-            },
+            visualContractDigest=vis_cached["visualContractDigest"],
+            visualCompletion=dict(vc, pixelParams=dict(vc["pixelParams"]), templates=dict(vc["templates"])),
+            fieldContractsDigest=vis_cached["fieldContractsDigest"],
+            routeTemplateDigest=vis_cached["routeTemplateDigest"],
+            textTemplateDigests=dict(vis_cached["textTemplateDigests"]),
         )
     return config
 
@@ -133,8 +153,8 @@ def anchor_digest(conn, profile_id):
     return digest([[tuple(r) for r in routes], [tuple(r) for r in aliases]])
 
 
-def release_state(conn, profile_id, config):
-    if "bindings" in config:
+def release_state(conn, profile_id, config, *, prechecked=False):
+    if "bindings" in config and not prechecked:
         from .v4_dispatch import model_contract
         if anchor_digest(conn, profile_id) != config["anchors"]:
             raise Conflict("Route anchors changed")

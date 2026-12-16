@@ -14,10 +14,31 @@ from .v4_visual_config import validate_visual_release
 # Only positive proof of absence (including a configured exception) permits
 # a second source. A missing audit from an old item is never such proof.
 _EMPTY = {"absent", "placeholder", "irrelevant", "other_part", "ungrounded"}
+_BRANCH_EVIDENCE_CACHE: dict[tuple[str, str, str], tuple[dict[str, Any], dict[str, frozenset[str]]]] = {}
 
 
 def _matches(expressions, text):
     return any(rx.search(text) for rx in expressions)
+
+
+def _branch_evidence_meta(compiled, branch):
+    ck = (
+        compiled.visual_contract.digest,
+        str(compiled.digests.get("bundleDigest") or ""),
+        branch.route_canonical_name,
+    )
+    cached = _BRANCH_EVIDENCE_CACHE.get(ck)
+    if cached is not None:
+        return cached
+    rules = {s.code: s.evidence for s in compiled.visual_contract.branches[branch.route_canonical_name]}
+    owners_tmp: dict[str, set[str]] = {}
+    for code, parse in branch.compiled_attr_parse.items():
+        for name in (*parse.hint_fields, *parse.nested_key_aliases_norm):
+            owners_tmp.setdefault(normalize_alias_key(name), set()).add(code)
+    owners = {k: frozenset(v) for k, v in owners_tmp.items()}
+    res = (rules, owners)
+    _BRANCH_EVIDENCE_CACHE[ck] = res
+    return res
 
 
 class VisualTextEvidence:
@@ -28,17 +49,16 @@ class VisualTextEvidence:
         self.branch = branch
         self.fields = fields
         self.fold = fold
-        self.rules = {s.code: s.evidence for s in compiled.visual_contract.branches[branch.route_canonical_name]}
+        self.rules, self.field_owners = _branch_evidence_meta(compiled, branch)
         self.states = {code: {"state": "absent"} for code in self.rules}
-        self.field_owners = {}
-        for code, parse in branch.compiled_attr_parse.items():
-            for name in (*parse.hint_fields, *parse.nested_key_aliases_norm):
-                self.field_owners.setdefault(normalize_alias_key(name), set()).add(code)
+        self._leaf_by_field = {f: normalize_alias_key(f.rsplit(".", 1)[-1]) for f in fields}
+        self._folded_by_field = {f: fold(raw) for f, raw in fields.items()}
+        self._folded_field_name = {f: fold(f) for f in fields}
         for code, rules in self.rules.items():
             parse = branch.compiled_attr_parse[code]
             for field, raw in fields.items():
-                leaf = normalize_alias_key(field.rsplit(".", 1)[-1])
-                text = fold(raw)
+                leaf = self._leaf_by_field[field]
+                text = self._folded_by_field[field]
                 if leaf in rules.labels:
                     self.observe(code, field, raw, "unresolved", "dedicated_field")
                 elif field in descriptive or field in ("text", "title", "name"):
@@ -78,13 +98,20 @@ class VisualTextEvidence:
 
     def other_part(self, code, field, value):
         rules = self.rules[code]
-        leaf = normalize_alias_key(field.rsplit(".", 1)[-1])
+        leaf = self._leaf_by_field.get(field)
+        if leaf is None:
+            leaf = normalize_alias_key(field.rsplit(".", 1)[-1])
         owners = self.field_owners.get(leaf)
         if leaf not in rules.labels and owners and code not in owners:
             return True
         phrase = self.fold(nfkc_clean(value))
-        text = self.fold(self.fields.get(field, ""))
-        return rules.excludes_span(self.fold(field), text, phrase)
+        text = self._folded_by_field.get(field)
+        if text is None:
+            text = self.fold(self.fields.get(field, ""))
+        folded_field = self._folded_field_name.get(field)
+        if folded_field is None:
+            folded_field = self.fold(field)
+        return rules.excludes_span(folded_field, text, phrase)
 
     def exception(self, code, field, value):
         text = self.fold(nfkc_clean(value))
