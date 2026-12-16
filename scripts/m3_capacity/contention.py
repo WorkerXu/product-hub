@@ -1759,12 +1759,6 @@ def analyze_run_events(events_path: Path) -> dict[str, Any]:
                     slot_contended_waits[str(rname)].append(w_slot)
                 if rname == "page" and lane == "scan_concurrent":
                     scan_page_wait_s += w_slot
-                if rname == "page" and ev.get("contended") is True and w_slot > 0:
-                    iv = (max(0.0, el - w_slot), el)
-                    shared_intervals.append(iv)
-                    shared_local_only_intervals.append(iv)
-                    if lane != "scan_concurrent":
-                        shared_excl_scan_intervals.append(iv)
         elif kind in ("block_wait", "block_release"):
             if ev.get("capacity") is not None:
                 res_caps["block"].add(int(ev["capacity"]))
