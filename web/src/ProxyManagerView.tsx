@@ -49,6 +49,7 @@ import {
   type ProxySourceType,
   type ProxyTestResult,
 } from "./proxyTypes";
+import { csrfFetch } from "./csrfClient";
 
 interface ProxyFormDraft {
   id?: string;
@@ -369,7 +370,7 @@ export function ProxyManagerView({
   const refreshList = async () => {
     setRefreshing(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/proxies", { cache: "no-store" });
+      const resp = await csrfFetch("/api/actuator/desktop/proxies", { cache: "no-store" });
       if (!resp.ok) throw new Error(t("获取代理列表失败"));
       const data = await resp.json();
       if (Array.isArray(data?.proxies)) {
@@ -574,7 +575,7 @@ export function ProxyManagerView({
 
     setEditorTesting(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/proxies/test", {
+      const resp = await csrfFetch("/api/actuator/desktop/proxies/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(bodyPayload),
@@ -661,7 +662,7 @@ export function ProxyManagerView({
       const url = isEdit
         ? `/api/actuator/desktop/proxies/${encodeURIComponent(editorDraft.id!)}`
         : "/api/actuator/desktop/proxies";
-      const resp = await fetch(url, {
+      const resp = await csrfFetch(url, {
         method: isEdit ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(bodyPayload),
@@ -690,7 +691,7 @@ export function ProxyManagerView({
     setBusyId(item.id);
     setBusyAction("refresh");
     try {
-      const resp = await fetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/pool/refresh`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/pool/refresh`, {
         method: "POST",
       });
       const data = await resp.json().catch(() => null);
@@ -730,7 +731,7 @@ export function ProxyManagerView({
     setBusyId(item.id);
     setBusyAction("clear");
     try {
-      const resp = await fetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/pool/clear`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/pool/clear`, {
         method: "POST",
       });
       const data = await resp.json().catch(() => null);
@@ -759,7 +760,7 @@ export function ProxyManagerView({
     setBusyId(item.id);
     setBusyAction("test");
     try {
-      const resp = await fetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/test`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/test`, {
         method: "POST",
       });
       const data = await resp.json().catch(() => null);
@@ -801,7 +802,7 @@ export function ProxyManagerView({
     if (testingAll || proxies.length === 0) return;
     setTestingAll(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/proxies/test-all", { method: "POST" });
+      const resp = await csrfFetch("/api/actuator/desktop/proxies/test-all", { method: "POST" });
       const data = await resp.json().catch(() => null);
       if (!resp.ok) {
         throw new Error(typeof data?.detail === "string" && data.detail ? translateRuntimeMessage(data.detail) : t("批量测试失败"));
@@ -827,7 +828,7 @@ export function ProxyManagerView({
   const handleToggleEnabled = async (item: DesktopProxyProfile, checked: boolean) => {
     setBusyId(item.id);
     try {
-      const resp = await fetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: checked }),
@@ -850,7 +851,7 @@ export function ProxyManagerView({
   const handleSetDefault = async (item: DesktopProxyProfile) => {
     setBusyId(item.id);
     try {
-      const resp = await fetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/default`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/proxies/${encodeURIComponent(item.id)}/default`, {
         method: "POST",
       });
       const data = await resp.json().catch(() => null);
@@ -873,7 +874,7 @@ export function ProxyManagerView({
     if (!pendingDelete || deleting) return;
     setDeleting(true);
     try {
-      const resp = await fetch(`/api/actuator/desktop/proxies/${encodeURIComponent(pendingDelete.id)}`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/proxies/${encodeURIComponent(pendingDelete.id)}`, {
         method: "DELETE",
       });
       const data = await resp.json().catch(() => null);
@@ -902,7 +903,7 @@ export function ProxyManagerView({
     if (batchBusy || testingAll) return;
     setBatchBusy("test");
     try {
-      const resp = await fetch("/api/actuator/desktop/proxies/batch/test", {
+      const resp = await csrfFetch("/api/actuator/desktop/proxies/batch/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids }),
@@ -937,7 +938,7 @@ export function ProxyManagerView({
     if (batchBusy || testingAll) return;
     setBatchBusy(enabled ? "enable" : "disable");
     try {
-      const resp = await fetch("/api/actuator/desktop/proxies/batch/enabled", {
+      const resp = await csrfFetch("/api/actuator/desktop/proxies/batch/enabled", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids, enabled }),
@@ -970,7 +971,7 @@ export function ProxyManagerView({
     if (!pendingBulkDeleteIds?.length || batchBusy) return;
     setBatchBusy("delete");
     try {
-      const resp = await fetch("/api/actuator/desktop/proxies/batch/delete", {
+      const resp = await csrfFetch("/api/actuator/desktop/proxies/batch/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids: pendingBulkDeleteIds }),
@@ -1009,7 +1010,7 @@ export function ProxyManagerView({
     setImportBusy(true);
     setImportErrors([]);
     try {
-      const resp = await fetch("/api/actuator/desktop/proxies/import", {
+      const resp = await csrfFetch("/api/actuator/desktop/proxies/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

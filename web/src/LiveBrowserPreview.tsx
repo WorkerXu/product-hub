@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { StudioButton } from "@/components/ui/StudioButton";
 import type { HumanCheckpointPrompt } from "@/protocol/types";
+import { csrfFetch } from "./csrfClient";
 
 export type LivePreviewStatus = "connecting" | "live" | "waiting_human" | "ended";
 
@@ -267,7 +268,7 @@ export function LiveBrowserPreview({
       setActionBusy(true);
       setActionError(null);
       try {
-        const resp = await fetch(`/api/actuator/sessions/${encodeURIComponent(sessionId)}/preview-action`, {
+        const resp = await csrfFetch(`/api/actuator/sessions/${encodeURIComponent(sessionId)}/preview-action`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -299,7 +300,7 @@ export function LiveBrowserPreview({
     setActionBusy(true);
     setActionError(null);
     try {
-      const resp = await fetch(`/api/actuator/sessions/${encodeURIComponent(sessionId)}/preview-navigate`, {
+      const resp = await csrfFetch(`/api/actuator/sessions/${encodeURIComponent(sessionId)}/preview-navigate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: target }),

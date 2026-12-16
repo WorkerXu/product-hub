@@ -28,6 +28,7 @@ import {
   type StorageEngine,
   type StorageStatus,
 } from "./dataCenterTypes";
+import { csrfFetch } from "./csrfClient";
 
 export type WebSettingsTab = "general" | "editor" | "task" | "storage" | "models" | "plugins";
 
@@ -147,7 +148,7 @@ export default function DesktopSettingsView({
   useEffect(() => {
     if (tab !== "storage") return;
     let cancelled = false;
-    void fetch("/api/actuator/desktop/storage", { cache: "no-store" })
+    void csrfFetch("/api/actuator/desktop/storage", { cache: "no-store" })
       .then((resp) => (resp.ok ? resp.json() : null))
       .then((body) => {
         if (!cancelled && body?.activeEngine) {
@@ -231,7 +232,7 @@ export default function DesktopSettingsView({
     setStorageBusy("test");
     setStorageTestResult(null);
     try {
-      const resp = await fetch("/api/actuator/desktop/storage/test", {
+      const resp = await csrfFetch("/api/actuator/desktop/storage/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...storageDraft, migrateData: storageMigrate }),
@@ -254,7 +255,7 @@ export default function DesktopSettingsView({
   const applyStorageEngine = async () => {
     setStorageBusy("apply");
     try {
-      const resp = await fetch("/api/actuator/desktop/storage", {
+      const resp = await csrfFetch("/api/actuator/desktop/storage", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...storageDraft, migrateData: storageMigrate }),

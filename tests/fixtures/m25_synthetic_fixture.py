@@ -2,9 +2,12 @@
 import asyncio
 from contextlib import closing
 import gc
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import socket
 import sys
+import threading
 import time
 
 import uvicorn
@@ -85,16 +88,33 @@ def serve(work, mode):
     app = create_desktop_app(work / "store", ROOT / "dist-web", listen_host="127.0.0.1",
                              auth_mode="proxy_authenticated" if mode == "proxy" else "local_unauthenticated")
     service = app.state.product_intel_service
+    llm_server = None
     if functional:
-        service.store.update_settings({"defaultModel": {"baseUrl": f"http://127.0.0.1:{port}/fixture/v1",
+        class _MockLlmHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                body = json.dumps(
+                    {"model": "fiction", "choices": [{"message": {"content": '{"ok":true}'}, "finish_reason": "stop"}]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        llm_server = ThreadingHTTPServer(("127.0.0.1", 0), _MockLlmHandler)
+        llm_port = llm_server.server_address[1]
+        threading.Thread(target=llm_server.serve_forever, daemon=True).start()
+        service.store.update_settings({"defaultModel": {"baseUrl": f"http://127.0.0.1:{llm_port}/fixture/v1",
                                                         "model": "fiction"}})
         app.state.desktop_store.insert_emitted_records(
             run_id="fixture", rule_id="fiction", rule_name="样例", node_id="node",
             dataset_name="fixture_bags", items=[dict(title="星辉手提包")])
-
-        @app.post("/fixture/v1/chat/completions")
-        async def model():
-            return dict(model="fiction", choices=[dict(message=dict(content='{"ok":true}'), finish_reason="stop")])
 
     colors = ["#4c708a", "#91613e", "#d8ccba", "#6b7480", "#47736a", "#a47289"]
 
@@ -149,7 +169,12 @@ def serve(work, mode):
 
     config = uvicorn.Config(app, proxy_headers=False, forwarded_allow_ips="", timeout_graceful_shutdown=1,
                             access_log=False, log_level="warning")
-    Server(config).run(sockets=[sock])
+    try:
+        Server(config).run(sockets=[sock])
+    finally:
+        if llm_server is not None:
+            llm_server.shutdown()
+            llm_server.server_close()
 
 
 if __name__ == "__main__":

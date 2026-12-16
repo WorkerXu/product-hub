@@ -18,6 +18,7 @@ import type {
 import type { DataCenterStats, OutputTargetProfile, StorageStatus } from "./dataCenterTypes";
 import type { DesktopProxyProfile } from "./proxyTypes";
 import type { SecretProfileRecord, SharedModuleRecord } from "./codeFlowTypes";
+import { csrfFetch } from "./csrfClient";
 
 export interface InitialBootstrapPayload {
   revision?: number;
@@ -73,7 +74,7 @@ function sleep(ms: number): Promise<void> {
 
 async function probeActuatorHealth(timeoutMs: number): Promise<boolean> {
   try {
-    const response = await fetch("/api/actuator/health", {
+    const response = await csrfFetch("/api/actuator/health", {
       cache: "no-store",
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -90,7 +91,7 @@ async function waitForLiveBootstrap(maxWaitMs: number): Promise<{ payload: Initi
     try {
       const remainingMs = Math.ceil(deadline - performance.now());
       const reqTimeoutMs = Math.min(8000, Math.max(2500, remainingMs));
-      const response = await fetch("/api/actuator/desktop/bootstrap", {
+      const response = await csrfFetch("/api/actuator/desktop/bootstrap", {
         cache: "no-store",
         signal: AbortSignal.timeout(reqTimeoutMs),
       });

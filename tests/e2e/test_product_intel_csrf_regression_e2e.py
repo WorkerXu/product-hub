@@ -11,9 +11,12 @@ from review_ui import API, ReviewUI, WIDE
 from backend.review_auth import ReviewAuth
 
 
+DESKTOP_API = "/api/actuator/desktop"
+
+
 @contextmanager
-def write(ui, method, path):
-    pattern = re.compile(API + path.replace("{}", "[^/]+"))
+def write(ui, method, path, *, base=API):
+    pattern = re.compile(base + path.replace("{}", "[^/]+"))
     with ui.page.expect_response(lambda r: r.request.method == method and
                                  pattern.fullmatch(urlsplit(r.url).path) is not None) as result:
         yield result
@@ -31,7 +34,7 @@ def test_profiles_attributes_nodes_and_renewal(ui):
     title = p.get_by_placeholder("例如：跨境消费电子属性方案")
     title.fill("试验方案")
     p.context.clear_cookies(name="ph_csrf_token")
-    with p.expect_response("**/product-intel/csrf-token"), write(ui, "POST", "/profiles") as added:
+    with p.expect_response("**/desktop/csrf-token"), write(ui, "POST", "/profiles") as added:
         ui.btn("保存").click()
     profile = "/profiles/" + added.value.json()["id"]
     ui.btn("编辑方案 试验方案").click()
@@ -167,7 +170,7 @@ def test_single_batch_bindings_and_settings(ui):
     section = p.locator('section[aria-labelledby="settings-wemm-default"]')
     section.locator("input").nth(1).fill("fiction-updated")
     p.context.clear_cookies(name="ph_csrf_token")
-    with p.expect_response("**/product-intel/csrf-token"), write(ui, "PUT", "/settings"):
+    with p.expect_response("**/desktop/csrf-token"), write(ui, "PUT", "/settings"):
         ui.btn("保存配置").click()
     expect(p.get_by_text("模型配置已保存", exact=True)).to_be_visible()
     with write(ui, "POST", "/settings/test"):
@@ -284,3 +287,66 @@ def test_renewal_retry_failure_is_visible(ui, code, attempts, message):
     assert len(writes) == attempts and writes[0] == writes[-1]
     expect(p.get_by_text("已处理 1 条候选")).to_have_count(0)
     assert ui.sql("SELECT row_version FROM pi_v4_review_candidate WHERE id='c0'") == (1,)
+
+
+def test_non_product_intel_modules_csrf_and_renewal(ui):
+    """Real Chromium E2E across non-attribute-center modules: Code Flow CRUD, Proxy CRUD, Storage test & cookie renewal."""
+    p = ui.page
+
+    # 1. Code Flow create (with empty CSRF cookie auto-renewal), edit/save, and delete
+    p.locator('[aria-label="流程管理"]').first.click()
+    create_btn = ui.btn("新建代码流")
+    create_btn.wait_for()
+    p.wait_for_load_state("networkidle")
+    p.context.clear_cookies(name="ph_csrf_token")
+    with p.expect_response("**/desktop/csrf-token"), write(ui, "POST", "/rules", base=DESKTOP_API) as created:
+        create_btn.click()
+    rule_id = created.value.json()["id"]
+
+    name_input = p.get_by_label("代码流名称", exact=True)
+    name_input.wait_for()
+    name_input.fill("E2E CSRF 验收流")
+    with write(ui, "PUT", f"/rules/{rule_id}", base=DESKTOP_API):
+        ui.btn("保存").click()
+    expect(p.get_by_text("已保存「E2E CSRF 验收流」", exact=False)).to_be_visible()
+
+    ui.btn("返回").click()
+    p.get_by_role("button", name="删除流程 E2E CSRF 验收流", exact=True).click()
+    confirm_rule_delete = p.locator(".workflow-delete-confirm")
+    confirm_rule_delete.wait_for()
+    with write(ui, "DELETE", f"/rules/{rule_id}", base=DESKTOP_API):
+        confirm_rule_delete.click()
+    expect(p.get_by_role("button", name="删除流程 E2E CSRF 验收流", exact=True)).to_have_count(0)
+
+    # 2. Proxy create (with empty CSRF cookie auto-renewal) and delete
+    p.locator('[aria-label="代理网络"]').first.click()
+    ui.btn("新建代理").click()
+    p.locator("#proxy-name-input").fill("E2E 测试代理")
+    p.locator("#proxy-host-input").fill("127.0.0.1")
+    p.locator("#proxy-port-input").fill("18080")
+    save_proxy_btn = p.locator(".desktop-proxy-modal-footer").get_by_role("button", name="保存", exact=True)
+    save_proxy_btn.wait_for()
+    p.wait_for_timeout(600)
+    p.context.clear_cookies(name="ph_csrf_token")
+    with p.expect_response("**/desktop/csrf-token"), write(ui, "POST", "/proxies", base=DESKTOP_API) as px:
+        save_proxy_btn.click()
+    proxy_id = px.value.json()["proxy"]["id"]
+    expect(p.get_by_role("button", name="删除代理 E2E 测试代理", exact=True)).to_be_visible()
+
+    p.get_by_role("button", name="删除代理 E2E 测试代理", exact=True).click()
+    confirm_proxy_delete = p.locator(".arco-modal").get_by_role("button", name="确认删除", exact=True)
+    confirm_proxy_delete.wait_for()
+    with write(ui, "DELETE", f"/proxies/{proxy_id}", base=DESKTOP_API):
+        confirm_proxy_delete.click()
+    expect(p.get_by_role("button", name="删除代理 E2E 测试代理", exact=True)).to_have_count(0)
+
+    # 3. Settings -> Storage test connection write endpoint with cookie renewal
+    p.locator('[aria-label="设置"]').first.click()
+    p.get_by_role("tab", name="数据存储", exact=True).click()
+    test_storage_btn = p.get_by_role("button", name="测试连接", exact=True)
+    test_storage_btn.wait_for()
+    p.wait_for_timeout(600)
+    p.context.clear_cookies(name="ph_csrf_token")
+    with p.expect_response("**/desktop/csrf-token"), write(ui, "POST", "/storage/test", base=DESKTOP_API):
+        test_storage_btn.click()
+

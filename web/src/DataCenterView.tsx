@@ -43,6 +43,7 @@ import {
   type OutputTargetKind,
   type OutputTargetProfile,
 } from "./dataCenterTypes";
+import { csrfFetch } from "./csrfClient";
 
 const PAGE_SIZE = 40;
 const BOLD_TOKEN = "\u0000";
@@ -220,7 +221,7 @@ export function DataCenterView({
       if (dateFrom) params.set("dateFrom", dateFrom);
       if (dateTo) params.set("dateTo", dateTo);
 
-      const resp = await fetch(`/api/actuator/desktop/data/records?${params.toString()}`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/data/records?${params.toString()}`, {
         cache: "no-store",
         signal,
       });
@@ -317,7 +318,7 @@ export function DataCenterView({
     setExportingFmt(format);
     try {
       const chosenIds = idsOverride ?? Array.from(selectedIds);
-      const resp = await fetch("/api/actuator/desktop/data/records/export", {
+      const resp = await csrfFetch("/api/actuator/desktop/data/records/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -376,7 +377,7 @@ export function DataCenterView({
     if (!deleteConfirm) return;
     setDeleting(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/data/records/delete", {
+      const resp = await csrfFetch("/api/actuator/desktop/data/records/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids: deleteConfirm.ids, deleteCache: deleteWithCache }),
@@ -454,7 +455,7 @@ export function DataCenterView({
     }
     setRedeliverBusy(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/data/records/redeliver", {
+      const resp = await csrfFetch("/api/actuator/desktop/data/records/redeliver", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -488,7 +489,7 @@ export function DataCenterView({
         });
       }
       if (detailRecord && redeliverTargetIds.includes(detailRecord.id)) {
-        const ref = await fetch(`/api/actuator/desktop/data/records/${encodeURIComponent(detailRecord.id)}`);
+        const ref = await csrfFetch(`/api/actuator/desktop/data/records/${encodeURIComponent(detailRecord.id)}`);
         if (ref.ok) {
           const refBody = await ref.json();
           if (refBody?.record) setDetailRecord(refBody.record);

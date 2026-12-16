@@ -94,6 +94,7 @@ import {
   type MissedScheduleAlert,
   type ScheduleDraftInput,
 } from "./scheduleTypes";
+import { csrfFetch } from "./csrfClient";
 
 const DesktopSettingsView = lazy(() => import("./DesktopSettingsView"));
 
@@ -169,7 +170,7 @@ async function requireSuccess(response: Response, fallback: string) {
 
 async function actuatorServiceOnline(signal: AbortSignal) {
   try {
-    const response = await fetch("/api/actuator/health", { signal, cache: "no-store" });
+    const response = await csrfFetch("/api/actuator/health", { signal, cache: "no-store" });
     return response.ok && (await response.json()).service === "geefox-actuator";
   } catch {
     return false;
@@ -426,7 +427,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     const epoch = ruleWriteEpoch.current;
     const limitEpoch = taskLimitEpoch.current;
     try {
-      const resp = await fetch("/api/actuator/desktop/bootstrap", {
+      const resp = await csrfFetch("/api/actuator/desktop/bootstrap", {
         cache: "no-store",
         signal: AbortSignal.timeout(15000),
       });
@@ -522,7 +523,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
             : { pageSize: "1" },
         );
         if (refreshTaskRows && taskStatus !== "all") params.set("status", taskStatus);
-        const response = await fetch(`/api/actuator/desktop/tasks?${params}`, {
+        const response = await csrfFetch(`/api/actuator/desktop/tasks?${params}`, {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
           cache: "no-store",
         });
@@ -629,7 +630,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     setCreatingCodeFlow(true);
     try {
       const wf = createStarterCodeFlow("新建代码流");
-      const resp = await fetch("/api/actuator/desktop/rules", {
+      const resp = await csrfFetch("/api/actuator/desktop/rules", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workflow: wf, runtimeId: "rt_none" }),
@@ -660,7 +661,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
   const fetchSchedules = useCallback(async () => {
     setScheduleLoading(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/schedules", {
+      const resp = await csrfFetch("/api/actuator/desktop/schedules", {
         cache: "no-store",
         signal: AbortSignal.timeout(12000),
       });
@@ -747,7 +748,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
           let target = schedules.find((s) => s.id === detail.scheduleId) ?? null;
           if (!target) {
             try {
-              const resp = await fetch(`/api/actuator/desktop/schedules/${encodeURIComponent(detail.scheduleId)}`, {
+              const resp = await csrfFetch(`/api/actuator/desktop/schedules/${encodeURIComponent(detail.scheduleId)}`, {
                 cache: "no-store",
               });
               if (resp.ok) target = await resp.json();
@@ -780,7 +781,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
   const handleDeleteRule = useCallback(
     async (rule: DesktopRuleRecord) => {
       try {
-        const response = await fetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}`, { method: "DELETE" });
+        const response = await csrfFetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}`, { method: "DELETE" });
         await requireSuccess(response, t("流程删除失败"));
         ruleWriteEpoch.current += 1;
         setRules((current) => current.filter(({ id }) => id !== rule.id));
@@ -820,7 +821,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     if (pendingScheduleActionId) return;
     setPendingScheduleActionId(schedule.id);
     try {
-      const resp = await fetch(`/api/actuator/desktop/schedules/${encodeURIComponent(schedule.id)}/enabled`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/schedules/${encodeURIComponent(schedule.id)}/enabled`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled }),
@@ -845,7 +846,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     if (pendingScheduleActionId) return;
     setPendingScheduleActionId(schedule.id);
     try {
-      const resp = await fetch(`/api/actuator/desktop/schedules/${encodeURIComponent(schedule.id)}/run-now`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/schedules/${encodeURIComponent(schedule.id)}/run-now`, {
         method: "POST",
       });
       await requireSuccess(resp, t("立即触发失败"));
@@ -869,7 +870,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     if (deletingSchedule) return;
     setDeletingSchedule(true);
     try {
-      const resp = await fetch(`/api/actuator/desktop/schedules/${encodeURIComponent(schedule.id)}`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/schedules/${encodeURIComponent(schedule.id)}`, {
         method: "DELETE",
       });
       await requireSuccess(resp, t("删除计划任务失败"));
@@ -892,7 +893,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     if (missedActionBusy) return;
     setMissedActionBusy(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/schedules/missed/run", {
+      const resp = await csrfFetch("/api/actuator/desktop/schedules/missed/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(scheduleIds ? { scheduleIds } : {}),
@@ -935,7 +936,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     if (missedActionBusy) return;
     setMissedActionBusy(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/schedules/missed/dismiss", {
+      const resp = await csrfFetch("/api/actuator/desktop/schedules/missed/dismiss", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(scheduleIds ? { scheduleIds } : {}),
@@ -992,7 +993,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
       if (taskProxyMode === "profile" && !taskProxyId) {
         throw new Error(t("请选择要使用的代理网络配置。"));
       }
-      const response = await fetch("/api/actuator/desktop/tasks/run", {
+      const response = await csrfFetch("/api/actuator/desktop/tasks/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1041,7 +1042,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
       setTaskDetailLoading(true);
       setNavTab("task-detail");
       try {
-        const resp = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(runId)}`, {
+        const resp = await csrfFetch(`/api/actuator/desktop/tasks/${encodeURIComponent(runId)}`, {
           signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(12000)]),
           cache: "no-store",
         });
@@ -1083,7 +1084,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     let timer: number | undefined;
     const poll = async () => {
       try {
-        const response = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(activeTaskRunId)}`, {
+        const response = await csrfFetch(`/api/actuator/desktop/tasks/${encodeURIComponent(activeTaskRunId)}`, {
           cache: "no-store",
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -1119,7 +1120,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     }[action];
     try {
       const url = `/api/actuator/desktop/tasks/${encodeURIComponent(task.runId)}`;
-      const response = await fetch(action === "delete" ? url : `${url}/${action}`, {
+      const response = await csrfFetch(action === "delete" ? url : `${url}/${action}`, {
         method: action === "delete" ? "DELETE" : "POST",
         signal: AbortSignal.timeout(8000),
       });
@@ -1165,7 +1166,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
     captureStepScreenshots?: boolean;
     schedulerSettings?: Partial<DesktopSchedulerSettings>;
   }) => {
-    const response = await fetch("/api/actuator/desktop/tasks/settings", {
+    const response = await csrfFetch("/api/actuator/desktop/tasks/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(settings),
@@ -1193,7 +1194,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
   };
 
   const handleSetDefaultRuntime = async (runtimeId: string) => {
-    const resp = await fetch(`/api/actuator/desktop/runtimes/${encodeURIComponent(runtimeId)}/default`, {
+    const resp = await csrfFetch(`/api/actuator/desktop/runtimes/${encodeURIComponent(runtimeId)}/default`, {
       method: "POST",
     });
     await requireSuccess(resp, t("设置默认环境失败"));
@@ -1204,7 +1205,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
   };
 
   const handleUpdateRuntime = async (runtimeId: string, patch: Partial<DesktopRuntimeProfile>) => {
-    const resp = await fetch(`/api/actuator/desktop/runtimes/${encodeURIComponent(runtimeId)}`, {
+    const resp = await csrfFetch(`/api/actuator/desktop/runtimes/${encodeURIComponent(runtimeId)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
@@ -1216,7 +1217,7 @@ export function DesktopApp({ initialBootstrap }: { initialBootstrap?: InitialBoo
   };
 
   const handleProbeRuntime = async (runtimeId: string): Promise<DesktopRuntimeProfile> => {
-    const resp = await fetch(`/api/actuator/desktop/runtimes/${encodeURIComponent(runtimeId)}/probe`, {
+    const resp = await csrfFetch(`/api/actuator/desktop/runtimes/${encodeURIComponent(runtimeId)}/probe`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ liveLaunch: true }),

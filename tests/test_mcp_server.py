@@ -18,6 +18,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 import pytest
 
+from csrf_test_helpers import csrf_headers
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "mcp-server") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "mcp-server"))
@@ -219,6 +221,7 @@ async def test_mcp_all_tool_categories(tmp_path: Path, mock_data_api):
         llm_secret_raw = "sk-live-never-leak-to-mcp-123456"
         nm_resp = tc.put(
             "/node-manager/configs/ai.llm/profiles/new",
+            headers=csrf_headers(tc),
             json={
                 "name": "Test LLM",
                 "values": {

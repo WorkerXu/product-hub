@@ -4,6 +4,7 @@ import { Eye, Loader2, Maximize2, Minimize2, Play, ShieldAlert, X } from "lucide
 import { StudioButton } from "@/components/ui/StudioButton";
 import { useI18n, t, translateRuntimeMessage } from "@/i18n";
 import { useWorkflowStore } from "@/store/useWorkflowStore";
+import { csrfFetch } from "@desktop/csrfClient";
 
 export function HumanCheckpointOverlay() {
   useI18n();
@@ -44,7 +45,7 @@ export function HumanCheckpointOverlay() {
     setBusy(true);
     setError("");
     try {
-      const resp = await fetch(`/api/actuator/human-checkpoints/${encodeURIComponent(checkpoint.checkpointId)}/resolve`, {
+      const resp = await csrfFetch(`/api/actuator/human-checkpoints/${encodeURIComponent(checkpoint.checkpointId)}/resolve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, userInputs: formValues }),

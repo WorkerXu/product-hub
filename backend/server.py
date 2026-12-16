@@ -75,7 +75,7 @@ from backend.events import ChangeBroadcaster
 from backend.extension_bridge import ExtensionBridgeHub, _resolve_wake_lang
 from backend.http_probe import HttpProbeRequest, probe_http_endpoint
 from backend.plugin_routes import create_plugin_router
-from backend.review_auth import ReviewAuth
+from backend.review_auth import INTERNAL_MCP_SCOPE_KEY, ReviewAuth, ensure_csrf_token
 from backend.product_intel_routes import create_product_intel_router
 from backend.ws_session_auth import (
     is_same_origin,
@@ -1282,6 +1282,7 @@ def create_desktop_router(
     broadcaster: ChangeBroadcaster | None = None,
     hub: SessionHub | None = None,
     dynamic_proxy_pool: DynamicProxyPoolManager | None = None,
+    auth: ReviewAuth | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/desktop", tags=["desktop"])
     installer = cloak_installer if cloak_installer is not None else CloakBrowserInstaller()
@@ -1695,6 +1696,13 @@ def create_desktop_router(
         if live.get("logs") is not None:
             detail["logs"] = live["logs"]
         return detail
+
+    @router.get("/csrf-token")
+    async def get_desktop_csrf_token(request: Request, response: Response) -> dict[str, str]:
+        review_auth = getattr(request.app.state, "review_auth", None) or auth
+        if review_auth is None:
+            raise HTTPException(status_code=500, detail="ReviewAuth is not configured.")
+        return {"csrfToken": ensure_csrf_token(request, response, review_auth)}
 
     @router.get("/bootstrap")
     async def desktop_bootstrap() -> dict[str, Any]:
@@ -3609,9 +3617,27 @@ def create_desktop_app(
     )
     queue_ref.append(queue)
     scheduler = DesktopScheduler(store, queue, browsers)
+    class _InternalMcpASGITransport(httpx.AsyncBaseTransport):
+        """In-process ASGI transport carrying an unforgeable per-instance memory marker."""
+
+        def __init__(self, target_app: Any, marker_key: str, marker_token: object) -> None:
+            async def _marked_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+                marked_scope = dict(scope)
+                marked_scope[marker_key] = marker_token
+                await target_app(marked_scope, receive, send)
+
+            self._inner = httpx.ASGITransport(app=_marked_app)
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return await self._inner.handle_async_request(request)
+
+        async def aclose(self) -> None:
+            await self._inner.aclose()
+
     mcp_client = ProductHubClient(
         base_url="http://product-hub.internal",
-        transport=httpx.ASGITransport(app=core_app),
+        transport=_InternalMcpASGITransport(core_app, INTERNAL_MCP_SCOPE_KEY, auth.internal_mcp_token),
+        auto_csrf=False,
     )
     mcp_server = create_mcp_server(client=mcp_client, export_dir=resolved_data / "exports")
     mcp_http_app = mcp_server.streamable_http_app(
@@ -3664,6 +3690,7 @@ def create_desktop_app(
         broadcaster=broadcaster,
         hub=hub,
         dynamic_proxy_pool=dynamic_proxy_pool,
+        auth=auth,
     )
     core_app.include_router(desktop_router)
     core_app.include_router(create_product_intel_router(pi_service, desktop_store=store, auth=auth))
@@ -3692,6 +3719,7 @@ def create_desktop_app(
     ws_cookie_auth = auth.ws
     core_app.state.ws_cookie_auth = ws_cookie_auth
     core_app.state.review_auth = auth
+    core_app.state.internal_mcp_client = mcp_client
 
     @core_app.get("/_internal/auth/ws-cookie")
     async def verify_ws_session_cookie(request: Request) -> Response:

@@ -6,6 +6,7 @@ import type { BrowserDiscovery, BrowserElement, PickerSelectorStrategy } from "@
 import { isAgentEditing, useWorkflowStore, type ElementPickerOptions } from "@/store/useWorkflowStore";
 import { usePreviewStream, type PreviewViewport } from "./usePreviewStream";
 import { useI18n, t, translateRuntimeMessage } from "@/i18n";
+import { csrfFetch } from "@desktop/csrfClient";
 
 interface Size { width: number; height: number }
 interface Point { x: number; y: number }
@@ -163,7 +164,7 @@ async function inspectPoint(
   navigation: ElementStep[] = [], pageVersion?: string | null, viewport?: PreviewViewport,
   discover?: { selector: string; frameChain: string[] },
 ): Promise<BrowserElement | null> {
-  const response = await fetch(`/api/actuator/sessions/${sessionId}/pick-element`, {
+  const response = await csrfFetch(`/api/actuator/sessions/${sessionId}/pick-element`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...point, pageVersion, viewport, includeAttributes, navigation, discover, collection: picker?.collection,
@@ -180,7 +181,7 @@ async function inspectPoint(
 
 async function refreshPreviewFrame(sessionId: string, signal?: AbortSignal) {
   const before = useWorkflowStore.getState();
-  const response = await fetch("/api/actuator/sessions/" + sessionId + "/screenshot", { cache: "no-store", signal });
+  const response = await csrfFetch("/api/actuator/sessions/" + sessionId + "/screenshot", { cache: "no-store", signal });
   if (!response.ok) return;
   const data = await response.json();
   const state = useWorkflowStore.getState();
@@ -288,7 +289,7 @@ export function BrowserPreview() {
     if (!serverOnline) return;
     const controller = new AbortController();
     void (async () => {
-      const response = await fetch(`/api/actuator/sessions/${sessionId}/preview-navigation`, { signal: controller.signal, cache: "no-store" });
+      const response = await csrfFetch(`/api/actuator/sessions/${sessionId}/preview-navigation`, { signal: controller.signal, cache: "no-store" });
       if (!response.ok) return;
       const next: NavigationState = await response.json();
       if (controller.signal.aborted) return;
@@ -316,7 +317,7 @@ export function BrowserPreview() {
       let pending: Promise<unknown> | undefined;
       const renew = () => {
         if (stopped || pending) return;
-        pending = fetch(prefix, { method: "PUT" }).catch(() => undefined).finally(() => { pending = undefined; });
+        pending = csrfFetch(prefix, { method: "PUT" }).catch(() => undefined).finally(() => { pending = undefined; });
       };
       renew();
       const timer = window.setInterval(renew, 12000);
@@ -324,7 +325,7 @@ export function BrowserPreview() {
         stopped = true;
         window.clearInterval(timer);
         void (pending ?? Promise.resolve()).then(() =>
-          fetch(prefix, { method: "DELETE", keepalive: true })).catch(() => undefined);
+          csrfFetch(prefix, { method: "DELETE", keepalive: true })).catch(() => undefined);
       };
     };
     update();
@@ -368,7 +369,7 @@ export function BrowserPreview() {
     void (async () => {
       try {
         const state = useWorkflowStore.getState();
-        const response = await fetch(`/api/actuator/sessions/${sessionId}/picker-preview`, {
+        const response = await csrfFetch(`/api/actuator/sessions/${sessionId}/picker-preview`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ workflow: state.workflow, nodeId: pickerOptions.nodeId, captureScreenshot: !stream.ready.current }),
@@ -674,7 +675,7 @@ export function BrowserPreview() {
         if (!releasing && (!sameSession || currentBlocked || !current.actuatorOnline)) continue;
         const captureScreenshot = next.action !== "cancel" && sameSession && !stream.ready.current;
         try {
-          const response = await fetch(`/api/actuator/sessions/${target}/preview-action`, {
+          const response = await csrfFetch(`/api/actuator/sessions/${target}/preview-action`, {
             method: "POST", headers: { "Content-Type": "application/json" },
             keepalive: releasing, body: JSON.stringify({ ...payload, captureScreenshot }),
           });
@@ -793,11 +794,11 @@ export function BrowserPreview() {
       const prefix = `/api/actuator/sessions/${sessionId}`;
       const streaming = navigate && stream.ready.current;
       const usePreviewNav = navigate && (streaming || inHumanCheckpoint);
-      const response = navigate ? await fetch(`${prefix}/${usePreviewNav ? "preview-navigate" : "recon"}`, {
+      const response = navigate ? await csrfFetch(`${prefix}/${usePreviewNav ? "preview-navigate" : "recon"}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: target, settleMs: 450 }),
-      }) : await fetch(`${prefix}/screenshot`, { cache: "no-store" });
+      }) : await csrfFetch(`${prefix}/screenshot`, { cache: "no-store" });
       const data = await response.json();
       if (!response.ok) throw new Error(typeof data.detail === "string" ? translateRuntimeMessage(data.detail) : t("浏览器预览更新失败（HTTP {status}）", { status: response.status }));
       if (streaming) return;

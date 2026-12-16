@@ -9,6 +9,7 @@ import { checkedResponse } from "@/engine/nodePackages";
 import { CompositeNodeDialog, type CompositeRevision } from "@/components/canvas/CompositeNodeDialog";
 import type { CompositeDraft, DraftInput, DraftOutput } from "@/engine/compositeDraft";
 import { nodeDisplayName, type GFlowWorkflow } from "@/protocol/types";
+import { csrfFetch } from "@desktop/csrfClient";
 
 export function CompositeNodeContents({ type }: { type: string }) {
   const { t, translateRuntimeMessage } = useI18n();
@@ -24,7 +25,7 @@ export function CompositeNodeContents({ type }: { type: string }) {
     setPending(true);
     setError("");
     try {
-      const response = await checkedResponse(await fetch(`/api/actuator/node-packages/${encodeURIComponent(type)}`));
+      const response = await checkedResponse(await csrfFetch(`/api/actuator/node-packages/${encodeURIComponent(type)}`));
       setInstalled(await response.json());
     } catch (cause) {
       setError(cause instanceof Error ? translateRuntimeMessage(cause.message) : t("无法读取内部编排。"));

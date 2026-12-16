@@ -6,12 +6,13 @@ import binascii
 import hashlib
 import hmac
 import os
+import posixpath
 import re
 import secrets
 import time
 from urllib.parse import urlsplit
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
@@ -22,6 +23,8 @@ PROXY = "proxy_authenticated"
 LOCAL = "local_unauthenticated"
 CSRF = "ph_csrf_token"
 TTL = 43200
+WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+INTERNAL_MCP_SCOPE_KEY = "_ph_internal_mcp_token"
 
 
 def _members(name):
@@ -83,6 +86,11 @@ class ReviewAuth:
         self.secret = secret_hex.encode()
         self.ws = WsSessionCookieManager(data_dir)
         self.key = self.ws.derive_csrf_key()
+        self._internal_mcp_token = object()
+
+    @property
+    def internal_mcp_token(self) -> object:
+        return self._internal_mcp_token
 
     def _sign(self, payload):
         return hmac.new(self.key, payload.encode(), hashlib.sha256).hexdigest()
@@ -100,6 +108,29 @@ class ReviewAuth:
         if not hmac.compare_digest(payload.split(".")[1], subject):
             return "csrf_subject_mismatch"
         return None
+
+    def check_write_csrf(self, method, headers, scheme, host, token, subject, now=None):
+        if method.upper() not in WRITE_METHODS:
+            return None
+        if len(headers.getlist("sec-fetch-site")) > 1 or headers.get("sec-fetch-site", "same-origin") not in (
+            "same-origin",
+            "none",
+        ):
+            return "csrf_cross_site_blocked"
+        for header in ("origin", "referer"):
+            if header in headers:
+                if len(headers.getlist(header)) != 1 or not _same_origin(
+                    headers[header], scheme, host, header == "referer"
+                ):
+                    return f"csrf_{header}_mismatch"
+                break
+        if (
+            not token
+            or len(headers.getlist("x-product-hub-csrf")) != 1
+            or not hmac.compare_digest(token.encode(), headers.get("x-product-hub-csrf", "").encode())
+        ):
+            return "csrf_token_invalid"
+        return self.check_token(token, subject, int(time.time()) if now is None else now)
 
     async def dispatch(self, scope, receive, send, downstream):
         path = scope["path"]
@@ -135,7 +166,13 @@ class ReviewAuth:
         session = self.ws.verify_token(ws_token)
         internal = path == "/_internal/auth/ws-cookie"
         ws = scope["type"] == "websocket"
-        public = path == "/favicon.ico" or path == "/mcp" or path.startswith("/mcp/")
+        method = str(scope.get("method") or "GET").upper()
+        internal_mcp = (not ws) and (scope.get(INTERNAL_MCP_SCOPE_KEY) is self._internal_mcp_token)
+        public = (
+            (path == "/favicon.ico" and method in ("GET", "HEAD"))
+            or path == "/mcp"
+            or path.startswith("/mcp/")
+        )
         scheme = h.get("x-forwarded-proto") if trusted else None
         scheme = scheme or {"ws": "http", "wss": "https"}.get(scope["scheme"], scope["scheme"])
         host = (h.get("x-forwarded-host") if trusted else None) or h.get("host")
@@ -149,12 +186,17 @@ class ReviewAuth:
                 return await send({"type": "websocket.close", "code": 1008})
             return await downstream(scope, receive, send)
 
-        async def deny(code):
-            return await JSONResponse({"detail": {"code": code}}, status_code=401)(scope, receive, send)
+        async def deny(code, status_code=401):
+            return await JSONResponse({"detail": {"code": code}}, status_code=status_code)(scope, receive, send)
 
         if internal:
             if not trusted:
                 return await deny("untrusted_proxy_header")
+            return await downstream(scope, receive, send)
+        if internal_mcp:
+            norm_path = posixpath.normpath(path) if path else "/"
+            if norm_path == "/desktop/product-intel/review" or norm_path.startswith("/desktop/product-intel/review/"):
+                return await deny("mcp_review_forbidden", status_code=403)
             return await downstream(scope, receive, send)
         if public:
             return await downstream(scope, receive, send)
@@ -162,7 +204,7 @@ class ReviewAuth:
             if not trusted:
                 return await deny("untrusted_proxy_header")
             # Health probes may omit user only on the trusted internal route.
-            if not user and path != "/health":
+            if not user and (path != "/health" or method not in ("GET", "HEAD")):
                 return await deny("authentication_required")
             if ws_token is not None and (not session or session[0] != user):
                 return await deny("invalid_session_cookie")
@@ -176,7 +218,7 @@ class ReviewAuth:
         subject = hashlib.sha256((f"proxy:{user}" if user else "local:unauthenticated").encode()).hexdigest()[:32]
         token = parse_cookie_value(cookies, CSRF)
         now = int(time.time())
-        if scope["method"] in ("GET", "HEAD") and (
+        if method in ("GET", "HEAD") and (
             self.check_token(token, subject, now) or int(token.split(".")[3]) - now < TTL // 2
         ):
             token = self.issue(subject, now)
@@ -185,6 +227,9 @@ class ReviewAuth:
                     f"{CSRF}={token}; Path=/; SameSite=Lax; Max-Age={TTL}" + ("; Secure" if scheme == "https" else "")
                 ).encode()
             )
+        csrf_error = self.check_write_csrf(method, h, scheme, host, token, subject, now)
+        if csrf_error:
+            return await deny(csrf_error, status_code=403)
         scope["review_auth"] = (self, user, scheme, host, token, subject)
 
         async def respond(message):
@@ -193,6 +238,22 @@ class ReviewAuth:
             await send(message)
 
         return await downstream(scope, receive, respond)
+
+
+def ensure_csrf_token(request: Request, response: Response, auth: ReviewAuth) -> str:
+    response.headers["Cache-Control"] = "no-store"
+    ctx = request.scope.get("review_auth")
+    if ctx is not None:
+        _, _, _, _, token, _ = ctx
+        if token:
+            return token
+    subject = hashlib.sha256(b"local:unauthenticated").hexdigest()[:32]
+    token = request.cookies.get(CSRF)
+    now = int(time.time())
+    if auth.check_token(token, subject, now):
+        token = auth.issue(subject, now)
+        response.set_cookie(CSRF, token, max_age=TTL, samesite="lax", secure=request.url.scheme == "https")
+    return token
 
 
 def authorize(request: Request, auth: ReviewAuth):
@@ -206,31 +267,11 @@ def authorize(request: Request, auth: ReviewAuth):
         ctx = (auth, "", request.url.scheme, h.get("host"), request.cookies.get(CSRF), subject)
     auth, user, scheme, host, token, subject = ctx
     path = request.scope["route"].path.removeprefix("/desktop/product-intel")
-    write = request.method in ("POST", "PATCH", "PUT", "DELETE")
+    write = request.method.upper() in WRITE_METHODS
     if write:
-
-        def forbid(code):
-            raise HTTPException(403, {"code": code})
-
-        if len(h.getlist("sec-fetch-site")) > 1 or h.get("sec-fetch-site", "same-origin") not in (
-            "same-origin",
-            "none",
-        ):
-            forbid("csrf_cross_site_blocked")
-        for header in ("origin", "referer"):
-            if header in h:
-                if len(h.getlist(header)) != 1 or not _same_origin(h[header], scheme, host, header == "referer"):
-                    forbid(f"csrf_{header}_mismatch")
-                break
-        if (
-            not token
-            or len(h.getlist("x-product-hub-csrf")) != 1
-            or not hmac.compare_digest(token.encode(), h.get("x-product-hub-csrf", "").encode())
-        ):
-            forbid("csrf_token_invalid")
-        error = auth.check_token(token, subject, int(time.time()))
-        if error:
-            forbid(error)
+        csrf_error = auth.check_write_csrf(request.method, h, scheme, host, token, subject)
+        if csrf_error:
+            raise HTTPException(403, {"code": csrf_error})
     ai = user and (_allowed("AI_OPERATORS", user) or user.startswith(("ai:", "agent:")))
     cls = ReviewActor if ai else HumanBrowserSession
     actor = cls(user or "本机未认证", auth.mode, bool(user))
@@ -240,7 +281,9 @@ def authorize(request: Request, auth: ReviewAuth):
         if write and path.startswith("/review/") and path != "/review/releases/preview":
             release = path.startswith("/review/releases")
             if not permissions(actor)["canRelease" if release else "canDecide"]:
-                forbid("forbidden_release_permission" if release else "forbidden_review_permission")
+                raise HTTPException(
+                    403, {"code": "forbidden_release_permission" if release else "forbidden_review_permission"}
+                )
     request.state.actor = actor
     request.state.csrf = token
     request.state.subject = subject

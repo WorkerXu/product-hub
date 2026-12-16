@@ -34,6 +34,7 @@ import { isCodeFlowWorkflow } from "./codeFlowTypes";
 import { formatDuration } from "./formatDuration";
 import { LiveBrowserPreview } from "./LiveBrowserPreview";
 import { StageTimeline } from "./StageTimeline";
+import { csrfFetch } from "./csrfClient";
 
 export function PendingCheckpointCard({
   checkpoint,
@@ -69,7 +70,7 @@ export function PendingCheckpointCard({
     setBusy(true);
     setError("");
     try {
-      const resp = await fetch(
+      const resp = await csrfFetch(
         `/api/actuator/human-checkpoints/${encodeURIComponent(checkpoint.checkpointId)}/resolve`,
         {
           method: "POST",

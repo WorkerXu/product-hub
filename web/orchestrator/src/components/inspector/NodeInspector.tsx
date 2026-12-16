@@ -33,6 +33,7 @@ import { SmartLocatorEditor } from "./SmartLocatorEditor";
 import { FieldExtractorTable } from "./FieldExtractorTable";
 import { OutputEmitConfigEditor } from "./OutputEmitConfigEditor";
 import { ProxyConfigEditor } from "./ProxyConfigEditor";
+import { csrfFetch } from "@desktop/csrfClient";
 
 function extractTemplateTokens(str: string): string[] {
   const out: string[] = [];
@@ -526,7 +527,7 @@ export function NodeInspector({ onClose }: { onClose: () => void }) {
     setStepContext(null);
     handleActuatorEvent({ event: "node.started", nodeId: node.id });
     try {
-      const resp = await fetch(`/api/actuator/sessions/${sessionId}/step`, {
+      const resp = await csrfFetch(`/api/actuator/sessions/${sessionId}/step`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workflow, nodeId: node.id }),
@@ -608,7 +609,7 @@ export function NodeInspector({ onClose }: { onClose: () => void }) {
     setFieldPreview(null);
     state.setIsRunning(true);
     try {
-      const response = await fetch(`/api/actuator/sessions/${sessionId}/step`, {
+      const response = await csrfFetch(`/api/actuator/sessions/${sessionId}/step`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workflow, nodeId: node.id, sampleLimit: 5 }),
       });

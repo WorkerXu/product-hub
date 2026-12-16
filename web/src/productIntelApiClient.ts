@@ -1,3 +1,5 @@
+import { csrfFetch } from "./csrfClient";
+
 const API_BASE = "/api/actuator/desktop/product-intel";
 
 interface ErrorDetail {
@@ -51,72 +53,28 @@ export class ProductIntelError extends Error {
   }
 }
 
-function cookieToken() {
-  return document.cookie.match(/(?:^|;\s*)ph_csrf_token=([^;]+)/)?.[1];
-}
-
-let renewal: Promise<void> | undefined;
-
-async function ensureToken(rejected?: string) {
-  // Other tabs and ordinary GETs may rotate the cookie while a 403 is in flight.
-  const needsToken = () => {
-    const current = cookieToken();
-    return !current || current === rejected;
-  };
-  if (needsToken() && !renewal) {
-    const refresh = async () => {
-      if (needsToken()) await apiJson("/csrf-token");
-    };
-    async function renew() {
-      try {
-        if (navigator.locks) await navigator.locks.request("product-hub-csrf", refresh);
-        else await refresh();
-      } finally {
-        renewal = undefined;
-      }
-    }
-    renewal = renew();
-  }
-  await renewal;
-}
-
 export async function apiJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const write = !["GET", "HEAD"].includes((init.method ?? "GET").toUpperCase());
   const headers = new Headers(init.headers);
   if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  let rejected: string | undefined;
-  for (;;) {
-    let token: string | undefined;
-    if (write) {
-      await ensureToken(rejected);
-      // Only the browser's current cookie can match the header, never a cached response body.
-      token = cookieToken();
-      if (!token) throw new Error("无法读取会话令牌，请允许本站使用 Cookie");
-      headers.set("X-Product-Hub-CSRF", token);
-      headers.set("X-Requested-With", "fetch");
-    }
-    const response = await fetch(API_BASE + path, {
-      ...init, headers, credentials: "same-origin", cache: "no-store", redirect: "error",
-    });
-    const text = await response.text();
-    let data;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      throw new Error(`服务响应异常（HTTP ${response.status}）`);
-    }
-    if (response.ok) {
-      if (data === null && response.status !== 204) throw new Error("服务未返回处理结果");
-      return data as T;
-    }
-    const raw = data?.detail;
-    const detail: ErrorDetail = typeof raw === "string" ? { message: raw } : raw ?? {};
-    // Only these two rejections occur before the handler can mutate anything.
-    if (token && !rejected && response.status === 403 &&
-        (detail.code === "csrf_token_invalid" || detail.code === "csrf_subject_mismatch")) {
-      rejected = token;
-      continue;
-    }
-    throw new ProductIntelError(response.status, detail);
+  const response = await csrfFetch(API_BASE + path, {
+    ...init,
+    headers,
+    credentials: "same-origin",
+    cache: "no-store",
+    redirect: "error",
+  });
+  const text = await response.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    throw new Error(`服务响应异常（HTTP ${response.status}）`);
   }
+  if (response.ok) {
+    if (data === null && response.status !== 204) throw new Error("服务未返回处理结果");
+    return data as T;
+  }
+  const raw = data?.detail;
+  const detail: ErrorDetail = typeof raw === "string" ? { message: raw } : raw ?? {};
+  throw new ProductIntelError(response.status, detail);
 }

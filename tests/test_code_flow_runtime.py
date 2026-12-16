@@ -19,6 +19,7 @@ import httpx
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
+from csrf_test_helpers import attach_csrf
 
 from backend.server import create_desktop_app
 
@@ -77,6 +78,11 @@ async def test_non_blocking_event_loop_code_flow_and_legacy_code_script(tmp_path
                 await asyncio.sleep(0.05)
             else:
                 raise AssertionError("uvicorn test server did not start")
+
+            csrf_resp = await client.get("/api/actuator/desktop/csrf-token")
+            assert csrf_resp.status_code == 200
+            client.headers["X-Product-Hub-CSRF"] = csrf_resp.json()["csrfToken"]
+            client.headers["X-Requested-With"] = "fetch"
 
             # 1. Code Flow with sync time.sleep(1.5)
             cf_workflow = {
@@ -194,6 +200,7 @@ def test_hard_timeout_and_cancellation_kills_worker_process_group(tmp_path: Path
 
     try:
         with TestClient(app) as client:
+            attach_csrf(client)
             # 1. Code Flow hard timeout kills BOTH worker and its spawned grandchild subprocess
             cf_timeout_wf = {
                 "kind": "code_flow",
@@ -350,6 +357,7 @@ def test_secret_profiles_encryption_isolation_and_redaction(tmp_path: Path):
     raw_runtime_secret = "RUNTIME_OVERRIDE_SECRET_XYZ789"
 
     with TestClient(app) as client:
+        attach_csrf(client)
         # 1. Create secret profile via /api/actuator/desktop/secrets (tests PathRewriteMiddleware too)
         created = client.post(
             "/api/actuator/desktop/secrets",
@@ -498,6 +506,7 @@ def test_dry_run_side_effect_isolation(tmp_path: Path):
     conn.close()
 
     with TestClient(app) as client:
+        attach_csrf(client)
         # Configure DB and File profiles via node manager API
         db_prof = client.put(
             "/node-manager/configs/io.database/profiles/new",
@@ -611,6 +620,7 @@ def test_dataset_dedup_snapshots_shared_modules_and_upstream_trigger(tmp_path: P
     """Verify dataset-scoped dedup across flows, rule-scoped legacy dedup, snapshots/rollback, shared module validation, and upstream auto-trigger with cycle guard."""
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         # 1. Shared modules validation & CRUD
         bad_name = client.put("/desktop/shared-modules/Bad-Name", json={"code": "X = 1\n"})
         assert bad_name.status_code in (400, 422)
@@ -781,6 +791,7 @@ def test_host_capability_proxies_db_file_llm_ocr(tmp_path: Path):
 
     try:
         with TestClient(app) as client:
+            attach_csrf(client)
             assert client.put(
                 "/node-manager/configs/io.database/profiles/new",
                 json={"name": "prod_db", "values": {"driver": "sqlite", "sqlitePath": str(db_path)}, "isDefault": True, "enableAfterSave": True},
@@ -868,6 +879,7 @@ def test_p0_1_secret_default_deny_and_inline_dry_run_isolation(tmp_path: Path):
     """P0-1: empty requiredSecrets denies all secret reads; inline dry-run denies secrets even when declared; saved rule dry-run allows declared secrets."""
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         assert client.put(
             "/desktop/secrets/lxa_api",
             json={"fields": {"accessToken": "SECRET_VAL_DEFAULT_DENY_1234"}},
@@ -920,6 +932,7 @@ def test_p0_2_200kib_single_line_no_deadlock(tmp_path: Path):
     """P0-2: Printing a 200 KiB single line succeeds cleanly without ValueError or pipe deadlock in BOTH Code Flow and legacy code.script."""
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         cf_wf = {
             "kind": "code_flow",
             "id": "wf_200k_cf",
@@ -980,6 +993,7 @@ def test_p0_2_grandchild_kill_sigkill_escalation_and_pause_400(tmp_path: Path):
     sigign_pid_file = tmp_path / "sigign_pid.txt"
 
     with TestClient(app) as client:
+        attach_csrf(client)
         # 1. Leader spawns a grandchild holding stdout open, then leader exits immediately -> must NOT hang, grandchild MUST die!
         gc_wf = {
             "kind": "code_flow",
@@ -1095,6 +1109,7 @@ def test_p0_4_ordinary_node_default_timeout_vs_explicit_timeout(tmp_path: Path, 
     try:
         app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
         with TestClient(app) as client:
+            attach_csrf(client)
             # 1. Default policy (serialized timeoutMs == _DEFAULT_POLICY_TIMEOUT_MS) -> NOT killed after 0.5s!
             wf_default = {
                 "version": "1.0",
@@ -1168,6 +1183,7 @@ async def test_p0_5_strict_secret_masking_schedule_redaction_and_emit_scrubbing(
             return httpx.Response(resp.status_code, headers=list(resp.headers.multi_items()), content=resp.content, request=request)
 
     with TestClient(app) as client:
+        attach_csrf(client)
         assert client.put(
             "/desktop/secrets/emit_sec_prof",
             json={"fields": {"apiKey": raw_emit_secret}},
@@ -1284,6 +1300,7 @@ def test_p0_6_and_p0_7_proxy_try_guard_and_mysql_fail_closed(tmp_path: Path):
     # 3. P0-6: Broken/disabled proxy selected for Code Flow task fails task cleanly (NOT stranded in running)
     app = create_desktop_app(data_dir=tmp_path / "proxy_err_data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         wf = {
             "kind": "code_flow",
             "id": "wf_proxy_guard",
@@ -1318,6 +1335,7 @@ def test_p1_1_rpc_bridge_auth_before_body_and_body_size_limit(tmp_path: Path):
     """P1-1: RPC bridge verifies Authorization BEFORE reading body (401) and rejects >16 MiB body (413)."""
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         probe_wf = {
             "kind": "code_flow",
             "id": "wf_rpc_probe",
@@ -1363,6 +1381,7 @@ def test_p1_2_shared_module_delete_409_and_same_second_freshness(tmp_path: Path)
     """P1-2: DELETE shared module returns 409 when referenced; updating twice in same second loads fresh code via -B + immutable rev dir."""
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         assert client.put(
             "/desktop/shared-modules/fresh_helper",
             json={"description": "v1", "code": "def tag():\n    return 'ver_1'\n"},
@@ -1422,6 +1441,7 @@ def test_p1_3_product_intel_callback_alignment_and_exception_logging(tmp_path: P
             captured_calls.append((list(record_ids), list(items)))
 
     with TestClient(app) as client:
+        attach_csrf(client)
         orig_pi = app.state.desktop_store  # keep reference
         # Inject mock pi_service into runner by testing both direct store persistedPairs & Code Flow emit
         store = app.state.desktop_store
@@ -1515,6 +1535,7 @@ async def test_p1_4_true_total_rows_above_sample_cap_and_persisted_diagnostics(
             return httpx.Response(resp.status_code, headers=list(resp.headers.multi_items()), content=resp.content, request=request)
 
     with TestClient(app) as client:
+        attach_csrf(client)
         wf = {
             "kind": "code_flow",
             "id": "wf_big_rows",
@@ -1570,6 +1591,7 @@ async def test_p1_5_mcp_create_code_flow_409_and_restarted_redacted_secret_fail_
             return httpx.Response(resp.status_code, headers=list(resp.headers.multi_items()), content=resp.content, request=request)
 
     with TestClient(app) as client:
+        attach_csrf(client)
         mcp = create_mcp_server(
             client=ProductHubClient(base_url="http://testserver", transport=_AsyncTestTransport(client))
         )

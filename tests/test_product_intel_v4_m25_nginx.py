@@ -1,7 +1,9 @@
 """T2 integration. Real TCP peer, Basic Auth, nginx auth_request and WebSocket upgrade."""
 
+import asyncio
 import base64
 import hashlib
+import json
 from pathlib import Path
 import secrets
 import socket
@@ -272,3 +274,216 @@ def test_nginx_auth_chain(tmp_path, monkeypatch):
         server.should_exit = True
         thread.join(timeout=10)
         store.close()
+
+
+def test_nginx_global_csrf_and_mcp_chain(tmp_path):
+    """Real nginx -> uvicorn(proxy_headers=False): global non-PI CSRF + anonymous `/mcp` tools + review isolation."""
+    nginx = Path("/usr/sbin/nginx")
+    assert nginx.is_file()
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "favicon.ico").write_bytes(b"icon")
+    secret = secrets.token_hex(32)
+    app = create_desktop_app(tmp_path / "data", dist, auth_mode="proxy_authenticated", proxy_secret=secret)
+
+    up, port = free_port(), free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=up,
+            proxy_headers=False,
+            forwarded_allow_ips="",
+            log_level="error",
+            timeout_graceful_shutdown=1,
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    digest = base64.b64encode(hashlib.sha1(b"fiction").digest()).decode()
+    (tmp_path / "users").write_text("".join(f"{name}:{{SHA}}{digest}\n" for name in ("alice", "bob")))
+    cfg = tmp_path / "nginx.conf"
+    cfg.write_text(nginx_config(tmp_path, port, up, secret))
+    thread.start()
+    proc = subprocess.Popen([str(nginx), "-c", str(cfg), "-p", str(tmp_path), "-g", "daemon off;"])
+    url = f"http://127.0.0.1:{port}"
+    backend = f"http://127.0.0.1:{up}"
+    spoof = {
+        "X-Product-Hub-Remote-User": "alice",
+        "X-Product-Hub-Proxy-Secret": "bad",
+        "X-Ph-Internal-Mcp": "1",
+        "_ph_internal_mcp_token": "1",
+        "CF-Connecting-IP": "203.0.113.20",
+    }
+
+    def browser(name):
+        c = httpx.Client(base_url=url, auth=(name, "fiction"), trust_env=False, headers=spoof)
+        tok = ok(c.get("/api/actuator/desktop/csrf-token"))["csrfToken"]
+        c.headers.update({"X-Product-Hub-CSRF": tok, "Origin": url, "Sec-Fetch-Site": "same-origin"})
+        return c
+
+    def _sample_wf(rid: str) -> dict:
+        return {
+            "kind": "code_flow",
+            "version": "1.0",
+            "id": rid,
+            "name": f"Nginx Flow {rid}",
+            "description": "nginx csrf test",
+            "browserMode": "none",
+            "inputs": [],
+            "entryCode": "def run(ctx):\n    return {'ok': True}\n",
+        }
+
+    clients = []
+    try:
+        for _ in range(500):
+            if server.started and proc.poll() is None:
+                break
+            time.sleep(0.01)
+        assert server.started and proc.poll() is None
+
+        # 1. External unauthenticated/spoofed requests cannot bypass `/desktop/*` or `/sessions`
+        for target_base in (url, backend):
+            for path, body in (
+                ("/api/actuator/desktop/rules", {"workflow": _sample_wf("wf_anon"), "runtimeId": "rt_none"}),
+                ("/api/actuator/desktop/tasks/stop-all", None),
+                ("/api/actuator/sessions", {"headless": True}),
+            ):
+                r = httpx.post(target_base + path, json=body, headers=spoof, trust_env=False)
+                assert r.status_code == 401, (target_base, path, r.status_code, r.text)
+
+        alice, bob = browser("alice"), browser("bob")
+        clients.extend([alice, bob])
+
+        # 2. Authenticated non-PI writes still enforce strict identity-bound CSRF
+        non_pi_writes = [
+            ("/api/actuator/desktop/rules", {"workflow": _sample_wf("wf_blocked"), "runtimeId": "rt_none"}),
+            ("/api/actuator/desktop/tasks/stop-all", None),
+            ("/api/actuator/sessions", {"headless": True}),
+        ]
+        for path, body in non_pi_writes:
+            for override, expected in (
+                ({"Cookie": "", "X-Product-Hub-CSRF": ""}, "csrf_token_invalid"),
+                ({"Origin": "https://evil.invalid"}, "csrf_origin_mismatch"),
+                ({"Origin": "null"}, "csrf_origin_mismatch"),
+                ({"Sec-Fetch-Site": "cross-site"}, "csrf_cross_site_blocked"),
+                (
+                    {"Cookie": "ph_csrf_token=" + bob.cookies["ph_csrf_token"], "X-Product-Hub-CSRF": bob.cookies["ph_csrf_token"]},
+                    "csrf_subject_mismatch",
+                ),
+            ):
+                res = alice.post(path, json=body, headers=override)
+                assert ok(res, 403)["detail"]["code"] == expected, (path, override, res.text)
+        assert not [r for r in app.state.desktop_store.list_rules() if r["id"] == "wf_blocked"]
+
+        # 3. Authenticated Alice with her valid `/desktop/csrf-token` succeeds across all three modules
+        created = ok(
+            alice.post(
+                "/api/actuator/desktop/rules",
+                json={"workflow": _sample_wf("wf_alice_nginx"), "runtimeId": "rt_none"},
+            )
+        )
+        assert created["id"] == "wf_alice_nginx"
+        stop_res = ok(alice.post("/api/actuator/desktop/tasks/stop-all"))
+        assert isinstance(stop_res, dict)
+        sess = ok(alice.post("/api/actuator/sessions", json={"headless": True}))
+        assert "sessionId" in sess
+        assert alice.delete(f"/api/actuator/sessions/{sess['sessionId']}").status_code in (200, 204)
+
+        # 4. Anonymous `/mcp` Streamable HTTP through nginx works end-to-end in proxy_authenticated mode
+        mcp_headers = {
+            **spoof,
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        init_resp = httpx.post(
+            url + "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "nginx-test", "version": "1.0"},
+                },
+            },
+            trust_env=False,
+        )
+        assert init_resp.status_code == 200, init_resp.text
+
+        list_resp = httpx.post(
+            url + "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "list_workflows", "arguments": {}},
+            },
+            trust_env=False,
+        )
+        assert list_resp.status_code == 200, list_resp.text
+        list_payload = list_resp.json()["result"]
+        assert not list_payload.get("isError"), list_payload
+        listed_data = list_payload.get("structuredContent") or json.loads(list_payload["content"][0]["text"])
+        assert any(r["id"] == "wf_alice_nginx" for r in listed_data["rules"])
+
+        create_resp = httpx.post(
+            url + "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_code_flow",
+                    "arguments": {
+                        "name": "MCP Nginx Created Flow",
+                        "entryCode": "def run(ctx):\n    ctx.emit('mcp_nginx', {'ok': True})\n",
+                        "browserMode": "none",
+                    },
+                },
+            },
+            trust_env=False,
+        )
+        assert create_resp.status_code == 200, create_resp.text
+        create_payload = create_resp.json()["result"]
+        assert not create_payload.get("isError"), create_payload
+        created_mcp = create_payload.get("structuredContent") or json.loads(create_payload["content"][0]["text"])
+        mcp_rule_id = created_mcp["rule"]["id"]
+        assert any(r["id"] == mcp_rule_id for r in app.state.desktop_store.list_rules())
+
+        del_resp = httpx.post(
+            url + "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "delete_workflow", "arguments": {"ruleId": mcp_rule_id}},
+            },
+            trust_env=False,
+        )
+        assert del_resp.status_code == 200, del_resp.text
+        assert not del_resp.json()["result"].get("isError")
+
+        # 5. In-process MCP client still cannot touch `/desktop/product-intel/review/*`
+        from product_hub_mcp.client import ProductHubApiError
+
+        async def _assert_review_blocked():
+            with pytest.raises(ProductHubApiError) as exc:
+                await app.state.internal_mcp_client.request_json(
+                    "POST", "/desktop/product-intel/review/decisions", json_body={}
+                )
+            assert exc.value.status_code == 403
+            assert "mcp_review_forbidden" in exc.value.detail
+
+        asyncio.run(_assert_review_blocked())
+    finally:
+        for c in clients:
+            c.close()
+        proc.terminate()
+        proc.wait(timeout=5)
+        server.should_exit = True
+        thread.join(timeout=10)

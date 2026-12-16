@@ -116,7 +116,7 @@ def ui(browser, site, tmp_path, pytestconfig):
     errors = []
     context.on("weberror", lambda error: errors.append(str(error.error)))
     writes = []
-    context.on("request", lambda r: writes.append(r) if "/desktop/product-intel/" in r.url
+    context.on("request", lambda r: writes.append(r) if "/api/actuator/" in r.url
                and r.method in ("POST", "PUT", "DELETE", "PATCH") else None)
     page = context.new_page()
     page.set_default_timeout(8000)

@@ -3,6 +3,7 @@ import { Database, Download, Loader2, RefreshCw, Trash2, X } from "lucide-react"
 import { StudioButton } from "@/components/ui/StudioButton";
 import { useI18n } from "@/i18n";
 import type { OperationNotice } from "./DesktopNotice";
+import { csrfFetch } from "./csrfClient";
 
 export interface GeoIpStatus {
   state: "idle" | "downloading" | "completed" | "cancelled" | "error";
@@ -68,7 +69,7 @@ export function GeoIpAcceleratorCard({
 
   useEffect(() => {
     let active = true;
-    void fetch("/api/actuator/desktop/geoip/status", { cache: "no-store" })
+    void csrfFetch("/api/actuator/desktop/geoip/status", { cache: "no-store" })
       .then((resp) => (resp.ok ? resp.json() : null))
       .then((data: GeoIpStatus | null) => {
         if (!active || !data) return;
@@ -85,7 +86,7 @@ export function GeoIpAcceleratorCard({
     if (status?.state !== "downloading") return;
     let active = true;
     const poll = () => {
-      void fetch("/api/actuator/desktop/geoip/status", { cache: "no-store" })
+      void csrfFetch("/api/actuator/desktop/geoip/status", { cache: "no-store" })
         .then((resp) => (resp.ok ? resp.json() : null))
         .then((data: GeoIpStatus | null) => {
           if (active && data) applyStatus(data, true);
@@ -102,7 +103,7 @@ export function GeoIpAcceleratorCard({
   const handleDownload = async () => {
     setBusy(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/geoip/download", { method: "POST" });
+      const resp = await csrfFetch("/api/actuator/desktop/geoip/download", { method: "POST" });
       if (!resp.ok) {
         const body = await resp.json().catch(() => null);
         throw new Error(body?.detail ? translateRuntimeMessage(body.detail) : t("启动离线 GeoIP 库下载失败。"));
@@ -122,7 +123,7 @@ export function GeoIpAcceleratorCard({
   const handleCancel = async () => {
     setBusy(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/geoip/download", { method: "DELETE" });
+      const resp = await csrfFetch("/api/actuator/desktop/geoip/download", { method: "DELETE" });
       if (!resp.ok) return;
       const data: GeoIpStatus = await resp.json();
       applyStatus(data, false);
@@ -137,7 +138,7 @@ export function GeoIpAcceleratorCard({
   const handleDelete = async () => {
     setBusy(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/geoip/database", { method: "DELETE" });
+      const resp = await csrfFetch("/api/actuator/desktop/geoip/database", { method: "DELETE" });
       if (!resp.ok) {
         const body = await resp.json().catch(() => null);
         throw new Error(body?.detail ? translateRuntimeMessage(body.detail) : t("删除离线 GeoIP 库失败。"));

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, CheckCircle2, Copy, Download, LoaderCircle, Plug, XCircle } from "lucide-react";
 import { StudioButton } from "@/components/ui/StudioButton";
 import type { OperationNotice } from "./DesktopNotice";
+import { csrfFetch } from "./csrfClient";
 
 interface PluginTargetInfo {
   available: boolean;
@@ -50,7 +51,7 @@ export function PluginConnectSettingsPanel({
 
   useEffect(() => {
     let active = true;
-    fetch("/desktop/plugins/info")
+    csrfFetch("/desktop/plugins/info")
       .then((res) => (res.ok ? res.json() : null))
       .then((data: PluginInfoResponse | null) => {
         if (active && data) setInfo(data);
@@ -149,7 +150,7 @@ export function PluginConnectSettingsPanel({
     try {
       const targetEndpoint =
         effectiveUrl === defaultOrigin() ? "/mcp" : mcpUrl;
-      const res = await fetch(targetEndpoint, {
+      const res = await csrfFetch(targetEndpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi.testclient import TestClient
+from csrf_test_helpers import attach_csrf
 import httpx
 import pytest
 
@@ -685,6 +686,7 @@ def test_desktop_api_dynamic_proxy_crud_test_and_pool_endpoints(
     )
 
     with TestClient(app) as client:
+        attach_csrf(client)
         # 1. Create dynamic pool proxy
         create_resp = client.post(
             "/desktop/proxies",
@@ -1149,6 +1151,7 @@ async def test_task_dispatch_and_local_proxy_bridge_with_dynamic_pool(tmp_path: 
         )
 
         with TestClient(app) as client:
+            attach_csrf(client)
             px_resp = client.post(
                 "/desktop/proxies",
                 json={

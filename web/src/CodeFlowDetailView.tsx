@@ -56,6 +56,7 @@ import { formatDuration } from "./formatDuration";
 import { LiveBrowserPreview } from "./LiveBrowserPreview";
 import { StageTimeline } from "./StageTimeline";
 import { PendingCheckpointCard } from "./TaskDetailView";
+import { csrfFetch } from "./csrfClient";
 
 type DetailTab = "execute" | "source" | "history";
 
@@ -503,7 +504,7 @@ export function CodeFlowDetailView({
     setExecError(null);
 
     try {
-      const resp = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(runId)}`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/tasks/${encodeURIComponent(runId)}`, {
         cache: "no-store",
         signal: ctrl.signal,
       });
@@ -561,8 +562,8 @@ export function CodeFlowDetailView({
     setRecentRunsError(null);
 
     const [snapOutcome, taskOutcome] = await Promise.allSettled([
-      fetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}/snapshots`, { cache: "no-store", signal }),
-      fetch(`/api/actuator/desktop/tasks?page=1&pageSize=15&ruleId=${encodeURIComponent(rule.id)}`, { cache: "no-store", signal }),
+      csrfFetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}/snapshots`, { cache: "no-store", signal }),
+      csrfFetch(`/api/actuator/desktop/tasks?page=1&pageSize=15&ruleId=${encodeURIComponent(rule.id)}`, { cache: "no-store", signal }),
     ]);
 
     if (signal?.aborted || seq !== historySeqRef.current) return;
@@ -640,7 +641,7 @@ export function CodeFlowDetailView({
         return;
       }
       try {
-        const resp = await fetch(`/api/actuator/desktop/tasks/${encodeURIComponent(targetRunId)}`, {
+        const resp = await csrfFetch(`/api/actuator/desktop/tasks/${encodeURIComponent(targetRunId)}`, {
           cache: "no-store",
         });
         if (stopped || activeTimelineRunIdRef.current !== targetRunId || timelineSeqRef.current !== startTimelineSeq) {
@@ -717,7 +718,7 @@ export function CodeFlowDetailView({
 
   const reloadLatestRule = async () => {
     try {
-      const resp = await fetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}`, { cache: "no-store" });
+      const resp = await csrfFetch(`/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}`, { cache: "no-store" });
       if (!resp.ok) throw new Error(`加载失败（HTTP ${resp.status}）`);
       const freshRule: DesktopRuleRecord = await resp.json();
       if (activeRuleIdRef.current !== freshRule.id) return;
@@ -774,7 +775,7 @@ export function CodeFlowDetailView({
     setConflictVersion(null);
     setPendingLeaveAction(null);
     try {
-      const resp = await fetch(`/api/actuator/desktop/rules/${encodeURIComponent(saveRuleId)}`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/rules/${encodeURIComponent(saveRuleId)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -894,7 +895,7 @@ export function CodeFlowDetailView({
             inputs: parsedInputs,
             ...(isManaged ? { runtimeId: effectiveRuntimeId || undefined, previewSessionId, autoSkipHuman: false } : {}),
           };
-      const resp = await fetch(endpoint, {
+      const resp = await csrfFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: ctrl.signal,
@@ -968,7 +969,7 @@ export function CodeFlowDetailView({
     setLivePreviewSessionId(null);
     setSubmittingTask(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/tasks/run", {
+      const resp = await csrfFetch("/api/actuator/desktop/tasks/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1016,7 +1017,7 @@ export function CodeFlowDetailView({
     setRollingBack(true);
     setSaveError(null);
     try {
-      const resp = await fetch(
+      const resp = await csrfFetch(
         `/api/actuator/desktop/rules/${encodeURIComponent(rule.id)}/snapshots/${rollbackTarget.version}/rollback`,
         { method: "POST" },
       );

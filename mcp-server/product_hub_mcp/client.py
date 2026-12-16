@@ -13,6 +13,39 @@ import httpx
 
 DEFAULT_BACKEND_URL = "http://127.0.0.1:8765"
 _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\$\{[^}]*\}")
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_CSRF_COOKIE_NAME = "ph_csrf_token"
+_CSRF_HEADER_NAME = "X-Product-Hub-CSRF"
+_CSRF_RETRY_CODES = frozenset({"csrf_token_invalid", "csrf_subject_mismatch"})
+
+
+def _get_cookie_value(cookies: httpx.Cookies, name: str) -> str | None:
+    value: str | None = None
+    for cookie in cookies.jar:
+        if cookie.name == name:
+            value = cookie.value
+    return value
+
+
+def _set_single_cookie(cookies: httpx.Cookies, name: str, value: str) -> None:
+    cookies.delete(name)
+    cookies.set(name, value)
+
+
+def _extract_csrf_error_code(resp: httpx.Response) -> str | None:
+    if resp.status_code != 403:
+        return None
+    try:
+        payload = resp.json()
+    except Exception:
+        return None
+    if isinstance(payload, dict):
+        detail = payload.get("detail")
+        if isinstance(detail, dict):
+            code = detail.get("code")
+            if isinstance(code, str):
+                return code
+    return None
 
 
 def _clean_configured_url(raw: str | None) -> str | None:
@@ -69,10 +102,13 @@ class ProductHubClient:
         *,
         timeout: float = 60.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        auto_csrf: bool = True,
     ) -> None:
         self._explicit_base_url = _clean_configured_url(base_url)
         self.timeout = timeout
         self._transport = transport
+        self._auto_csrf = auto_csrf
+        self._csrf_token: str | None = None
 
     @property
     def base_url(self) -> str:
@@ -88,6 +124,75 @@ class ProductHubClient:
             kwargs["transport"] = self._transport
         return httpx.AsyncClient(**kwargs)
 
+    async def _fetch_csrf_token(self, client: httpx.AsyncClient) -> str | None:
+        for endpoint in ("/desktop/csrf-token", "/desktop/product-intel/csrf-token"):
+            resp = await client.get(endpoint)
+            if resp.status_code == 404:
+                continue
+            if not resp.is_success:
+                return None
+            token = _get_cookie_value(resp.cookies, _CSRF_COOKIE_NAME) or _get_cookie_value(
+                client.cookies, _CSRF_COOKIE_NAME
+            )
+            if not token:
+                try:
+                    payload = resp.json()
+                    if isinstance(payload, dict) and isinstance(payload.get("csrfToken"), str):
+                        token = payload["csrfToken"]
+                except Exception:
+                    token = None
+            if token:
+                self._csrf_token = token
+                return token
+            return None
+        return None
+
+    async def _send_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        upper_method = method.upper()
+        is_write = upper_method in _WRITE_METHODS
+        async with self._make_client(timeout=timeout) as client:
+            for attempt in range(2):
+                req_headers: dict[str, str] = {}
+                if is_write and self._auto_csrf:
+                    token = self._csrf_token
+                    if not token or attempt > 0:
+                        token = await self._fetch_csrf_token(client)
+                    if token:
+                        _set_single_cookie(client.cookies, _CSRF_COOKIE_NAME, token)
+                        req_headers[_CSRF_HEADER_NAME] = token
+                        req_headers["X-Requested-With"] = "fetch"
+                try:
+                    resp = await client.request(
+                        upper_method,
+                        path,
+                        params=params,
+                        json=json_body,
+                        headers=req_headers or None,
+                    )
+                except httpx.ConnectError as exc:
+                    raise RuntimeError(
+                        f"Cannot connect to Product Hub backend at {self.base_url}. "
+                        "Start it first with scripts/start-web.sh or set PRODUCT_HUB_URL."
+                    ) from exc
+                if (
+                    is_write
+                    and self._auto_csrf
+                    and attempt == 0
+                    and _extract_csrf_error_code(resp) in _CSRF_RETRY_CODES
+                ):
+                    self._csrf_token = None
+                    continue
+                return resp
+            return resp  # pragma: no cover
+
     async def request_json(
         self,
         method: str,
@@ -98,19 +203,13 @@ class ProductHubClient:
         timeout: float | None = None,
     ) -> Any:
         clean_params = {k: v for k, v in (params or {}).items() if v is not None}
-        async with self._make_client(timeout=timeout) as client:
-            try:
-                resp = await client.request(
-                    method,
-                    path,
-                    params=clean_params or None,
-                    json=json_body,
-                )
-            except httpx.ConnectError as exc:
-                raise RuntimeError(
-                    f"Cannot connect to Product Hub backend at {self.base_url}. "
-                    "Start it first with scripts/start-web.sh or set PRODUCT_HUB_URL."
-                ) from exc
+        resp = await self._send_request(
+            method,
+            path,
+            params=clean_params or None,
+            json_body=json_body,
+            timeout=timeout,
+        )
         if not resp.is_success:
             detail = ""
             try:
@@ -134,14 +233,7 @@ class ProductHubClient:
         json_body: Any = None,
         timeout: float | None = None,
     ) -> tuple[bytes, dict[str, str]]:
-        async with self._make_client(timeout=timeout) as client:
-            try:
-                resp = await client.request(method, path, json=json_body)
-            except httpx.ConnectError as exc:
-                raise RuntimeError(
-                    f"Cannot connect to Product Hub backend at {self.base_url}. "
-                    "Start it first with scripts/start-web.sh or set PRODUCT_HUB_URL."
-                ) from exc
+        resp = await self._send_request(method, path, json_body=json_body, timeout=timeout)
         if not resp.is_success:
             detail = ""
             try:

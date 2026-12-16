@@ -9,6 +9,7 @@ import { SmartLocator } from "@/protocol/types";
 import { ScopeGroup } from "@/engine/scopeAnalyzer";
 import { isAgentEditing, useWorkflowStore } from "@/store/useWorkflowStore";
 import { VariablePickerPopover } from "./VariablePickerPopover";
+import { csrfFetch } from "@desktop/csrfClient";
 
 interface Props {
   label: string;
@@ -50,7 +51,7 @@ export function SmartLocatorEditor({ label, value, onChange, scopeGroups, onPick
     setTesting(true);
     setTestResult(null);
     try {
-      const resp = await fetch(`/api/actuator/sessions/${sessionId}/test-locator`, {
+      const resp = await csrfFetch(`/api/actuator/sessions/${sessionId}/test-locator`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ locator: loc, captureScreenshot: true }),
