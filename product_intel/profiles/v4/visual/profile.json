@@ -11,21 +11,31 @@
   },
   "disabledVisualSlots": {
     "腕表": ["dial_color", "dial_shape"],
-    "箱包": ["hardware_color"]
+    "箱包": ["hardware_color"],
+    "首饰/饰品": ["color"]
   },
   "imageConfigs": {
     "strap_material": {
       "valueField": "materialFamily",
-      "visualSchema": {"type": "object", "properties": {"materialFamily": {"type": "string", "enum": ["金属", "皮革", "橡胶", "织物", "不确定"]}}},
+      "visualSchema": {
+        "type": "object",
+        "properties": {
+          "materialFamily": {
+            "type": "string",
+            "enum": ["金属", "皮革", "不确定", "橡胶或织物带纹理难辨", "怀表挂链或非表耳腕带"]
+          }
+        }
+      },
       "abstainToken": "不确定",
-      "abstainTokens": ["不确定"],
+      "abstainTokens": ["不确定", "橡胶或织物带纹理难辨", "怀表挂链或非表耳腕带"],
       "observationValueRules": [
         {"when": {"observation": "unknown"}, "abstain": true},
         {"when": {"observation": "仅光泽压纹或扣件可见"}, "abstain": true},
-        {"when": {"observation": "相连金属链节与活动接合"}, "value": "金属"},
-        {"when": {"observation": "皮质表面与分层切边同时可见"}, "value": "皮革"},
-        {"when": {"observation": "一体成型弹性带身与孔缘"}, "value": "橡胶"},
-        {"when": {"observation": "经纬交织带身与织边"}, "value": "织物"}
+        {"when": {"observation": "一体成型弹性橡胶硅胶或模压胶带"}, "abstain": true},
+        {"when": {"observation": "经纬交织织物帆布或尼龙带身"}, "abstain": true},
+        {"when": {"observation": "怀表提环挂链或无双表耳连接孤立带"}, "abstain": true},
+        {"when": {"observation": "双表耳相连金属链节与活动接合"}, "value": "金属"},
+        {"when": {"observation": "双表耳相连清晰皮面与分层切边同时可见且非模压胶带"}, "value": "皮革"}
       ]
     },
     "color": {
@@ -223,8 +233,8 @@
         "part": "strap",
         "targetRegion": "strap",
         "regionDescription": "watch strap or metal bracelet band attached to the watch case",
-        "contrastBoundary": "只看连接在表上的带身。孤立带、混材不清、涂层不明弃权。禁推钢号皮种。",
-        "visualPrompt": "仅在文本无表带材质依据且非怀表时看图判断表带粗粒度大类（仅限：金属、皮革、橡胶、织物，严禁猜具体钢号/贵金属成色/动物皮种）；表带遮挡、反光或无法确判一律选「不确定」弃权。",
+        "contrastBoundary": "只看连接在表壳双表耳上的腕部带身；橡胶硅胶压纹胶带、织物帆布尼龙带与怀表提环挂链或孤立带均须显式弃权；混材涂层反光不清弃权，禁推钢号皮种。",
+        "visualPrompt": "只看连接在表壳双表耳上的腕部带身：仅双表耳相连金属链节与活动接合明确选「金属」，仅双表耳相连真皮皮面与分层切边同时明确且非模压胶带选「皮革」（禁猜钢号/成色/皮种）；橡胶、硅胶、压纹胶带或织物、帆布、尼龙带一律选对应观察与「橡胶或织物带纹理难辨」弃权；怀表提环挂链或无双表耳连接的孤立替换带一律选「怀表挂链或非表耳腕带」弃权；其余反光遮挡不清选「不确定」弃权。",
         "textEvidence": {
           "labels": ["带身材质", "表带材料", "表链材料", "表链"],
           "patterns": [
@@ -262,18 +272,6 @@
       }
     },
     "首饰/饰品": {
-      "color": {
-        "part": "jewelry_body",
-        "targetRegion": "main_body",
-        "regionDescription": "primary jewelry body excluding background and shadows",
-        "contrastBoundary": "仅主体表面，排除光斑、底座投影、皮肤；粉金或暖光金属反光色温难辨弃权，多金属色并列选拼色，禁推材质。",
-        "visualPrompt": "依据主体底色与分布在15标准色中判定（不含玫瑰金色），清晰多色拼接才可判拼色；粉金或暖光金属反光色温难辨选「暖反光色温难辨」弃权。",
-        "textEvidence": {
-          "labels": ["主色", "主体颜色", "外层颜色", "主体色"],
-          "patterns": ["(?<!颜)(?<!主)(?<!配)([\\w]{1,8}色)(?!号)", "主体[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))"],
-          "otherParts": ["底座|包装|盒子|背景"]
-        }
-      },
       "jewelry_style": {
         "part": "jewelry_body",
         "targetRegion": "whole_jewelry",

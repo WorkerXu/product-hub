@@ -341,15 +341,12 @@ async def test_unaffected_single_slot_requests_match_prior_wire_hash(
     current_profile, prior_profile, synthetic_release
 ):
     prior_release = compile_m2_release({"releaseId": "synthetic-boundary-check"}, profile=prior_profile)
-    # Watch with dial_color + dial_shape locked by text -> only strap_material goes to V.
-    watch_rec = listing("腕表", properties_map={"表盘颜色": "蓝色", "表盘形状": "圆形"})
     # Shoe with upper color locked by text -> only shoe_style goes to V.
     shoe_rec = listing("鞋靴", properties_map={"颜色": "黑色"})
     # Bag with color + hardware_color locked by text -> only bag_style goes to V.
     bag_rec = listing("箱包", properties_map={"颜色": "黑色", "五金颜色": "无金属"})
 
     for rec, expected_slots in [
-        (watch_rec, ["strap_material"]),
         (shoe_rec, ["shoe_style"]),
         (bag_rec, ["bag_style"]),
     ]:
@@ -359,6 +356,15 @@ async def test_unaffected_single_slot_requests_match_prior_wire_hash(
         assert old_res["trace"]["visual"]["eligibleCodes"] == expected_slots
         assert new_bodies[-1] == old_bodies[-1]
         assert new_res["trace"]["visual"]["requestHash"] == old_res["trace"]["visual"]["requestHash"]
+
+    # Watch strap_material was tightened in 11-slot v4.2 -> wire schema & hash intentionally differ from prior 15-cell.
+    watch_rec = listing("腕表", properties_map={"表盘颜色": "蓝色", "表盘形状": "圆形"})
+    new_w, new_wb, _ = await trial(current_profile, synthetic_release, record=watch_rec)
+    old_w, old_wb, _ = await trial(prior_profile, prior_release, record=watch_rec)
+    assert new_w["trace"]["visual"]["eligibleCodes"] == ["strap_material"]
+    assert old_w["trace"]["visual"]["eligibleCodes"] == ["strap_material"]
+    assert new_wb[-1] != old_wb[-1]
+    assert new_w["trace"]["visual"]["requestHash"] != old_w["trace"]["visual"]["requestHash"]
 
 
 async def test_frozen_prior_profile_replays_old_bundle_offline(

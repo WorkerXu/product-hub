@@ -585,8 +585,6 @@ def summarize(folder, planned, *, allowed=None, record_db=None, protocol=None):
                 res_peaks["block"] = max(res_peaks["block"], int(e["peak"]))
         if kind in ("writer", "acquire", "block_wait"):
             waits[e.get("role", kind)].append(e["wait"])
-            if kind == "block_wait" and e.get("wait", 0) > 0:
-                shared_elapsed_intervals.append((max(0.0, elapsed - e["wait"]), elapsed))
         if kind in ("release", "block_release", "writer_release"):
             hold_key = e.get("role") or ("block" if kind == "block_release" else "writer")
             if "hold" in e:

@@ -198,7 +198,7 @@ async def test_all_cells_protocol_and_grouping(profile, release):
         for s in slots:
             assert rejected["trace"]["visual"]["slots"][s.code]["visualReason"] in ("negative_rule", "observation_conflict")
             assert s.code not in rejected["groups"]
-    assert (cells, positives, abstentions) == (12, 131, 19)
+    assert (cells, positives, abstentions) == (11, 114, 19)
 
 
 @pytest.mark.parametrize("change,reason", [

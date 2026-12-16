@@ -157,8 +157,11 @@ def legacy_15cell_profile(legacy_15cell_bundle):
 
 
 def test_all_visual_concepts_match_text_projection_and_scope_guards(profile, legacy_15cell_profile, release_with_equiv):
-    """Every visual concept across current 12 cells (131) and legacy 15 cells (165) matches text projection."""
-    for target_profile, expected_total in ((profile, 131), (legacy_15cell_profile, 165)):
+    """Every visual concept across current 11 cells (114), legacy 12 cells (131), and legacy 15 cells (165) matches text projection."""
+    from test_product_intel_v4_m4_visual_abstention_schema import build_frozen_12cell_v42_bundle
+
+    legacy_12cell_profile = compile_v4_bundle(build_frozen_12cell_v42_bundle())
+    for target_profile, expected_total in ((profile, 114), (legacy_12cell_profile, 131), (legacy_15cell_profile, 165)):
         rel = (
             release_with_equiv
             if target_profile is profile
