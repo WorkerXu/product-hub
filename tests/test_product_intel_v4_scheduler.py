@@ -846,3 +846,47 @@ async def test_page_two_endpoint_sigkill_vs_uninterrupted(tmp_path, point):
     for service, profile in ((svc, pid), (control, ref)):
         _assert_a10_pass(service.store.db_path, profile)
         await service.close()
+
+
+@pytest.mark.asyncio
+async def test_scan_does_not_starve_behind_saturated_gpu_pages_and_blocks(tmp_path):
+    svc, pid = setup(tmp_path)
+    store = svc.store
+    source = svc.desktop_store
+    populate(source, 300)
+    with closing(source._connect()) as db, db:
+        db.executemany("UPDATE emitted_records SET payload_json=? WHERE id=?",
+                       [(json.dumps(item(i)), f"i{i:04}") for i in range(300)])
+    bindings = store.list_bindings()
+    binding = next(b for b in bindings if b["datasetName"] == DS)
+    scope = auto_scope(binding, bindings)
+    _, _, config, _ = svc.v4.context(pid)
+
+    gate = asyncio.Event()
+    saturated = asyncio.Event()
+
+    async def hold_gpu_slot():
+        async with svc.v4.pages:
+            async with svc.v4.pool.blocks.take(False):
+                if svc.v4.pages.locked() and svc.v4.pool.blocks.active == 4:
+                    saturated.set()
+                await gate.wait()
+
+    holders = [asyncio.create_task(hold_gpu_slot()) for _ in range(4)]
+    try:
+        await asyncio.wait_for(saturated.wait(), timeout=2.0)
+        assert svc.v4.pages.locked() and svc.v4.pool.blocks.active == 4
+
+        start_iso = jobs.utc_now_iso()
+        upper = await asyncio.to_thread(source.emitted_window, dataset_name=(DS,), by_id=True)
+        scan_jid = windows.start_window(store, source, scope, config, kind="scan",
+                                        force=True, scan_bound=(start_iso, upper))
+        assert scan_jid
+        await asyncio.wait_for(svc.v4._scan([scan_jid], (DS,), config), timeout=2.0)
+        wm = windows.watermarks(store, scope)
+        assert wm["scanned"]["scanned"] == 300
+        assert len(wm["debts"]) == 300
+    finally:
+        gate.set()
+        await asyncio.gather(*holders)
+        await svc.close()

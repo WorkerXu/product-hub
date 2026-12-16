@@ -31,6 +31,7 @@ class Scheduler:
         self.day = utc_now_iso()[:10]
         self.closing = False
         self.pages = asyncio.Semaphore(4)
+        self.scan_pages = asyncio.Semaphore(1)
         self.polling = asyncio.Lock()
         self.block_size = jobs.BLOCK
         self.conflicts = asyncio.Lock()
@@ -329,7 +330,9 @@ class Scheduler:
         return state
 
     async def _execute(self, run, client, generation, results):
+        is_scan = run.params["kind"] == "scan"
         incremental = run.params["kind"] in ("manifest", "catchup")
+        page_gate = self.scan_pages if is_scan else self.pages
         sem = asyncio.Semaphore(run.params.get("concurrency", 16))
         saved = {}
         preflight = True
@@ -337,19 +340,20 @@ class Scheduler:
         while True:
             self._check(generation)
             try:
-                async with self.pages:
+                async with page_gate:
                     page = await asyncio.to_thread(windows.read_page, self.store, self.source, run)
                     while True:
                         self._check(generation)
                         async with AsyncExitStack() as stack:
-                            await stack.enter_async_context(self.pool.blocks.take(incremental))
+                            if not is_scan:
+                                await stack.enter_async_context(self.pool.blocks.take(incremental))
                             if retries:
                                 await stack.enter_async_context(self.conflicts)
                             profile, planning, _, _ = self.context(run.profile_id, run.params["config"])
                             cp = prepare_block(self.store, run, page[:self.block_size], source=self.source)
                             work = [(cp, page)]
                             # Reserve a second contiguous block only for unbounded, disjoint work.
-                            if (len(page) > self.block_size and run.cursor["remaining"] is None
+                            if (not is_scan and len(page) > self.block_size and run.cursor["remaining"] is None
                                     and self.pool.blocks.active < 4 and not retries
                                     and run.params.get("failures", 0) < 224):
                                 suffix = page[self.block_size:]
@@ -561,7 +565,7 @@ class Scheduler:
             high = active[ids[0]].params["high"]
             after = None
             while active and not self.closing:
-                async with self.pages:
+                async with self.scan_pages:
                     page = await asyncio.to_thread(self.source.scan_emitted_ids, dataset_name=datasets,
                                                    rule_id=None, after=after, high=high)
                     through = page[-1]["id"] if page else None
@@ -569,19 +573,18 @@ class Scheduler:
                     for jid, run in list(active.items()):
                         records = [r for r in page if windows.belongs(run.params["scope"], r)]
                         while True:
-                            async with self.pool.blocks.take(False):
-                                for retry in range(4):
-                                    cp = prepare_block(self.store, run, records, source=self.source)
-                                    if len(records) == len(cp.positions):
-                                        cp = replace(cp, scan_through=through)
-                                    try:
-                                        _, stats = await self._commit(cp, [])
-                                        break
-                                    except jobs.Conflict:
-                                        # Catch-up may have just satisfied one of the differences.
-                                        if retry == 3:
-                                            raise
-                                        await asyncio.sleep(.02 * (retry + 1))
+                            for retry in range(4):
+                                cp = prepare_block(self.store, run, records, source=self.source)
+                                if len(records) == len(cp.positions):
+                                    cp = replace(cp, scan_through=through)
+                                try:
+                                    _, stats = await self._commit(cp, [])
+                                    break
+                                except jobs.Conflict:
+                                    # Catch-up may have just satisfied one of the differences.
+                                    if retry == 3:
+                                        raise
+                                    await asyncio.sleep(.02 * (retry + 1))
                             handed_off |= stats["cursor"]["handoffs"] > run.cursor["handoffs"]
                             records = records[len(cp.positions):]
                             run = replace(run, cursor=stats["cursor"])
