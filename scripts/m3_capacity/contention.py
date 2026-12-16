@@ -1781,12 +1781,6 @@ def analyze_run_events(events_path: Path) -> dict[str, Any]:
                     block_waits_fast.append(w)
                 else:
                     block_waits_bulk.append(w)
-                if w > 0:
-                    iv = (max(0.0, el - w), el)
-                    shared_intervals.append(iv)
-                    shared_local_only_intervals.append(iv)
-                    if lane != "scan_concurrent":
-                        shared_excl_scan_intervals.append(iv)
             else:
                 if ev.get("hold") is not None:
                     block_holds.append(float(ev["hold"]))
