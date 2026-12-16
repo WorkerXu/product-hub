@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -97,18 +98,36 @@ def _canonicalize_json_value(value: Any) -> Any:
     return str(value)
 
 
+_PRECANONICAL_SCHEMAS: dict[int, tuple[dict[str, Any], Any]] = {}
+
+
+def register_precanonical_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Cache the canonicalized form of an immutable compiled response_format schema."""
+    if isinstance(schema, dict) and len(_PRECANONICAL_SCHEMAS) < 2048:
+        _PRECANONICAL_SCHEMAS[id(schema)] = (schema, _canonicalize_json_value(schema))
+    return schema
+
+
 def _decode_data_url_bytes(url: str) -> bytes:
     header, sep, body = url.partition(",")
     if not sep:
         return url.encode("utf-8")
     if ";base64" in header.lower():
-        # Strip whitespace/newlines so equivalent base64 encodings hash identically
-        compact = "".join(body.split())
         try:
-            return base64.b64decode(compact, validate=False)
+            # binascii.a2b_base64 (validate=False) strips ASCII whitespace in C; fall back on malformed padding.
+            return base64.b64decode(body, validate=False)
         except Exception:
-            return body.encode("utf-8")
+            compact = "".join(body.split())
+            try:
+                return base64.b64decode(compact, validate=False)
+            except Exception:
+                return body.encode("utf-8")
     return unquote(body).encode("utf-8")
+
+
+@lru_cache(maxsize=64)
+def _hash_data_url_cached(clean: str) -> str:
+    return "bytes:" + hashlib.sha256(_decode_data_url_bytes(clean)).hexdigest()
 
 
 def hash_image_reference_bytes(url: str) -> str:
@@ -121,8 +140,7 @@ def hash_image_reference_bytes(url: str) -> str:
     """
     clean = str(url or "").strip()
     if clean.startswith("data:"):
-        raw = _decode_data_url_bytes(clean)
-        return "bytes:" + hashlib.sha256(raw).hexdigest()
+        return _hash_data_url_cached(clean)
     if clean.startswith("file://"):
         parsed = urlparse(clean)
         path = Path(unquote(parsed.path))
@@ -191,6 +209,9 @@ def _canonicalize_messages(messages: Any) -> list[dict[str, Any]]:
 
 def canonicalize_chat_request(payload: dict[str, Any]) -> dict[str, Any]:
     """Return a canonical, JSON-serializable representation of a chat completion request."""
+    rf = payload.get("response_format")
+    hit = _PRECANONICAL_SCHEMAS.get(id(rf)) if isinstance(rf, dict) else None
+    canon_rf = hit[1] if (hit is not None and hit[0] is rf) else _canonicalize_json_value(rf)
     sampling: dict[str, Any] = {
         "max_completion_tokens": int(payload.get("max_completion_tokens") or 0),
         "temperature": _norm_float(payload.get("temperature")),
@@ -200,7 +221,7 @@ def canonicalize_chat_request(payload: dict[str, Any]) -> dict[str, Any]:
         "min_p": _norm_float(payload.get("min_p")),
         "repetition_penalty": _norm_float(payload.get("repetition_penalty")),
         "chat_template_kwargs": _canonicalize_json_value(payload.get("chat_template_kwargs")),
-        "response_format": _canonicalize_json_value(payload.get("response_format")),
+        "response_format": canon_rf,
         "logprobs": bool(payload.get("logprobs", False)),
         "top_logprobs": int(payload["top_logprobs"]) if payload.get("top_logprobs") else 0,
     }

@@ -81,9 +81,12 @@ def build_joint_request(slots: tuple[VisualSlot, ...], risks, min_box_px):
         "弃权仍须交齐字段。只输出 JSON 对象。\n"
         + json.dumps(rules, ensure_ascii=False, separators=(",", ":"))
     )
-    res = prompt, dict(type="json_schema", json_schema=dict(
+    from .llm_replay import register_precanonical_schema
+
+    schema = register_precanonical_schema(dict(type="json_schema", json_schema=dict(
         name=SCHEMA_NAME, strict=True, schema=_object(properties),
-    ))
+    )))
+    res = prompt, schema
     _JOINT_REQUEST_CACHE[cache_key] = res
     return res
 

@@ -858,7 +858,13 @@ class V4PublicLexicon:
         raw_sfxs: list[str] = ["系列", "Collection", "Series"]
         raw_sfxs.extend(self.attr_raw_surfaces(style_attrs))
         uniq = sorted({s.strip() for s in raw_sfxs if s and s.strip()}, key=lambda x: (-len(x), x))
-        self._r65_default_suffixes_cache = tuple((s, s.casefold()) for s in uniq)
+        pairs = tuple((s, s.casefold()) for s in uniq)
+        by_last: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for sf, sf_low in pairs:
+            if sf_low:
+                by_last[sf_low[-1]].append((sf, sf_low))
+        self._r65_default_suffixes_by_last = {ch: tuple(items) for ch, items in by_last.items()}
+        self._r65_default_suffixes_cache = pairs
         return self._r65_default_suffixes_cache
 
     def _r65_match_exact_token(self, norm_text: str, brand_ids: tuple[str, ...]) -> str | None:
@@ -1067,8 +1073,10 @@ class V4PublicLexicon:
                     return False, ""
 
         # R6.2 trailing generic/category/style suffixes
+        suffix_by_last = None
         if compiled_parse is not None and getattr(compiled_parse, "strip_suffixes_with_lexicon", None):
             suffix_pairs = compiled_parse.strip_suffixes_with_lexicon
+            suffix_by_last = getattr(compiled_parse, "strip_suffixes_with_lexicon_by_last", None)
         elif parse_cfg and parse_cfg.get("stripSuffixes"):
             sfxs = [str(x).strip() for x in (parse_cfg.get("stripSuffixes") or []) if str(x).strip()]
             if parse_cfg.get("stripLexiconSuffixAttrs"):
@@ -1076,6 +1084,7 @@ class V4PublicLexicon:
             suffix_pairs = tuple((sf, sf.casefold()) for sf in sorted(dict.fromkeys(sfxs), key=len, reverse=True))
         else:
             suffix_pairs = self._get_r65_default_suffixes()
+            suffix_by_last = getattr(self, "_r65_default_suffixes_by_last", None)
 
         def _strip_r62_suffixes(text_in: str) -> str:
             cur = text_in
@@ -1086,7 +1095,8 @@ class V4PublicLexicon:
                 changed_sf = False
                 cur_low = cur.casefold()
                 c_len = len(cur)
-                for sfx, sfx_low in suffix_pairs:
+                candidates = suffix_by_last.get(cur_low[-1], ()) if (suffix_by_last is not None and cur_low) else suffix_pairs
+                for sfx, sfx_low in candidates:
                     if c_len > len(sfx) and cur_low.endswith(sfx_low):
                         # Honor ASCII left word boundary for ASCII suffixes
                         if sfx_low[0].isascii() and sfx_low[0].isalnum():

@@ -1985,7 +1985,10 @@ def build_v4_text_extract_prompt_and_schema(
             },
         },
     }
+    from .llm_replay import register_precanonical_schema
+
     if len(branch.prompt_cache) < 256:
+        register_precanonical_schema(schema)
         branch.prompt_cache[cache_key] = (sys_prompt, schema)
     return sys_prompt, schema
 

@@ -1147,6 +1147,9 @@ def build_v4_route_prompt_and_schema(compiled: CompiledV4Profile) -> tuple[str, 
             },
         },
     }
+    from .llm_replay import register_precanonical_schema
+
+    register_precanonical_schema(schema)
     compiled.route_prompt_schema = (sys_prompt, schema)
     return sys_prompt, schema
 

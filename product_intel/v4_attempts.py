@@ -163,14 +163,17 @@ def register(store, run: Run, *, position, step, ordinal, item_key, revision, in
              role, request_digest, origin="model", record_id=None, redo_of=None):
     """Wait for this commit before dispatch. A receipt identifies exactly one call."""
     key = digest([position, item_key, step, ordinal])
+    pno = int(key[:15], 16) or 1
     with write(store) as conn:
         row = conn.execute(
-            """SELECT status,v4_run_token,profile_id,cancel_requested,
-                      json_extract(resume_cursor_json,'$.block') AS cur_block,
-                      json_extract(job_params_json,'$.failures') AS failures,
-                      json_extract(job_params_json,'$.redo.' || ?) AS redo_ref,
-                      json_extract(job_params_json,'$.redoInputs.' || ?) AS redo_input
-               FROM pi_jobs WHERE id=? AND v4_kind IS NOT NULL""",
+            """SELECT j.status,j.v4_run_token,j.profile_id,j.cancel_requested,
+                      p.maintenance_job_id,
+                      json_extract(j.resume_cursor_json,'$.block') AS cur_block,
+                      json_extract(j.job_params_json,'$.failures') AS failures,
+                      json_extract(j.job_params_json,'$.redo.' || ?) AS redo_ref,
+                      json_extract(j.job_params_json,'$.redoInputs.' || ?) AS redo_input
+               FROM pi_jobs j LEFT JOIN pi_profiles p ON p.id=j.profile_id
+               WHERE j.id=? AND j.v4_kind IS NOT NULL""",
             (key, key, run.job_id),
         ).fetchone()
         if not row:
@@ -180,7 +183,8 @@ def register(store, run: Run, *, position, step, ordinal, item_key, revision, in
             raise Conflict("Stale runner")
         if row["cancel_requested"]:
             raise Conflict("Cancelled")
-        ProductIntelStore._check_profile_maintenance_conn(conn, row["profile_id"])
+        if row["maintenance_job_id"]:
+            ProductIntelStore._check_profile_maintenance_conn(conn, row["profile_id"])
         headers = {
             r["ticket_id"]: json.loads(r["payload_json"])
             for r in conn.execute(
@@ -202,9 +206,6 @@ def register(store, run: Run, *, position, step, ordinal, item_key, revision, in
             ticket, hdr = found
             if key in (hdr.get("calls") or {}):
                 raise Conflict("Request already registered")
-        pno, existing_call = _call_part_no(conn, ticket, key)
-        if existing_call is not None:
-            raise Conflict("Request already registered")
         call = dict(status="in_flight", position=position, step=step, ordinal=ordinal,
                     itemKey=item_key, recordId=record_id, sourceRevision=revision, inputDigest=input_digest,
                     role=role, requestDigest=request_digest, origin=origin, registeredAt=utc_now_iso())
@@ -215,7 +216,22 @@ def register(store, run: Run, *, position, step, ordinal, item_key, revision, in
         previous = previous or redo_of
         if previous:
             call["redoOf"] = previous
-        _save_call(conn, run.profile_id, run.job_id, run.block, ticket, pno, key, call)
+        encoded_call = encode({"key": key, "call": call})
+        while True:
+            ins = conn.execute(
+                """INSERT OR IGNORE INTO pi_v4_inbox(ticket_id,part_no,profile_id,kind,created_at,payload_json,
+                   job_id,block_no) VALUES(?,?,?,'execution',?,?,?,?)""",
+                (ticket, pno, run.profile_id, call["registeredAt"], encoded_call, run.job_id, run.block),
+            )
+            if ins.rowcount == 1:
+                break
+            existing = conn.execute(
+                "SELECT payload_json FROM pi_v4_inbox WHERE ticket_id=? AND part_no=?",
+                (ticket, pno),
+            ).fetchone()
+            if existing and json.loads(existing["payload_json"]).get("key") == key:
+                raise Conflict("Request already registered")
+            pno += 1
     return ticket, key
 
 
@@ -225,26 +241,36 @@ def finish(store, run, receipt, *, status, http_status=None, error_type=None, ti
     if status not in ("ok", "failed", "unsent"):
         raise ValueError("Invalid receipt status")
     ticket, key = receipt
+    pno = int(key[:15], 16) or 1
     with write(store) as conn:
-        jrow = conn.execute(
-            "SELECT status,v4_run_token,profile_id FROM pi_jobs WHERE id=? AND v4_kind IS NOT NULL",
-            (run.job_id,),
+        row = conn.execute(
+            """SELECT j.status,j.v4_run_token,j.profile_id,
+                      h.kind AS h_kind,h.job_id AS h_job_id,h.block_no AS h_block_no,h.payload_json AS h_payload,
+                      c.payload_json AS c_payload
+               FROM pi_jobs j
+               LEFT JOIN pi_v4_inbox h ON h.ticket_id=? AND h.part_no=0
+               LEFT JOIN pi_v4_inbox c ON c.ticket_id=? AND c.part_no=?
+               WHERE j.id=? AND j.v4_kind IS NOT NULL""",
+            (ticket, ticket, pno, run.job_id),
         ).fetchone()
-        if not jrow:
+        if not row:
             raise KeyError(run.job_id)
-        if (jrow["status"] != "running" or jrow["v4_run_token"] != run.token or not run.token
-                or jrow["profile_id"] != run.profile_id):
+        if (row["status"] != "running" or row["v4_run_token"] != run.token or not run.token
+                or row["profile_id"] != run.profile_id):
             raise Conflict("Stale runner")
-        hrow = conn.execute(
-            "SELECT payload_json,job_id,block_no,kind FROM pi_v4_inbox WHERE ticket_id=? AND part_no=0",
-            (ticket,),
-        ).fetchone()
-        if not hrow or hrow["kind"] != "execution" or hrow["job_id"] != run.job_id or hrow["block_no"] != run.block:
+        if (not row["h_payload"] or row["h_kind"] != "execution"
+                or row["h_job_id"] != run.job_id or row["h_block_no"] != run.block):
             raise Conflict("Stale receipt")
-        hdr = json.loads(hrow["payload_json"])
+        hdr = json.loads(row["h_payload"])
         if hdr.get("token") != run.token:
             raise Conflict("Stale receipt")
-        pno, call = _call_part_no(conn, ticket, key)
+        call = None
+        if row["c_payload"]:
+            cp = json.loads(row["c_payload"])
+            if cp.get("key") == key:
+                call = cp["call"]
+            else:
+                pno, call = _call_part_no(conn, ticket, key)
         legacy_in_hdr = False
         if call is None and key in (hdr.get("calls") or {}):
             call = hdr["calls"][key]
@@ -271,7 +297,10 @@ def finish(store, run, receipt, *, status, http_status=None, error_type=None, ti
                 (encode(hdr), ticket),
             )
         else:
-            _save_call(conn, run.profile_id, run.job_id, run.block, ticket, pno, key, call)
+            conn.execute(
+                "UPDATE pi_v4_inbox SET payload_json=? WHERE ticket_id=? AND part_no=?",
+                (encode({"key": key, "call": call}), ticket, pno),
+            )
             if pause_reason:
                 _save_header(conn, run.profile_id, run.job_id, run.block, ticket, hdr)
         return call
