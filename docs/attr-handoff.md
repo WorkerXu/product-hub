@@ -1,6 +1,6 @@
 # 全品类属性抽取与分组：主对话交接文档
 
-更新时间为 2026-12-16 13:56 UTC。**换模接手先读 §§1、3.12、3.13、5**。**M4 已经跨家族独立验收（Codex GPT-6.3 Astra `xhigh`）正式通过，阻断项 0**（引擎 `c0acd63`，验收快照 `3647eb5`，报告 SHA-256 `2b3f9413…`）。当前按用户指定的 **`1 + 2 → 4 → 3`** 顺序推进 **M5 上线准备**：第 1 项（`deploy` 仓库 `c8d99c2`）与第 2 项（`product-hub` 全模块统一 CSRF `4665446`）**已经独立 Carbon 会话验收通过（阻断项 0，报告 SHA-256 `72c504ab…`）**，现停在 **步骤 4 等待用户确认推送分支与部署上线 `india`**（未推送、零线上改动）；先前两台 Colab L4 会话已自动回收归零，**在步骤 4 部署上线 `india` 完成、进入步骤 3 正式回填前严禁申请任何 GPU**。
+更新时间为 2026-12-16 15:43 UTC。**换模接手先读 §§1、3.12、3.13、5**。**M4（阻断项 0）与 M5 第 1、2 项（阻断项 0）均已独立验收通过，步骤 4（推送 `t3/8f0dd596` + `main`、更新 `/opt/deploy`、部署上线 `india` `proxy_authenticated` 模式、归档旧 v3 库并初始化全新 `v4.2` 十一槽正式方案 `prof_108a2cdad2`）已全部就位。** 当前处于 **M5 步骤 3**：因 Colab A100 暂时返回 HTTP 503，本机已按用户裁定启用持久化守护服务 `m5-a100-orchestrator.service`（`/home/ubuntu/.local/state/infra-util/tunnels/m5_zero_idle_a100_daemon.py`），每 10 分钟双账号轮询 A100，按零空转策略自动执行「首卡录完换卡前半段即投入 60.9 万回填 → 次卡到位补完异卡续跑与 `2×A100` 512 件并流吞吐实测 → 双卡并入 `v3-lb` 全速回填 → 四源回填完成后自动释放全部 GPU」。
 
 ---
 
@@ -59,7 +59,7 @@
 | M2.5 网页批量审核页 | 通过（2026-12-14，Sol 复验） | 8b6e550 |
 | M3 增量、并发、断点回填 | 通过（2026-12-15，用户接受本次 S3/S4 尾延迟） | 引擎 42f0222，复验包 e5400f4，裁定 129ea95 |
 | **M4 看图补全（A5）** | **通过（2026-12-16，GPT-6.3 Astra 跨家族独立验收，阻断项 0）** | 引擎 `c0acd63`（十一槽契约 `cae8f9e3…`，录制基线 `0b0b557`，验收快照 `3647eb5`），见 §3.12 |
-| **M5 上线** | **进行中（第 1、2 项独立验收已通过，阻断项 0；待用户确认推送分支与部署 india → 回填前换卡吞吐补测与正式回填）** | `deploy` `c8d99c2`；`product-hub` `4665446`（验收报告 `72c504ab…`，见 §3.13） |
+| **M5 上线** | **步骤 1、2、4 已完成上线 `india`；步骤 3 双号零空转 A100 守护编排已启动（`m5-a100-orchestrator.service`）** | `deploy` `c8d99c2`；`product-hub` `5270120`；`india` 正式方案 `prof_108a2cdad2`（`rel_m2_309_cand_v1`） |
 
 仓库：`product-hub`。工作树 `/home/ubuntu/.t3/worktrees/agent/t3-8f0dd596-b1940bd2866c9ef8/product-hub`，分支 `t3/8f0dd596`，尚未推送。
 
@@ -235,6 +235,10 @@ ssh india bash /root/attr-dev/m4-3b-7317356/dev-cpu-audit/r2-6bb67a9/replay.sh d
    - 子任务线程：`[M5 第 1、2 项正式独立验收（deploy 代理认证 + Product Hub 全站 CSRF · Carbon）](t3-thread://v2/f3ce4067-0748-4161-bdab-8cbed9ba50c5/thread:delegated-task:command%3Amcp%3Afdb8e083-d88a-4903-9486-5d19532cf58a%3Adelegate-task%3A4e963100-9c01-4f85-bab2-cca788498766)`（快照 `00bd811` / `c8d99c2`）。
    - 正式报告：`/tmp/m5-items12-accept.geNV7vpO/report.md`（权限 `0600`，SHA-256 `72c504ab260c7d4464cfc99f00a3968b7c9f639c63d87d44d018ddea36b97d51`）。
    - 核验覆盖：`product_intel`/`docs/attr-vocab`/`tools/attr_eval` 零字节改动、5×12 矩阵共 60 格逐项核对、OpenAPI 全部 141 个非 MCP 写路由 × 2 路径 = 282 次无令牌请求 100% 403 零篡改、105 个 TS/TSX 文件零违规裸 `fetch`、真实 `/usr/sbin/nginx + uvicorn(proxy_headers=False)` 跨仓库端到端攻防联调（含单账号 `admin` 权限、非属性中心 CSRF、WebSocket 101 升级、匿名 `/mcp` 读写工具及 11 种审核路径穿越拦截、`deploy_tool` 健康检查与无头 401 反测）、`deploy` 90 项 + `product-hub` 647 项 + 评分器 46 项 + 前端 `tsc --noEmit` + 独占 `accept_m25.sh` 23 项及四项测速全部通过。两项非阻断观察（`dist-web/` 被 `.gitignore` 忽略、部署前由 `deploy-tool` 自动执行 `pnpm build`；`ensure_csrf_token` 裸 Router 回退分支仅服务离线单测）已记录。
+5. **步骤 4（推送 `main` 与正式部署上线 `india`）已完成，步骤 3（双号零空转 A100 编排）已就位运行**：
+   - `deploy`（`c8d99c2`）与 `product-hub`（`5270120`）已推送 `t3/8f0dd596` 并合入推送 `main`；本机 `/opt/deploy` 与 `india:/opt/product-hub` 均已更新，`india` `proxy_authenticated` 模式、公网 HTTPS Basic Auth 401、公网 `/mcp` 200 及 Colab Codex 插件已在线验活。
+   - `india` 旧 v3 库已归档至 `/opt/product-hub/data/backups/v3-archive-20261216T144641Z/`；全新干净 `product_intel.db` 已初始化正式 `v4.2` 十一槽全品类方案 `prof_108a2cdad2`（生效发布 `rel_m2_309_cand_v1`，四源绑定全部启用，`engineMode="v4"`）；补测冻结目录为 `india:/root/attr-dev/m5-prebackfill-5270120/`。
+   - 本机用户态守护服务 `m5-a100-orchestrator.service`（脚本 `/home/ubuntu/.local/state/infra-util/tunnels/m5_zero_idle_a100_daemon.py`，日志 `m5_orchestrator.log`，状态 `m5_orchestrator_state.json`，补测报告 `m5_step3_report.json`）已启用运行，每 10 分钟双账号轮询 A100 并自动衔接异卡切换、双组并流吞吐实测、60.9 万正式存量回填与完工自动释卡。
 
 ---
 
@@ -275,9 +279,9 @@ ssh india bash /root/attr-dev/m4-3b-7317356/dev-cpu-audit/r2-6bb67a9/replay.sh d
 
 ## 5. 待办（不阻塞当前里程碑）
 
-- **M5 上线步骤 4 & 步骤 3 待执行**（第 1、2 项代码及独立验收已完成）：
-  - **步骤 4（当前待用户确认）**：确认 `product-hub`（领先 `origin/t3/8f0dd596` 226 笔提交）与 `deploy`（领先 `origin/t3/8f0dd596` 1 笔提交）的推送目标分支（推 `t3/8f0dd596` 并合入 `main`，或仅推 `t3/8f0dd596`），随后更新本机 `/opt/deploy` 并执行 `deploy-tool` 部署上线 `india`（开启 `--auth-mode proxy_authenticated`、写入 `0600` `.env` 与 nginx 代理密钥片段、验活本地 401/200 与公网 HTTPS + Colab Codex 插件同步）；
-  - **步骤 3（部署 `india` 就位后、正式 ~60.9 万存量回填前最后执行）**：实测真实跨物理卡换卡与双组吞吐补测，测完直接衔接正式存量回填。
+- **M5 步骤 3 自动守护跟进**（步骤 1、2、4 已全部上线完成）：
+  - 查看编排守护进度：`systemctl --user status m5-a100-orchestrator.service`、`cat ~/.local/state/infra-util/tunnels/m5_orchestrator_state.json`、`tail -f ~/.local/state/infra-util/tunnels/m5_orchestrator.log`；
+  - 异卡切换与 `2×A100` 双组吞吐报告落盘位置：本机 `~/.local/state/infra-util/tunnels/m5_step3_report.json` 与 `india:/root/attr-dev/m5-prebackfill-5270120/m5_step3_report.json`。
 - **S3/S4 观察项**　确认轮 CPU 892.638 秒、3125 块中位数 57.368 ms，两个慢块 217.364 / 300.897 ms。用户已接受本次偏差，仅留观察，免于重设计，免列为 M5 阻断。
 - **性能尾延迟排查**：
   - M2.5 筛选偶发 441 ms、609 ms、321 ms，上限 300 ms；
