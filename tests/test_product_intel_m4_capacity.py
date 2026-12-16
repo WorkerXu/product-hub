@@ -874,3 +874,47 @@ def test_summarize_new_input_version_and_funnel_answered_vs_applied_separation(t
     assert zero_req["types"]["V"]["input_per_1k"] is None
     assert zero_req["types"]["V"]["output_per_1k"] is None
     assert zero_req["gpu_seconds_per_1k"]["9B"] is None
+
+
+def test_summarize_block_wait_does_not_pollute_u_shared_during_active_gpu(tmp_path):
+    """Queued block_wait overlapping active GPU inference must stay in u_model, NOT u_shared."""
+    rows = []
+
+    def add(clock, event, **fields):
+        rows.append(dict(t=clock, m=clock, part=1, event=event, **fields))
+
+    add(0.0, "open", protocol="m4_v4.2", schema_version="v4.2", session="s1", primary="p", secondary="s", concurrency=8, free=100000)
+    add(1.0, "begin", db=100)
+
+    # Active GPU inference runs continuously from elapsed 0.0 -> 10.0 (m=1.0 -> 11.0).
+    # Meanwhile, a 5th queued coroutine waits 9.5s on the blocks_global=4 semaphore (elapsed 0.2 -> 9.7)!
+    add(1.0, "start", id="r1", attempt=1, input_digest="d1")
+    add(1.0, "send", id="r1", attempt=1, input_digest="d1", receipt_ref="k/1", step="text_extract", ordinal=1, role="9B", kind="T", send=1.0, payload_has_image=False, pixels=0)
+    add(11.0, "response", id="r1", attempt=1, input_digest="d1", receipt_ref="k/1", step="text_extract", ordinal=1, role="9B", kind="T", send=1.0, end=11.0, http=200, payload_has_image=False, pixels=0, input_tokens=200, output_tokens=50)
+    add(11.01, "receipt", id="r1", attempt=1, input_digest="d1", receipt_ref="k/1", step="text_extract", ordinal=1, role="9B", tier="default", status="ok", elapsed=0.01)
+
+    # Queued block_wait event spanning almost the entire GPU inference window!
+    add(10.7, "block_wait", capacity=4, active=4, peak=4, wait=9.5)
+    add(11.05, "block_release", capacity=4, active=3, peak=4, hold=0.35)
+
+    # Short genuine shared commit barrier (0.2s)
+    add(11.05, "complete", id="r1", attempt=1, input_digest="d1", status="ok", category="箱包", calls=dict(calls4bText=0, calls4bImage=0, calls9bText=1, calls9bVisual=0), slots=[], absent=[], missing=[])
+    add(11.25, "commit", kind="manifest", ids=["r1"], input_digests=["d1"], barrier_s=0.2, stats=dict(outcomes=["ok"], ledgerCommitWallMs=20.0, groupingCpuMs=10.0))
+    add(11.30, "finish", total=1, failed=[], manual=[], debt=dict(n=0), db=120, bundle=50, free=99900)
+
+    (tmp_path / "events.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    stage = summarize(tmp_path, dict(records=[dict(id="r1", layer="l1", image=False)]), protocol="m4_v4.2")
+
+    # block_wait stats and resource caps/peaks MUST still be recorded
+    assert stage["waits"]["block_wait"]["n"] == 1
+    assert stage["waits"]["block_wait"]["max"] == pytest.approx(9.5)
+    assert stage["resources"]["block"]["max_capacity"] == 4
+    assert stage["resources"]["block"]["peak_active"] == 4
+
+    # Window decomposition MUST attribute the ~10s active GPU window to u_model, NOT u_shared!
+    whole = next(w for w in stage["batch_windows"] if w["kind"] == "whole")
+    assert whole["wall"] == pytest.approx(10.30, abs=0.05)
+    assert whole["gpu_union"] == pytest.approx(10.0, abs=0.05)
+    assert whole["shared_ops"] < 1.0  # ONLY genuine shared work (~0.21s), NOT the 9.5s block_wait!
+    assert whole["u_shared"] < 1.0
+    assert whole["u_model"] >= 9.5

@@ -360,6 +360,7 @@ class ModelClient:
         replay_format: Literal["auto", "v1", "v2"] = "auto",
         shared_blob_dirs: list[str | Path] | None = None,
         pool_transport: bool = False,
+        keepalive: bool | None = None,
     ) -> None:
         self._settings = settings or DEFAULT_MODEL_SETTINGS
         self._transport = transport
@@ -405,6 +406,12 @@ class ModelClient:
                     self._owns_replay_bundle = True
                 else:
                     self._replay_store = LLMReplayStore(self._replay_db_path, read_only=True)
+
+        self._keepalive: bool = (self._replay_mode != "record") if keepalive is None else bool(keepalive)
+
+    @property
+    def keepalive(self) -> bool:
+        return self._keepalive
 
     @property
     def replay_mode(self) -> ReplayMode:
@@ -573,10 +580,15 @@ class ModelClient:
         return [{"role": "user", "content": f"{static_system_prompt}\n\n{user_content}"}]
 
     def _make_async_client(self, timeout: float) -> httpx.AsyncClient:
+        limits = (
+            httpx.Limits(max_connections=96, max_keepalive_connections=64)
+            if self._keepalive
+            else httpx.Limits(max_connections=96, max_keepalive_connections=0, keepalive_expiry=0.0)
+        )
         kwargs: dict[str, Any] = {
             "timeout": timeout,
             "trust_env": False,
-            "limits": httpx.Limits(max_connections=96, max_keepalive_connections=64),
+            "limits": limits,
         }
         if self._transport is not None:
             kwargs["transport"] = self._transport
@@ -646,6 +658,8 @@ class ModelClient:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        if not self._keepalive:
+            headers["Connection"] = "close"
         url = f"{base_url}/chat/completions"
 
         started = time.perf_counter()
@@ -982,6 +996,8 @@ class ModelClient:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        if not self._keepalive:
+            headers["Connection"] = "close"
         async with self._make_async_client(timeout) as client:
             try:
                 resp = await client.post(url, headers=headers, json=body)
@@ -1039,6 +1055,8 @@ class ModelClient:
                 seen.add(dedup_key)
                 url = f"{base_url}/models"
                 headers = {"Authorization": f"Bearer {api_key}"}
+                if not self._keepalive:
+                    headers["Connection"] = "close"
                 try:
                     resp = await client.get(url, headers=headers, timeout=timeout)
                 except Exception as exc:

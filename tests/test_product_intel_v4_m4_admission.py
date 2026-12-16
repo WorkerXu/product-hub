@@ -37,10 +37,9 @@ from product_intel.v4_visual_config import validate_visual_release
 
 
 CELLS = [
-    ("腕表", "strap_material", "strap", 4, "表带材质", "精钢"),
+    ("腕表", "strap_material", "strap", 2, "表带材质", "精钢"),
     ("箱包", "color", "bag_body", 15, "颜色", "蓝色"),
     ("箱包", "bag_style", "bag_body", 11, "包型", "双肩包"),
-    ("首饰/饰品", "color", "jewelry_body", 15, "颜色", "灰色"),
     ("首饰/饰品", "jewelry_style", "jewelry_body", 7, "首饰款式", "手镯"),
     ("首饰/饰品", "gemstone", "jewelry_body", 1, "宝石", "无"),
     ("服装", "color", "garment", 15, "颜色", "灰色"),
@@ -133,11 +132,16 @@ async def test_cell(profile, release, category, code, part, count, label, value)
 
 def test_domain_and_versions(profile, bundle):
     contract = profile.visual_contract
-    assert len(contract.manifest()) == 12
+    assert len(contract.manifest()) == 11
     assert profile.lexicon.version == "3.0.9"
     assert contract.lexicon_sha256 == "f445a96f2cff6ce1037173fa51705e2f626ec19205ab2491d85866b85dba6842"
     assert set(contract.branches) == set(profile.target_categories)
-    disabled_expected = {("腕表", "dial_color"), ("腕表", "dial_shape"), ("箱包", "hardware_color")}
+    disabled_expected = {
+        ("腕表", "dial_color"),
+        ("腕表", "dial_shape"),
+        ("箱包", "hardware_color"),
+        ("首饰/饰品", "color"),
+    }
     for cat, slots in contract.branches.items():
         expected_codes = profile.lexicon.vision_allowed_for(cat) - {c for k, c in disabled_expected if k == cat}
         assert {s.code for s in slots} == expected_codes
@@ -145,10 +149,15 @@ def test_domain_and_versions(profile, bundle):
         a = profile.branches_by_category[cat].effective_attrs_by_code[code]
         assert a["imagePolicy"] == "never" and a["imageConfig"] == {}
     by_cat_code = {(cat, s.code): s for cat, slots in contract.branches.items() for s in slots}
-    assert set(by_cat_code[("腕表", "strap_material")].concepts) == {"金属", "皮革", "橡胶", "织物"}
+    assert set(by_cat_code[("腕表", "strap_material")].concepts) == {"金属", "皮革"}
+    assert by_cat_code[("腕表", "strap_material")].abstain_tokens == (
+        "不确定",
+        "橡胶或织物带纹理难辨",
+        "怀表挂链或非表耳腕带",
+    )
     assert by_cat_code[("首饰/饰品", "gemstone")].concepts == {"无": "gem_none"}
     assert set(by_cat_code[("首饰/饰品", "gemstone")].abstain_tokens) == {"见石未明", "不确定"}
-    for cat in ("箱包", "首饰/饰品", "服装", "鞋靴", "配饰"):
+    for cat in ("箱包", "服装", "鞋靴", "配饰"):
         cslot = by_cat_code[(cat, "color")]
         assert "玫瑰金色" not in cslot.concepts
         assert len(cslot.concepts) == 15
@@ -397,15 +406,23 @@ async def test_no_evidence_no_upgrade_or_failure_fallback(profile, release):
         assert res["trace"]["visual"]["stage"] == stage
         assert res["calls"]["calls9bVisual"] == 0
         assert (res["status"] == "failed") == client.fail
-    entry = await _extract_single_v4_m1(compiled=profile, record=record(), model_client=Client("首饰/饰品"),
+    entry = await _extract_single_v4_m1(compiled=profile, record=record(), model_client=Client("箱包"),
                                         allow_visual_routing=False, planning_release=release)
     res = entry["result"]
     del res["trace"]["extract"]["visualEvidence"]["color"]
-    res["attributes"]["jewelry_style"]["status"] = "unverifiable"
+    res["attributes"]["bag_style"]["status"] = "unverifiable"
     plan, _, _ = plan_visual_admission(profile, release, res, entry["fieldTexts"], entry["binding"])
-    assert plan["eligibleCodes"] == ["gemstone"]
+    assert plan["eligibleCodes"] == []
     assert plan["slots"]["color"]["reason"] == "missing_evidence_audit"
-    assert plan["slots"]["jewelry_style"]["eligible"] is False
+    assert plan["slots"]["bag_style"]["eligible"] is False
+    jentry = await _extract_single_v4_m1(compiled=profile, record=record(), model_client=Client("首饰/饰品"),
+                                         allow_visual_routing=False, planning_release=release)
+    jres = jentry["result"]
+    del jres["trace"]["extract"]["visualEvidence"]["jewelry_style"]
+    jplan, _, _ = plan_visual_admission(profile, release, jres, jentry["fieldTexts"], jentry["binding"])
+    assert jplan["eligibleCodes"] == ["gemstone"]
+    assert jplan["slots"]["jewelry_style"]["reason"] == "missing_evidence_audit"
+    assert "color" not in jplan["slots"]
 
 
 async def test_legacy(profile, release):
