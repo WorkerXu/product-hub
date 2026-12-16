@@ -1,6 +1,6 @@
 # 全品类属性抽取与分组：主对话交接文档
 
-更新时间为 2026-12-16 11:32 UTC。**换模接手先读 §§1、3.12、5**。**M4 已经跨家族独立验收（Codex GPT-6.3 Astra `xhigh`）正式通过，阻断项 0**（引擎 `c0acd63`，验收快照 `3647eb5`，报告 SHA-256 `2b3f9413…`），当前进入 **M5 上线准备阶段**。两台 Colab L4 会话（主账号 `v3-l4-2`、副账号 `b-l4-4b`）按用户指令继续在云端保活，本机转发隧道在服务重启后可按需重挂，未要求前不要释放。
+更新时间为 2026-12-16 13:20 UTC。**换模接手先读 §§1、3.12、3.13、5**。**M4 已经跨家族独立验收（Codex GPT-6.3 Astra `xhigh`）正式通过，阻断项 0**（引擎 `c0acd63`，验收快照 `3647eb5`，报告 SHA-256 `2b3f9413…`）。当前按用户指定的 **`1 + 2 → 4 → 3`** 顺序推进 **M5 上线准备**：第 1 项（`deploy` 仓库 `c8d99c2`）与第 2 项（`product-hub` 全模块统一 CSRF `4665446`）均已由 Neon 实施完毕并合入本地 `t3/8f0dd596`，正交付独立验收（未推送、零线上改动）；先前两台 Colab L4 会话已自动回收归零，**在步骤 4 部署上线 `india` 完成、进入步骤 3 正式回填前严禁申请任何 GPU**。
 
 ---
 
@@ -59,7 +59,7 @@
 | M2.5 网页批量审核页 | 通过（2026-12-14，Sol 复验） | 8b6e550 |
 | M3 增量、并发、断点回填 | 通过（2026-12-15，用户接受本次 S3/S4 尾延迟） | 引擎 42f0222，复验包 e5400f4，裁定 129ea95 |
 | **M4 看图补全（A5）** | **通过（2026-12-16，GPT-6.3 Astra 跨家族独立验收，阻断项 0）** | 引擎 `c0acd63`（十一槽契约 `cae8f9e3…`，录制基线 `0b0b557`，验收快照 `3647eb5`），见 §3.12 |
-| **M5 上线** | **待启动（上线前清单见 §5）** | — |
+| **M5 上线** | **进行中（第 1、2 项已本地实现合入，待独立验收 → 用户确认推送部署 india → 回填前换卡吞吐补测与正式回填）** | `deploy` `c8d99c2`；`product-hub` `4665446`（见 §3.13） |
 
 仓库：`product-hub`。工作树 `/home/ubuntu/.t3/worktrees/agent/t3-8f0dd596-b1940bd2866c9ef8/product-hub`，分支 `t3/8f0dd596`，尚未推送。
 
@@ -217,6 +217,20 @@ ssh india bash /root/attr-dev/m4-3b-7317356/dev-cpu-audit/r2-6bb67a9/replay.sh d
    - 子任务线程：`[M4 正式独立验收 · 全量脚本化复算与隔离审计（Astra xhigh）](t3-thread://v2/f3ce4067-0748-4161-bdab-8cbed9ba50c5/thread:delegated-task:command%3Amcp%3Afe2ea9ca-d4c8-4e4b-ac2b-e790c7e180af%3Adelegate-task%3A5c5d2ea2-69e6-4b4c-83a4-b1a43fbe8421)`（验收快照 `3647eb5`，引擎 `c0acd63`）。
    - 正式报告：本机 `/tmp/attr-m4-accept.S2P1oPFi/report.md` 与 india `/root/attr-accept-m4-20261216.Ta9Q4LGP/report.md`（权限均为 `0700`，逐字节一致，SHA-256 `2b3f9413d45ca6e70c343f21ad431935b46ad828585b2885980f77a71924519b`）。
    - 核验覆盖：A1–A12（含分步扩展 A11 26/26 与 4 个弃权槽相对 M3 共 489 槽零差异）、S1–S6（含 S2 逐条 `P+F+T = 46,851.529s <= 86,400s` 及破坏双组证据自动退回串行负向校验）、发布与回滚 6/6 全量重建等价、§5 六条硬约束与防过拟合 diff 审计、20 组封存交集全 0、历史 15/12 槽回放兼容、后端 638 项 + 评分器 46 项 + 前端类型/构建 + M2.5 E2E 22 项全部通过。两项非阻断观察（`clean429` A5 `hallucinated_on_missing=2` 已计入精度分母；`S4` 逐块求和精确值 `207.669 / 218.915s`）已记入 §5 待办。
+
+### 3.13 M5 上线准备第 1、2 项本地实现与待独立验收索引（2026-12-16 13:20 UTC）
+
+1. **执行顺序与单账号裁定（见 `docs/attr-spec.md` §7 末条）**：
+   - 严格按 **`1 + 2 → 4 → 3`** 推进：两台历史 L4 已自动回收归零，步骤 3 前**不申请任何 Colab GPU**；第 1、2 项未通过独立验收且未经用户确认前，**严禁 `git push` 或改动线上 `india`**。
+   - `india` 现有 `/etc/nginx/site-auth/product-hub.htpasswd` 为单一账号 `admin`；用户明确裁定线上沿用单一登录账号 `admin`（`PRODUCT_HUB_REVIEWERS=admin`、`PRODUCT_HUB_RELEASERS=admin`、`PRODUCT_HUB_AI_OPERATORS=""`）。
+2. **事项 1（`deploy` 仓库，Neon 实现，已合入本地 `t3/8f0dd596` `c8d99c2607405ebaa1bf9d2252058c47fea52845`）**：
+   - `src/deploy_tool/templates.py`：落实 `attr-m25-design.md` §4.2 的 5 个 `location` × 12 个请求头全量显式覆盖矩阵（防客户端请求头走私）、CF 回退客户端 IP `map`、单文件字符类可选包含 `/etc/nginx/site-auth/product-hub.proxy-secret[.]conf`（`0600` 密钥片段）及 `validate_nginx_config` 逐 `location` 12 头静态强制校验。
+   - `src/deploy_tool/{config.py,cli.py,deployer.py}` 与 `ops.yaml`：新增 `--auth-mode`（`ops.yaml` 发布 `india` 显式设为 `proxy_authenticated` fail-closed，缺 `.htpasswd` 直接拒发）、`reviewers=admin`、`releasers=admin`、`ai_operators=""`；目标主机本地幂等复用或生成 32 字节（64 位偶长 hex）`PRODUCT_HUB_PROXY_SECRET`，原子 `0600` 写入 `<target_dir>/.env`（保留既有无关变量）与 nginx `0600` 密钥片段（零日志/DeployPlan 泄露）；`clear-auth` 在 `proxy_authenticated` 下默认拒删；本地/远端健康探测与 `status` 自动附带代理密钥与用户头并强制校验无头回环 `/desktop/bootstrap` 返回 HTTP 401，修复远端 `verify_public_https` 开启 Basic Auth 时的 401 判定。`deploy` 全量测试 `90 passed`。
+3. **事项 2（`product-hub` 仓库，Neon 实现，已合入本地 `t3/8f0dd596` `4665446abf656c0d67eaa70692934045988c12f8`）**：
+   - `backend/review_auth.py` & `backend/server.py`：`ReviewAuth.dispatch` 对全站全部非豁免 HTTP 写请求统一强制四要素 CSRF 校验（`Sec-Fetch-Site`、同源 `Origin`/`Referer`、`ph_csrf_token` 双提交匹配、签名/过期/主体绑定），新增全局 `GET /desktop/csrf-token`；进程内 `mcp_client` 经 `_InternalMcpASGITransport` 注入不可伪造进程内存对象哨兵，保障 `proxy_authenticated` 与 `local_unauthenticated` 下 `/mcp` 读写工具可用并硬拦截 `/desktop/product-intel/review*`（403 `mcp_review_forbidden`）。
+   - `mcp-server/product_hub_mcp/client.py` & `scripts/migrate_lxa_to_code_flows.py`：进程外 HTTP 写请求自动获取并缓存 CSRF Cookie/Header，遇 403 自动刷新重试 1 次。
+   - `web/src/csrfClient.ts`、`web/src/productIntelApiClient.ts`、`web/src/*`（15 文件）与 `web/orchestrator/src/*`（12 文件）：统一收口到共享 `csrfFetch`（`navigator.locks` 单飞续期、同步读取兼容 `keepalive: true` 与 SSE/二进制流），除 `csrfClient.ts` 外全前端零裸 `fetch(`，并重新构建 `dist-web/`。
+   - 自检门禁：后端非 E2E `647 passed`、评分器 `46 passed`、前端 `typecheck + build` 通过、M2.5 一键验收与新增非属性中心 Chromium E2E `23 passed`。
 
 ---
 
