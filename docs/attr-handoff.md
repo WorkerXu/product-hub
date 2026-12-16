@@ -1,6 +1,6 @@
 # 全品类属性抽取与分组：主对话交接文档
 
-更新时间为 2026-12-16 13:20 UTC。**换模接手先读 §§1、3.12、3.13、5**。**M4 已经跨家族独立验收（Codex GPT-6.3 Astra `xhigh`）正式通过，阻断项 0**（引擎 `c0acd63`，验收快照 `3647eb5`，报告 SHA-256 `2b3f9413…`）。当前按用户指定的 **`1 + 2 → 4 → 3`** 顺序推进 **M5 上线准备**：第 1 项（`deploy` 仓库 `c8d99c2`）与第 2 项（`product-hub` 全模块统一 CSRF `4665446`）均已由 Neon 实施完毕并合入本地 `t3/8f0dd596`，正交付独立验收（未推送、零线上改动）；先前两台 Colab L4 会话已自动回收归零，**在步骤 4 部署上线 `india` 完成、进入步骤 3 正式回填前严禁申请任何 GPU**。
+更新时间为 2026-12-16 13:56 UTC。**换模接手先读 §§1、3.12、3.13、5**。**M4 已经跨家族独立验收（Codex GPT-6.3 Astra `xhigh`）正式通过，阻断项 0**（引擎 `c0acd63`，验收快照 `3647eb5`，报告 SHA-256 `2b3f9413…`）。当前按用户指定的 **`1 + 2 → 4 → 3`** 顺序推进 **M5 上线准备**：第 1 项（`deploy` 仓库 `c8d99c2`）与第 2 项（`product-hub` 全模块统一 CSRF `4665446`）**已经独立 Carbon 会话验收通过（阻断项 0，报告 SHA-256 `72c504ab…`）**，现停在 **步骤 4 等待用户确认推送分支与部署上线 `india`**（未推送、零线上改动）；先前两台 Colab L4 会话已自动回收归零，**在步骤 4 部署上线 `india` 完成、进入步骤 3 正式回填前严禁申请任何 GPU**。
 
 ---
 
@@ -59,7 +59,7 @@
 | M2.5 网页批量审核页 | 通过（2026-12-14，Sol 复验） | 8b6e550 |
 | M3 增量、并发、断点回填 | 通过（2026-12-15，用户接受本次 S3/S4 尾延迟） | 引擎 42f0222，复验包 e5400f4，裁定 129ea95 |
 | **M4 看图补全（A5）** | **通过（2026-12-16，GPT-6.3 Astra 跨家族独立验收，阻断项 0）** | 引擎 `c0acd63`（十一槽契约 `cae8f9e3…`，录制基线 `0b0b557`，验收快照 `3647eb5`），见 §3.12 |
-| **M5 上线** | **进行中（第 1、2 项已本地实现合入，待独立验收 → 用户确认推送部署 india → 回填前换卡吞吐补测与正式回填）** | `deploy` `c8d99c2`；`product-hub` `4665446`（见 §3.13） |
+| **M5 上线** | **进行中（第 1、2 项独立验收已通过，阻断项 0；待用户确认推送分支与部署 india → 回填前换卡吞吐补测与正式回填）** | `deploy` `c8d99c2`；`product-hub` `4665446`（验收报告 `72c504ab…`，见 §3.13） |
 
 仓库：`product-hub`。工作树 `/home/ubuntu/.t3/worktrees/agent/t3-8f0dd596-b1940bd2866c9ef8/product-hub`，分支 `t3/8f0dd596`，尚未推送。
 
@@ -231,6 +231,10 @@ ssh india bash /root/attr-dev/m4-3b-7317356/dev-cpu-audit/r2-6bb67a9/replay.sh d
    - `mcp-server/product_hub_mcp/client.py` & `scripts/migrate_lxa_to_code_flows.py`：进程外 HTTP 写请求自动获取并缓存 CSRF Cookie/Header，遇 403 自动刷新重试 1 次。
    - `web/src/csrfClient.ts`、`web/src/productIntelApiClient.ts`、`web/src/*`（15 文件）与 `web/orchestrator/src/*`（12 文件）：统一收口到共享 `csrfFetch`（`navigator.locks` 单飞续期、同步读取兼容 `keepalive: true` 与 SSE/二进制流），除 `csrfClient.ts` 外全前端零裸 `fetch(`，并重新构建 `dist-web/`。
    - 自检门禁：后端非 E2E `647 passed`、评分器 `46 passed`、前端 `typecheck + build` 通过、M2.5 一键验收与新增非属性中心 Chromium E2E `23 passed`。
+4. **第 1、2 项正式独立验收结论（已通过，阻断项 0）**：
+   - 子任务线程：`[M5 第 1、2 项正式独立验收（deploy 代理认证 + Product Hub 全站 CSRF · Carbon）](t3-thread://v2/f3ce4067-0748-4161-bdab-8cbed9ba50c5/thread:delegated-task:command%3Amcp%3Afdb8e083-d88a-4903-9486-5d19532cf58a%3Adelegate-task%3A4e963100-9c01-4f85-bab2-cca788498766)`（快照 `00bd811` / `c8d99c2`）。
+   - 正式报告：`/tmp/m5-items12-accept.geNV7vpO/report.md`（权限 `0600`，SHA-256 `72c504ab260c7d4464cfc99f00a3968b7c9f639c63d87d44d018ddea36b97d51`）。
+   - 核验覆盖：`product_intel`/`docs/attr-vocab`/`tools/attr_eval` 零字节改动、5×12 矩阵共 60 格逐项核对、OpenAPI 全部 141 个非 MCP 写路由 × 2 路径 = 282 次无令牌请求 100% 403 零篡改、105 个 TS/TSX 文件零违规裸 `fetch`、真实 `/usr/sbin/nginx + uvicorn(proxy_headers=False)` 跨仓库端到端攻防联调（含单账号 `admin` 权限、非属性中心 CSRF、WebSocket 101 升级、匿名 `/mcp` 读写工具及 11 种审核路径穿越拦截、`deploy_tool` 健康检查与无头 401 反测）、`deploy` 90 项 + `product-hub` 647 项 + 评分器 46 项 + 前端 `tsc --noEmit` + 独占 `accept_m25.sh` 23 项及四项测速全部通过。两项非阻断观察（`dist-web/` 被 `.gitignore` 忽略、部署前由 `deploy-tool` 自动执行 `pnpm build`；`ensure_csrf_token` 裸 Router 回退分支仅服务离线单测）已记录。
 
 ---
 
@@ -271,11 +275,9 @@ ssh india bash /root/attr-dev/m4-3b-7317356/dev-cpu-audit/r2-6bb67a9/replay.sh d
 
 ## 5. 待办（不阻塞当前里程碑）
 
-- **M5 上线前必须做**：
-  - india 的 nginx 部署配置：代理共享密钥和身份头，改动在 deploy 仓库的模板里；
-  - 用户确定审核者和发布者名单，并开设 AI 独立账号；
-  - 属性中心以外模块的 CSRF 防护；
-  - 推送决策。
+- **M5 上线步骤 4 & 步骤 3 待执行**（第 1、2 项代码及独立验收已完成）：
+  - **步骤 4（当前待用户确认）**：确认 `product-hub`（领先 `origin/t3/8f0dd596` 226 笔提交）与 `deploy`（领先 `origin/t3/8f0dd596` 1 笔提交）的推送目标分支（推 `t3/8f0dd596` 并合入 `main`，或仅推 `t3/8f0dd596`），随后更新本机 `/opt/deploy` 并执行 `deploy-tool` 部署上线 `india`（开启 `--auth-mode proxy_authenticated`、写入 `0600` `.env` 与 nginx 代理密钥片段、验活本地 401/200 与公网 HTTPS + Colab Codex 插件同步）；
+  - **步骤 3（部署 `india` 就位后、正式 ~60.9 万存量回填前最后执行）**：实测真实跨物理卡换卡与双组吞吐补测，测完直接衔接正式存量回填。
 - **S3/S4 观察项**　确认轮 CPU 892.638 秒、3125 块中位数 57.368 ms，两个慢块 217.364 / 300.897 ms。用户已接受本次偏差，仅留观察，免于重设计，免列为 M5 阻断。
 - **性能尾延迟排查**：
   - M2.5 筛选偶发 441 ms、609 ms、321 ms，上限 300 ms；
