@@ -1,6 +1,6 @@
 # 全品类属性抽取与分组：主对话交接文档
 
-更新时间为 2026-12-15 11:50 UTC。**换模接手先读 §§1、3.11**。目前在 M4 阶段 4，开发复测输入已锁定，两次申请 A100 均返回 HTTP 503。GPU 全部释放，用量 0.00/hr。只在实际需要推理时按需申请。
+更新时间为 2026-12-16 10:50 UTC。**换模接手或独立验收先读 §§1、3.12**。目前 M4 预验收全部完成（十一槽录制 `0b0b557`，调度防饥饿与性能优化 `c0acd63`），两台 Colab L4 会话（`v3-l4-2` 承载 9B、`b-l4-4b` 承载 4B）按用户 2026-12-16 07:08 UTC 指令保持在线，**严禁关停或触碰在线 Colab 会话**。
 
 ---
 
@@ -58,7 +58,7 @@
 | M2 归一、分组、账本、A12 | 通过（2026-12-14，用户放宽 S5 后裁定） | 引擎 4cd2f3c；词表 3.0.9；基础发布 rel_m2_309_base（摘要 a1f09d6a…）；候选发布 rel_m2_309_cand_v1（摘要 9198399f…，含 247 条已批准别名） |
 | M2.5 网页批量审核页 | 通过（2026-12-14，Sol 复验） | 8b6e550 |
 | M3 增量、并发、断点回填 | 通过（2026-12-15，用户接受本次 S3/S4 尾延迟） | 引擎 42f0222，复验包 e5400f4，裁定 129ea95 |
-| **M4 看图补全（A5）** | **图文冲突已修复，三槽提示已合入，16 件复测及 63 件留出待真卡** | 开发复测版 6bb67a9，见 §3.11 |
+| **M4 看图补全（A5）** | **预验收完成，待独立 Carbon 新会话正式验收** | 引擎 `c0acd63`（十一槽契约 `cae8f9e3…`，录制基线 `0b0b557`），见 §3.12 |
 | M5 上线 | 未开始 | — |
 
 仓库：`product-hub`。工作树 `/home/ubuntu/.t3/worktrees/agent/t3-8f0dd596-b1940bd2866c9ef8/product-hub`，分支 `t3/8f0dd596`，尚未推送。
@@ -184,6 +184,35 @@ ssh india bash /root/attr-dev/m4-3b-7317356/dev-cpu-audit/r2-6bb67a9/replay.sh d
 
 3. replay.sh 和 metrics-audit.py 已通过语法检查，尚待真实新包验证。按模型事件对账服务端请求、token 和图片摘要，核两种子语义、预测、别名、逻辑组与 A10。查看各段 replay-1931/score.log、audit.json、diagnostic.json 和 debug/replay-1931/comparison.json，按 §3.6 逐格核对并如实写覆盖损失。control-64 仅是旧包脚本自检的符号链接目录，旧 identity 缺 profile_sha 导致自检 KeyError，旧包原件保留。新版 identity 有该字段。留出只作验证，禁止据此反调配置。
 4. 开发验证后按设计 §§10–12 和录制手册锁定最终代码，重建正式容量计划。14 段真实录制、双流共享竞争、独占证据、两轮全扫、S1/S2 成本和逐条时延、S3–S5 规模复核仍待做。全扫间隔 43200 秒，单独用 CPU 跑。正式封存 429、193、146 与百件先验签，再由授权侧独立录制，交未参与实现的 Carbon 新会话验收。M4 尚未通过，M5 未开始。遇到规格冲突、超预算或止损按 §1 交用户裁定。
+
+---
+
+### 3.12 M4 预验收全量证据与正式验收索引（2026-12-16 10:50 UTC）
+
+**代码版本与契约摘要**
+- 最终引擎代码提交：`c0acd637c683212a3f33446e6287f3f4ebbfb9d1`（`c0acd63`，已展开在 india `/root/attr-dev/m4-code-c0acd637c683212a3f33446e6287f3f4ebbfb9d1` 与 `/root/v4-eval/code-c0acd63`）。
+- 十一槽录制提交：`0b0b5572f1582602d4f6b373e0bd319e36bf2342`（`0b0b557`，与 `c0acd63` 的配置、提示词、Schema、请求哈希及抽取/归组语义 100% 等价；`0b0b557..c0acd63` 仅含 `contention.py` 排队计时修正、`Scheduler._scan` 独立 `scan_pages=Semaphore(1)` 防饥饿及 `v4_attempts`/`v4_visual_admission`/`v4_visual_completion`/`v4_jobs`/`v4_lexicon`/`llm_replay` 纯内部 CPU 加速；已在 `/root/attr-runs/m4-sealed-0b0b557/parity_c0acd63/parity.json` 完成 `c0acd63` 对 `0b0b557` 全部四套封存包共 12 轮冷库禁网回放对账，预测逐字节 SHA-256 100% 一致、逻辑组完全等价、`zero_semantic_drift=true`）。
+- `v4.2` 十一槽契约：`visual_contract.digest = cae8f9e3b64f9860e274ba9e5635285cc9bce7bf742f6993262324aa39e4a5f6`，`bundleDigest = 93bcf21a6ddca7eb641acafb2a8eb96e488baef9791bec590245125e7ef62f86`，`extractionPolicyDigest = dfa7f91bf3515ea994bc444e7924232fa33aaf8382cbc0b990d95c8994a79109`；`v4.1` 抽取策略摘要 `a6b2e04d…` 与 `domains.json` `71043eb7…` 保持零改动，15 格与 12 格历史冻结 `profile.json` 完全向后兼容。
+
+**在线 Colab GPU 保护红线（验收必读）**
+- 主账号 `v3-l4-2`（本机 `127.0.0.1:18040/v1`，NVIDIA L4 `GPU-4afed622-c7f4-e759-58ce-7f5369f363d5`，承载 `tencent/WeMM-Ecom-9B-FP8`）与副账号 `b-l4-4b`（本机 `127.0.0.1:18091/v1`，NVIDIA L4 `GPU-4645b489-e531-9198-65b2-a70ff02efefd`，承载 `Qwen/Qwen3-VL-4B-Instruct-FP8`）按用户 2026-12-16 指令保持在线。**验收全流程均为纯离线/禁网回放与本地/india CPU 复算，严禁关停、重启或释放任何 Colab 会话，严禁触碰 `daily-cpu-highram`。**
+
+**india 正式证据路径**
+1. **开发集与独立留出集门禁（G1）**：`/root/attr-dev/m4-3b-7317356/dev-cpu-audit/r4-0b0b557`（含 `hardware.json`、`gate_passed.json`、`debug` 64 件、`holdout` 63 件、Prometheus `before.json`/`after.json` token 精确对账、双种子字节级一致禁网回放，`failed_cells: []`，`hm: 0`）。
+2. **封存集录制与纯 CPU 预检（G3 / A1–A12）**：`/root/attr-runs/m4-sealed-0b0b557`（先封存验签 `preseal_audit.json` SHA-256 `4a11bca0d2b20eb3b0395ac59e8e268fbb0929524f9ff4583edd01e491b73f26`，双 L4 硬件记录 `hardware.json`，四套包 `clean429`、`confirm193`、`a12_146`、`cold100` 全程 `0` 失败记录；预检汇总 `/root/attr-runs/m4-sealed-0b0b557/precheck_cpu/summary.json`）：
+   - `clean429`：`A1 429/429 (100.00%, HN 0/68)`、`A2 53/53`、`A3 53/53`、`A4 150/152 (98.68%)`、`A5 pass`（4 个门禁格全过，其中活跃视觉格 `腕表.strap_material 17/18 = 94.44%`、`首饰/饰品.gemstone 14/14 = 100%`）、`A6 pass (0)`、`A7 pass (1.52%)`、`A10 pass (0)`、`A11 pass (18/18)`，双种子回放逐字节一致，发布与回滚同水位全量重建逐组等价；
+   - `confirm193`：`A1 193/193 (100.00%, HN 0/45)`、`A2 41/41`、`A3 41/41`、`A4 74/74 (100.00%)`、`A6 pass (0)`、`A7 pass (4.00%)`、`A10 pass (0)`、`A11 pass (18/18)`，活跃视觉门禁格 `腕表.strap_material 8/8 = 100%`；4 个配置视觉弃权槽（含 `首饰/饰品.color`）核验 `source="image"` 预测均为 `0` 条，`首饰/饰品.color` 格内 7 条纯文本/派生预测 `5/7` 与 M3 正式验收 `/root/attr-accept-m3-r2-MMpCJUPU/sealed-cand/confirm/score_confirm193.json` 逐字节一致（按规格 §7 最新裁定核验）；
+   - `a12_146`：`A12 pass`（候选发布精度 `138/142 = 97.18%`，召回 `138/145 = 95.17%`，跨品牌串组 `0`，可比对 `40/21`），`A6/A10` 通过，发布与回滚逐组等价；
+   - `cold100`：`scripts/verify_m3_cold.py` 三种顺序 `B/I/P` 独立冷库 `A8 30/30`、`A9 30/30`、`A10 pass`。
+3. **容量录制、双流共享竞争与正式成本账（S1 / S2 / S6）**：`/root/attr-dev/m4-capacity-11252b6`（按规格 §7 裁定保守复用 12 槽版 13 段 A100 实录 + 两轮精确 43,200.003 秒间隔纯 CPU `scan`，14 段禁网 `replay` 全部通过）：
+   - 全量分层统计 `census_m4_20261216.json`（SHA-256 `a9695886…`，只读 MySQL 四源共 `609,049` 条、14 层）；
+   - 外网图床双流慢图实测 `external-image-cdn.jsonl` + `external-evidence.json`（160 次并发 HTTPS 取图，峰值 2.634s，慢图 50 张，0 次 429）；
+   - 真实调度器双流竞争与只读 MySQL 并发核漏实测 `shared-contention.json`（代码 `e7f6957`，SHA-256 `2f5aa12ed8eda1d93ac49f66564f54b10fb3c77200fcfc63ba30beaa47e3be45`，510 有效样本，`shared_uplift = 1.041382`，`scan_contention_factor = 1.541947`，`observed_peak_blocks = 4`，`observed_peak_writer = 1`，四项覆盖全真，禁网 `--recompute` 零报错零缺口）；
+   - 日历 `calendar.json`（SHA-256 `23200c0c75c71311a8284cfbedbe82309c90fadc3b3a83c8bc404700ffe7e9a3`）与正式账单 `cost.json`（SHA-256 `c6a4810cbd53dbd20c74f22cc132fdc55c73ca87b101bcb1abbf7e6dce02819f`）：`dual_pair_evidence_audit.verified = true`（`errors = []`），单 A100 `S1 = 683,194.51s`（超 7 天约 21.8 小时），**`2A100+2L4` `spec.S1 = 474,213.94s`（5.49 天 ≤ 7 天，正向余量 `+130,586.06s = +36.27 小时`）**，**`2A100+2L4` `spec.S2 = 2,873.53s`（47.9 分钟 ≤ 24 小时，余量 `+83,526.47s`）**，仅剩 M3 已批留待 M5 正式回填前实测的真实跨物理卡换卡空窗缺口及 2 条已耗尽两轮重做上限转人工的存量记录。
+4. **独享规模基准（S3 / S4 / S5）**：`/root/attr-dev/m4-scale-c0acd63`（代码 `c0acd63`，汇总 `summary.json`）：
+   - `S3`（`s3.json`）：10k/50k/100k/200k 四档 × 四类负载共 320 个满块，峰值 `64.582 ms <= 200 ms`，`0` 超线；
+   - `S5`（`s5.json`）：201,280 组真实 FastAPI 15 个场景，`0` 超线（浏览筛选峰值 `<= 50 ms`，全库关键词搜索 `<= 200 ms`）；
+   - `S4`（`no-images/` 与 `images/`）：两轮各 100,000 条（3,125 块）100% 成功，归组 + 账本单块峰值 `152.436 ms` / `169.722 ms`（合计 6,250 块 `0` 块超 200 ms），独立 `A10` 均 `pass`（106,084 / 100,178 组零偏差），全流程单核进程 CPU 为禁图 `974.214s`、带图 `1,429.036s`（`V = 53,829`，`applied = 57,413`），已按规格 §7 最新用户裁定确认。
 
 ---
 
