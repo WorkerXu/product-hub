@@ -17,6 +17,7 @@ import { t as translateGlobal, useI18n } from "@/i18n";
 import type { GFlowWorkflow, HumanCheckpointPrompt, StepTrace } from "@/protocol/types";
 import type { NodeExecStatus } from "@/store/useWorkflowStore";
 import { isCodeFlowWorkflow, type CodeFlowOutputSchema, type CodeFlowStage } from "./codeFlowTypes";
+import { csrfFetch } from "./csrfClient";
 
 export interface CloakFingerprintConfig {
   seedMode: "random_per_run" | "profile_persistent" | "fixed";
@@ -1309,7 +1310,7 @@ export function RuntimeEnvView({
 
   const refreshExtensionStatus = async () => {
     try {
-      const resp = await fetch("/api/actuator/desktop/extension/status", { cache: "no-store" });
+      const resp = await csrfFetch("/api/actuator/desktop/extension/status", { cache: "no-store" });
       if (resp.ok) {
         const data: ExtensionBridgeStatus = await resp.json();
         setExtStatus(data);
@@ -1346,7 +1347,7 @@ export function RuntimeEnvView({
   useEffect(() => {
     let active = true;
     void onRefreshBootstrap();
-    void fetch("/api/actuator/desktop/runtimes/rt_cloakbrowser/install", { cache: "no-store" })
+    void csrfFetch("/api/actuator/desktop/runtimes/rt_cloakbrowser/install", { cache: "no-store" })
       .then((resp) => (resp.ok ? resp.json() : null))
       .then((data: CloakInstallStatus | null) => {
         if (!active || !data) return;
@@ -1360,7 +1361,7 @@ export function RuntimeEnvView({
   useEffect(() => {
     let active = true;
     const pollExt = () => {
-      void fetch("/api/actuator/desktop/extension/status", { cache: "no-store" })
+      void csrfFetch("/api/actuator/desktop/extension/status", { cache: "no-store" })
         .then((resp) => (resp.ok ? resp.json() : null))
         .then((data: ExtensionBridgeStatus | null) => {
           if (active && data) setExtStatus(data);
@@ -1379,7 +1380,7 @@ export function RuntimeEnvView({
     if (cloakInstall?.state !== "running") return;
     let active = true;
     const poll = () => {
-      void fetch("/api/actuator/desktop/runtimes/rt_cloakbrowser/install", { cache: "no-store" })
+      void csrfFetch("/api/actuator/desktop/runtimes/rt_cloakbrowser/install", { cache: "no-store" })
         .then((resp) => (resp.ok ? resp.json() : null))
         .then((data: CloakInstallStatus | null) => {
           if (active && data) applyInstallSnapshot(data, true);
@@ -1521,7 +1522,7 @@ export function RuntimeEnvView({
     if (pairingExt) return;
     setPairingExt(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/extension/pair", {
+      const resp = await csrfFetch("/api/actuator/desktop/extension/pair", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1555,7 +1556,7 @@ export function RuntimeEnvView({
 
   const handleOpenExtensionFolder = async () => {
     try {
-      const resp = await fetch("/api/actuator/desktop/extension/open-folder", { method: "POST" });
+      const resp = await csrfFetch("/api/actuator/desktop/extension/open-folder", { method: "POST" });
       if (!resp.ok) {
         const body = await resp.json().catch(() => null);
         throw new Error(body?.detail ? translateRuntimeMessage(body.detail) : t("打开扩展目录失败。"));
@@ -1573,7 +1574,7 @@ export function RuntimeEnvView({
     if (disconnectingExt) return;
     setDisconnectingExt(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/extension/disconnect", {
+      const resp = await csrfFetch("/api/actuator/desktop/extension/disconnect", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ closeOwned: false }),
@@ -1616,7 +1617,7 @@ export function RuntimeEnvView({
     }
     if (current.kind !== "cloakbrowser") return;
     try {
-      const resp = await fetch(`/api/actuator/desktop/runtimes/${encodeURIComponent(current.id)}/install`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/runtimes/${encodeURIComponent(current.id)}/install`, {
         method: "POST",
       });
       if (!resp.ok) {
@@ -1638,7 +1639,7 @@ export function RuntimeEnvView({
 
   const handleCancelCloakInstall = async () => {
     try {
-      const resp = await fetch("/api/actuator/desktop/runtimes/rt_cloakbrowser/install", { method: "DELETE" });
+      const resp = await csrfFetch("/api/actuator/desktop/runtimes/rt_cloakbrowser/install", { method: "DELETE" });
       if (!resp.ok) return;
       const data: CloakInstallStatus = await resp.json();
       applyInstallSnapshot(data, false);
@@ -1652,7 +1653,7 @@ export function RuntimeEnvView({
     if (resettingSeed) return;
     setResettingSeed(true);
     try {
-      const resp = await fetch("/api/actuator/desktop/runtimes/rt_cloakbrowser/reset-seed", { method: "POST" });
+      const resp = await csrfFetch("/api/actuator/desktop/runtimes/rt_cloakbrowser/reset-seed", { method: "POST" });
       if (!resp.ok) {
         const body = await resp.json().catch(() => null);
         throw new Error(body?.detail ? translateRuntimeMessage(body.detail) : t("重置指纹种子失败。"));

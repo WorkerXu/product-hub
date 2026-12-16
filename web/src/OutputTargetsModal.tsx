@@ -10,6 +10,7 @@ import {
   type OutputTargetKind,
   type OutputTargetProfile,
 } from "./dataCenterTypes";
+import { csrfFetch } from "./csrfClient";
 
 const KIND_ITEMS: Array<{
   kind: OutputTargetKind;
@@ -145,7 +146,7 @@ export function OutputTargetsModal({
   }, [visible, initialKind]);
 
   const reloadTargets = async (): Promise<OutputTargetProfile[]> => {
-    const resp = await fetch("/api/actuator/desktop/output-targets", { cache: "no-store" });
+    const resp = await csrfFetch("/api/actuator/desktop/output-targets", { cache: "no-store" });
     const data = await resp.json();
     const list: OutputTargetProfile[] = Array.isArray(data?.targets) ? data.targets : [];
     onTargetsChange(list);
@@ -203,7 +204,7 @@ export function OutputTargetsModal({
     setTestBanner(null);
     try {
       const config = buildPayloadConfig();
-      const resp = await fetch("/api/actuator/desktop/output-targets/test", {
+      const resp = await csrfFetch("/api/actuator/desktop/output-targets/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -233,7 +234,7 @@ export function OutputTargetsModal({
     setTestBanner(null);
     try {
       const config = buildPayloadConfig();
-      const resp = await fetch(
+      const resp = await csrfFetch(
         editingId
           ? `/api/actuator/desktop/output-targets/${encodeURIComponent(editingId)}`
           : "/api/actuator/desktop/output-targets",
@@ -270,7 +271,7 @@ export function OutputTargetsModal({
   const handleDelete = async (target: OutputTargetProfile) => {
     setDeletingId(target.id);
     try {
-      const resp = await fetch(`/api/actuator/desktop/output-targets/${encodeURIComponent(target.id)}`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/output-targets/${encodeURIComponent(target.id)}`, {
         method: "DELETE",
       });
       const body = await resp.json();

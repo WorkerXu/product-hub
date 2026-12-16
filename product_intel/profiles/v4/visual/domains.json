@@ -1,0 +1,190 @@
+{
+  "lexiconVersion": "3.0.9",
+  "lexiconManifestSha256": "f445a96f2cff6ce1037173fa51705e2f626ec19205ab2491d85866b85dba6842",
+  "pixelParams": {
+    "minOriginalShortEdgePx": 100,
+    "sharpnessThumbPx": 256,
+    "minSharpnessEdgeVar": 10,
+    "minTargetBoxShortEdgePx": 96,
+    "maxModelPixels": 200704
+  },
+  "parts": {
+    "腕表": {"dial_color": "dial", "dial_shape": "dial", "strap_material": "strap"},
+    "箱包": {"color": "bag_body", "bag_style": "bag_body", "hardware_color": "hardware"},
+    "首饰/饰品": {"color": "jewelry_body", "jewelry_style": "jewelry_body", "gemstone": "jewelry_body"},
+    "服装": {"color": "garment", "apparel_style": "garment"},
+    "鞋靴": {"color": "shoe", "shoe_style": "shoe"},
+    "配饰": {"color": "accessory_body", "accessory_style": "accessory_body"}
+  },
+  "attributes": {
+    "dial_color": {
+      "valueType": "enum",
+      "targetRegion": "dial",
+      "granularity": "coarse",
+      "conceptIds": [
+        "color_black",
+        "color_white",
+        "color_gray",
+        "color_blue",
+        "color_red",
+        "color_pink",
+        "color_purple",
+        "color_green",
+        "color_yellow",
+        "color_orange",
+        "color_brown",
+        "color_beige",
+        "color_gold",
+        "color_rose_gold",
+        "color_silver",
+        "color_multicolor",
+        "dial_craft_skeleton",
+        "dial_craft_pattern"
+      ],
+      "abstainTokens": ["不确定"]
+    },
+    "dial_shape": {
+      "valueType": "enum",
+      "targetRegion": "dial",
+      "granularity": "coarse",
+      "conceptIds": ["shape_round", "shape_square", "shape_rectangular", "shape_tonneau"],
+      "abstainTokens": ["不确定"]
+    },
+    "strap_material": {
+      "valueType": "composite",
+      "targetRegion": "strap",
+      "granularity": "specific",
+      "conceptIds": ["mat_metal", "mat_leather", "mat_rubber", "mat_fabric"],
+      "abstainTokens": ["不确定"]
+    },
+    "color": {
+      "valueType": "enum",
+      "targetRegion": "main_body",
+      "granularity": "coarse",
+      "conceptIds": [
+        "color_black",
+        "color_white",
+        "color_gray",
+        "color_silver",
+        "color_gold",
+        "color_rose_gold",
+        "color_blue",
+        "color_green",
+        "color_red",
+        "color_pink",
+        "color_purple",
+        "color_yellow",
+        "color_orange",
+        "color_brown",
+        "color_beige",
+        "color_multicolor"
+      ],
+      "abstainTokens": ["不确定"]
+    },
+    "bag_style": {
+      "valueType": "enum",
+      "targetRegion": "whole_bag",
+      "granularity": "coarse",
+      "conceptIds": [
+        "bag_style_shoulder_bag",
+        "bag_style_crossbody_bag",
+        "bag_style_handbag",
+        "bag_style_tote_bag",
+        "bag_style_backpack",
+        "bag_style_clutch",
+        "bag_style_wallet",
+        "bag_style_card_holder",
+        "bag_style_briefcase",
+        "bag_style_luggage",
+        "bag_style_storage_box"
+      ],
+      "abstainTokens": ["不确定"]
+    },
+    "hardware_color": {
+      "valueType": "enum",
+      "targetRegion": "hardware",
+      "granularity": "coarse",
+      "conceptIds": ["hw_gold", "hw_silver", "hw_rose_gold", "hw_black", "hw_gray", "hw_multicolor", "hw_none"],
+      "abstainTokens": ["不确定"]
+    },
+    "jewelry_style": {
+      "valueType": "enum",
+      "targetRegion": "whole_jewelry",
+      "granularity": "coarse",
+      "conceptIds": [
+        "jewelry_style_necklace",
+        "jewelry_style_pendant",
+        "jewelry_style_earring",
+        "jewelry_style_ring",
+        "jewelry_style_bangle",
+        "jewelry_style_bracelet",
+        "jewelry_style_brooch"
+      ],
+      "abstainTokens": ["不确定"]
+    },
+    "gemstone": {
+      "valueType": "enum",
+      "targetRegion": "whole_jewelry",
+      "granularity": "specific",
+      "conceptIds": ["gem_none"],
+      "abstainTokens": ["不确定", "见石未明"]
+    },
+    "apparel_style": {
+      "valueType": "enum",
+      "targetRegion": "garment",
+      "granularity": "coarse",
+      "conceptIds": [
+        "apparel_style_tshirt",
+        "apparel_style_polo",
+        "apparel_style_shirt",
+        "apparel_style_hoodie",
+        "apparel_style_knitwear",
+        "apparel_style_jacket",
+        "apparel_style_coat",
+        "apparel_style_down_jacket",
+        "apparel_style_cape",
+        "apparel_style_camisole",
+        "apparel_style_suit",
+        "apparel_style_dress",
+        "apparel_style_skirt",
+        "apparel_style_shorts",
+        "apparel_style_trousers",
+        "apparel_style_jumpsuit",
+        "apparel_style_bra",
+        "apparel_style_socks"
+      ],
+      "abstainTokens": ["不确定"]
+    },
+    "shoe_style": {
+      "valueType": "enum",
+      "targetRegion": "whole_shoe",
+      "granularity": "coarse",
+      "conceptIds": [
+        "shoe_style_flat",
+        "shoe_style_sneaker",
+        "shoe_style_skate_shoe",
+        "shoe_style_heels",
+        "shoe_style_sandal",
+        "shoe_style_slipper",
+        "shoe_style_boot"
+      ],
+      "abstainTokens": ["不确定"]
+    },
+    "accessory_style": {
+      "valueType": "enum",
+      "targetRegion": "whole_accessory",
+      "granularity": "coarse",
+      "conceptIds": [
+        "accessory_style_scarf",
+        "accessory_style_scarf_ring",
+        "accessory_style_eyewear",
+        "accessory_style_belt",
+        "accessory_style_hat",
+        "accessory_style_tie",
+        "accessory_style_pen",
+        "accessory_style_bag_charm"
+      ],
+      "abstainTokens": ["不确定"]
+    }
+  }
+}

@@ -9,6 +9,7 @@ import {
   type NodePackageMeta,
   type PackageInspectResult,
 } from "@/protocol/types";
+import { csrfFetch } from "@desktop/csrfClient";
 
 let catalog: NodeCatalog | null = null;
 const listeners = new Set<() => void>();
@@ -48,13 +49,13 @@ export async function checkedResponse(response: Response) {
 
 export async function refreshNodeCatalog(signal?: AbortSignal) {
   const current = catalog;
-  const response = await checkedResponse(await fetch(`${API}/protocol/node-specs`, { signal, cache: "no-store" }));
+  const response = await checkedResponse(await csrfFetch(`${API}/protocol/node-specs`, { signal, cache: "no-store" }));
   const next: NodeCatalog = await response.json();
   if (!signal?.aborted && current === catalog) updateCatalog(next);
 }
 
 export async function fetchNodeManagerPackages(signal?: AbortSignal): Promise<NodeCatalog> {
-  const response = await checkedResponse(await fetch(`${API}/node-manager/packages`, { signal, cache: "no-store" }));
+  const response = await checkedResponse(await csrfFetch(`${API}/node-manager/packages`, { signal, cache: "no-store" }));
   const data = await response.json();
   const next: NodeCatalog = data.catalog ?? data;
   if (!signal?.aborted) updateCatalog(next);
@@ -62,7 +63,7 @@ export async function fetchNodeManagerPackages(signal?: AbortSignal): Promise<No
 }
 
 export async function setPackageEnabled(packageId: string, enabled: boolean): Promise<NodeCatalog> {
-  const response = await checkedResponse(await fetch(`${API}/node-manager/packages/${encodeURIComponent(packageId)}/enabled`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-manager/packages/${encodeURIComponent(packageId)}/enabled`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ enabled }),
@@ -73,7 +74,7 @@ export async function setPackageEnabled(packageId: string, enabled: boolean): Pr
 }
 
 export async function setNodeEnabled(nodeType: string, enabled: boolean): Promise<NodeCatalog> {
-  const response = await checkedResponse(await fetch(`${API}/node-manager/nodes/${encodeURIComponent(nodeType)}/enabled`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-manager/nodes/${encodeURIComponent(nodeType)}/enabled`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ enabled }),
@@ -97,7 +98,7 @@ export async function saveConfigProfile(
   profileId: string,
   payload: SaveProfilePayload,
 ): Promise<{ profile: ConfigProfileDetail; catalog: NodeCatalog }> {
-  const response = await checkedResponse(await fetch(
+  const response = await checkedResponse(await csrfFetch(
     `${API}/node-manager/configs/${encodeURIComponent(targetId)}/profiles/${encodeURIComponent(profileId || "new")}`,
     {
       method: "PUT",
@@ -111,7 +112,7 @@ export async function saveConfigProfile(
 }
 
 export async function deleteConfigProfile(targetId: string, profileId: string): Promise<NodeCatalog> {
-  const response = await checkedResponse(await fetch(
+  const response = await checkedResponse(await csrfFetch(
     `${API}/node-manager/configs/${encodeURIComponent(targetId)}/profiles/${encodeURIComponent(profileId)}`,
     { method: "DELETE" },
   ));
@@ -126,7 +127,7 @@ export async function testConfigProfile(
   profileId?: string | null,
   clearSecrets?: string[],
 ): Promise<{ ok: boolean; status: "ok" | "error"; detail: string; error?: string | null; latencyMs: number; catalog: NodeCatalog }> {
-  const response = await checkedResponse(await fetch(
+  const response = await checkedResponse(await csrfFetch(
     `${API}/node-manager/configs/${encodeURIComponent(targetId)}/test`,
     {
       method: "POST",
@@ -144,7 +145,7 @@ export async function testConfigProfile(
 }
 
 export async function installNodePackage(blob: Blob) {
-  const response = await checkedResponse(await fetch(`${API}/node-packages`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-packages`, {
     method: "POST", body: blob, headers: { "Content-Type": "application/zip" },
   }));
   const result: { type: string; catalog: NodeCatalog } = await response.json();
@@ -153,17 +154,17 @@ export async function installNodePackage(blob: Blob) {
 }
 
 export async function inspectNodePackage(blob: Blob): Promise<PackageInspectResult> {
-  const response = await checkedResponse(await fetch(`${API}/node-packages/inspect`, { method: "POST", body: blob }));
+  const response = await checkedResponse(await csrfFetch(`${API}/node-packages/inspect`, { method: "POST", body: blob }));
   return response.json();
 }
 
 export async function removeNodePackage(type: string) {
-  const response = await checkedResponse(await fetch(`${API}/node-packages/${encodeURIComponent(type)}`, { method: "DELETE" }));
+  const response = await checkedResponse(await csrfFetch(`${API}/node-packages/${encodeURIComponent(type)}`, { method: "DELETE" }));
   updateCatalog(await response.json());
 }
 
 export async function removeCustomBundle(packageId: string): Promise<NodeCatalog> {
-  const response = await checkedResponse(await fetch(`${API}/node-packages/bundle/${encodeURIComponent(packageId)}`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-packages/bundle/${encodeURIComponent(packageId)}`, {
     method: "DELETE",
   }));
   const data: { deleted: string; catalog: NodeCatalog } = await response.json();
@@ -172,7 +173,7 @@ export async function removeCustomBundle(packageId: string): Promise<NodeCatalog
 }
 
 export async function fetchCustomBundleV2(packageId: string): Promise<NodeBundleV2> {
-  const response = await checkedResponse(await fetch(`${API}/node-packages/v2/${encodeURIComponent(packageId)}`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-packages/v2/${encodeURIComponent(packageId)}`, {
     cache: "no-store",
   }));
   return response.json();
@@ -182,7 +183,7 @@ export async function installCustomBundleV2(
   bundle: NodeBundleV2,
   allowOverwrite = false,
 ): Promise<{ packageId: string; version: string; nodeTypes: string[]; catalog: NodeCatalog }> {
-  const response = await checkedResponse(await fetch(`${API}/node-packages/v2/install`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-packages/v2/install`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ bundle, allowOverwrite }),
@@ -193,7 +194,7 @@ export async function installCustomBundleV2(
 }
 
 export async function exportCustomBundleV2(bundle: NodeBundleV2): Promise<Blob> {
-  const response = await checkedResponse(await fetch(`${API}/node-packages/v2/export`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-packages/v2/export`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(bundle),
@@ -202,7 +203,7 @@ export async function exportCustomBundleV2(bundle: NodeBundleV2): Promise<Blob> 
 }
 
 export async function downloadInstalledPackageGfn(packageId: string, filenameFallback?: string) {
-  const response = await checkedResponse(await fetch(`${API}/node-packages/bundle/${encodeURIComponent(packageId)}/export`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-packages/bundle/${encodeURIComponent(packageId)}/export`, {
     cache: "no-store",
   }));
   const blob = await response.blob();
@@ -223,7 +224,7 @@ export async function testCustomBundleV2(payload: {
   configValues?: Record<string, any> | null;
   sessionId?: string | null;
 }): Promise<BundleV2TestResult> {
-  const response = await checkedResponse(await fetch(`${API}/node-packages/v2/test`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-packages/v2/test`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -232,7 +233,7 @@ export async function testCustomBundleV2(payload: {
 }
 
 export async function postNodeDraft(action: "export" | "test", payload: unknown) {
-  return checkedResponse(await fetch(`${API}/node-packages/${action}`, {
+  return checkedResponse(await csrfFetch(`${API}/node-packages/${action}`, {
     method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" },
   }));
 }
@@ -261,7 +262,7 @@ export interface CloakProfileListResponse {
 }
 
 export async function fetchCloakProfiles(signal?: AbortSignal): Promise<CloakProfileListResponse> {
-  const response = await checkedResponse(await fetch(`${API}/node-manager/cloak/profiles`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-manager/cloak/profiles`, {
     signal,
     cache: "no-store",
   }));
@@ -274,7 +275,7 @@ export async function createCloakProfile(payload: {
   platform?: string;
   note?: string;
 }): Promise<CloakProfileListResponse & { profile: CloakProfileRecord }> {
-  const response = await checkedResponse(await fetch(`${API}/node-manager/cloak/profiles`, {
+  const response = await checkedResponse(await csrfFetch(`${API}/node-manager/cloak/profiles`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -286,7 +287,7 @@ export async function resetCloakProfileSeed(
   slug: string,
   seed?: number | null,
 ): Promise<CloakProfileListResponse & { profile: CloakProfileRecord }> {
-  const response = await checkedResponse(await fetch(
+  const response = await checkedResponse(await csrfFetch(
     `${API}/node-manager/cloak/profiles/${encodeURIComponent(slug)}/reset-seed`,
     {
       method: "POST",
@@ -298,7 +299,7 @@ export async function resetCloakProfileSeed(
 }
 
 export async function deleteCloakProfile(slug: string): Promise<CloakProfileListResponse> {
-  const response = await checkedResponse(await fetch(
+  const response = await checkedResponse(await csrfFetch(
     `${API}/node-manager/cloak/profiles/${encodeURIComponent(slug)}`,
     { method: "DELETE" },
   ));

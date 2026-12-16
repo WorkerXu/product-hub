@@ -10,6 +10,7 @@ import { readPreference, savePreference } from "@/engine/appearance";
 import { formatDuration } from "@/engine/formatDuration";
 import { StudioButton } from "@/components/ui/StudioButton";
 import { useI18n, t, translateRuntimeMessage } from "@/i18n";
+import { csrfFetch } from "@desktop/csrfClient";
 
 function TraceScreenshot({ url }: { url: string }) {
   useI18n();
@@ -217,7 +218,7 @@ function TraceInspector({
     setError("");
     setReplayed(null);
     try {
-      const response = await fetch("/api/actuator/sessions/" + state.sessionId + "/replay-step", {
+      const response = await csrfFetch("/api/actuator/sessions/" + state.sessionId + "/replay-step", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ nodeId: trace.nodeId, checkpointId, workflow: state.workflow }),
       });

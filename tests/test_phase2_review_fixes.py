@@ -9,6 +9,7 @@ import sys
 from typing import Any
 
 from fastapi.testclient import TestClient
+from csrf_test_helpers import attach_csrf
 import httpx
 import pg8000.dbapi
 import pymysql
@@ -337,6 +338,7 @@ async def test_p0_2_zero_credential_leakage_across_discovery_and_short_secret_ma
     ]
 
     with TestClient(app) as tc:
+        attach_csrf(tc)
         # 1. Seed Node Manager capabilities with sensitive URLs, headers, staticBodyJson, and 5-char short password
         assert tc.put(
             "/node-manager/configs/builtin.cache/profiles/new",
@@ -583,6 +585,7 @@ async def test_p1_5_node_manager_clear_secrets_masked_placeholder_and_parent_pac
 async def test_p0_4_forbid_secret_input_plaintext_default(tmp_path: Path):
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as tc:
+        attach_csrf(tc)
         bad_wf = {
             "kind": "code_flow",
             "version": "1.0",
@@ -635,6 +638,7 @@ async def test_p0_4_forbid_secret_input_plaintext_default(tmp_path: Path):
 def test_p1_2_secret_profile_create_only_409_and_shared_module_expected_version_0(tmp_path: Path):
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as tc:
+        attach_csrf(tc)
         # 1. Create secret profile -> 201
         r1 = tc.post(
             "/desktop/secrets",
@@ -693,6 +697,7 @@ async def test_p1_6_p1_8_and_p2_mcp_hardening(tmp_path: Path):
     exports_dir = data_dir / "exports"
     app = create_desktop_app(data_dir=data_dir, dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as tc:
+        attach_csrf(tc)
         base_transport = _TestClientTransport(tc)
         client = ProductHubClient(base_url="http://testserver", transport=base_transport)
         mcp = create_mcp_server(client=client, export_dir=exports_dir)

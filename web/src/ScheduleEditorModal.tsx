@@ -18,6 +18,7 @@ import {
   type SchedulePreviewResponse,
   type ScheduleTimeWindow,
 } from "./scheduleTypes";
+import { csrfFetch } from "./csrfClient";
 
 const MODE_TABS: ReadonlyArray<{ value: ScheduleMode; label: string; hint: string }> = [
   { value: "once", label: "单次定时", hint: "在指定日期时间执行一次" },
@@ -335,7 +336,7 @@ export function ScheduleEditorModal({
     const timer = window.setTimeout(async () => {
       setPreviewLoading(true);
       try {
-        const resp = await fetch("/api/actuator/desktop/schedules/preview", {
+        const resp = await csrfFetch("/api/actuator/desktop/schedules/preview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
@@ -430,7 +431,7 @@ export function ScheduleEditorModal({
       const url = editingSchedule
         ? `/api/actuator/desktop/schedules/${encodeURIComponent(editingSchedule.id)}`
         : "/api/actuator/desktop/schedules";
-      const resp = await fetch(url, {
+      const resp = await csrfFetch(url, {
         method: editingSchedule ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

@@ -23,6 +23,7 @@ import uvicorn
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 from fastapi.testclient import TestClient
+from csrf_test_helpers import attach_csrf
 
 from backend.lxa_migration_defs import (
     LXA_ACTIVE_RULE_IDS,
@@ -311,6 +312,7 @@ def test_lxa_migration_cli_dry_run_backup_apply_and_idempotency(tmp_path: Path):
     backup_file_2 = tmp_path / "backups" / "lxa_pre_migration_2.json"
 
     with TestClient(app) as client:
+        attach_csrf(client)
         _seed_legacy_lxa_graph_rules(client, include_optional_legacy=True)
         transport = _TestClientTransport(client)
         all_present_ids = set(LXA_ACTIVE_RULE_IDS) | set(LXA_OPTIONAL_LEGACY_RULE_IDS)
@@ -381,6 +383,7 @@ def test_astra_criterion_1_single_shared_module_change_affects_all_3_flows(tmp_p
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     try:
         with TestClient(app) as client:
+            attach_csrf(client)
             _seed_legacy_lxa_graph_rules(client, include_optional_legacy=True)
             run_migration(
                 api_base="http://testserver",
@@ -454,6 +457,7 @@ def test_astra_criterion_2_sync_brands_failure_observability_and_checkpoint_not_
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     try:
         with TestClient(app) as client:
+            attach_csrf(client)
             _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
             run_migration(
                 api_base="http://testserver",
@@ -511,6 +515,7 @@ def test_astra_criterion_3_fault_injection_after_emit_recovery_and_cross_flow_de
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     try:
         with TestClient(app) as client:
+            attach_csrf(client)
             _seed_legacy_lxa_graph_rules(client, include_optional_legacy=True)
             run_migration(
                 api_base="http://testserver",
@@ -626,6 +631,7 @@ def test_lxa_fixed_https_origin_blocks_arbitrary_base_url(tmp_path: Path, monkey
     """P0-1: LXA client pins production host to https://api.leixiaoan.com and rejects non-official baseUrl overrides."""
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
         run_migration(
             api_base="http://testserver",
@@ -658,6 +664,7 @@ def test_lxa_migration_guards_require_engine_404_and_no_legacy_creation(tmp_path
     """P0-7 + P0-3: require-engine mismatch rejected, missing active rule rejected without --allow-create, legacy wf_376 never created."""
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         transport = _TestClientTransport(client)
 
         # 1. --require-engine mysql against SQLite target MUST fail
@@ -715,6 +722,7 @@ def test_lxa_wf779_trial_mode_isolation_and_bloom_primary_stop(tmp_path: Path, m
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     try:
         with TestClient(app) as client:
+            attach_csrf(client)
             _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
             run_migration(
                 api_base="http://testserver",
@@ -846,6 +854,7 @@ def test_lxa_wf127_dimension_cache_refs_deletion_resync(tmp_path: Path, monkeypa
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     try:
         with TestClient(app) as client:
+            attach_csrf(client)
             _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
             run_migration(
                 api_base="http://testserver",
@@ -911,6 +920,7 @@ def test_lxa_schedule_secret_migration_dedupe_seeding_and_duplicate_merge(tmp_pa
     data_dir = tmp_path / "data"
     app = create_desktop_app(data_dir=data_dir, dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         _seed_legacy_lxa_graph_rules(client, include_optional_legacy=False)
         store = app.state.desktop_store
 

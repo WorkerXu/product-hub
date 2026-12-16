@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel as PydanticModel, ConfigDict, Field, StrictInt
+
+
+class BaseModel(PydanticModel):
+    model_config = ConfigDict(extra="forbid")
 
 ValueType = Literal["text", "enum", "numeric", "composite", "identifier"]
 ImagePolicy = Literal["never", "on_missing", "on_ambiguous", "always"]
@@ -15,7 +19,7 @@ NewGroupStatus = Literal["active", "pending"]
 ModelTier = Literal["default", "advanced"]
 GroupStatus = Literal["active", "pending", "merged"]
 DiscoveryStatus = Literal["open", "adopted", "ignored"]
-AttrStatus = Literal["ok", "missing", "ambiguous", "unit_suspect"]
+AttrStatus = Literal["ok", "missing", "ambiguous", "unit_suspect", "explicit_other"]
 
 # Official WeMM-Ecom sampling profiles (from tencent/WeMM-Ecom-2B Best Practices)
 WEMM_INSTRUCT_STRUCTURED_SAMPLING: dict[str, Any] = {
@@ -107,6 +111,7 @@ class ModelSettingsUpdateRequest(BaseModel):
     advancedModel: ModelEndpointPatch | None = None
     embeddingModel: ModelEndpointPatch | None = None
     imageBudget: ImageBudgetPatch | None = None
+    engineMode: Literal["v2", "v3", "v4"] | None = None
 
 
 class ModelSettingsTestRequest(BaseModel):
@@ -256,8 +261,32 @@ class DiscoveryAdoptRequest(BaseModel):
     groupingConfig: dict[str, Any] = Field(default_factory=dict)
 
 
-class RunSingleRequest(BaseModel):
+class BatchRunItemInput(BaseModel):
+    ruleId: str | None = None
+    cacheRefs: list[dict[str, Any]] = Field(default_factory=list)
+    expectedImageSha256ByIndex: dict[str, str] | None = None
+    recordId: str | None = None
+    sourceDataset: str | None = None
+    text: str = ""
+    item: dict[str, Any] | None = None
+    images: list[str] = Field(default_factory=list)
+
+
+class RunBatchRequest(BaseModel):
+    useImages: bool = True
+    engine: Literal["auto", "v3", "v4"] = "auto"
+    bypassCache: bool = False
     profileId: str = Field(min_length=1)
+    items: list[BatchRunItemInput] = Field(min_length=1, max_length=2000)
+    concurrency: int = Field(default=16, ge=1, le=64)
+    persistResult: bool = True
+    useSecondary: bool = True
+
+
+class RunSingleRequest(BaseModel):
+    useImages: bool = True
+    profileId: str = Field(min_length=1)
+    cacheRefs: list[dict[str, Any]] = Field(default_factory=list)
     text: str = ""
     item: dict[str, Any] | None = None
     images: list[str] = Field(default_factory=list)
@@ -265,6 +294,9 @@ class RunSingleRequest(BaseModel):
     bypassCache: bool = False
     sourceDataset: str | None = None
     sourceRecordId: str | None = None
+    ruleId: str | None = None
+    expectedImageSha256ByIndex: dict[str, str] | None = None
+    engine: Literal["auto", "v2", "v3", "v4"] = "auto"
 
 
 class DatasetBindingUpsertRequest(BaseModel):
@@ -287,13 +319,85 @@ class DatasetBindingUpdateRequest(BaseModel):
     enabled: bool | None = None
 
 
+RecordFilterOp = Literal["eq", "in", "ne", "not_in"]
+
+
+class RecordFilterClause(BaseModel):
+    field: str = Field(min_length=1)
+    op: RecordFilterOp
+    values: list[str] = Field(default_factory=list)
+
+
+class ResumeJobRequest(BaseModel):
+    waitForCompletion: bool = False
+
+
 class BatchRunDatasetRequest(BaseModel):
+    useImages: bool = True
+    engine: Literal["auto", "v2", "v3", "v4"] = "auto"
+    concurrency: int = Field(default=16, ge=1, le=64)
     profileId: str = Field(min_length=1)
     datasetName: str = Field(min_length=1)
     ruleId: str | None = None
     textFields: list[str] = Field(default_factory=list)
     imageFields: list[str] = Field(default_factory=list)
-    limit: int = Field(default=200, ge=1, le=5000)
+    recordFilter: list[RecordFilterClause] | None = None
+    limit: int = Field(default=200, ge=0, le=1000000)
+    offset: int = Field(default=0, ge=0)
+    afterEmittedAt: str | None = None
+    afterRecordId: str | None = None
+    afterRecordIndex: int | None = None
     bypassCache: bool = False
     waitForCompletion: bool = False
     triggerSource: str = "manual"
+
+
+class ReviewBatchRequest(BaseModel):
+    profileId: str = Field(min_length=1)
+    candidateIds: list[str] = Field(min_length=1, max_length=500)
+    expectedRowVersions: dict[str, StrictInt]
+    baseReleaseId: str | None = None
+    reason: str = Field(default="", max_length=1000)
+    idempotencyKey: str = Field(min_length=1, max_length=160)
+
+
+class ReviewDecisionBatchRequest(ReviewBatchRequest):
+    action: Literal["approve", "reject", "assign"]
+    targetConceptId: str | None = None
+    ruleKind: Literal["official", "synonym", "nickname"] | None = None
+    applicableCategories: list[str] = Field(default_factory=list)
+    allowedFields: list[str] = Field(default_factory=list)
+
+
+class ReviewConceptRequest(ReviewBatchRequest):
+    attrCode: str = Field(min_length=1)
+    canonicalName: str = Field(min_length=1)
+    brandScope: str = ""
+    applicableCategories: list[str] = Field(min_length=1)
+    allowedFields: list[str] = Field(default_factory=list)
+    reason: str = Field(min_length=1, max_length=1000)
+    baseReleaseId: str | None
+
+
+class ReviewReleasePreviewRequest(BaseModel):
+    profileId: str = Field(min_length=1)
+    mode: Literal["publish", "rollback"]
+    baseReleaseId: str | None
+    targetReleaseId: str | None = None
+    candidateIds: list[str] | None = None
+    exactPreviewMaxItems: int = Field(default=20000, ge=1, le=20000)
+
+
+class ReviewReleaseRollbackRequest(BaseModel):
+    profileId: str = Field(min_length=1)
+    baseReleaseId: str | None
+    previewFingerprint: str = Field(min_length=1)
+    idempotencyKey: str = Field(min_length=1, max_length=160)
+    reason: str = Field(default="", max_length=1000)
+    asyncExecution: bool = True
+    maxChunkSize: int = Field(default=32, ge=1, le=32)
+
+
+class ReviewReleasePublishRequest(ReviewReleaseRollbackRequest):
+    releaseId: str | None = None
+    candidateIds: list[str] | None = None

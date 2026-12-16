@@ -1,0 +1,1710 @@
+{
+  "version": "3.0.3",
+  "generated_at": "2026-12-13T01:46:34.595375+00:00",
+  "policy": "synonyms_delete_only_never_add",
+  "total_synonym_removals": 132,
+  "counts_by_rule": {
+    "R6.1_ATTR_VALUE_FUNCTION": 1,
+    "R6.1_SYN_CROSS_SERIES_NICKNAME": 1,
+    "R6.1_SYN_DIRTY_CATEGORY_DIGIT": 1,
+    "R6.1_SYN_DIRTY_DIGIT": 3,
+    "R6.1_SYN_GENERIC_TAG": 30,
+    "R6.1_SYN_OTHER_ATTR": 3,
+    "R6.1_SYN_PURE_CATEGORY": 85,
+    "R6.1_SYN_TRUNCATED_OR_MALFORMED": 8
+  },
+  "canonical_strips_without_deleting_concept": [
+    {
+      "concept_id": "series_vacheron_constantin_grand_lady_kalla高级珠宝时计",
+      "old_canonical_name": "GRAND LADY KALLA高级珠宝",
+      "new_canonical_name": "GRAND LADY KALLA",
+      "synonyms_after": [
+        "GRAND LADY KALLA高级珠宝",
+        "GRAND LADY KALLA高级珠宝时计"
+      ],
+      "rule": "R6.2_CATEGORY_STRIP_KEEP_OFFICIAL",
+      "reason": "剥离“官方名+高级珠宝”中的“高级珠宝”，保留官方系列名 GRAND LADY KALLA"
+    }
+  ],
+  "restored_in_v3_0_4": 11,
+  "net_synonym_removals_as_of_v3_0_4": 121,
+  "restored_manifest_ref": "docs/attr-vocab/restored_v3.0.4.json",
+  "note": "3.0.3 原删除同义词 132 条（其中 R6.1_SYN_GENERIC_TAG 30 条）。3.0.4 依据 R6.4 恢复 6 个品牌系列概念上被误删的 11 条中文受限词同义词（见 restored_v3.0.4.json），净保留删除同义词 121 条。",
+  "items": [
+    {
+      "concept_id": "series_alexander_mcqueen_deck",
+      "canonical_name": "DECK",
+      "brand_scope": [
+        "brand_alexander_mcqueen"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "系带休闲",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用款式描述词（系带休闲），非系列同义词"
+    },
+    {
+      "concept_id": "series_alexander_mcqueen_阔型",
+      "canonical_name": "阔型",
+      "brand_scope": [
+        "brand_alexander_mcqueen"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "阔型运动鞋",
+      "remaining_synonyms": [
+        "小白鞋"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯品类词组合（阔型运动鞋）；原概念移入存疑，先清理明确品类词同义词"
+    },
+    {
+      "concept_id": "series_balenciaga_fetish",
+      "canonical_name": "FETISH",
+      "brand_scope": [
+        "brand_balenciaga"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "芭蕾舞休闲单鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类描述（芭蕾舞休闲单鞋），非系列名"
+    },
+    {
+      "concept_id": "series_blancpain_villeret",
+      "canonical_name": "Villeret",
+      "brand_scope": [
+        "brand_blancpain"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "经典",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（经典）过宽，非 Villeret 专属同义词",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_blancpain_villeret",
+      "canonical_name": "Villeret",
+      "brand_scope": [
+        "brand_blancpain"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "经典系列",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（经典系列）过宽，非 Villeret 专属同义词",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_bottega_veneta_brick_cassette",
+      "canonical_name": "Brick Cassette",
+      "brand_scope": [
+        "brand_bottega_veneta"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "肩背包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（肩背包）"
+    },
+    {
+      "concept_id": "series_bottega_veneta_daisey",
+      "canonical_name": "Daisey",
+      "brand_scope": [
+        "brand_bottega_veneta"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "晚装包",
+      "remaining_synonyms": [
+        "Daisey系列"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（晚装包）"
+    },
+    {
+      "concept_id": "series_bottega_veneta_lido",
+      "canonical_name": "Lido",
+      "brand_scope": [
+        "brand_bottega_veneta"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "套脚休闲凉拖",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类描述（套脚休闲凉拖）"
+    },
+    {
+      "concept_id": "series_bottega_veneta_padded_cassette",
+      "canonical_name": "Padded Cassette",
+      "brand_scope": [
+        "brand_bottega_veneta"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "加衬",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "纯工艺/设计修饰词单用（加衬），非系列同义词"
+    },
+    {
+      "concept_id": "series_bottega_veneta_the_lido",
+      "canonical_name": "The Lido",
+      "brand_scope": [
+        "brand_bottega_veneta"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "平跟拖鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（平跟拖鞋）"
+    },
+    {
+      "concept_id": "series_breguet_classique",
+      "canonical_name": "Classique",
+      "brand_scope": [
+        "brand_breguet"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "经典",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（经典）过宽，非 Classique 专属同义词",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_breguet_classique",
+      "canonical_name": "Classique",
+      "brand_scope": [
+        "brand_breguet"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "经典系列",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（经典系列）过宽，非 Classique 专属同义词",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_burberry_house",
+      "canonical_name": "HOUSE",
+      "brand_scope": [
+        "brand_burberry"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "格纹裸靴",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯元素+鞋靴品类描述（格纹裸靴），非 HOUSE 系列同义词"
+    },
+    {
+      "concept_id": "series_burberry_嘎巴甸trench夹克",
+      "canonical_name": "嘎巴甸 Trench 夹克",
+      "brand_scope": [
+        "brand_burberry"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "短款夹克",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯版型+服装品类词（短款夹克）"
+    },
+    {
+      "concept_id": "series_cartier_ronde",
+      "canonical_name": "Ronde",
+      "brand_scope": [
+        "brand_cartier"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "圆形",
+      "remaining_synonyms": [
+        "圆形/Ronde"
+      ],
+      "rule": "R6.1_SYN_OTHER_ATTR",
+      "reason": "纯表壳形状属性值（dial_shape 圆形）单用，容易与形状属性混淆；保留斜杠写法 圆形/Ronde 供清洗映射"
+    },
+    {
+      "concept_id": "series_cartier_trinity",
+      "canonical_name": "TRINITY",
+      "brand_scope": [
+        "brand_cartier"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "三色金",
+      "remaining_synonyms": [
+        "TRINITY系列",
+        "Trinity 手镯",
+        "三环/三色金/Trinity"
+      ],
+      "rule": "R6.1_SYN_OTHER_ATTR",
+      "reason": "纯材质/贵金属属性值（三色金），非 Trinity 系列独占别名；保留 三环 与斜杠写法"
+    },
+    {
+      "concept_id": "series_celine_bulky",
+      "canonical_name": "Bulky",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "系带短靴",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（系带短靴）"
+    },
+    {
+      "concept_id": "series_celine_clutch_with_chain",
+      "canonical_name": "Clutch With Chain",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条手袋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（链条手袋）"
+    },
+    {
+      "concept_id": "series_celine_monochrome",
+      "canonical_name": "Monochrome",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（链条包）"
+    },
+    {
+      "concept_id": "series_celine_sangle_bucket",
+      "canonical_name": "Sangle Bucket",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "水桶",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型泛称（水桶）"
+    },
+    {
+      "concept_id": "series_celine_soft_16",
+      "canonical_name": "Soft 16",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "肩背包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（肩背包）"
+    },
+    {
+      "concept_id": "series_chanel_cc_allure",
+      "canonical_name": "CC Allure",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条化妆包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（链条化妆包）"
+    },
+    {
+      "concept_id": "series_chanel_cc_mertic",
+      "canonical_name": "CC Mertic",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条口盖手机包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（链条口盖手机包）"
+    },
+    {
+      "concept_id": "series_chanel_chain",
+      "canonical_name": "Chain",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条",
+      "remaining_synonyms": [
+        "CC Classic Purse W/Chain"
+      ],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用部位/材质词（链条）单用，非可靠系列别名"
+    },
+    {
+      "concept_id": "series_chanel_chain",
+      "canonical_name": "Chain",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "CC Classic Purse W",
+      "remaining_synonyms": [
+        "CC Classic Purse W/Chain"
+      ],
+      "rule": "R6.1_SYN_TRUNCATED_OR_MALFORMED",
+      "reason": "截断残缺字符串（CC Classic Purse W）"
+    },
+    {
+      "concept_id": "series_chanel_chain_melody",
+      "canonical_name": "Chain Melody",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "方形",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_OTHER_ATTR",
+      "reason": "纯形状属性值（dial_shape 方形），非 Chain Melody 同义词"
+    },
+    {
+      "concept_id": "series_chanel_circle_catch",
+      "canonical_name": "Circle Catch",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "口盖手机包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（口盖手机包）"
+    },
+    {
+      "concept_id": "series_chanel_clutch_with_chain",
+      "canonical_name": "CLUTCH WITH CHAIN",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "小手袋",
+      "remaining_synonyms": [
+        "三角包",
+        "心型口盖包"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯尺寸+品类泛称（小手袋）"
+    },
+    {
+      "concept_id": "series_chanel_cut_out",
+      "canonical_name": "Cut Out",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "手提购物包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（手提购物包）"
+    },
+    {
+      "concept_id": "series_chanel_fit_for_you",
+      "canonical_name": "Fit For You",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条手机包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（链条手机包）"
+    },
+    {
+      "concept_id": "series_chanel_hollywood_boulevard",
+      "canonical_name": "Hollywood Boulevard",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "双肩背包与星形零",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_TRUNCATED_OR_MALFORMED",
+      "reason": "截断残缺描述串（双肩背包与星形零）"
+    },
+    {
+      "concept_id": "series_chanel_multi_pouching",
+      "canonical_name": "Multi Pouching",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "口盖包与零",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_TRUNCATED_OR_MALFORMED",
+      "reason": "截断残缺描述串（口盖包与零）"
+    },
+    {
+      "concept_id": "series_chanel_o_other_shape_with_chain",
+      "canonical_name": "O-Other Shape With Chain",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "经典双肩背包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "通用修饰+纯品类词（经典双肩背包）"
+    },
+    {
+      "concept_id": "series_chanel_soft_essential",
+      "canonical_name": "Soft Essential",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "手机链条包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（手机链条包）"
+    },
+    {
+      "concept_id": "series_chanel_w_chain",
+      "canonical_name": "W Chain",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "Purse",
+      "remaining_synonyms": [
+        "Purse/W Chain",
+        "月亮WOC"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯品类词单用（Purse），非系列同义词"
+    },
+    {
+      "concept_id": "series_chanel_月牙包",
+      "canonical_name": "月牙包",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "饺子包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型俗称混挂（饺子包挂于月牙包）"
+    },
+    {
+      "concept_id": "series_chopard_classic经典",
+      "canonical_name": "Classic经典",
+      "brand_scope": [
+        "brand_chopard"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "经典",
+      "remaining_synonyms": [
+        "Classic经典系列",
+        "CLASSIC"
+      ],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用词（经典）单用过宽",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_coach_chain",
+      "canonical_name": "Chain",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（链条包）"
+    },
+    {
+      "concept_id": "series_coach_red_apple",
+      "canonical_name": "Red Apple",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "IM",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "品牌五金内部代码（IM=Imitation Gold）错挂为系列同义词"
+    },
+    {
+      "concept_id": "series_coach_red_apple",
+      "canonical_name": "Red Apple",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "IM/Red Apple",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "含品牌五金内部代码（IM/Red Apple）的脏同义词"
+    },
+    {
+      "concept_id": "series_dior_basket",
+      "canonical_name": "Basket",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "篮球鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（篮球鞋）"
+    },
+    {
+      "concept_id": "series_dior_book_tote",
+      "canonical_name": "Book Tote",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "托特",
+      "remaining_synonyms": [
+        "托特包/Book Tote"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型泛称（托特，对应 bag_style 托特包），保留斜杠写法 托特包/Book Tote"
+    },
+    {
+      "concept_id": "series_dior_caro",
+      "canonical_name": "Caro",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条包",
+      "remaining_synonyms": [
+        "卡罗包",
+        "卡罗包/Caro"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（链条包），保留 卡罗包"
+    },
+    {
+      "concept_id": "series_dior_cd_signature_vanity",
+      "canonical_name": "CD Signature Vanity",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "化妆盒",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯品类词（化妆盒）"
+    },
+    {
+      "concept_id": "series_dior_d_wander",
+      "canonical_name": "D-Wander",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "运动拖鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（运动拖鞋）"
+    },
+    {
+      "concept_id": "series_dior_diorcamp",
+      "canonical_name": "Diorcamp",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "帆布邮差包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯材质+品类词（帆布邮差包）"
+    },
+    {
+      "concept_id": "series_dior_diorissimo",
+      "canonical_name": "Diorissimo",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "VIP",
+      "remaining_synonyms": [
+        "Diorissimo系列"
+      ],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用渠道/客群标签（VIP），非系列同义词"
+    },
+    {
+      "concept_id": "series_dior_dtwist",
+      "canonical_name": "Dtwist",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "舒适凉拖鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（舒适凉拖鞋）"
+    },
+    {
+      "concept_id": "series_dior_one",
+      "canonical_name": "One",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "镂空时尚",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "纯工艺+风格形容词（镂空时尚），非系列同义词"
+    },
+    {
+      "concept_id": "series_dior_romantique",
+      "canonical_name": "Romantique",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "饺子包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型泛称（饺子包）"
+    },
+    {
+      "concept_id": "series_dior_shawn_stussy合作",
+      "canonical_name": "SHAWN STUSSY合作",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "老花相机包",
+      "remaining_synonyms": [
+        "SHAWN STUSSY合作系列"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯元素+品类词（老花相机包），非联名系列名"
+    },
+    {
+      "concept_id": "series_dior_snow",
+      "canonical_name": "SNOW",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "休闲平底鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（休闲平底鞋）"
+    },
+    {
+      "concept_id": "series_fendi_o_lock",
+      "canonical_name": "O’Lock",
+      "brand_scope": [
+        "brand_fendi"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "迷你相机包",
+      "remaining_synonyms": [
+        "Fendi O'Lock",
+        "O-Lock"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯尺寸+品类词（迷你相机包）"
+    },
+    {
+      "concept_id": "series_fendi_prints_on",
+      "canonical_name": "Prints On",
+      "brand_scope": [
+        "brand_fendi"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "高帮鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（高帮鞋）"
+    },
+    {
+      "concept_id": "series_ferragamo_vara",
+      "canonical_name": "Vara",
+      "brand_scope": [
+        "brand_ferragamo"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "浅口",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "纯鞋口形状形容词（浅口），非 Vara 系列同义词"
+    },
+    {
+      "concept_id": "series_ferragamo_zerio",
+      "canonical_name": "Zerio",
+      "brand_scope": [
+        "brand_ferragamo"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "尖头平底鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（尖头平底鞋）"
+    },
+    {
+      "concept_id": "series_givenchy_g_plage",
+      "canonical_name": "G PLAGE",
+      "brand_scope": [
+        "brand_givenchy"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "一字带拖鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（一字带拖鞋）"
+    },
+    {
+      "concept_id": "series_goyard_artois",
+      "canonical_name": "ARTOIS",
+      "brand_scope": [
+        "brand_goyard"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "TOTE包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型泛称（TOTE包）"
+    },
+    {
+      "concept_id": "series_goyard_belvedere",
+      "canonical_name": "Belvedere",
+      "brand_scope": [
+        "brand_goyard"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "邮差",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型简称（邮差）"
+    },
+    {
+      "concept_id": "series_goyard_cap_vert",
+      "canonical_name": "Cap Vert",
+      "brand_scope": [
+        "brand_goyard"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "相机",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯物品简称（相机）"
+    },
+    {
+      "concept_id": "series_goyard_grenelle",
+      "canonical_name": "GRENELLE",
+      "brand_scope": [
+        "brand_goyard"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "护照夹",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯品类词（护照夹）"
+    },
+    {
+      "concept_id": "series_gucci_adidas_originals_x_gucci_gazelle联名",
+      "canonical_name": "adidas originals x GUCCI Gazelle联名",
+      "brand_scope": [
+        "brand_gucci"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "经典休闲",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用风格标签（经典休闲），非联名系列同义词"
+    },
+    {
+      "concept_id": "series_gucci_attache",
+      "canonical_name": "Attache",
+      "brand_scope": [
+        "brand_gucci"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "饺子包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型泛称（饺子包）"
+    },
+    {
+      "concept_id": "series_gucci_bright_bit",
+      "canonical_name": "Bright Bit",
+      "brand_scope": [
+        "brand_gucci"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "肩背包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（肩背包）"
+    },
+    {
+      "concept_id": "series_gucci_brixton",
+      "canonical_name": "Brixton",
+      "brand_scope": [
+        "brand_gucci"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "时尚穆勒平底鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类描述（时尚穆勒平底鞋）"
+    },
+    {
+      "concept_id": "series_gucci_horsebit",
+      "canonical_name": "HORSEBIT",
+      "brand_scope": [
+        "brand_gucci"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "马衔扣后系带",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯元素+鞋靴工艺描述（马衔扣后系带）"
+    },
+    {
+      "concept_id": "series_gucci_ny_yankees",
+      "canonical_name": "NY Yankees",
+      "brand_scope": [
+        "brand_gucci"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "联名款",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（联名款）被挂为特定联名系列同义词"
+    },
+    {
+      "concept_id": "series_hermes_avantage",
+      "canonical_name": "Avantage",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "小牛皮休闲",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯材质+风格描述（小牛皮休闲）"
+    },
+    {
+      "concept_id": "series_hermes_bikini",
+      "canonical_name": "Bikini",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "高跟拖鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（高跟拖鞋）"
+    },
+    {
+      "concept_id": "series_hermes_drive",
+      "canonical_name": "Drive",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "百搭",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "纯营销风格形容词（百搭），非系列同义词"
+    },
+    {
+      "concept_id": "series_hermes_gigi",
+      "canonical_name": "Gigi",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "高跟一字拖鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（高跟一字拖鞋）"
+    },
+    {
+      "concept_id": "series_hermes_go_mule",
+      "canonical_name": "GO MULE",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "平底套穿凉拖",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（平底套穿凉拖）"
+    },
+    {
+      "concept_id": "series_hermes_quicher",
+      "canonical_name": "Quicher",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "运动、",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_TRUNCATED_OR_MALFORMED",
+      "reason": "通用标签+残留顿号脏串（运动、）"
+    },
+    {
+      "concept_id": "series_hermes_royal",
+      "canonical_name": "Royal",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "乐福平底鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（乐福平底鞋）"
+    },
+    {
+      "concept_id": "series_hermes_sac_a_depeches",
+      "canonical_name": "Sac a Depeches",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "商务包",
+      "remaining_synonyms": [
+        "sac a depeches系列"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（商务包）"
+    },
+    {
+      "concept_id": "series_hermes_tarmac",
+      "canonical_name": "Tarmac",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "护照夹",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯品类词（护照夹）"
+    },
+    {
+      "concept_id": "series_hermes_tuileries",
+      "canonical_name": "Tuileries",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "时尚穆勒",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯风格+鞋型词（时尚穆勒）"
+    },
+    {
+      "concept_id": "series_jimmy_choo_baia",
+      "canonical_name": "Baia",
+      "brand_scope": [
+        "brand_jimmy_choo"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "粗跟拖鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（粗跟拖鞋）"
+    },
+    {
+      "concept_id": "series_jimmy_choo_gardenia",
+      "canonical_name": "Gardenia",
+      "brand_scope": [
+        "brand_jimmy_choo"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "Gardenia 100",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_DIRTY_DIGIT",
+      "reason": "系列名带鞋跟高度数字后缀（100），属于非独立系列变体脏同义词"
+    },
+    {
+      "concept_id": "series_jimmy_choo_kix",
+      "canonical_name": "KIX",
+      "brand_scope": [
+        "brand_jimmy_choo"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "高跟短靴",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（高跟短靴）"
+    },
+    {
+      "concept_id": "series_loewe_basket",
+      "canonical_name": "Basket",
+      "brand_scope": [
+        "brand_loewe"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "编篮手袋",
+      "remaining_synonyms": [
+        "草编包",
+        "草编包/Basket"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（编篮手袋），保留专属昵称 草编包"
+    },
+    {
+      "concept_id": "series_loewe_gate",
+      "canonical_name": "GATE",
+      "brand_scope": [
+        "brand_loewe"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "平底鞋1",
+      "remaining_synonyms": [
+        "马鞍包/Gate"
+      ],
+      "rule": "R6.1_SYN_DIRTY_CATEGORY_DIGIT",
+      "reason": "纯品类词+数字尾巴（平底鞋1），属于残留脏同义词"
+    },
+    {
+      "concept_id": "series_louis_vuitton_beaubourg",
+      "canonical_name": "Beaubourg",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "粗跟短靴",
+      "remaining_synonyms": [
+        "Beaubourg系列"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（粗跟短靴）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_beverly_hills",
+      "canonical_name": "Beverly Hills",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "低帮系带",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用鞋型描述词（低帮系带），非系列同义词"
+    },
+    {
+      "concept_id": "series_louis_vuitton_boombox",
+      "canonical_name": "Boombox",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "高帮运动",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用鞋型描述词（高帮运动），非系列同义词"
+    },
+    {
+      "concept_id": "series_louis_vuitton_creeper",
+      "canonical_name": "Creeper",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "裸靴",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（裸靴）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_dame",
+      "canonical_name": "dame",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "红皮",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "纯颜色+材质俗称（红皮），非可靠系列别名"
+    },
+    {
+      "concept_id": "series_louis_vuitton_documents",
+      "canonical_name": "Documents",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "公事包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（公事包）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_downtown",
+      "canonical_name": "DOWNTOWN",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "半筒靴",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（半筒靴）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_honolulu_monogram",
+      "canonical_name": "Honolulu Monogram",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "帆布拖鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯材质+鞋靴品类词（帆布拖鞋）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_idylle",
+      "canonical_name": "Idylle",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "丹宁大包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯材质+尺寸+品类词（丹宁大包），非系列名"
+    },
+    {
+      "concept_id": "series_louis_vuitton_lock_it",
+      "canonical_name": "Lock It",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "平底凉拖",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（平底凉拖）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_lsola",
+      "canonical_name": "lsola",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "套脚平跟",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用鞋型描述词（套脚平跟），非系列同义词"
+    },
+    {
+      "concept_id": "series_louis_vuitton_lumineuse光线",
+      "canonical_name": "Lumineuse 光线",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "压纹机车包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯工艺+包型泛称（压纹机车包），非 Lumineuse 系列同义词"
+    },
+    {
+      "concept_id": "series_louis_vuitton_malesherbes",
+      "canonical_name": "Malesherbes",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "凯莉包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_CROSS_SERIES_NICKNAME",
+      "reason": "他牌经典系列专属昵称（凯莉包属 Hermès Kelly）误挂于 LV Malesherbes"
+    },
+    {
+      "concept_id": "series_louis_vuitton_monte_carlo",
+      "canonical_name": "Monte Carlo",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "便鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（便鞋）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_nice",
+      "canonical_name": "Nice",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "化妆盒",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（化妆盒）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_nike耐克",
+      "canonical_name": "Nike耐克",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "联名款",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（联名款）被挂为特定联名系列同义词"
+    },
+    {
+      "concept_id": "series_louis_vuitton_ollie",
+      "canonical_name": "Ollie",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "百搭时尚",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "纯营销风格形容词（百搭时尚），非系列同义词"
+    },
+    {
+      "concept_id": "series_louis_vuitton_pochette_cosmetique",
+      "canonical_name": "Pochette Cosmetique",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "贝壳",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯形状简称（贝壳）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_pochette_voyage",
+      "canonical_name": "Pochette voyage",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "洗漱",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "纯用途泛词（洗漱），非系列同义词"
+    },
+    {
+      "concept_id": "series_louis_vuitton_pool_pillow_comfort",
+      "canonical_name": "Pool Pillow Comfort",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "平底",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "纯鞋跟类型词（平底），非系列同义词"
+    },
+    {
+      "concept_id": "series_louis_vuitton_s_cape",
+      "canonical_name": "S-CAPE",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "邮差",
+      "remaining_synonyms": [
+        "s-cape系列"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型简称（邮差）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_star_trail",
+      "canonical_name": "Star Trail",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "时尚系带短靴",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯风格+鞋靴品类词（时尚系带短靴）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_starboard",
+      "canonical_name": "Starboard",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "平底帆布渔夫鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯材质+鞋靴品类词（平底帆布渔夫鞋）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_sunbath",
+      "canonical_name": "Sunbath",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "户外凉拖",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯场景+鞋靴品类词（户外凉拖）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_tambourin",
+      "canonical_name": "Tambourin",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "马鞍",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型简称（马鞍）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_territory",
+      "canonical_name": "TERRITORY",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "平底靴",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（平底靴）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_tivoli",
+      "canonical_name": "Tivoli",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "饺子包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型泛称（饺子包）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_vanity",
+      "canonical_name": "Vanity",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条化妆包",
+      "remaining_synonyms": [
+        "化妆包/Vanity"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（链条化妆包）"
+    },
+    {
+      "concept_id": "series_louis_vuitton_wall_street",
+      "canonical_name": "Wall Street",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "小牛皮系带鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯材质+鞋靴品类词（小牛皮系带鞋）"
+    },
+    {
+      "concept_id": "series_manolo_blahnik_hangisi",
+      "canonical_name": "Hangisi",
+      "brand_scope": [
+        "brand_manolo_blahnik"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "贴花平底鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（贴花平底鞋）"
+    },
+    {
+      "concept_id": "series_maxmara_ludmilla",
+      "canonical_name": "Ludmilla",
+      "brand_scope": [
+        "brand_maxmara"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "Ludmill",
+      "remaining_synonyms": [
+        "Ludmilla系列"
+      ],
+      "rule": "R6.1_SYN_TRUNCATED_OR_MALFORMED",
+      "reason": "拼写截断错串（Ludmill 缺少尾字母 a）"
+    },
+    {
+      "concept_id": "series_maxmara_ludmilla",
+      "canonical_name": "Ludmilla",
+      "brand_scope": [
+        "brand_maxmara"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "Ludmill系列",
+      "remaining_synonyms": [
+        "Ludmilla系列"
+      ],
+      "rule": "R6.1_SYN_TRUNCATED_OR_MALFORMED",
+      "reason": "拼写截断错串（Ludmill系列 缺少尾字母 a）"
+    },
+    {
+      "concept_id": "series_maxmara_madame",
+      "canonical_name": "Madame",
+      "brand_scope": [
+        "brand_maxmara"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "Madame2",
+      "remaining_synonyms": [
+        "Madame系列"
+      ],
+      "rule": "R6.1_SYN_DIRTY_DIGIT",
+      "reason": "系列名带无意义数字后缀（Madame2），属于脏同义词"
+    },
+    {
+      "concept_id": "series_maxmara_madame",
+      "canonical_name": "Madame",
+      "brand_scope": [
+        "brand_maxmara"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "3Madame",
+      "remaining_synonyms": [
+        "Madame系列"
+      ],
+      "rule": "R6.1_SYN_DIRTY_DIGIT",
+      "reason": "系列名带无意义数字前缀（3Madame），属于脏同义词"
+    },
+    {
+      "concept_id": "series_miu_miu_confidential",
+      "canonical_name": "Confidential",
+      "brand_scope": [
+        "brand_miu_miu"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条包",
+      "remaining_synonyms": [
+        "confidential系列"
+      ],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（链条包）"
+    },
+    {
+      "concept_id": "series_montblanc_sartorial",
+      "canonical_name": "Sartorial",
+      "brand_scope": [
+        "brand_montblanc"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "MONTBLANC_SARTORIAL",
+      "remaining_synonyms": [
+        "Montblanc Sartorial"
+      ],
+      "rule": "R6.1_SYN_TRUNCATED_OR_MALFORMED",
+      "reason": "带程序下划线标识符脏串（MONTBLANC_SARTORIAL）"
+    },
+    {
+      "concept_id": "series_montblanc_sartorial",
+      "canonical_name": "Sartorial",
+      "brand_scope": [
+        "brand_montblanc"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "_SARTORIAL",
+      "remaining_synonyms": [
+        "Montblanc Sartorial"
+      ],
+      "rule": "R6.1_SYN_TRUNCATED_OR_MALFORMED",
+      "reason": "前导下划线残缺脏串（_SARTORIAL）"
+    },
+    {
+      "concept_id": "series_prada_fume",
+      "canonical_name": "FUME",
+      "brand_scope": [
+        "brand_prada"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "厚底鞋",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词（厚底鞋）"
+    },
+    {
+      "concept_id": "series_saint_laurent_auteuil",
+      "canonical_name": "AUTEUIL",
+      "brand_scope": [
+        "brand_saint_laurent"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "过漆靴",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯鞋靴品类词兼错别字（过漆靴）"
+    },
+    {
+      "concept_id": "series_saint_laurent_gaby",
+      "canonical_name": "GABY",
+      "brand_scope": [
+        "brand_saint_laurent"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "链条包",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包袋品类词（链条包）"
+    },
+    {
+      "concept_id": "series_saint_laurent_laurent",
+      "canonical_name": "Laurent",
+      "brand_scope": [
+        "brand_saint_laurent"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "水桶",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型泛称（水桶）"
+    },
+    {
+      "concept_id": "series_saint_laurent_vanity",
+      "canonical_name": "Vanity",
+      "brand_scope": [
+        "brand_saint_laurent"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "化妆盒",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯品类词（化妆盒）"
+    },
+    {
+      "concept_id": "series_seagull_陀飞轮",
+      "old_canonical_name": "陀飞轮",
+      "canonical_name": "海鸥陀飞轮",
+      "brand_scope": [
+        "brand_seagull"
+      ],
+      "action": "remove_synonym_and_promote_existing_brand_qualified_canonical",
+      "removed_synonym": "陀飞轮",
+      "remaining_synonyms": [],
+      "rule": "R6.1_ATTR_VALUE_FUNCTION",
+      "reason": "功能词单用（陀飞轮），将既有带品牌限定同义词“海鸥陀飞轮”升格为标准写法，删除裸功能词“陀飞轮”"
+    },
+    {
+      "concept_id": "series_tissot_t_classic",
+      "canonical_name": "T-CLASSIC",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "经典",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（经典）单用过宽，非 T-CLASSIC 专属同义词",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_tissot_t_classic",
+      "canonical_name": "T-CLASSIC",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "经典系列",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（经典系列）单用过宽",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_tissot_t_sport",
+      "canonical_name": "T-Sport",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "运动",
+      "remaining_synonyms": [
+        "T-Sport系列",
+        "Tissot T-Sport"
+      ],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（运动）单用过宽，非 T-Sport 专属同义词",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_tissot_t_sport",
+      "canonical_name": "T-Sport",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "运动系列",
+      "remaining_synonyms": [
+        "T-Sport系列",
+        "Tissot T-Sport"
+      ],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（运动系列）单用过宽",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_tissot_t_trend",
+      "canonical_name": "T-TREND",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "时尚",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（时尚）单用过宽，非 T-TREND 专属同义词",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_tissot_t_trend",
+      "canonical_name": "T-TREND",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "时尚系列",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_GENERIC_TAG",
+      "reason": "通用标签（时尚系列）单用过宽",
+      "restored_in_version": "3.0.4",
+      "restored_basis": "R6.4"
+    },
+    {
+      "concept_id": "series_valentino_vlogo_moon",
+      "canonical_name": "Vlogo Moon",
+      "brand_scope": [
+        "brand_valentino"
+      ],
+      "action": "remove_synonym",
+      "removed_synonym": "Hobo",
+      "remaining_synonyms": [],
+      "rule": "R6.1_SYN_PURE_CATEGORY",
+      "reason": "纯包型品类词（Hobo）"
+    }
+  ]
+}

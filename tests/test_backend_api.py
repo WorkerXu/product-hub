@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from fastapi.testclient import TestClient
+from csrf_test_helpers import attach_csrf
 import pytest
 
 import backend.server as backend_server
@@ -87,6 +88,7 @@ def test_backend_web_hosting_bootstrap_probe_tasks_schedules_data_and_events(
 
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         # 1. Compiled Web SPA + Bootstrap + Revision
         index_resp = client.get("/")
         assert index_resp.status_code == 200
@@ -236,6 +238,7 @@ async def test_change_broadcaster_emits_monotonic_events():
 def test_workflow_optimistic_concurrency_409_and_schedule_idempotency_key(tmp_path: Path):
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         wf = {
             "version": "1.0",
             "id": "wf_occ_test",
@@ -368,6 +371,7 @@ def test_plugin_info_and_zip_download(tmp_path: Path):
 
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as client:
+        attach_csrf(client)
         info = client.get("/desktop/plugins/info")
         assert info.status_code == 200
         info_json = info.json()
@@ -415,6 +419,7 @@ def test_streamable_http_mcp_endpoint_handshake_and_tools(tmp_path: Path):
         "Accept": "application/json, text/event-stream",
     }
     with TestClient(app) as client:
+        attach_csrf(client)
         # POST /mcp (without trailing slash) must NOT redirect 307
         init_resp = client.post(
             "/mcp",

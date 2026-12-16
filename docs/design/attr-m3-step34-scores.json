@@ -1,0 +1,568 @@
+{
+  "schema_version": "attr-eval-report-v3",
+  "lexicon_format": "official-v3-bundle",
+  "lexicon_version": "3.0.9",
+  "lexicon_sha256": "953ff9258caa5f6d06608b9df4744e70533ba5335835a0e9f7bad4110787ff4a",
+  "manifest_verified": true,
+  "file_sha256s": {
+    "concepts.json": "953ff9258caa5f6d06608b9df4744e70533ba5335835a0e9f7bad4110787ff4a",
+    "open_value_rules.json": "36447c44466fb719bea8360624d26be1757cf5baa34ea5dea6a6db6a7d80f854",
+    "normalization_and_rules.json": "5393b7943e40551837dbf482e7e2a377b4e92dc569509f3fd9c2a65449e278eb",
+    "conventions_v3.md": "4abc01e8efd3b64f8e4f50bb1ef3e846a79333bb95c4c05af97f4eda7c880b9d",
+    "truth_schema_v3.json": "9e1db3ca8686b29dc03ab8716bff4e6677fbc8b031107e093ec4e3fdb5ca1531",
+    "equivalence.json": "a88df2254fea64c3096f7cef742ce8900e7f579c04a9a36d56ee8c56cec541df"
+  },
+  "normalization_version": "R9.1",
+  "overall_status": "pass",
+  "gates": [
+    {
+      "metric": "A1",
+      "threshold": ">= 98% overall, <= 2% HN false-target",
+      "status": "not_evaluated",
+      "summary": "gold/predictions not supplied"
+    },
+    {
+      "metric": "A2",
+      "threshold": ">= 95% per (cat x attr), support >= 10",
+      "status": "not_evaluated",
+      "summary": "gold/predictions not supplied"
+    },
+    {
+      "metric": "A3",
+      "threshold": ">= 90% per (cat x attr), support >= 10",
+      "status": "not_evaluated",
+      "summary": "gold/predictions not supplied"
+    },
+    {
+      "metric": "A4",
+      "threshold": ">= 98% hard params",
+      "status": "not_evaluated",
+      "summary": "gold/predictions not supplied"
+    },
+    {
+      "metric": "A5",
+      "threshold": ">= 90% visual per (cat x attr), support >= 10",
+      "status": "not_evaluated",
+      "summary": "gold/predictions not supplied"
+    },
+    {
+      "metric": "A6",
+      "threshold": "= 0 gated wrong merges",
+      "status": "not_evaluated",
+      "summary": "gold/predictions not supplied"
+    },
+    {
+      "metric": "A7",
+      "threshold": "<= 5% synonym split pairs",
+      "status": "not_evaluated",
+      "summary": "gold/predictions not supplied"
+    },
+    {
+      "metric": "A8",
+      "threshold": ">= 95% attributes consistent",
+      "status": "pass",
+      "summary": "9/9 (100.00%)"
+    },
+    {
+      "metric": "A9",
+      "threshold": ">= 95% attributes consistent",
+      "status": "pass",
+      "summary": "9/9 (100.00%)"
+    },
+    {
+      "metric": "A10",
+      "threshold": "deviation = 0",
+      "status": "pass",
+      "summary": "groups=26, drift=0, incomplete=0, conflict=0, missing=0"
+    },
+    {
+      "metric": "A11",
+      "threshold": "= 100% explicit FAILED",
+      "status": "pass",
+      "summary": "18/18 (100.00%)"
+    }
+  ],
+  "metrics": {
+    "A8": {
+      "metric": "A8",
+      "status": "pass",
+      "consistent_attributes": 9,
+      "comparable_attributes": 9,
+      "rate": 1.0,
+      "threshold": ">= 95%",
+      "passed": true,
+      "expected_record_count": 100,
+      "manifest_complete": true,
+      "missing_expected_ids_a": [],
+      "missing_expected_ids_b": [],
+      "divergent_attributes": [],
+      "unobserved_attributes": [
+        "bezel_material",
+        "brand",
+        "buckle_type",
+        "case_diameter_mm",
+        "case_material",
+        "case_thickness_mm",
+        "crystal_material",
+        "dial_shape",
+        "dimensions_cm",
+        "functions",
+        "gemstone",
+        "hardware_color",
+        "metal",
+        "movement_model",
+        "movement_type",
+        "power_reserve",
+        "ring_or_size",
+        "season",
+        "season_year",
+        "series",
+        "sex",
+        "size_class",
+        "strap_material",
+        "water_resistance"
+      ],
+      "per_attribute": {
+        "accessory_style": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "apparel_style": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "bag_style": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "bezel_material": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "brand": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "buckle_type": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "case_diameter_mm": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "case_material": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "case_thickness_mm": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "color": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 2,
+          "groups_b": 2,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "crystal_material": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "dial_color": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "dial_shape": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "dimensions_cm": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "functions": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "gemstone": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "hardware_color": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "jewelry_style": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "material": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 2,
+          "groups_b": 2,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "metal": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "model_code": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 9,
+          "groups_b": 9,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "movement_model": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "movement_type": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "power_reserve": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "ring_or_size": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "season": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "season_year": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "series": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "sex": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "shoe_style": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "size_class": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "strap_material": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "water_resistance": {
+          "status": "unobserved",
+          "consistent": null
+        }
+      }
+    },
+    "A9": {
+      "metric": "A9",
+      "status": "pass",
+      "consistent_attributes": 9,
+      "comparable_attributes": 9,
+      "rate": 1.0,
+      "threshold": ">= 95%",
+      "passed": true,
+      "expected_record_count": 100,
+      "manifest_complete": true,
+      "missing_expected_ids_a": [],
+      "missing_expected_ids_b": [],
+      "divergent_attributes": [],
+      "unobserved_attributes": [
+        "bezel_material",
+        "brand",
+        "buckle_type",
+        "case_diameter_mm",
+        "case_material",
+        "case_thickness_mm",
+        "crystal_material",
+        "dial_shape",
+        "dimensions_cm",
+        "functions",
+        "gemstone",
+        "hardware_color",
+        "metal",
+        "movement_model",
+        "movement_type",
+        "power_reserve",
+        "ring_or_size",
+        "season",
+        "season_year",
+        "series",
+        "sex",
+        "size_class",
+        "strap_material",
+        "water_resistance"
+      ],
+      "per_attribute": {
+        "accessory_style": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "apparel_style": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "bag_style": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "bezel_material": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "brand": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "buckle_type": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "case_diameter_mm": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "case_material": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "case_thickness_mm": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "color": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 2,
+          "groups_b": 2,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "crystal_material": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "dial_color": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "dial_shape": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "dimensions_cm": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "functions": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "gemstone": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "hardware_color": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "jewelry_style": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "material": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 2,
+          "groups_b": 2,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "metal": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "model_code": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 9,
+          "groups_b": 9,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "movement_model": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "movement_type": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "power_reserve": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "ring_or_size": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "season": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "season_year": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "series": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "sex": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "shoe_style": {
+          "status": "consistent",
+          "consistent": true,
+          "groups_a": 1,
+          "groups_b": 1,
+          "ungrouped_a": 0,
+          "ungrouped_b": 0
+        },
+        "size_class": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "strap_material": {
+          "status": "unobserved",
+          "consistent": null
+        },
+        "water_resistance": {
+          "status": "unobserved",
+          "consistent": null
+        }
+      }
+    },
+    "A10": {
+      "metric": "A10",
+      "status": "pass",
+      "recorded_source": "pi_attr_groups.hit_count",
+      "actual_source": "pi_item_observations_join_aliases+pi_items.groups_json",
+      "total_groups": 26,
+      "zero_zero_groups": 7,
+      "drift_groups": 0,
+      "incomplete_groups": 0,
+      "material_conflict_groups": 0,
+      "missing_groups": 0,
+      "threshold": "deviation = 0",
+      "passed": true,
+      "drift_details": [],
+      "incomplete_details": [],
+      "conflict_details": [],
+      "missing_group_details": []
+    },
+    "A11": {
+      "metric": "A11",
+      "status": "pass",
+      "marked_failed": 18,
+      "total_injected": 18,
+      "rate": 1.0,
+      "threshold": "= 100%",
+      "passed": true,
+      "missed_injections": [],
+      "by_fault_type": {
+        "bad_json": {
+          "total": 3,
+          "marked_failed": 3,
+          "rate": 1.0
+        },
+        "empty_response": {
+          "total": 3,
+          "marked_failed": 3,
+          "rate": 1.0
+        },
+        "http_5xx": {
+          "total": 3,
+          "marked_failed": 3,
+          "rate": 1.0
+        },
+        "image_fetch_failed": {
+          "total": 3,
+          "marked_failed": 3,
+          "rate": 1.0
+        },
+        "schema_reject": {
+          "total": 3,
+          "marked_failed": 3,
+          "rate": 1.0
+        },
+        "timeout": {
+          "total": 3,
+          "marked_failed": 3,
+          "rate": 1.0
+        }
+      }
+    }
+  },
+  "pending_review": []
+}

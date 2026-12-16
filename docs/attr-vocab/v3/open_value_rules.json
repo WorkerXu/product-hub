@@ -1,0 +1,240 @@
+{
+  "version": "3.0.7",
+  "description": "开放取值属性（不列入静态概念枚举）的确定性解析、合法性校验与评测归一规则。",
+  "open_attributes": {
+    "model_code": {
+      "eval_bucket": "A2/A3",
+      "categories": [
+        "腕表",
+        "箱包",
+        "首饰/饰品",
+        "服装",
+        "鞋靴",
+        "配饰"
+      ],
+      "evidence_policy": "text_or_structured_only",
+      "rule_refs": [
+        "R2.2",
+        "R3.3",
+        "R4.4",
+        "R9.1"
+      ],
+      "normalization": [
+        "执行 R9.1 格式归一，保留空格与连字符分隔的所有有效分段（款号、材质码、色码、尺码/季节码等）。",
+        "仅剥离末尾孤立平台占位后缀 ` F`（如 `AB12345 F` -> `AB12345`），不得截取前缀片段（R3.3 / R4.4）。"
+      ],
+      "rejection_rules": [
+        "纯品牌名、系列名、款式词或占位词（见 R3.2）不得作为型号。",
+        "纯中文通用描述（无字母或数字编码段）不得作为型号。",
+        "全零占位（如 `0`、`00`、`000`、`0.00`、`0-0`）与带单位尺寸/防水值（如 `38mm`、`100m`）不得作为型号。"
+      ],
+      "validation_regex": "^(?=.*[a-z1-9])(?:[a-z0-9][a-z0-9 ./\\-_]*[a-z0-9]|[a-z0-9]{2,})$",
+      "canonical_example": "126610LN-0001 / AS1160 B04852 94305"
+    },
+    "movement_model": {
+      "eval_bucket": "A2/A3",
+      "categories": [
+        "腕表"
+      ],
+      "evidence_policy": "text_or_structured_only",
+      "rule_refs": [
+        "R2.2",
+        "R4.5",
+        "R9.2"
+      ],
+      "normalization": [
+        "剥离纯前缀 `Cal.`、`CAL.`、`Cal`、`Calibre`、`机芯型号`（保留前缀后的完整编号，R4.5）。",
+        "按 R9.1 做空白/全半角/大小写归一。"
+      ],
+      "rejection_rules": [
+        "纯机芯大类词（`自动机械`、`石英`、`手动机械`）与占位词不得作机芯型号。"
+      ],
+      "validation_regex": "^[a-z0-9][a-z0-9 ./\\-_]*$",
+      "canonical_example": "Cal.3235 -> 3235"
+    },
+    "case_diameter_mm": {
+      "eval_bucket": "A4",
+      "categories": [
+        "腕表"
+      ],
+      "evidence_policy": "text_or_structured_only",
+      "rule_refs": [
+        "R2.2",
+        "R7.1",
+        "R7.2"
+      ],
+      "required_units": [
+        "mm",
+        "毫米"
+      ],
+      "canonical_unit": "mm",
+      "normalization": [
+        "必须带单位 `mm` 或 `毫米`（裸数字直接判错，R7.1）。",
+        "轴分隔符 `×`/`x`/`*` 统一为 `*`，保留原文轴顺序不做排序；`毫米` -> `mm`；去掉所有冗余小数尾零（如 `40.00mm` -> `40mm`、`40.10mm` -> `40.1mm`）。"
+      ],
+      "validation_regex": "^\\d+(?:\\.\\d+)?(?:\\s*[*x×]\\s*\\d+(?:\\.\\d+)?)?\\s*(?:mm|毫米)$",
+      "canonical_example": "40mm / 32.5*24mm"
+    },
+    "case_thickness_mm": {
+      "eval_bucket": "A4",
+      "categories": [
+        "腕表"
+      ],
+      "evidence_policy": "text_or_structured_only",
+      "rule_refs": [
+        "R2.2",
+        "R7.1",
+        "R7.2"
+      ],
+      "required_units": [
+        "mm",
+        "毫米"
+      ],
+      "canonical_unit": "mm",
+      "normalization": [
+        "必须带 `mm` 或 `毫米`；`毫米` -> `mm`，去掉所有冗余小数尾零（如 `11.00mm` -> `11mm`）。"
+      ],
+      "validation_regex": "^\\d+(?:\\.\\d+)?\\s*(?:mm|毫米)$",
+      "canonical_example": "11.8mm"
+    },
+    "water_resistance": {
+      "eval_bucket": "A4",
+      "categories": [
+        "腕表"
+      ],
+      "evidence_policy": "text_or_structured_only",
+      "rule_refs": [
+        "R2.2",
+        "R7.1",
+        "R7.2"
+      ],
+      "required_units": [
+        "m",
+        "米",
+        "ATM",
+        "bar"
+      ],
+      "canonical_unit": "m|atm|bar",
+      "normalization": [
+        "必须带 `m`/`米`/`ATM`/`bar`；比对时 `米` -> `m`、单位紧贴数值（R7.1 / R7.2）。"
+      ],
+      "validation_regex": "^\\d+(?:\\.\\d+)?\\s*(?:m|米|atm|bar)$",
+      "canonical_example": "30m / 100m / 3atm"
+    },
+    "power_reserve": {
+      "eval_bucket": "A4",
+      "categories": [
+        "腕表"
+      ],
+      "evidence_policy": "text_or_structured_only",
+      "rule_refs": [
+        "R2.2",
+        "R7.1",
+        "R7.2"
+      ],
+      "required_units": [
+        "h",
+        "hr",
+        "hrs",
+        "小时",
+        "日",
+        "天"
+      ],
+      "canonical_unit": "h|日|天",
+      "normalization": [
+        "必须带 `h`/`hr`/`hrs`/`小时`/`日`/`天`；比对时 `hr`/`hrs`/`小时` -> `h`，保留 `日`/`天` 原文粒度（如 `60小时` -> `60h`）。"
+      ],
+      "validation_regex": "^\\d+(?:\\.\\d+)?\\s*(?:h|hr|hrs|小时|日|天)$",
+      "canonical_example": "70h / 3日"
+    },
+    "dimensions_cm": {
+      "eval_bucket": "A4",
+      "categories": [
+        "箱包"
+      ],
+      "evidence_policy": "text_or_structured_only",
+      "rule_refs": [
+        "R2.2",
+        "R7.1",
+        "R7.2",
+        "R7.3"
+      ],
+      "required_units": [
+        "cm",
+        "厘米",
+        "mm",
+        "毫米",
+        "寸",
+        "英寸"
+      ],
+      "structured_default_cm_fields": [
+        "size_length",
+        "size_width",
+        "size_height"
+      ],
+      "normalization": [
+        "文本来源必须明确写出单位 `cm`/`厘米`/`mm`/`毫米`/`寸`/`英寸`；无单位裸数字（如 `底长30`、`15*20`、`手提包 常规 20`）严禁猜单位，必须判 `MISSING`（R7.3）。",
+        "仅当结构化字段 `size_length`/`size_width`/`size_height` 存在非 `0.00` 实数时，按表结构契约默认单位 `cm` 依 L*W*H 输出。",
+        "多轴保序（R7.2）：只要任一轴或末尾带有明确单位（如 `长 10 英寸 x 高 6 英寸 x 宽 3 英寸` 或 `宽 11 x 高 9 x 深 3 cm`），必须保留全部轴按原文出现顺序写出并统一分隔符为 `*`，绝不截取单轴或重排；`厘米` -> `cm`，去掉所有冗余小数尾零（如 `20.00*6.00*12.50cm` -> `20*6*12.5cm`）。",
+        "拉杆箱单轴带单位尺寸（如 `24寸`、`28英寸`）属有效尺寸；含双值斜杠范围（如 `22/30 x 18 厘米`）记 `无法判定`。"
+      ],
+      "validation_regex": "^\\d+(?:\\.\\d+)?(?:\\s*[*x×]\\s*\\d+(?:\\.\\d+)?){0,2}\\s*(?:cm|厘米|mm|毫米|寸|英寸)$",
+      "canonical_example": "25*14*9cm / 26*17cm / 26寸"
+    },
+    "season_year": {
+      "eval_bucket": "A4",
+      "categories": [
+        "箱包"
+      ],
+      "evidence_policy": "text_or_structured_only",
+      "rule_refs": [
+        "R2.2",
+        "R3.1",
+        "R7.1",
+        "R7.2"
+      ],
+      "normalization": [
+        "仅允许商品自身年份/季（4 位年份如 `2024` / `2024年`，或年份季如 `FW25` / `SS25`）。",
+        "比对时去掉 4 位年份末尾 `年`。",
+        "严禁从抓取/入库时间戳（`fetched_at`/`dt_created`/`synced_at`）或 `编码款`/`芯片款` 伪造年份（R3.1）。"
+      ],
+      "validation_regex": "^(?:(?:19|20)\\d{2}年?|(?:ss|fw|pf|sc|ar|aw)\\d{2}|\\d{2}(?:ss|fw|c|p|s))$",
+      "canonical_example": "2024 / FW25"
+    },
+    "season": {
+      "eval_bucket": "A4",
+      "categories": [
+        "服装"
+      ],
+      "evidence_policy": "text_or_structured_only",
+      "rule_refs": [
+        "R2.2",
+        "R7.1"
+      ],
+      "normalization": [
+        "季别缩写（如 `SS25`、`FW25`、`AW24`）或中文季节（`春夏`、`秋冬`、`早春`、`早秋`、`春季`、`夏季`、`秋季`、`冬季`、`春`、`夏`、`秋`、`冬`），可从紧凑拼接标题提取。"
+      ],
+      "validation_regex": "^(?:(?:ss|fw|aw|pf)\\d{2}|(?:20)?\\d{2}(?:春夏|秋冬|早春|早秋|春|夏|秋|冬)|(?:早春|早秋|春夏|秋冬|[春夏秋冬]季?))$",
+      "canonical_example": "FW25 / 冬季"
+    },
+    "ring_or_size": {
+      "eval_bucket": "A4",
+      "categories": [
+        "首饰/饰品"
+      ],
+      "evidence_policy": "text_or_structured_only",
+      "rule_refs": [
+        "R2.2",
+        "R3.3",
+        "R7.1"
+      ],
+      "normalization": [
+        "戒指圈号：明确标为尺码/圈号/号/码的数值（或品牌型号约定的尺码后缀如 `-15`），可为 `12` 或 `12号`（比对时允许有/无 `号`/`码`）。",
+        "项链/手链/手镯等长度：必须带单位（`cm`/`厘米`/`mm`/`毫米`/`寸`/`英寸`/`in`），无单位裸数字按 `MISSING` 处理（R7.1）。",
+        "均码规则（R3.3）：标题或属性明确写 `均码`，或尺码/大小字段出现 `F` 且对应均码语境时输出 `均码`（`均码` 与符合该条件的 `F` 等价）；仅有标题末尾孤立 `F` 而无尺码字段支撑时视为平台占位符，输出 `MISSING`。"
+      ],
+      "validation_regex": "^(?:均码|f|\\d+(?:\\.\\d+)?\\s*(?:号|码|cm|厘米|mm|毫米|寸|英寸|in)?)$",
+      "canonical_example": "12号 / 45cm / 均码"
+    }
+  }
+}

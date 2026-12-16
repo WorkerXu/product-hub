@@ -6,6 +6,7 @@ import { readSse } from "@/engine/sse";
 import { isAgentEditing, useWorkflowStore } from "@/store/useWorkflowStore";
 import type { FieldSchema, StepTrace } from "@/protocol/types";
 import { useI18n, t, translateRuntimeMessage } from "@/i18n";
+import { csrfFetch } from "@desktop/csrfClient";
 
 type RunMode = "sample" | "full";
 export type RunFeedback = {
@@ -67,7 +68,7 @@ async function runWorkflowInStore(runMode: RunMode, inputs: Record<string, unkno
   const runningTitle = runMode === "sample" ? t("样本试跑中") : t("正式运行中");
   notify({ state: "running", title: runningTitle, detail: runMode === "sample" ? t("每个数据集最多 {limit} 条", { limit: sampleLimit }) : undefined });
   try {
-    const response = await fetch("/api/actuator/runs/stream", {
+    const response = await csrfFetch("/api/actuator/runs/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -126,7 +127,7 @@ async function stopActiveWorkflowRun() {
   const { id, workflowId } = run;
   store.setManualRunState({ ...run, stopping: true });
   try {
-    const response = await fetch(`/api/actuator/runs/${id}/stop`, { method: "POST" });
+    const response = await csrfFetch(`/api/actuator/runs/${id}/stop`, { method: "POST" });
     if (!response.ok) throw new Error(t("停止请求失败（HTTP {status}）", { status: response.status }));
   } catch (error) {
     notifyRunFeedback({ state: "error", workflowId, title: t("停止请求失败"), detail: error instanceof Error ? translateRuntimeMessage(error.message) : undefined });

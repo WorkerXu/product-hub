@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { t, useI18n } from "@/i18n";
 import type { GFlowNode } from "@/protocol/types";
+import { csrfFetch } from "@desktop/csrfClient";
 
 export type OutputTargetKind = "kafka" | "rabbitmq" | "redis_stream" | "webhook";
 export type OutputTargetChoice = "local_db" | OutputTargetKind | "local_file";
@@ -112,8 +113,8 @@ export function OutputEmitConfigEditor({
   const loadDesktopConnectors = useCallback(async (signal?: AbortSignal) => {
     try {
       const [tgtResp, stResp] = await Promise.all([
-        fetch("/api/actuator/desktop/output-targets", { cache: "no-store", signal }),
-        fetch("/api/actuator/desktop/storage", { cache: "no-store", signal }),
+        csrfFetch("/api/actuator/desktop/output-targets", { cache: "no-store", signal }),
+        csrfFetch("/api/actuator/desktop/storage", { cache: "no-store", signal }),
       ]);
       if (tgtResp.ok) {
         const data = await tgtResp.json();

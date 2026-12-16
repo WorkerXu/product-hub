@@ -21,10 +21,11 @@ import { refreshNodeCatalog, useNodeCatalog } from "@/engine/nodePackages";
 import { isAgentEditing, useWorkflowStore } from "@/store/useWorkflowStore";
 import { readPreference, savePreference } from "@/engine/appearance";
 import { useI18n } from "@/i18n";
+import { csrfFetch } from "@desktop/csrfClient";
 
 async function serviceOnline(signal: AbortSignal) {
   try {
-    const response = await fetch("/api/actuator/health", { signal, cache: "no-store" });
+    const response = await csrfFetch("/api/actuator/health", { signal, cache: "no-store" });
     return response.ok && (await response.json()).service === "geefox-actuator";
   } catch {
     return false;

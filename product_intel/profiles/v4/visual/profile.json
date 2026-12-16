@@ -1,0 +1,402 @@
+{
+  "schemaVersion": "v4.2",
+  "baseProfile": "../profile.json",
+  "globalConfig": {
+    "publicLexiconPath": "docs/attr-vocab/v3.0.9",
+    "visualCompletion": {
+      "version": 1,
+      "domainDigest": "71043eb7d185a8bf343caed8491402964aeb0cc168c708bac7a1aee8643f1a6f",
+      "riskTokens": ["clear", "unknown", "反光", "偏色", "透视", "区域不全", "主体混杂", "遮挡", "背景干扰"]
+    }
+  },
+  "disabledVisualSlots": {
+    "腕表": ["dial_color", "dial_shape"],
+    "箱包": ["hardware_color"],
+    "首饰/饰品": ["color"]
+  },
+  "imageConfigs": {
+    "strap_material": {
+      "valueField": "materialFamily",
+      "visualSchema": {
+        "type": "object",
+        "properties": {
+          "materialFamily": {
+            "type": "string",
+            "enum": ["金属", "皮革", "不确定", "橡胶或织物带纹理难辨", "怀表挂链或非表耳腕带"]
+          }
+        }
+      },
+      "abstainToken": "不确定",
+      "abstainTokens": ["不确定", "橡胶或织物带纹理难辨", "怀表挂链或非表耳腕带"],
+      "observationValueRules": [
+        {"when": {"observation": "unknown"}, "abstain": true},
+        {"when": {"observation": "仅光泽压纹或扣件可见"}, "abstain": true},
+        {"when": {"observation": "一体成型弹性橡胶硅胶或模压胶带"}, "abstain": true},
+        {"when": {"observation": "经纬交织织物帆布或尼龙带身"}, "abstain": true},
+        {"when": {"observation": "怀表提环挂链或无双表耳连接孤立带"}, "abstain": true},
+        {"when": {"observation": "双表耳相连金属链节与活动接合"}, "value": "金属"},
+        {"when": {"observation": "双表耳相连清晰皮面与分层切边同时可见且非模压胶带"}, "value": "皮革"}
+      ]
+    },
+    "color": {
+      "valueField": "primaryColor",
+      "visualSchema": {
+        "type": "object",
+        "properties": {
+          "primaryColor": {
+            "type": "string",
+            "enum": ["黑色", "白色", "灰色", "银色", "金色", "蓝色", "绿色", "红色", "粉色", "紫色", "黄色", "橙色", "棕色", "米色", "拼色", "不确定", "暖反光色温难辨"]
+          }
+        }
+      },
+      "abstainToken": "不确定",
+      "abstainTokens": ["不确定", "暖反光色温难辨"],
+      "observationValueRules": [
+        {"when": {"observation": "unknown"}, "abstain": true},
+        {"when": {"observation": "仅见反光或配件着色"}, "abstain": true},
+        {"when": {"observation": "粉金或暖光金属反光致金红粉铜色温难辨"}, "abstain": true},
+        {"when": {"observation": "主体连续低明度近黑底"}, "value": "黑色"},
+        {"when": {"observation": "主体稳定高明度白底无金属反射"}, "value": "白色"},
+        {"when": {"observation": "主体中性灰阶底"}, "value": "灰色"},
+        {"when": {"observation": "主体冷银金属底且反光外仍可辨"}, "value": "银色"},
+        {"when": {"observation": "主体稳定黄金调金属底"}, "value": "金色"},
+        {"when": {"observation": "主体蓝系底色连续"}, "value": "蓝色"},
+        {"when": {"observation": "主体绿系底色连续"}, "value": "绿色"},
+        {"when": {"observation": "主体红系底色连续"}, "value": "红色"},
+        {"when": {"observation": "主体浅粉调底色连续"}, "value": "粉色"},
+        {"when": {"observation": "主体紫系底色连续"}, "value": "紫色"},
+        {"when": {"observation": "主体黄系底色连续"}, "value": "黄色"},
+        {"when": {"observation": "主体橙系底色连续"}, "value": "橙色"},
+        {"when": {"observation": "主体棕褐底色连续"}, "value": "棕色"},
+        {"when": {"observation": "主体浅米暖中性底连续"}, "value": "米色"},
+        {"when": {"observation": "主体多种清晰色块并列或拼接"}, "value": "拼色"}
+      ]
+    },
+    "bag_style": {
+      "valueField": "bagStyle",
+      "visualSchema": {
+        "type": "object",
+        "properties": {
+          "bagStyle": {"type": "string", "enum": ["单肩包", "斜挎包", "手提包", "托特包", "双肩包", "手拿包", "钱包", "卡包", "公文包", "拉杆箱", "收纳箱", "不确定"]}
+        }
+      },
+      "abstainToken": "不确定",
+      "abstainTokens": ["不确定"],
+      "observationValueRules": [
+        {"when": {"observation": "unknown"}, "abstain": true},
+        {"when": {"observation": "只见单根背带方式不明"}, "abstain": true},
+        {"when": {"observation": "短肩带两端固定可腋下背"}, "value": "单肩包"},
+        {"when": {"observation": "长细肩带跨身连接明确"}, "value": "斜挎包"},
+        {"when": {"observation": "短提手与手提包身"}, "value": "手提包"},
+        {"when": {"observation": "大开口与双长提手宽袋身"}, "value": "托特包"},
+        {"when": {"observation": "双背带与背板连接明确"}, "value": "双肩包"},
+        {"when": {"observation": "手持结构或短腕带无长带"}, "value": "手拿包"},
+        {"when": {"observation": "钞票位或零钱主隔层"}, "value": "钱包"},
+        {"when": {"observation": "薄多卡位且无长钞位"}, "value": "卡包"},
+        {"when": {"observation": "方正文件隔层与提把"}, "value": "公文包"},
+        {"when": {"observation": "箱轮与伸缩拉杆"}, "value": "拉杆箱"},
+        {"when": {"observation": "有盖硬质储物箱体无拉杆"}, "value": "收纳箱"}
+      ]
+    },
+    "jewelry_style": {
+      "valueField": "jewelryStyle",
+      "visualSchema": {
+        "type": "object",
+        "properties": {"jewelryStyle": {"type": "string", "enum": ["项链", "吊坠", "耳环", "戒指", "手镯", "手链", "胸针", "不确定"]}}
+      },
+      "abstainToken": "不确定",
+      "abstainTokens": ["不确定"],
+      "observationValueRules": [
+        {"when": {"observation": "unknown"}, "abstain": true},
+        {"when": {"observation": "链与坠连接不清"}, "abstain": true},
+        {"when": {"observation": "颈部长度链与闭合连接"}, "value": "项链"},
+        {"when": {"observation": "独立坠体有穿环未连链"}, "value": "吊坠"},
+        {"when": {"observation": "耳针或耳夹结构"}, "value": "耳环"},
+        {"when": {"observation": "指圈及指部佩戴结构"}, "value": "戒指"},
+        {"when": {"observation": "腕部刚性环体"}, "value": "手镯"},
+        {"when": {"observation": "腕长柔性链与扣头"}, "value": "手链"},
+        {"when": {"observation": "背面别针与锁扣"}, "value": "胸针"}
+      ]
+    },
+    "gemstone": {
+      "valueField": "gemPresence",
+      "visualSchema": {"type": "object", "properties": {"gemPresence": {"type": "string", "enum": ["无", "不确定", "见石未明"]}}},
+      "abstainToken": "不确定",
+      "abstainTokens": ["不确定", "见石未明"],
+      "observationValueRules": [
+        {"when": {"observation": "unknown"}, "abstain": true},
+        {"when": {"observation": "见石未明或闪点珠边难辨"}, "abstain": true},
+        {"when": {"observation": "素面完整可查且所有镶嵌区均无石"}, "value": "无"}
+      ]
+    },
+    "apparel_style": {
+      "valueField": "apparelStyle",
+      "visualSchema": {
+        "type": "object",
+        "properties": {
+          "apparelStyle": {
+            "type": "string",
+            "enum": [
+              "T恤",
+              "Polo衫",
+              "衬衫",
+              "卫衣",
+              "针织衫",
+              "外套",
+              "大衣",
+              "羽绒服",
+              "斗篷",
+              "吊带背心",
+              "套装",
+              "连衣裙",
+              "半身裙",
+              "短裤",
+              "长裤",
+              "连体裤",
+              "文胸",
+              "袜子",
+              "不确定"
+            ]
+          }
+        }
+      },
+      "abstainToken": "不确定",
+      "abstainTokens": ["不确定"],
+      "observationValueRules": [
+        {"when": {"observation": "unknown"}, "abstain": true},
+        {"when": {"observation": "搭配叠穿主体不明"}, "abstain": true},
+        {"when": {"observation": "无门襟短袖圆领上衣"}, "value": "T恤"},
+        {"when": {"observation": "翻领与短纽扣门襟"}, "value": "Polo衫"},
+        {"when": {"observation": "衬领与通长扣襟"}, "value": "衬衫"},
+        {"when": {"observation": "套头绒面罗纹袖口下摆"}, "value": "卫衣"},
+        {"when": {"observation": "可见针织线圈上装"}, "value": "针织衫"},
+        {"when": {"observation": "独立外穿层与前开襟或马甲结构"}, "value": "外套"},
+        {"when": {"observation": "长衣摆厚外穿层翻领"}, "value": "大衣"},
+        {"when": {"observation": "蓬松分仓绗缝防寒外层"}, "value": "羽绒服"},
+        {"when": {"observation": "无独立袖筒披覆肩背"}, "value": "斗篷"},
+        {"when": {"observation": "细肩带或贴身无袖打底"}, "value": "吊带背心"},
+        {"when": {"observation": "同售成套上下装结构明确"}, "value": "套装"},
+        {"when": {"observation": "上身与裙摆连成一体"}, "value": "连衣裙"},
+        {"when": {"observation": "腰头独立下接裙摆"}, "value": "半身裙"},
+        {"when": {"observation": "独立腰头短分腿"}, "value": "短裤"},
+        {"when": {"observation": "独立腰头长分腿"}, "value": "长裤"},
+        {"when": {"observation": "上身与分腿裤连为一体"}, "value": "连体裤"},
+        {"when": {"observation": "罩杯与胸围承托结构"}, "value": "文胸"},
+        {"when": {"observation": "包脚针织筒或连足袜裤"}, "value": "袜子"}
+      ]
+    },
+    "shoe_style": {
+      "valueField": "shoeStyle",
+      "visualSchema": {
+        "type": "object",
+        "properties": {"shoeStyle": {"type": "string", "enum": ["单鞋", "运动鞋", "板鞋", "高跟鞋", "凉鞋", "拖鞋", "靴子", "不确定"]}}
+      },
+      "abstainToken": "不确定",
+      "abstainTokens": ["不确定"],
+      "observationValueRules": [
+        {"when": {"observation": "unknown"}, "abstain": true},
+        {"when": {"observation": "运动与滑板结构难分"}, "abstain": true},
+        {"when": {"observation": "浅口或便鞋鞋面且无运动底"}, "value": "单鞋"},
+        {"when": {"observation": "运动缓震底及包覆支撑结构"}, "value": "运动鞋"},
+        {"when": {"observation": "滑板平底围边和复古系带鞋面"}, "value": "板鞋"},
+        {"when": {"observation": "明显抬高的独立鞋跟"}, "value": "高跟鞋"},
+        {"when": {"observation": "露趾与固定后带"}, "value": "凉鞋"},
+        {"when": {"observation": "后跟敞开拖穿结构"}, "value": "拖鞋"},
+        {"when": {"observation": "包踝以上靴筒"}, "value": "靴子"}
+      ]
+    },
+    "accessory_style": {
+      "valueField": "accessoryStyle",
+      "visualSchema": {
+        "type": "object",
+        "properties": {"accessoryStyle": {"type": "string", "enum": ["围巾", "丝巾扣", "眼镜", "腰带", "帽子", "领带", "笔", "包挂件", "不确定"]}}
+      },
+      "abstainToken": "不确定",
+      "abstainTokens": ["不确定"],
+      "observationValueRules": [
+        {"when": {"observation": "unknown"}, "abstain": true},
+        {"when": {"observation": "只见搭配物或扣环用途不明"}, "abstain": true},
+        {"when": {"observation": "可围裹长布或披肩"}, "value": "围巾"},
+        {"when": {"observation": "穿绕织物的小扣环用途明确"}, "value": "丝巾扣"},
+        {"when": {"observation": "双镜框与镜腿"}, "value": "眼镜"},
+        {"when": {"observation": "腰带带身与带扣"}, "value": "腰带"},
+        {"when": {"observation": "帽冠和帽口结构"}, "value": "帽子"},
+        {"when": {"observation": "收窄系结的领部饰带"}, "value": "领带"},
+        {"when": {"observation": "书写尖与笔杆笔夹"}, "value": "笔"},
+        {"when": {"observation": "带悬挂连接的小挂饰"}, "value": "包挂件"}
+      ]
+    }
+  },
+  "branchImageConfigs": {
+    "腕表": {
+      "strap_material": {
+        "part": "strap",
+        "targetRegion": "strap",
+        "regionDescription": "watch strap or metal bracelet band attached to the watch case",
+        "contrastBoundary": "只看连接在表壳双表耳上的腕部带身；橡胶硅胶压纹胶带、织物帆布尼龙带与怀表提环挂链或孤立带均须显式弃权；混材涂层反光不清弃权，禁推钢号皮种。",
+        "visualPrompt": "只看连接在表壳双表耳上的腕部带身：仅双表耳相连金属链节与活动接合明确选「金属」，仅双表耳相连真皮皮面与分层切边同时明确且非模压胶带选「皮革」（禁猜钢号/成色/皮种）；橡胶、硅胶、压纹胶带或织物、帆布、尼龙带一律选对应观察与「橡胶或织物带纹理难辨」弃权；怀表提环挂链或无双表耳连接的孤立替换带一律选「怀表挂链或非表耳腕带」弃权；其余反光遮挡不清选「不确定」弃权。",
+        "textEvidence": {
+          "labels": ["带身材质", "表带材料", "表链材料", "表链"],
+          "patterns": [
+            "(?:表带|表链|带身)(?:采用|材质|为|是|用|[:： ])+([\\w]+)",
+            "(钢带|皮带|胶带|织带|链带|帆布带|尼龙带|硅胶带|橡胶带|金属链节)",
+            "([\\w]{1,8}(?:皮|胶|钢|金|革|布|织|纤维|陶瓷|合金|树脂|硅|尼龙|绒|材质|橡胶|金属|织物))(?:表带|表链|带身|带)",
+            "(?:表带|表链)([\\w]{0,8}(?:革|皮|钢|胶|金属|织物|织带|陶瓷|尼龙|合金))",
+            "(?:^|[\\s,;])((?![\\w]*色)(?!腕表|手表|附赠|可拆卸|替换)[\\w]{2,8})(?:表带|表链)"
+          ],
+          "otherParts": ["表壳|机芯|表圈|表扣|表冠|带扣"],
+          "notApplicable": ["无表带|不含表带|没有表带|无带款"]
+        }
+      }
+    },
+    "箱包": {
+      "color": {
+        "part": "bag_body",
+        "targetRegion": "main_body",
+        "regionDescription": "primary body of the product excluding background, model skin, and small hardware",
+        "contrastBoundary": "仅包身外层，排除链扣、内衬、吊牌、包挂和背景；粉金或暖光金属反光色温难辨弃权。",
+        "visualPrompt": "依据主体底色与分布在15标准色中判定（不含玫瑰金色），清晰多色拼接才可判拼色；粉金或暖光金属反光色温难辨选「暖反光色温难辨」弃权。",
+        "textEvidence": {
+          "labels": ["主色", "主体颜色", "外层颜色", "包身颜色", "包身色"],
+          "patterns": ["(?<!颜)(?<!主)(?<!配)([\\w]{1,8}色)(?!号)", "包身[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))"],
+          "otherParts": ["(?:五金|内衬|内里|里料|包扣|扣件|拉链头?|吊牌|包挂|链条|锁扣|金属件|肩带)(?:颜色|色系|色)?"]
+        }
+      },
+      "bag_style": {
+        "part": "bag_body",
+        "targetRegion": "whole_bag",
+        "regionDescription": "entire bag silhouette including handles, straps, or suitcase wheels",
+        "contrastBoundary": "看轮廓、提手、带长及连接、轮杆与隔层。闭合外观不能推容量，携带方式不明弃权。",
+        "visualPrompt": "仅依据可见结构与观察枚举判定，区分线索不足须弃权。",
+        "textEvidence": {"labels": ["款型", "款式类型"], "patterns": ["(?:款式|款型|品类|类别|包型|鞋款)[:： ]+([\\w]+)"], "ignoreValues": ["箱包|包袋|包"]}
+      }
+    },
+    "首饰/饰品": {
+      "jewelry_style": {
+        "part": "jewelry_body",
+        "targetRegion": "whole_jewelry",
+        "regionDescription": "entire jewelry piece",
+        "contrastBoundary": "看佩戴、闭合、耳针、链坠连接。戒与镯、手链与项链、单坠与带链不明弃权。",
+        "visualPrompt": "仅依据可见结构与观察枚举判定，区分线索不足须弃权。",
+        "textEvidence": {"labels": ["款型", "款式类型"], "patterns": ["(?:款式|款型|品类|类别|包型|鞋款)[:： ]+([\\w]+)"], "ignoreValues": ["首饰|饰品|珠宝"]}
+      },
+      "gemstone": {
+        "part": "jewelry_body",
+        "targetRegion": "whole_jewelry",
+        "regionDescription": "jewelry surface and gemstone setting area",
+        "contrastBoundary": "全部可能镶嵌区域清楚才可判无。见石未明须弃权，闪点、珠边、车花难辨选不确定。",
+        "visualPrompt": "R2.2看图只判有无宝石镶嵌：明确素金/光面无石选「无」；看到镶嵌宝石但文本未写明矿物种名称时必须选「见石未明」弃权（严禁看图猜钻石！）；遮挡看不清选「不确定」弃权。",
+        "textEvidence": {
+          "labels": ["镶石", "镶嵌宝石", "宝石名称"],
+          "patterns": ["(镶嵌|镶有|镶石|有石|见石|有钻|配石|主石|宝石|镶钻|钻石|珍珠|水晶|玉石|翡翠|玛瑙|锆石|蓝宝|红宝|祖母绿|[\\w]{1,5}宝石)"],
+          "negative": ["无石|无宝石|无钻|无镶嵌|不镶嵌|素圈|素金|光面无钻|未镶嵌"]
+        }
+      }
+    },
+    "服装": {
+      "color": {
+        "part": "garment",
+        "targetRegion": "main_body",
+        "regionDescription": "primary garment body excluding background and model skin",
+        "contrastBoundary": "仅所售衣物主体，排除肌肤、内搭、其他衣物和背景；粉金或暖光金属反光色温难辨弃权。",
+        "visualPrompt": "依据主体底色与分布在15标准色中判定（不含玫瑰金色），清晰多色拼接才可判拼色；暖光反光致色温难辨选「暖反光色温难辨」弃权。",
+        "textEvidence": {
+          "labels": ["主色", "主体颜色", "外层颜色", "衣身颜色", "衣身色"],
+          "patterns": ["(?<!颜)(?<!主)(?<!配)([\\w]{1,8}色)(?!号)", "衣身[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))"],
+          "otherParts": ["(?:纽扣|拉链|内衬|内搭|里料|滚边|织带|缝线|条纹)(?:颜色|色系|色)?"]
+        }
+      },
+      "apparel_style": {
+        "part": "garment",
+        "targetRegion": "garment",
+        "regionDescription": "primary garment item excluding model and background",
+        "contrastBoundary": "看领口袖形、下摆、上下连接和同售关系。模特造型不能证明套装。",
+        "visualPrompt": "仅依据可见结构与观察枚举判定，区分线索不足须弃权。",
+        "textEvidence": {"labels": ["款型", "款式类型"], "patterns": ["(?:款式|款型|品类|类别|包型|鞋款)[:： ]+([\\w]+)"], "ignoreValues": ["衣服|服装|成衣"]}
+      }
+    },
+    "鞋靴": {
+      "color": {
+        "part": "shoe",
+        "targetRegion": "main_body",
+        "regionDescription": "primary shoe upper body excluding sole, background, and small stripes",
+        "contrastBoundary": "仅看鞋面主体，排除鞋底、细滚边、饰条、扣带附饰、鞋盒与背景，勿混算成拼色；粉金或暖光反光及异色鞋底/细饰边难切分时弃权，多配色不明弃权。",
+        "visualPrompt": "仅依鞋面主体底色在15标准色中判定（不含玫瑰金色）：鞋面主体单一颜色清晰可辨时选对应单色观察；仅鞋面主体成片明确拼接多色选「拼色」；若异色鞋底、滚边或细饰条干扰难以切分单色与拼色须选「鞋底或细饰边异色」弃权，严禁混算为「拼色」；暖光反光难辨选「暖反光色温难辨」，其余遮挡偏色选「不确定」。",
+        "abstainTokens": ["不确定", "暖反光色温难辨", "鞋底或细饰边异色"],
+        "visualSchema": {
+          "type": "object",
+          "properties": {
+            "primaryColor": {
+              "type": "string",
+              "enum": [
+                "黑色", "白色", "灰色", "银色", "金色", "蓝色", "绿色", "红色",
+                "粉色", "紫色", "黄色", "橙色", "棕色", "米色", "拼色",
+                "不确定", "暖反光色温难辨", "鞋底或细饰边异色"
+              ]
+            }
+          }
+        },
+        "observationValueRules": [
+          {"when": {"observation": "unknown"}, "abstain": true},
+          {"when": {"observation": "仅见反光或配件着色"}, "abstain": true},
+          {"when": {"observation": "粉金或暖光金属反光致金红粉铜色温难辨"}, "abstain": true},
+          {"when": {"observation": "单色鞋面配异色鞋底或细饰边易混拼色"}, "abstain": true},
+          {"when": {"observation": "主体连续低明度近黑底"}, "value": "黑色"},
+          {"when": {"observation": "主体稳定高明度白底无金属反射"}, "value": "白色"},
+          {"when": {"observation": "主体中性灰阶底"}, "value": "灰色"},
+          {"when": {"observation": "主体冷银金属底且反光外仍可辨"}, "value": "银色"},
+          {"when": {"observation": "主体稳定黄金调金属底"}, "value": "金色"},
+          {"when": {"observation": "主体蓝系底色连续"}, "value": "蓝色"},
+          {"when": {"observation": "主体绿系底色连续"}, "value": "绿色"},
+          {"when": {"observation": "主体红系底色连续"}, "value": "红色"},
+          {"when": {"observation": "主体浅粉调底色连续"}, "value": "粉色"},
+          {"when": {"observation": "主体紫系底色连续"}, "value": "紫色"},
+          {"when": {"observation": "主体黄系底色连续"}, "value": "黄色"},
+          {"when": {"observation": "主体橙系底色连续"}, "value": "橙色"},
+          {"when": {"observation": "主体棕褐底色连续"}, "value": "棕色"},
+          {"when": {"observation": "主体浅米暖中性底连续"}, "value": "米色"},
+          {"when": {"observation": "主体多种清晰色块并列或拼接"}, "value": "拼色"}
+        ],
+        "textEvidence": {
+          "labels": ["主色", "主体颜色", "外层颜色", "鞋面颜色", "鞋面色"],
+          "patterns": ["(?<!颜)(?<!主)(?<!配)([\\w]{1,8}色)(?!号)", "鞋面[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))"],
+          "otherParts": ["(?:鞋底|外底|大底|内底|鞋带|鞋跟|后跟|饰条|鞋盒|鞋尾|内衬)(?:颜色|色系|色)?"]
+        }
+      },
+      "shoe_style": {
+        "part": "shoe",
+        "targetRegion": "whole_shoe",
+        "regionDescription": "entire shoe silhouette",
+        "contrastBoundary": "看鞋帮、开口、跟、底和系合。排除鞋盒，泛称或板鞋与运动鞋难分弃权。",
+        "visualPrompt": "仅依据可见结构与观察枚举判定，区分线索不足须弃权。",
+        "textEvidence": {
+          "labels": ["款型", "款式类型"],
+          "patterns": ["(?:款式|款型|品类|类别|包型|鞋款)[:： ]+([\\w]+)"],
+          "ignoreValues": ["(?:生活)?休闲鞋|休闲|鞋|鞋子|鞋靴"]
+        }
+      }
+    },
+    "配饰": {
+      "color": {
+        "part": "accessory_body",
+        "targetRegion": "main_body",
+        "regionDescription": "primary body of the product excluding background, model skin, and small hardware",
+        "contrastBoundary": "仅所售配饰，眼镜只看镜框，排除镜片、搭配衣物与宿主物；粉金或暖光金属反光色温难辨弃权。",
+        "visualPrompt": "依据主体底色与分布在15标准色中判定（不含玫瑰金色），清晰多色拼接才可判拼色；粉金或暖光金属反光色温难辨选「暖反光色温难辨」弃权。",
+        "textEvidence": {
+          "labels": ["主色", "主体颜色", "外层颜色", "镜框颜色", "镜框色"],
+          "patterns": ["(?<!颜)(?<!主)(?<!配)([\\w]{1,8}色)(?!号)", "镜框[:： ]*((?:[\\u4e00-\\u9fffA-Za-z]{1,8}色|[红橙黄绿青蓝紫黑白灰金银粉棕]|拼色))"],
+          "otherParts": ["(?:镜片|镜面|镜腿|吊牌|内衬)(?:颜色|色系|色)?"]
+        }
+      },
+      "accessory_style": {
+        "part": "accessory_body",
+        "targetRegion": "whole_accessory",
+        "regionDescription": "entire accessory item",
+        "contrastBoundary": "看包裹、框架、扣环、笔夹或悬挂结构。排除宿主，扣环用途不明弃权。",
+        "visualPrompt": "仅依据可见结构与观察枚举判定，区分线索不足须弃权。",
+        "textEvidence": {"labels": ["款型", "款式类型"], "patterns": ["(?:款式|款型|品类|类别|包型|鞋款)[:： ]+([\\w]+)"], "ignoreValues": ["配饰|配件"]}
+      }
+    }
+  }
+}

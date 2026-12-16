@@ -1,0 +1,9 @@
+{
+  "name": "非主品类",
+  "routeAttrCode": "category",
+  "routeCanonicalName": "非主品类",
+  "sortOrder": 99,
+  "terminal": true,
+  "disabledAttrCodes": ["brand", "series", "model_code", "color", "material"],
+  "attributes": []
+}

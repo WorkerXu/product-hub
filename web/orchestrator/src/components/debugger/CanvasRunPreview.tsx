@@ -5,6 +5,7 @@ import { Expand, Grip, LoaderCircle, Minus, Monitor } from "lucide-react";
 import { StudioButton } from "@/components/ui/StudioButton";
 import { useI18n, t } from "@/i18n";
 import { isAgentEditing, useWorkflowStore } from "@/store/useWorkflowStore";
+import { csrfFetch } from "@desktop/csrfClient";
 
 const GUTTER = 8;
 const MIN_WIDTH = 168;
@@ -91,7 +92,7 @@ export function CanvasRunPreview({ workspace, suppressed }: {
       if (controller.signal.aborted) return;
       const lastFrame = useWorkflowStore.getState().liveFrameBase64;
       try {
-        const response = await fetch(`/api/actuator/sessions/${sessionId}/screenshot?live=true`, {
+        const response = await csrfFetch(`/api/actuator/sessions/${sessionId}/screenshot?live=true`, {
           cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]),
         });
         if (response.ok && !controller.signal.aborted) {

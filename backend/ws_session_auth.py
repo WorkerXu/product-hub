@@ -145,6 +145,9 @@ class WsSessionCookieManager:
                     pass
         return bytes.fromhex(secret_hex)
 
+    def derive_csrf_key(self) -> bytes:
+        return hmac.digest(self._secret, b"product-hub/csrf/v1", "sha256")
+
     def _sign(self, payload: str) -> str:
         digest = hmac.new(self._secret, payload.encode("ascii"), hashlib.sha256).digest()
         return _b64url_encode(digest)
@@ -161,7 +164,7 @@ class WsSessionCookieManager:
         return f"{payload}.{sig}"
 
     def verify_token(self, token: str | None, *, now: float | None = None) -> tuple[str, int] | None:
-        if not token or len(token) > 512:
+        if not token or not token.isascii() or len(token) > 512:
             return None
         parts = token.split(".")
         if len(parts) != 4 or parts[0] != "v1":

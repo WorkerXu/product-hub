@@ -1,0 +1,1026 @@
+{
+  "name": "腕表",
+  "routeAttrCode": "category",
+  "routeCanonicalName": "腕表",
+  "sortOrder": 10,
+  "terminal": false,
+  "disabledAttrCodes": ["color", "material"],
+  "attributes": [
+    {
+      "code": "sex",
+      "label": "适用人群",
+      "description": "腕表适用性别（男表/女表/中性表）",
+      "extractionHint": "提取适用性别（如男士/男表/男款、女士/女表/女款、中性/男女通用；无依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 100,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["sex"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "nestedKeyAliases": ["适用人群", "适用性别", "性别"],
+        "rejectDigits": true,
+        "valueMap": {
+          "男士": "男表",
+          "男": "男表",
+          "男款": "男表",
+          "男性": "男表",
+          "男表": "男表",
+          "女士": "女表",
+          "女": "女表",
+          "女款": "女表",
+          "女性": "女表",
+          "女表": "女表",
+          "中性": "中性表",
+          "中性款": "中性表",
+          "中性表": "中性表",
+          "男女通用": "中性表",
+          "男女同款": "中性表",
+          "情侣款": "中性表"
+        }
+      }
+    },
+    {
+      "code": "movement_type",
+      "label": "机芯类型",
+      "description": "机芯驱动原理类型（保留自动机械/手动机械/机械等具体粒度）",
+      "extractionHint": "仅提取机芯驱动类型（如自动机械、手动机械、机械、石英、光动能、太阳能、Spring Drive、智能机芯；「手动上链」规范为「手动机械」，「自动上链」规范为「自动机械」；原文只写「机械」时不得脑补为自动或手动；绝不填机芯编号）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 110,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["movement_type"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "specific"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["机芯类型", "机芯"],
+        "rejectDigits": true,
+        "coarseValues": ["机械", "机械表", "机械机芯"],
+        "refinementFamilies": {
+          "机械": ["自动机械", "手动机械", "自动上链", "手动上链"]
+        },
+        "valueMap": {
+          "自动机械": "自动机械",
+          "自动机械机芯": "自动机械",
+          "自动上链": "自动机械",
+          "自动上链机械": "自动机械",
+          "自动上弦": "自动机械",
+          "机械自动": "自动机械",
+          "自动": "自动机械",
+          "手动机械": "手动机械",
+          "手动机械机芯": "手动机械",
+          "手动上链": "手动机械",
+          "手动上链机械": "手动机械",
+          "手动上弦": "手动机械",
+          "机械手动": "手动机械",
+          "手动": "手动机械",
+          "机械": "机械",
+          "机械机芯": "机械",
+          "石英": "石英",
+          "石英机芯": "石英",
+          "石英表": "石英",
+          "电子石英": "石英",
+          "光动能": "光动能",
+          "太阳能": "太阳能",
+          "太阳能机芯": "太阳能",
+          "人动电能": "人动电能",
+          "电波": "电波",
+          "电子": "电子",
+          "智能": "智能表",
+          "智能机芯": "智能表",
+          "智能表": "智能表",
+          "Spring Drive": "Spring Drive"
+        }
+      }
+    },
+    {
+      "code": "movement_model",
+      "label": "机芯型号",
+      "description": "机芯具体编号（仅文本/结构化抽取，禁止看图）",
+      "extractionHint": "依据 R4.5 提取机芯具体型号编号（优先从机芯型号或包含编号的机芯类型字段提取；去掉 Cal./Cal/Calibre/机芯型号前缀、英分号及品牌中文前缀，保留完整编号，如虚构例 Cal.9001->9001、分数规格如 10 1/2'''->10 1/2 或带字母数字后缀的完整编号，绝不填自动机械/石英等类型词或整表型号）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 120,
+      "valueType": "identifier",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "exact_dict",
+      "extractionStrategy": "exact_code",
+      "sourceFieldHints": ["movement_model"],
+      "groupingConfig": {
+        "archetype": "code",
+        "granularity": "identifier"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "textOnly": true,
+        "nestedKeyAliases": ["机芯型号", "机芯编号", "机芯类型"],
+        "preReplaceRegexes": [
+          {"pattern": "(\\d)½", "replacement": "\\1 1/2"},
+          {"pattern": "½", "replacement": "1/2"},
+          {"pattern": "(\\d)¼", "replacement": "\\1 1/4"},
+          {"pattern": "¼", "replacement": "1/4"},
+          {"pattern": "(\\d)¾", "replacement": "\\1 3/4"},
+          {"pattern": "¾", "replacement": "3/4"},
+          {"pattern": "(\\d)⅓", "replacement": "\\1 1/3"},
+          {"pattern": "(\\d)⅔", "replacement": "\\1 2/3"}
+        ],
+        "replaceRegexes": [
+          {"pattern": "⁄", "replacement": "/"},
+          {"pattern": "[′″‴'’‘`´]+", "replacement": ""}
+        ],
+        "stripLeadingCjkPrefix": true,
+        "stripTrailingCjkSuffixes": [
+          "自动上链机械机芯", "手动上链机械机芯", "自动机械机芯", "手动机械机芯",
+          "同轴至臻天文台机芯", "同轴机芯", "机械机芯", "石英机芯", "型机芯", "机芯", "型"
+        ],
+        "stripPrefixPatterns": [
+          "^(?:Cal(?:ibre|iber)?\\.?\\s+|Cal\\.\\s*|机芯型号[:：\\s]*|机芯编号[:：\\s]*|机芯[:：\\s]*)"
+        ],
+        "stripPrefixes": ["Cal.", "CAL.", "Calibre", "Caliber", "机芯型号", "机芯编号", "机芯"],
+        "openStripPrefixRegex": "^(?:calibre|caliber|cal\\.|cal(?=\\s)|机芯型号)[\\s:.]*",
+        "requirePartContextPatterns": ["(?:Cal(?:ibre|iber)?\\b|机芯)"],
+        "partContextWindowChars": 24,
+        "rejectMatchesAttr": ["model_code", "series", "brand"],
+        "rejectMatchesAttrAllSources": true,
+        "rejectSubstringOfAttr": ["model_code"],
+        "rejectSubstringMinLen": 4,
+        "rejectExactValues": ["QUARTZ", "AUTOMATIC", "MANUAL", "MECHANICAL", "SOLAR", "KINETIC", "AUTO", "NONE", "NULL", "NA", "UNKNOWN"],
+        "rejectPatterns": [
+          "^\\d+(?:\\.\\d+)?\\s*(?:MM|CM|M|IN|INCH|英寸|寸|H|HR|HRS|小时|ATM|BAR|米|毫米|厘米|G|克|CT|克拉)$",
+          "^\\d+(?:\\.\\d+)?\\s*[xX×*]\\s*\\d+(?:\\.\\d+)?"
+        ],
+        "rejectPatternsTextOnly": [
+          "^(?:19|20)\\d{2}$"
+        ],
+        "minLen": 1,
+        "maxLen": 40,
+        "uppercase": true,
+        "stripSpaces": false,
+        "rejectCjk": true,
+        "requireDigit": true,
+        "allowAlphaWhenStructured": true,
+        "allowAlphaWhenStructuredMinLen": 2
+      }
+    },
+    {
+      "code": "case_diameter_mm",
+      "label": "表径",
+      "description": "表壳直径或异形表径（毫米，仅文本/结构化抽取，多轴按原文书写顺序保留）",
+      "extractionHint": "依据 R7.1、R7.2 提取表壳直径或异形表径的数值及明确长度单位（如 <数值>mm 或异形 <数值>×<数值>mm；异形表必须保留两个维度并用×连接且严格按原文书写顺序输出，不做排序或重排；无明确单位或无依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 130,
+      "valueType": "numeric",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "none",
+      "extractionStrategy": "raw_only",
+      "sourceFieldHints": ["case_diameter_raw"],
+      "groupingConfig": {
+        "archetype": "measure",
+        "granularity": "measure"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "textOnly": true,
+        "nestedKeyAliases": ["表径", "表壳直径", "表盘直径", "尺寸"],
+        "measureKind": "multi_axis",
+        "minAxes": 1,
+        "maxAxes": 2,
+        "axisOrder": ["width", "length"],
+        "axisLabels": {
+          "width": ["宽", "宽度", "表宽", "W", "w"],
+          "length": ["长", "长度", "表长", "高", "高度", "L", "l", "H", "h"]
+        },
+        "preserveSourceAxisOrder": true,
+        "preserveUnlabeledOrder": true,
+        "takeLeadingAxesWhenTriple": true,
+        "axisJoiner": "×",
+        "targetUnit": "mm",
+        "requireUnit": true,
+        "unitConversions": {
+          "mm": "1",
+          "毫米": "1",
+          "cm": "10",
+          "厘米": "10"
+        },
+        "minValue": 12,
+        "maxValue": 75,
+        "maxDecimals": 2
+      }
+    },
+    {
+      "code": "case_thickness_mm",
+      "label": "表壳厚度",
+      "description": "表壳厚度（毫米，仅文本/结构化抽取）",
+      "extractionHint": "依据 R7.1 提取表壳厚度数值及明确长度单位（如 <数值>mm，必须有明确单位，无依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 140,
+      "valueType": "numeric",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "none",
+      "extractionStrategy": "raw_only",
+      "sourceFieldHints": ["case_thickness_raw"],
+      "groupingConfig": {
+        "archetype": "measure",
+        "granularity": "measure"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "textOnly": true,
+        "nestedKeyAliases": ["表壳厚度", "厚度"],
+        "measureKind": "scalar",
+        "targetUnit": "mm",
+        "requireUnit": true,
+        "unitConversions": {
+          "mm": "1",
+          "毫米": "1",
+          "cm": "10",
+          "厘米": "10"
+        },
+        "minValue": 2,
+        "maxValue": 30,
+        "maxDecimals": 2
+      }
+    },
+    {
+      "code": "case_material",
+      "label": "表壳材质",
+      "description": "表壳最具体材质规格（保留牌号/成色/涂层/工艺/镶嵌/专属名/双材质组合）",
+      "extractionHint": "依据 R4.2 提取表壳最具体的材质规格（如 316L精钢、904L精钢、精钢镀金、18K玫瑰金镶钻、950铂金镶钻、黄金钢间金、5级钛金属、陶瓷）；必须完整保留原文的牌号、成色、涂层、工艺与镶嵌等限定修饰，严禁去掉镶钻或上位塌缩（仅去掉末尾纯部件词「表壳」）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 150,
+      "valueType": "composite",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["case_material"],
+      "groupingConfig": {
+        "archetype": "composite",
+        "granularity": "specific"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["表壳材质", "表壳"],
+        "cpuRefineFromFields": ["title", "sku_name"],
+        "refineViaLexiconHierarchy": true,
+        "stripSuffixes": ["表壳"],
+        "extendAttachedModifiers": ["镶钻", "带钻", "满钻", "镀金", "镀玫瑰金", "镀银", "镀钯", "PVD涂层", "PVD镀金"],
+        "extendStopFollows": ["表盘", "盘", "表带", "表链", "表扣"],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "stripParentheticals": true,
+          "preNormalizePatterns": [
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:黄金|黄K金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K黄金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)黄\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K黄金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:白金|白K金|K白金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K白金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)白\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K白金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:玫瑰金|玫瑰K金|粉红金|红金)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)", "replacement": "18K玫瑰金"},
+            {"pattern": "(?<!镀)(?<!包)(?<!仿)(?:玫瑰|粉红|红)\\s*(?:18\\s*[kK]|(?:Au|AU|G)?750)\\s*金?", "replacement": "18K玫瑰金"}
+          ],
+          "secondaryPartPatterns": ["表带", "表链", "表圈", "外圈", "表扣", "表镜", "表底", "表冠", "衬里", "内衬"],
+          "stripNoisePatterns": [
+            "经?缎面(?:和|与)?抛光处理", "全?抛光处理", "拉丝处理", "喷砂处理", "磨砂处理",
+            "缎面润饰", "抛光润饰", "润饰$", "处理$", "表壳$"
+          ],
+          "compositePairRules": [
+            {"groupAConceptIds": ["mat_stainless_steel"], "groupBConceptIds": ["mat_18k_rose_gold", "mat_rose_gold_generic"], "targetConceptId": "mat_steel_rose_gold_two_tone"},
+            {"groupAConceptIds": ["mat_stainless_steel"], "groupBConceptIds": ["mat_18k_yellow_gold", "mat_yellow_gold_generic"], "targetConceptId": "mat_steel_yellow_gold_two_tone"},
+            {"groupAConceptIds": ["mat_stainless_steel"], "groupBConceptIds": ["mat_18k_white_gold", "mat_white_gold_generic"], "targetConceptId": "mat_steel_white_gold_two_tone"},
+            {"groupAConceptIds": ["mat_316l_steel"], "requirePattern": "间金", "targetConceptId": "mat_316l_steel_two_tone"},
+            {"groupAConceptIds": ["mat_stainless_steel"], "requirePattern": "间金", "targetConceptId": "mat_steel_two_tone"}
+          ],
+          "compositeFeatureRules": [
+            {"pattern": "镶(?:嵌|有)?\\d*[^,，;；]*钻|密镶钻|满钻|带钻|搭配钻石", "childLabelPatterns": ["镶钻$"], "fallbackConceptId": "mat_diamond_set"},
+            {"pattern": "DLC.*黑|黑.*DLC", "childLabelPatterns": ["DLC镀黑$"]},
+            {"pattern": "PVD.*黑|黑.*PVD", "childLabelPatterns": ["PVD镀黑$"]},
+            {"pattern": "镀玫瑰金|PVD玫瑰金", "childLabelPatterns": ["镀玫瑰金$"]},
+            {"pattern": "镀香槟金|镀香槟色", "childLabelPatterns": ["镀香槟金$"]},
+            {"pattern": "镀金|PVD金|黄色PVD", "childLabelPatterns": ["镀金$"]}
+          ],
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "preferMostSpecificAmongRelated": true
+        },
+        "coarseValues": ["钢", "精钢", "不锈钢", "金", "K金", "18K金", "白金", "黄金", "玫瑰金", "钛", "陶瓷", "铂金"],
+        "refinementFamilies": {
+          "钢": ["精钢", "不锈钢", "316L精钢", "316L不锈钢", "904L精钢", "904L不锈钢", "精钢镀金", "精钢镶钻", "精钢-18K黄金", "精钢-18K玫瑰金"],
+          "精钢": ["316L精钢", "316L不锈钢", "904L精钢", "904L不锈钢", "精钢镀金", "精钢镶钻", "精钢-18K黄金", "精钢-18K玫瑰金", "精钢PVD"],
+          "不锈钢": ["316L不锈钢", "316L精钢", "904L不锈钢", "904L精钢", "精钢镀金", "不锈钢镀金", "不锈钢镶钻"],
+          "金": ["18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K金", "黄金", "白金", "玫瑰金", "红金"],
+          "K金": ["18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K金", "14K黄金", "14K玫瑰金"],
+          "18K金": ["18K黄金", "18K白金", "18K玫瑰金", "18K红金", "18K玫瑰金镶钻", "18K白金镶钻", "18K黄金镶钻"],
+          "白金": ["18K白金", "18K白金镶钻", "白金镶钻"],
+          "黄金": ["18K黄金", "18K黄金镶钻", "黄金镶钻"],
+          "玫瑰金": ["18K玫瑰金", "18K玫瑰金镶钻", "玫瑰金镶钻"],
+          "钛": ["钛金属", "钛合金", "5级钛金属", "2级钛金属"],
+          "陶瓷": ["精密陶瓷", "高科技陶瓷", "抛光陶瓷"],
+          "铂金": ["950铂金", "Pt950铂金", "Pt950", "950铂金镶钻"]
+        }
+      }
+    },
+    {
+      "code": "bezel_material",
+      "label": "表圈材质",
+      "description": "表圈最具体材质规格（保留工艺、镶嵌与涂层限定）",
+      "extractionHint": "提取表圈最具体的材质与限定修饰（如 18K白金镶钻、精钢镶钻、陶瓷、316L精钢、950铂金）；严格部件隔离：仅当原文/字段明确描述表圈/外圈/字圈材质时才提取，严禁把仅描述整表或表壳的材质复制到表圈材质！无表圈依据时必须输出 null。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 160,
+      "valueType": "composite",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["bezel_material"],
+      "groupingConfig": {
+        "archetype": "composite",
+        "granularity": "specific"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["表圈材质", "表圈", "外圈材质"],
+        "requirePartContextPatterns": ["表圈", "外圈", "字圈", "圈口", "bezel"],
+        "requirePartFieldPatterns": ["bezel", "表圈", "外圈"],
+        "partContextWindowChars": 16,
+        "stripSuffixes": ["表圈", "外圈", "字圈"],
+        "extendAttachedModifiers": ["镶钻", "带钻", "满钻", "镀金", "镀玫瑰金", "镀银", "镀钯", "PVD涂层", "PVD镀金"],
+        "extendStopFollows": ["表盘", "盘", "表带", "表链", "表扣"],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "stripParentheticals": true,
+          "stripNoisePatterns": [
+            "经?缎面(?:和|与)?抛光处理", "全?抛光处理", "拉丝处理", "喷砂处理", "磨砂处理",
+            "三角坑纹外圈", "测速外圈", "单向旋转", "双向旋转", "字圈$", "外圈$", "表圈$", "润饰$", "处理$"
+          ],
+          "compositePairRules": [
+            {"groupAConceptIds": ["mat_stainless_steel"], "groupBConceptIds": ["mat_18k_rose_gold", "mat_rose_gold_generic"], "targetConceptId": "mat_steel_rose_gold_two_tone"},
+            {"groupAConceptIds": ["mat_stainless_steel"], "groupBConceptIds": ["mat_18k_yellow_gold", "mat_yellow_gold_generic"], "targetConceptId": "mat_steel_yellow_gold_two_tone"},
+            {"groupAConceptIds": ["mat_stainless_steel"], "groupBConceptIds": ["mat_18k_white_gold", "mat_white_gold_generic"], "targetConceptId": "mat_steel_white_gold_two_tone"},
+            {"groupAConceptIds": ["mat_stainless_steel"], "requirePattern": "间金", "targetConceptId": "mat_steel_two_tone"}
+          ],
+          "compositeFeatureRules": [
+            {"pattern": "镶(?:嵌|有)?\\d*[^,，;；]*钻|密镶钻|满钻|带钻|搭配钻石", "childLabelPatterns": ["镶钻$"], "fallbackConceptId": "mat_diamond_set"},
+            {"pattern": "陶质(?:字圈|外圈|表圈)?", "fallbackConceptId": "mat_ceramic"},
+            {"pattern": "DLC.*黑|黑.*DLC", "childLabelPatterns": ["DLC镀黑$"]},
+            {"pattern": "PVD.*黑|黑.*PVD", "childLabelPatterns": ["PVD镀黑$"]},
+            {"pattern": "镀玫瑰金", "childLabelPatterns": ["镀玫瑰金$"]},
+            {"pattern": "镀金|PVD金", "childLabelPatterns": ["镀金$"]}
+          ],
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "preferMostSpecificAmongRelated": true
+        },
+        "includePatterns": ["钢|金|铂|钛|陶|铝|铜|碳|橡|塑|钻|石|贝|PVD|DLC|镀|合金|金属|玻璃|木|Ceramos"],
+        "coarseValues": ["钢", "精钢", "不锈钢", "金", "K金", "18K金", "陶瓷", "铂金", "白金", "黄金", "玫瑰金"]
+      }
+    },
+    {
+      "code": "crystal_material",
+      "label": "表镜材质",
+      "description": "表镜玻璃材质（保留原文最具体规格含镀膜/防眩/球面等工艺）",
+      "extractionHint": "依据 R4.2 提取表镜最具体的玻璃材质及工艺修饰（如蓝宝石水晶玻璃、防眩蓝宝石水晶玻璃、弧形蓝宝石水晶玻璃、抗刮损蓝宝石水晶玻璃、矿物水晶玻璃、亚克力玻璃；保留防眩/防反光/弧形/抗刮等工艺限定，无依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 170,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["crystal_material"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "specific"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["表镜材质", "表镜"],
+        "stripSuffixes": ["表镜"],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "stripParentheticals": true,
+          "stripNoisePatterns": [
+            "凸透(?:镜|式)[^,，;；]*日历窗?", "放大日历窗?", "经?双面|单面", "处理$", "涂层$"
+          ],
+          "compositeFeatureRules": [
+            {"pattern": "ARunic", "childLabelPatterns": ["ARunic"]},
+            {"pattern": "防眩|防炫|防反光|抗反射|防反射|防眩光", "childLabelPatterns": ["^防眩"]},
+            {"pattern": "箱形|盒形|盒状", "childLabelPatterns": ["^箱形"]},
+            {"pattern": "抗刮|防刮|抗磨损|耐磨损", "childLabelPatterns": ["^抗刮损"]},
+            {"pattern": "弧形|拱形|圆拱|凸面|穹形|穹顶|球面|双曲面", "childLabelPatterns": ["^弧形"]}
+          ],
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "preferMostSpecificAmongRelated": true
+        },
+        "coarseValues": ["蓝宝石", "蓝宝石玻璃", "蓝宝石水晶", "蓝宝石水晶玻璃", "矿物玻璃", "玻璃"]
+      }
+    },
+    {
+      "code": "dial_color",
+      "label": "表盘颜色",
+      "description": "表盘底色颜色（16 个颜色大类 + 镂空/图案）",
+      "extractionHint": "依据 R5.1、R5.2 提取表盘底色并归入 16 个颜色大类（黑色、白色、灰色、蓝色、红色、粉色、紫色、绿色、黄色、橙色、棕色、米色、金色、玫瑰金色、银色、拼色）或盘面工艺（镂空、图案）。腕表不单独标共用颜色，由 dial_color 承担：除明确写「<颜色>盘/<颜色>表盘/盘面」外，标题或属性中不带部件限定的单独颜色词（如「品牌 系列 <颜色> 型号」「颜色/主颜色: <颜色>」等颜色位）均应当作 dial_color 的文本依据并引用该颜色词为 span；标题同时有明确盘面色和其他颜色词时优先取盘面色。不设独立贝母或镶钻大类，带明确底色的贝母盘按底色归类，熊猫盘归拼色；仅排除明确修饰表壳/表圈/外圈/表带/表链/表扣/指针/时标的颜色、纯金属材质词以及未说明底色的母贝/镶钻描述。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 180,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "dial",
+        "regionDescription": "inner watch dial face inside the bezel",
+        "valueField": "primaryHue",
+        "abstainToken": "不确定",
+        "visualSchema": {
+          "type": "object",
+          "properties": {
+            "primaryHue": {
+              "type": "string",
+              "enum": [
+                "黑色", "白色", "灰色", "蓝色", "红色", "粉色", "紫色", "绿色",
+                "黄色", "橙色", "棕色", "米色", "金色", "玫瑰金色", "银色", "拼色",
+                "镂空", "图案", "不确定"
+              ]
+            }
+          }
+        },
+        "visualPrompt": "判断表盘底色主色系（16个标准色或镂空/图案，不含贝母）：中央裸露机械齿轮/摆轮选「镂空」；明显花卉/动物微绘选「图案」；珍珠母贝盘或镶钻盘按实际可见底色归入对应颜色大类；白与银反光难分或遮挡偏色一律选「不确定」弃权。",
+        "observationValueRules": [
+          {"when": {"primaryHue": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["dial_color"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "canonicalizeToCoarse": true,
+        "nestedKeyAliases": ["表盘颜色", "盘面颜色", "表盘", "表盘色"],
+        "stripSuffixes": ["表盘", "盘面", "盘"],
+        "rejectExactValues": ["镶钻", "满钻", "密镶钻", "钻盘", "带钻", "钻石", "珍珠母贝", "贝母", "天然珍珠母贝", "珍珠贝母"],
+        "bypassLocalExcludeIfSpanPatterns": ["盘", "表盘", "盘面", "镂空"],
+        "excludeSpanPatterns": [
+          "(?:(?:24|22|18|14|10|9)\\s*[kK]|(?:Au|AU|G)?750|Pt\\s*950|950铂|镀|包|间)(?!.*(?:盘|面))",
+          "^(?:白金|玫瑰金|粉红金|红金|黄金|铂金|镀银|间金|蓝宝石|红宝石|祖母绿)$"
+        ],
+        "excludeLocalPrefixPatterns": [
+          "(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|表扣|表冠|表底|表镜|机芯|指针|时标|刻度)(?:颜色|材质|色彩)?[:：\\s]*$",
+          "(?:(?:24|22|18|14|10|9)\\s*[kK]|(?:Au|AU|G)?750|镀|包|间)$"
+        ],
+        "excludeLocalSuffixPatterns": [
+          "^(?:\\s)?(?:色)?(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|橡胶带|钢带|表扣|表冠|指针|时标|刻度)",
+          "^(?:色)?[^\\s,，;；/、盘]{1,6}(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|橡胶带|钢带|表扣|表冠|指针|时标|刻度)",
+          "^(?:色)?圈(?![子])"
+        ],
+        "localPrefixWindowChars": 12,
+        "localSuffixWindowChars": 10,
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "multiDistinctTargetConceptId": "color_multicolor",
+          "multiSplitRegex": "[/／、,，;；+＋&＆与和及配拼撞]+",
+          "compactTwoTokenMap": {
+            "黑": "color_black", "白": "color_white", "红": "color_red", "蓝": "color_blue",
+            "绿": "color_green", "黄": "color_yellow", "棕": "color_brown", "咖": "color_brown",
+            "灰": "color_gray", "粉": "color_pink", "紫": "color_purple", "橙": "color_orange",
+            "橘": "color_orange", "米": "color_beige", "金": "color_gold", "银": "color_silver"
+          },
+          "compactTwoTokenExclude": ["蓝绿", "绿蓝", "黄绿", "绿黄", "灰蓝", "灰绿", "红棕", "灰棕", "米灰", "紫蓝", "青蓝", "红金", "黄金", "白金", "灰金"],
+          "compactTwoTokenStripSuffixes": ["色", "系"],
+          "preNormalizePatterns": [
+            {"pattern": "(黑|白|蓝|绿|灰|银|金|红|棕|粉|紫|米|黄|橙)面(?![料质])", "replacement": "\\1盘"}
+          ],
+          "rejectPatterns": ["^(?:天然)?(?:珍珠)?母贝(?:表?盘)?$", "^(?:密?镶|满|带)钻(?:表?盘)?$"],
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2
+        },
+        "fallbackScan": {
+          "deferAfterPrimary": true,
+          "mode": "lexicon_scan",
+          "minScanSurfaceLen": 2,
+          "passes": [
+            {
+              "fields": ["title", "sku_name", "sub_name", "alias_name", "properties_text", "arguments_text"],
+              "requireMatchPatterns": ["(?:表?盘|盘面|镂空|熊猫)"],
+              "maskRegexes": [
+                "(?<![黑白粉蓝绿黄红紫灰银金])(?:天然)?(?:珍珠)?母贝(?:表?盘)?",
+                "(?:密?镶|满|带)钻(?:表?盘)?",
+                "(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|表扣|表冠|表底|表镜|机芯|指针|时标|刻度)[^;；,，\\n:：]{0,6}\\s*[:：][^;；,，\\n]*",
+                "[^,，;；\\s盘]{0,8}(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|橡胶带|钢带|表扣|表冠|指针|时标|刻度)"
+              ]
+            },
+            {
+              "fields": [
+                "title", "sku_name", "sub_name", "alias_name",
+                "properties_map.主颜色", "properties_map.颜色", "properties_map.色系", "properties_map.色彩",
+                "arguments_map.主颜色", "arguments_map.颜色",
+                "properties_text", "arguments_text"
+              ],
+              "allowAdjacentConcatMulti": false,
+              "allowStandaloneTokenScan": true,
+              "excludeStandaloneTokens": ["米"],
+              "maskExtractedAttrs": [
+                "brand", "series", "case_material", "bezel_material",
+                "crystal_material", "strap_material", "buckle_type",
+                "model_code", "movement_model"
+              ],
+              "maskRegexes": [
+                "(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|表扣|表冠|表底|表镜|机芯|指针|时标|刻度)[^;；,，\\n:：]{0,6}\\s*[:：][^;；,，\\n]*",
+                "[^,，;；\\s盘]{0,8}(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|橡胶带|钢带|表扣|表冠|指针|时标|刻度)",
+                "(?:黑|白|红|蓝|绿|黄|粉|紫|橙|棕|咖|灰|米|金|银|玫瑰金|间金)色?\\s+(?:表壳|表圈|外圈|字圈|圈口|表带|表链|链带|皮带|胶带|橡胶带|钢带|表扣|表冠|指针|时标|刻度)",
+                "(?:红蓝|黑蓝|黑绿|绿黑|黑灰|棕黑|黑|绿|蓝|红|白|金|灰)圈(?![子])",
+                "(?:24|22|18|14|10|9)\\s*[kK]\\s*(?:玫瑰金|红金|粉红金|黄金|白金|三色金|间金|金)?",
+                "(?:Au|AU|G)\\s*(?:750|585|999|990)\\s*(?:玫瑰金|红金|黄金|白金|金)?",
+                "(?:Pt|PT)\\s*(?:950|900)\\s*(?:铂金)?",
+                "镀(?:18[kK])?(?:玫瑰金|黄金|白金|铂金|钯金|铑|金|银|黑)",
+                "(?:精钢|不锈钢|316L|904L|黄金|玫瑰金|白金)?间金",
+                "(?:蓝|红)宝石(?:水晶|玻璃|表镜)?",
+                "(?<![黑白粉蓝绿黄红紫灰银金])(?:天然)?(?:珍珠)?母贝(?:表?盘)?",
+                "(?:密?镶|满|带)钻(?:表?盘)?"
+              ],
+              "excludePatterns": [
+                "^(?:白金|玫瑰金|粉红金|红金|黄金|铂金|镀银|祖母绿|格纹|老花|双色|三色|渐变)$"
+              ]
+            }
+          ]
+        },
+        "coarseCategoryRules": [
+          {"category": "镂空", "patterns": ["镂空"]},
+          {"category": "图案", "patterns": ["图案", "彩绘"]},
+          {"category": "拼色", "patterns": ["拼", "撞色", "多色", "多彩", "熊猫", "黑白", "黑棕", "蓝白", "黑金"]},
+          {"category": "玫瑰金色", "patterns": ["玫瑰金", "粉金"]},
+          {"category": "金色", "patterns": ["香槟", "黄金色", "金色", "^金$"]},
+          {"category": "粉色", "patterns": ["玫红", "桃红", "粉"]},
+          {"category": "白色", "patterns": ["米白", "奶白", "乳白", "象牙", "蛋白", "白(?!金)"]},
+          {"category": "灰色", "patterns": ["银灰", "枪灰", "灰"]},
+          {"category": "银色", "patterns": ["银白", "白银", "白金", "银"]},
+          {"category": "米色", "patterns": ["卡其", "燕麦", "杏", "裸色", "米"]},
+          {"category": "棕色", "patterns": ["棕", "褐", "咖啡", "焦糖", "驼", "栗", "铜"]},
+          {"category": "红色", "patterns": ["红", "勃艮第"]},
+          {"category": "蓝色", "patterns": ["蓝", "藏青"]},
+          {"category": "绿色", "patterns": ["绿", "翠"]},
+          {"category": "紫色", "patterns": ["紫"]},
+          {"category": "橙色", "patterns": ["橙", "橘"]},
+          {"category": "黄色", "patterns": ["黄"]},
+          {"category": "黑色", "patterns": ["黑"]}
+        ]
+      }
+    },
+    {
+      "code": "dial_shape",
+      "label": "表盘形状",
+      "description": "表盘内圈几何形状",
+      "extractionHint": "仅提取表盘内圈几何形状（圆形、方形、矩形、酒桶形、椭圆形、枕形、八角形等；不含颜色与材质）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 190,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "dial",
+        "regionDescription": "inner watch dial glass contour",
+        "valueField": "innerContour",
+        "abstainToken": "不确定",
+        "contrastBoundary": "outer watch case and bezel",
+        "visualSchema": {
+          "type": "object",
+          "properties": {
+            "innerContour": {
+              "type": "string",
+              "enum": ["圆形", "方形", "矩形", "酒桶形", "椭圆形", "枕形", "八角形", "不确定"]
+            }
+          }
+        },
+        "visualPrompt": "仅按表盘内圈开口几何形状在标准形状中选择，其余形状或斜拍不清一律选「不确定」弃权。",
+        "observationValueRules": [
+          {"when": {"innerContour": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["dial_shape"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "nestedKeyAliases": ["表盘形状", "表壳形状"],
+        "rejectDigits": true
+      }
+    },
+    {
+      "code": "strap_material",
+      "label": "表带材质",
+      "description": "表带或表链最具体材质规格",
+      "extractionHint": "仅在原文或表带字段明确描述表带/表链材质时提取最具体的物理材质（如精钢、904L精钢、316L精钢、18K玫瑰金、鳄鱼皮、小牛皮、橡胶、帆布、织物）；严格部件隔离：严禁把仅描述整表或表壳的材质（如「精钢腕表」「黄金怀表」）复制到表带材质！怀表无表带时必须输出 null。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 200,
+      "valueType": "composite",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "strap",
+        "regionDescription": "watch strap or metal bracelet band attached to the watch case",
+        "valueField": "materialFamily",
+        "abstainToken": "不确定",
+        "visualSchema": {
+          "type": "object",
+          "properties": {
+            "materialFamily": {
+              "type": "string",
+              "enum": ["金属", "皮革", "橡胶", "织物", "不确定"]
+            }
+          }
+        },
+        "visualPrompt": "仅在文本无表带材质依据且非怀表时看图判断表带粗粒度大类（仅限：金属、皮革、橡胶、织物，严禁猜具体钢号/贵金属成色/动物皮种）；表带遮挡、反光或无法确判一律选「不确定」弃权。",
+        "observationValueRules": [
+          {"when": {"materialFamily": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["bracelet_material", "strap_material"],
+      "groupingConfig": {
+        "archetype": "composite",
+        "granularity": "specific"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["表带材质", "表链材质", "表带"],
+        "refineViaLexiconHierarchy": true,
+        "valueMap": {
+          "皮制": "皮革",
+          "珍珠皮": "珍珠鱼皮",
+          "粒面皮": "粒面皮革"
+        },
+        "excludeRecordPatterns": ["怀表", "pocket\\s*watch"],
+        "requirePartContextPatterns": ["表带", "表链", "链带", "链节", "皮带", "胶带", "钢带", "带扣", "strap", "bracelet"],
+        "requirePartFieldPatterns": ["bracelet", "strap", "表带", "表链"],
+        "partContextWindowChars": 16,
+        "stripSuffixes": ["表带", "表链"],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "stripParentheticals": true,
+          "secondaryPartPatterns": ["衬里", "内衬", "里料", "背面", "底面", "缝线", "车线", "表扣", "针扣", "折叠扣", "表壳", "表圈"],
+          "stripNoisePatterns": [
+            "(?:[三五]格)?实心?链节", "链节", "经?缎面(?:和|与)?抛光处理",
+            "全?抛光处理", "拉丝处理", "表带$", "表链$"
+          ],
+          "compositePairRules": [
+            {"groupAConceptIds": ["mat_stainless_steel"], "groupBConceptIds": ["mat_18k_rose_gold", "mat_rose_gold_generic"], "targetConceptId": "mat_steel_rose_gold_two_tone"},
+            {"groupAConceptIds": ["mat_stainless_steel"], "groupBConceptIds": ["mat_18k_yellow_gold", "mat_yellow_gold_generic"], "targetConceptId": "mat_steel_yellow_gold_two_tone"},
+            {"groupAConceptIds": ["mat_stainless_steel"], "groupBConceptIds": ["mat_18k_white_gold", "mat_white_gold_generic"], "targetConceptId": "mat_steel_white_gold_two_tone"},
+            {"groupAConceptIds": ["mat_stainless_steel"], "requirePattern": "间金", "targetConceptId": "mat_steel_two_tone"}
+          ],
+          "compositeFeatureRules": [
+            {"pattern": "镶(?:嵌|有)?\\d*[^,，;；]*钻|密镶钻|满钻|带钻", "childLabelPatterns": ["镶钻$"]},
+            {"pattern": "DLC.*黑|黑.*DLC", "childLabelPatterns": ["DLC镀黑$"]},
+            {"pattern": "PVD.*黑|黑.*PVD", "childLabelPatterns": ["PVD镀黑$"]},
+            {"pattern": "镀玫瑰金", "childLabelPatterns": ["镀玫瑰金$"]},
+            {"pattern": "镀金|PVD金", "childLabelPatterns": ["镀金$"]}
+          ],
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "preferMostSpecificAmongRelated": true
+        },
+        "coarseValues": ["皮", "皮质", "皮制", "皮革", "牛皮", "小牛皮", "鳄鱼皮", "钢", "精钢", "不锈钢", "金", "K金", "金属", "织物"],
+        "refinementFamilies": {
+          "皮": ["小牛皮", "牛皮", "鳄鱼皮", "短吻鳄皮", "短吻鳄鱼皮", "蜥蜴皮", "鸵鸟皮", "羊皮", "鹿皮", "绒面革"],
+          "皮制": ["小牛皮", "牛皮", "鳄鱼皮", "短吻鳄皮", "短吻鳄鱼皮", "蜥蜴皮", "鸵鸟皮"],
+          "皮质": ["小牛皮", "牛皮", "鳄鱼皮", "短吻鳄皮", "短吻鳄鱼皮", "蜥蜴皮", "鸵鸟皮"],
+          "皮革": ["小牛皮", "牛皮", "鳄鱼皮", "短吻鳄皮", "短吻鳄鱼皮", "蜥蜴皮", "鸵鸟皮"],
+          "牛皮": ["小牛皮", "粒面牛皮", "头层牛皮", "粒面小牛皮"],
+          "小牛皮": ["粒面小牛皮", "压纹小牛皮", "复古小牛皮"],
+          "鳄鱼皮": ["短吻鳄皮", "短吻鳄鱼皮", "美洲鳄鱼皮", "密西西比鳄鱼皮"],
+          "钢": ["精钢", "不锈钢", "316L精钢", "904L精钢", "精钢镀金", "间金"],
+          "精钢": ["316L精钢", "904L精钢", "精钢镀金", "间金", "精钢-18K黄金", "精钢-18K玫瑰金"],
+          "不锈钢": ["316L不锈钢", "904L不锈钢", "不锈钢镀金", "间金"],
+          "金": ["18K黄金", "18K白金", "18K玫瑰金", "18K红金"]
+        }
+      }
+    },
+    {
+      "code": "buckle_type",
+      "label": "表扣类型",
+      "description": "表扣机械结构类型（保留原文最具体结构规格）",
+      "extractionHint": "依据 R4.2 提取原文最具体的表扣机械结构类型（如折叠扣、针扣、蝴蝶扣、按压式折叠扣、三折叠扣、安全折叠扣、隐藏式表扣；完整保留原文中的双按/三折/安全/按钮等具体限定，绝不上位塌缩）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 210,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["buckle_type"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "specific"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["表扣类型", "表扣"],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "stripParentheticals": true,
+          "stripNoisePatterns": [
+            "配[^,，;；]*系统", "延展系统", "调校系统", "快拆系统", "微调系统",
+            "[A-Za-z0-9]+字样", "镌刻[^,，;；]*", "刻有[^,，;；]*", "标志", "标识"
+          ],
+          "compositeFeatureRules": [
+            {"pattern": "保险扣|安全锁|安全折叠", "childLabelPatterns": ["安全折叠扣"]},
+            {"pattern": "双按|按压|按钮开关", "childLabelPatterns": ["按压式折叠扣"]},
+            {"pattern": "三折", "childLabelPatterns": ["三折叠扣"]}
+          ],
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "preferMostSpecificAmongRelated": true
+        },
+        "coarseValues": ["折叠扣", "针扣", "扣", "表扣"]
+      }
+    },
+    {
+      "code": "water_resistance",
+      "label": "防水深度",
+      "description": "腕表防水深度（米，仅文本/结构化抽取）",
+      "extractionHint": "提取防水深度数值及单位（如 30米、50m、100米、10ATM、5Bar、300m；必须有明确单位，无依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 220,
+      "valueType": "numeric",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "none",
+      "extractionStrategy": "raw_only",
+      "sourceFieldHints": ["water_resistance"],
+      "groupingConfig": {
+        "archetype": "measure",
+        "granularity": "measure"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "textOnly": true,
+        "nestedKeyAliases": ["防水深度", "防水性能", "防水等级", "防水"],
+        "measureKind": "scalar",
+        "targetUnit": "m",
+        "requireUnit": true,
+        "unitConversions": {
+          "m": "1",
+          "米": "1",
+          "atm": "10",
+          "bar": "10",
+          "巴": "10",
+          "ft": "0.3048",
+          "英尺": "0.3048"
+        },
+        "minValue": 10,
+        "maxValue": 12000,
+        "maxDecimals": 0
+      }
+    },
+    {
+      "code": "power_reserve",
+      "label": "动力储备",
+      "description": "机芯动力储备时长（小时，仅文本/结构化抽取）",
+      "extractionHint": "提取动力储备时长数值及单位（如 70小时、42h、3天、8日；必须有明确单位，无依据留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 230,
+      "valueType": "numeric",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "none",
+      "extractionStrategy": "raw_only",
+      "sourceFieldHints": ["power_reserve"],
+      "groupingConfig": {
+        "archetype": "measure",
+        "granularity": "measure"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "textOnly": true,
+        "nestedKeyAliases": ["动力储备", "动力储存", "动储"],
+        "measureKind": "scalar",
+        "targetUnit": "小时",
+        "requireUnit": true,
+        "unitConversions": {
+          "小时": "1",
+          "h": "1",
+          "hr": "1",
+          "hrs": "1",
+          "hour": "1",
+          "hours": "1",
+          "天": "24",
+          "日": "24",
+          "day": "24",
+          "days": "24"
+        },
+        "minValue": 10,
+        "maxValue": 1500,
+        "maxDecimals": 0
+      }
+    },
+    {
+      "code": "functions",
+      "label": "功能",
+      "description": "腕表附加功能列表（原子功能词数组）",
+      "extractionHint": "依据 R8.1–R8.3 仅在功能字段、标题、系列名或规格（含表底背透、技术认证天文台认证、时标夜光）中明确出现词表标准功能或其同义写法时提取原子功能列表（如日期显示、大日历、星期显示、双日历、月份显示、年历、万年历、全自动日历、计时、飞返计时、逆跳、双追针计时、测速计、测距仪、两地时、世界时间、24小时显示、昼夜显示、月相、动力储备显示、陀飞轮、三问报时、自鸣报时、响闹、夜光、防磁、防震、天文台认证、透底、小秒针、停秒、日出日落时间、时间等式、低电量提示、背光照明、蓝牙连接、电波校时、GPS卫星校时）；严格遵守 R8.3：不得由不含明确功能词或其词表同义写法的普通系列名反推功能，原文无明确功能依据时必须输出空列表 []；严禁把上市年份/发售日期等元信息或机芯类型词当作功能。",
+      "required": false,
+      "multiValue": true,
+      "enabled": true,
+      "sortOrder": 240,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["functions"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "multi_atomic"
+      },
+      "parseConfig": {
+        "structuredMode": "merge",
+        "nestedKeyAliases": ["功能", "附加功能"],
+        "splitDelimiters": ["/", "／", "、", ",", "，", ";", "；", "·"],
+        "splitOnWhitespace": false,
+        "dropUnmatchedLongClauseLen": 8,
+        "cueExtractFromFields": ["title", "series_name", "properties_text", "arguments_text"],
+        "lexiconScanFields": [
+          "functions", "title", "series_name", "properties_text", "arguments_text",
+          "raw_specs.*", "properties_map.*", "arguments_map.*"
+        ],
+        "skipLabeledTextScanWhenNestedPresent": true,
+        "lexiconScanExcludeKeyPatterns": [
+          "上市", "发售", "保卡", "出厂", "生产", "发布", "购买", "价格", "公价", "编号", "型号", "品牌", "表镜", "尺寸", "表径", "厚度"
+        ],
+        "lexiconScanMaskRegexes": [
+          "(?:上市|发售|出厂|生产|购买|保卡|发布|采集|更新)?(?:年份|日期|月份|时间)\\s*[:：][^;；,\\n]*",
+          "(?:上市|发售|出厂|生产|购买|保卡|发布)(?:年份|日期|月份)"
+        ],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "negativePrefixPatterns": ["(?:无|不带|不含|非|上市|发售|保卡|出厂|生产|发布)$"],
+          "negativeSuffixPatterns": ["^[:：]"]
+        },
+        "fieldKvTriggerRules": [
+          {"keyPattern": "表底|底盖", "valuePattern": "背透|透底|透明|蓝宝石.*底", "excludeValuePattern": "密底|不透", "canonical": "透底"},
+          {"keyPattern": "技术认证|认证", "valuePattern": "天文台|COSC", "canonical": "天文台认证"},
+          {"keyPattern": "时标|刻度|指针", "valuePattern": "夜光|发光|荧光|Lumi", "excludeValuePattern": "无夜光", "canonical": "夜光"}
+        ],
+        "rejectExactValues": [
+          "石英", "自动机械", "手动机械", "机械", "自动上链", "手动上链", "光动能", "太阳能", "太阳能动力", "电子", "智能"
+        ],
+        "valueMap": {
+          "日期": "日期显示",
+          "日历": "日期显示",
+          "瞬跳日历": "日期显示",
+          "大日期": "大日历",
+          "大日期显示": "大日历",
+          "星期": "星期显示",
+          "月份": "月份显示",
+          "年历显示": "年历",
+          "万年历显示": "万年历",
+          "计时功能": "计时",
+          "计时码表": "计时",
+          "码表": "计时",
+          "飞返": "飞返计时",
+          "飞返计时": "飞返计时",
+          "追针": "双追针计时",
+          "双追针": "双追针计时",
+          "双秒追针": "双追针计时",
+          "双时区": "两地时",
+          "两地时间": "两地时",
+          "GMT": "两地时",
+          "第二时区": "两地时",
+          "世界时": "世界时间",
+          "世界时区": "世界时间",
+          "24小时": "24小时显示",
+          "月相显示": "月相",
+          "双月相": "月相",
+          "动储显示": "动力储备显示",
+          "动力储存显示": "动力储备显示",
+          "三问": "三问报时",
+          "闹铃": "响闹",
+          "小三针": "小秒针",
+          "小秒盘": "小秒针",
+          "背透": "透底",
+          "夜光显示": "夜光",
+          "防磁功能": "防磁",
+          "抗震": "防震",
+          "等时差": "时间等式",
+          "均时差": "时间等式",
+          "日出日落": "日出日落时间",
+          "COSC认证": "天文台认证",
+          "至臻天文台认证": "天文台认证",
+          "瑞士天文台认证": "天文台认证",
+          "电量不足提示": "低电量提示",
+          "背光": "背光照明",
+          "蓝牙": "蓝牙连接",
+          "电波对时": "电波校时",
+          "GPS定位": "GPS卫星校时",
+          "测速": "测速计",
+          "测距": "测距仪",
+          "星空图": "天象图",
+          "潮汐显示": "潮汐图",
+          "高度计": "测高功能",
+          "气压计": "气压测量",
+          "温度计": "温度测量"
+        },
+        "knownAtomicTerms": [
+          "日期显示", "大日历", "双日历", "星期显示", "月份显示", "年份显示", "全自动日历", "年历", "万年历",
+          "计时", "飞返计时", "逆跳", "双追针计时", "测速计", "测距仪",
+          "两地时", "三时区", "世界时间", "昼夜显示", "24小时显示", "夏令时显示",
+          "月相", "月龄", "动力储备显示", "陀飞轮", "三问报时", "自鸣报时", "整点报时", "响闹",
+          "小秒针", "跳时", "夜光", "防磁", "防震", "防泥", "停秒", "倒计时", "快拆表带", "节电功能",
+          "天文台认证", "透底", "脉搏计", "水深测量",
+          "低电量提示", "背光照明", "蓝牙连接", "电波校时", "GPS卫星校时", "指南针", "测高功能", "气压测量", "温度测量", "潮汐图", "日出日落时间", "天象图", "时间等式"
+        ],
+        "narrativeTermRules": [
+          {"canonical": "大日历", "patterns": ["大日历", "大日期"]},
+          {"canonical": "万年历", "patterns": ["万年历"]},
+          {"canonical": "年历", "patterns": ["(?<!万)年历"]},
+          {"canonical": "全自动日历", "patterns": ["全自动日历", "自动日历"]},
+          {"canonical": "日期显示", "patterns": ["日期显示", "日历(?!型)", "瞬跳日历", "瞬间换日", "快速日期调校", "日期调校", "日期与星期"]},
+          {"canonical": "星期显示", "patterns": ["星期显示", "换日及星期", "日期与星期", "星期窗口"]},
+          {"canonical": "月份显示", "patterns": ["月份显示", "月份窗口"]},
+          {"canonical": "年份显示", "patterns": ["年份显示"]},
+          {"canonical": "月相", "patterns": ["月相"]},
+          {"canonical": "动力储备显示", "patterns": ["动力储备显示", "动力储存显示", "动储显示", "动力储备指示", "动力储存指示"]},
+          {"canonical": "夜光", "patterns": ["夜光", "暗处发光", "黑暗中发光", "发光涂层", "lumi", "荧光指针", "荧光时标"]},
+          {"canonical": "计时", "patterns": ["计时", "码表", "chronograph"]},
+          {"canonical": "飞返计时", "patterns": ["飞返", "flyback"]},
+          {"canonical": "逆跳", "patterns": ["逆跳", "retrograde"]},
+          {"canonical": "双追针计时", "patterns": ["追针", "双追针", "双秒追针", "rattrapante"]},
+          {"canonical": "测速计", "patterns": ["测速", "tachymeter"]},
+          {"canonical": "测距仪", "patterns": ["测距"]},
+          {"canonical": "两地时", "patterns": ["双时区", "两地时", "第二时区", "\\bGMT\\b"]},
+          {"canonical": "世界时间", "patterns": ["世界时", "世界时间", "world\\s*time"]},
+          {"canonical": "24小时显示", "patterns": ["24小时"]},
+          {"canonical": "昼夜显示", "patterns": ["昼夜显示", "昼夜指示", "日夜显示"]},
+          {"canonical": "陀飞轮", "patterns": ["陀飞轮", "tourbillon"]},
+          {"canonical": "三问报时", "patterns": ["三问"]},
+          {"canonical": "响闹", "patterns": ["闹铃", "响闹", "闹钟功能"]},
+          {"canonical": "小秒针", "patterns": ["小三针", "小秒针", "小秒盘"]},
+          {"canonical": "跳时", "patterns": ["跳时"]},
+          {"canonical": "防磁", "patterns": ["防磁", "抗磁"]},
+          {"canonical": "防震", "patterns": ["防震", "抗震"]},
+          {"canonical": "停秒", "patterns": ["停秒", "掣停"]},
+          {"canonical": "天文台认证", "patterns": ["天文台", "COSC"]},
+          {"canonical": "透底", "patterns": ["背透", "透底", "透明底盖", "透视底盖", "透明表底"]},
+          {"canonical": "低电量提示", "patterns": ["电量不足", "低电量", "能量耗尽", "电池寿命指示", "EOL", "电池电量剩余"]},
+          {"canonical": "背光照明", "patterns": ["背光", "LED照明"]},
+          {"canonical": "日出日落时间", "patterns": ["日出.{0,3}日落"]},
+          {"canonical": "时间等式", "patterns": ["等时差", "均时差", "时间等式"]},
+          {"canonical": "潮汐图", "patterns": ["潮汐"]},
+          {"canonical": "天象图", "patterns": ["星空图", "星象图", "天象图"]},
+          {"canonical": "蓝牙连接", "patterns": ["蓝牙"]},
+          {"canonical": "电波校时", "patterns": ["电波校时", "电波对时", "电波接收", "六局电波", "多局电波"]},
+          {"canonical": "GPS卫星校时", "patterns": ["GPS"]}
+        ],
+        "titleCueRules": []
+      }
+    }
+  ]
+}

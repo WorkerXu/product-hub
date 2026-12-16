@@ -1,0 +1,353 @@
+{
+  "name": "服装",
+  "routeAttrCode": "category",
+  "routeCanonicalName": "服装",
+  "sortOrder": 40,
+  "terminal": false,
+  "disabledAttrCodes": [],
+  "attributes": [
+    {
+      "code": "color",
+      "label": "主颜色",
+      "description": "服装主体颜色（16 个标准颜色大类之一；标题描述含拼色但末尾颜色位写单一颜色时取末尾颜色位）",
+      "extractionHint": "依据 R5.1 提取服装主体颜色并归入 16 个标准颜色大类之一：若标题描述中含「拼色」（如「<修饰>拼色<款式> <性别> <单色>」），但末尾颜色位明确写出单一颜色，则取末尾单一颜色；只有颜色位本身写拼色/多色/花色或只有老花/格纹而无其他单色时才归拼色；条纹/缝线/内衬等局部部件色不当主色。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 40,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "main_body",
+        "regionDescription": "primary garment body excluding background and model skin",
+        "valueField": "primaryColor",
+        "abstainToken": "不确定",
+        "visualSchema": {
+          "type": "object",
+          "properties": {
+            "primaryColor": {
+              "type": "string",
+              "enum": [
+                "黑色", "白色", "灰色", "银色", "金色", "玫瑰金色", "蓝色", "绿色",
+                "红色", "粉色", "紫色", "黄色", "橙色", "棕色", "米色", "拼色", "不确定"
+              ]
+            }
+          }
+        },
+        "observationValueRules": [
+          {"when": {"primaryColor": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["color", "main_color"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "canonicalizeToCoarse": true,
+        "nestedKeyAliases": ["主颜色", "颜色", "色系", "色彩"],
+        "rejectDigits": false,
+        "stripSuffixes": ["系"],
+        "excludeSpanPatterns": ["条纹", "织带", "缝线", "内衬", "里料", "滚边", "纽扣", "拉链"],
+        "excludeLocalPrefixPatterns": ["(?:条纹|织带|缝线|内衬|里料|滚边|纽扣|拉链)[:：\\s]*$"],
+        "excludeLocalSuffixPatterns": ["^(?:色)?(?:条纹|织带|缝线|内衬|里料|滚边|纽扣|拉链)"],
+        "localPrefixWindowChars": 6,
+        "localSuffixWindowChars": 6,
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "multiDistinctTargetConceptId": "color_multicolor",
+          "multiSplitRegex": "[/／、,，;；+＋&＆与和及配拼撞]+",
+          "compactTwoTokenMap": {
+            "黑": "color_black", "白": "color_white", "红": "color_red", "蓝": "color_blue",
+            "绿": "color_green", "黄": "color_yellow", "棕": "color_brown", "咖": "color_brown",
+            "灰": "color_gray", "粉": "color_pink", "紫": "color_purple", "橙": "color_orange",
+            "橘": "color_orange", "米": "color_beige", "金": "color_gold", "银": "color_silver"
+          },
+          "compactTwoTokenExclude": ["蓝绿", "绿蓝", "黄绿", "绿黄", "灰蓝", "灰绿", "红棕", "灰棕", "米灰", "紫蓝", "青蓝"],
+          "stripParentheticals": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2
+        },
+        "trailingSlotOverride": {
+          "fields": ["title", "sku_name"],
+          "triggerConceptIds": ["color_multicolor"],
+          "ignoreTrailingTokens": [
+            "男", "女", "男款", "女款", "男士", "女士", "中性", "中性款", "男装", "女装", "童装", "男童", "女童", "均码",
+            "春季", "夏季", "秋季", "冬季", "春夏", "秋冬", "早春", "早秋", "春", "夏", "秋", "冬",
+            "送礼推荐", "送男友", "送女友", "送礼"
+          ],
+          "ignoreTrailingRegexes": [
+            "^(?:SS|FW|AW|PF)\\d{2}$",
+            "^(?:19|20)\\d{2}年?$",
+            "^[A-Z0-9][A-Z0-9._\\-]{3,}$",
+            "^[XSML]{1,3}$",
+            "^公价\\d+$",
+            "^\\d{1,3}(?:\\.\\d+)?$"
+          ],
+          "maxTrailingTokensScan": 6
+        },
+        "fallbackScan": {
+          "fields": ["title", "sku_name"],
+          "mode": "lexicon_scan",
+          "minScanSurfaceLen": 2,
+          "maskRegexes": ["(?:红绿|蓝红|黑白|绿红|红白|红蓝)?条纹", "(?:内衬|里料|缝线|织带|滚边)"]
+        }
+      }
+    },
+    {
+      "code": "material",
+      "label": "主材质",
+      "description": "服装主面料最具体物理材质（保留具体纤维，禁止填款式词，多材质取主面料）",
+      "extractionHint": "提取服装主面料最具体的物理材质（如美利奴羊毛、羊毛、羊绒、全棉、有机棉、棉、桑蚕丝、真丝、聚酯纤维、涤纶、聚酰胺纤维、尼龙、锦纶、粘胶纤维、亚麻、天鹅绒、羽绒、小牛皮）；1) 必须保留原文最具体纤维规格（如「美利奴羊毛」不得缩成「羊毛」、「真丝/桑蚕丝」不得缩成「丝」）；2) 多种材质并存时取占比最高或主体外层主面料（忽略衬里/里料/饰边/毛领/局部拼接装饰）；3) 严禁把服装款式词（如棉服、羽绒服、羊毛衫、羊绒衫、针织衫、毛衣、卫衣、牛仔裤、皮衣、夹克、外套、大衣、风衣、衬衫、连衣裙、半身裙、丝袜）填进材质！",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 50,
+      "valueType": "composite",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["material_name", "material"],
+      "groupingConfig": {
+        "archetype": "composite",
+        "granularity": "specific"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["主面料", "面料", "面料材质", "主材质", "材质", "外部材质"],
+        "cpuRefineFromFields": ["title", "sku_name"],
+        "refineViaLexiconHierarchy": true,
+        "excludePatterns": [
+          "^[^,，;；/／、+＋]+(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))$"
+        ],
+        "excludeSpanPatterns": [
+          "^[^,，;；/／、+＋]+(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))$"
+        ],
+        "excludeLocalSuffixPatterns": [
+          "^\\s*(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))"
+        ],
+        "localSuffixWindowChars": 8,
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "percentBlendRule": true,
+          "strictFirstItemOnComposite": true,
+          "subSplitRegex": "(?:拼接|[/／、+＋及与]|(?<![温柔])和(?!田)|(?<!^)拼(?!色)|(?<!^)(?<!搭)配(?!皮|饰|件)|\\s+-\\s+|(?<=[\\u4e00-\\u9fff])-(?=[\\u4e00-\\u9fff]))+",
+          "enableUniqueChildTailMatch": true,
+          "preferLongerEnclosingSurface": true,
+          "stripParentheticals": true,
+          "primaryPartPatterns": ["主面料", "面料", "大身", "主体", "外层", "表层"],
+          "secondaryPartPatterns": ["内衬", "里料", "衬里", "内里", "饰边", "镶边", "滚边", "毛领", "辅料", "拼接边", "口袋布"],
+          "negativeSuffixPatterns": [
+            "^(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))"
+          ],
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "preferMostSpecificAmongRelated": true
+        },
+        "rejectRefinementSuffixes": ["质", "材质", "面料", "布料"],
+        "fallbackScan": {
+          "fields": ["title", "sku_name"],
+          "mode": "terms",
+          "terms": ["白鹅绒", "灰鹅绒", "鹅绒", "白鸭绒", "灰鸭绒", "鸭绒", "含羽绒"],
+          "termMap": {
+            "含羽绒": "羽绒"
+          }
+        },
+        "rejectExactValues": [
+          "棉服", "棉衣", "棉袄", "羽绒服", "羽绒外套", "羽绒马甲", "羊毛衫", "羊绒衫", "羊毛衫毛衣",
+          "针织衫", "毛衣", "针织毛衣", "开衫", "卫衣", "牛仔裤", "休闲裤", "长裤", "短裤", "连体裤",
+          "皮衣", "皮夹克", "夹克", "夹克外套", "外套", "大衣", "风衣", "西装", "西服", "马甲", "背心",
+          "衬衫", "衬衣", "T恤", "Polo衫", "连衣裙", "半身裙", "斗篷", "袜子", "短袜", "连裤袜", "丝袜", "棉袜", "文胸", "内衣"
+        ],
+        "coarseValues": [
+          "织物", "布料", "纤维", "棉", "羊毛", "丝", "丝绸", "真丝", "麻",
+          "皮革", "皮", "真皮", "牛皮", "羊皮", "皮毛", "毛皮", "羽绒"
+        ],
+        "refinementFamilies": {
+          "织物": ["棉", "有机棉", "精梳棉", "羊毛", "美利奴羊毛", "初剪羊毛", "羊绒", "山羊绒", "马海毛", "羊驼毛", "真丝", "丝绸", "桑蚕丝", "丝缎", "雪纺", "天鹅绒", "丝绒", "帆布", "科技帆布", "牛仔布", "丹宁", "灯芯绒", "法兰绒", "抓绒", "摇粒绒", "亚麻", "麻", "尼龙", "锦纶", "聚酰胺纤维", "涤纶", "聚酯纤维", "粘胶纤维", "天丝", "莱赛尔", "莫代尔", "蕾丝", "粗花呢", "毛呢", "羽绒", "鹅绒", "鸭绒"],
+          "棉": ["有机棉", "精梳棉", "长绒棉", "丝光棉", "重磅棉", "针织棉", "斜纹棉", "牛仔布", "丹宁", "灯芯绒", "府绸"],
+          "羊毛": ["美利奴羊毛", "初剪羊毛", "小羊毛", "绵羊毛", "羊毛羊绒", "羊绒羊毛", "羊绒", "马海毛", "羊驼毛", "粗花呢", "毛呢", "法兰绒"],
+          "丝": ["真丝", "桑蚕丝", "丝绸", "重磅真丝", "真丝斜纹", "真丝缎面", "丝缎", "雪纺", "天鹅绒"],
+          "丝绸": ["真丝", "桑蚕丝", "重磅真丝", "真丝斜纹", "真丝缎面"],
+          "真丝": ["桑蚕丝", "重磅真丝", "真丝斜纹", "真丝缎面"],
+          "皮革": ["小牛皮", "牛皮", "小羊皮", "羊皮", "山羊皮", "麂皮", "绒面革", "纳帕皮", "皮草"],
+          "牛皮": ["小牛皮", "粒面牛皮", "头层牛皮"],
+          "羊皮": ["小羊皮", "山羊皮", "绵羊皮", "麂皮"],
+          "羽绒": ["鹅绒", "白鹅绒", "鸭绒", "白鸭绒"]
+        }
+      }
+    },
+    {
+      "code": "apparel_style",
+      "label": "服装款式",
+      "description": "服装款式类型（18 个标准大类之一）",
+      "extractionHint": "提取服装款式并归入 18 个标准大类之一：T恤、Polo衫、衬衫、卫衣（不含运动服套装）、针织衫（含毛衣/羊毛衫/羊绒衫/针织开衫）、外套（含夹克/牛仔外套/皮衣/西装外套/马甲/棉服）、大衣（含风衣/毛呢大衣）、羽绒服（含羽绒外套/羽绒派克大衣）、斗篷（含无袖斗篷/披风）、吊带背心（含吊带衫/吊带上衣/细肩带背心）、套装（含两件套/三件套/运动服套装/运动套装/西服套装）、连衣裙、半身裙、短裤、长裤（含牛仔裤/休闲裤/西裤/卫裤/运动裤）、连体裤（含背带裤/连体衣）、文胸（含内衣）、袜子（含短袜/中筒袜/长袜/过膝袜/连裤袜/丝袜）；须在 span 引用原文款式词；无文本依据留空。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 100,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "garment",
+        "regionDescription": "primary garment item excluding model and background",
+        "valueField": "apparelStyle",
+        "abstainToken": "不确定",
+        "visualSchema": {
+          "type": "object",
+          "properties": {
+            "apparelStyle": {
+              "type": "string",
+              "enum": [
+                "T恤", "Polo衫", "衬衫", "卫衣", "针织衫", "外套", "大衣", "羽绒服",
+                "斗篷", "吊带背心", "套装", "连衣裙", "半身裙", "短裤", "长裤", "连体裤", "文胸", "袜子", "不确定"
+              ]
+            }
+          }
+        },
+        "observationValueRules": [
+          {"when": {"apparelStyle": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "canonicalizeToCoarse": true,
+        "nestedKeyAliases": ["款式", "服装款式", "品类", "类别"],
+        "rejectDigits": true,
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "priorityConceptIds": [
+            "apparel_style_socks", "apparel_style_bra", "apparel_style_cape", "apparel_style_suit",
+            "apparel_style_camisole", "apparel_style_down_jacket", "apparel_style_coat",
+            "apparel_style_dress", "apparel_style_jumpsuit", "apparel_style_skirt",
+            "apparel_style_shorts", "apparel_style_trousers", "apparel_style_hoodie",
+            "apparel_style_knitwear", "apparel_style_polo", "apparel_style_tshirt",
+            "apparel_style_shirt", "apparel_style_jacket"
+          ]
+        },
+        "coarseCategoryRules": [
+          {"category": "袜子", "patterns": ["连裤袜", "丝袜", "短袜", "长袜", "长筒袜", "高筒袜", "过膝袜", "中筒袜", "船袜", "棉袜", "袜子"]},
+          {"category": "套装", "patterns": ["运动服套装", "运动套装", "西服套装", "西装套装", "针织套装", "休闲套装", "两件套", "三件套", "套装"]},
+          {"category": "吊带背心", "patterns": ["吊带背心", "细肩带背心", "吊带衫", "吊带上衣", "背心上衣", "吊带(?!裙)"]},
+          {"category": "羽绒服", "patterns": ["羽绒服", "羽绒外套", "羽绒派克", "含羽绒", "羽绒马甲"]},
+          {"category": "斗篷", "patterns": ["斗篷", "披风"]},
+          {"category": "连体裤", "patterns": ["连体裤", "连体衣", "连身裤", "背带裤"]},
+          {"category": "短裤", "patterns": ["短裤", "五分裤", "沙滩裤"]},
+          {"category": "长裤", "patterns": ["牛仔裤", "牛仔长裤", "休闲裤", "休闲长裤", "西裤", "西装裤", "工装裤", "卫裤", "运动裤", "慢跑裤", "阔腿裤", "直筒裤", "束脚裤", "打底裤", "长裤", "裤子"]},
+          {"category": "半身裙", "patterns": ["半身裙", "半身长裙", "半身短裙", "百褶裙", "包臀裙", "短裙", "伞裙"]},
+          {"category": "连衣裙", "patterns": ["连衣裙", "吊带裙", "礼服裙", "长裙", "裙子"]},
+          {"category": "Polo衫", "patterns": ["\\bpolo\\b", "polo衫"]},
+          {"category": "T恤", "patterns": ["(?<![A-Za-z])t恤"]},
+          {"category": "衬衫", "patterns": ["衬衫", "衬衣"]},
+          {"category": "卫衣", "patterns": ["卫衣", "帽衫"]},
+          {"category": "针织衫", "patterns": ["针织衫", "毛衣", "羊毛衫", "羊绒衫", "针织开衫", "开衫"]},
+          {"category": "大衣", "patterns": ["大衣", "风衣"]},
+          {"category": "外套", "patterns": ["夹克", "外套", "棉服", "棉衣", "棉袄", "皮衣", "西装", "西服", "马甲", "背心", "棒球服", "冲锋衣", "防晒衣", "上衣"]},
+          {"category": "文胸", "patterns": ["文胸", "内衣", "抹胸"]}
+        ],
+        "fallbackScan": {
+          "fields": ["title", "sku_name"],
+          "mode": "coarse_rules",
+          "maskTerms": ["衬衫式", "卫衣式", "西装式", "夹克式", "披肩式", "围巾领", "披肩领", "围巾装饰", "围巾细节", "带丝巾"]
+        }
+      }
+    },
+    {
+      "code": "sex",
+      "label": "适用性别",
+      "description": "服装适用性别（男款/女款/中性/男童/女童/童装）",
+      "extractionHint": "提取服装适用性别（男款/男士、女款/女士、中性/男女同款、男童、女童、童装/儿童；无明确表述留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 110,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["sex"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "nestedKeyAliases": ["适用性别", "性别", "适用人群"],
+        "rejectDigits": true,
+        "valueMap": {
+          "男": "男款",
+          "男士": "男款",
+          "男性": "男款",
+          "男装": "男款",
+          "男款": "男款",
+          "女": "女款",
+          "女士": "女款",
+          "女性": "女款",
+          "女装": "女款",
+          "女款": "女款",
+          "中性": "中性",
+          "中性款": "中性",
+          "男女": "中性",
+          "男女同款": "中性",
+          "男女通用": "中性",
+          "男女装": "中性",
+          "情侣款": "中性",
+          "女童": "女童",
+          "女童款": "女童",
+          "女童装": "女童",
+          "男童": "男童",
+          "男童款": "男童",
+          "男童装": "男童",
+          "儿童": "童装",
+          "童装": "童装"
+        }
+      }
+    },
+    {
+      "code": "season",
+      "label": "季别",
+      "description": "服装发布季别或季节（标准季别代码或季节名，仅文本/结构化抽取）",
+      "extractionHint": "依据 R7.1 提取原文明确提及的标准季别代码（如 SS/FW/AW/PF + 两位年份）或季节（春季、夏季、秋季、冬季、春夏、秋冬等）；无依据留空。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 120,
+      "valueType": "text",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "exact_dict",
+      "extractionStrategy": "exact_code",
+      "sourceFieldHints": ["season"],
+      "groupingConfig": {
+        "archetype": "measure",
+        "granularity": "measure"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "textOnly": true,
+        "nestedKeyAliases": ["季别", "季节", "适用季节", "年份季节"],
+        "measureKind": "pattern",
+        "uppercase": true,
+        "validPatterns": [
+          "^(?:SS|FW|AW|PF)\\d{2}$",
+          "^(?:20)?\\d{2}(?:春夏|秋冬|早春|早秋|[春夏秋冬])$",
+          "^(?:早春|早秋|春夏|秋冬|[春夏秋冬]季?)$"
+        ]
+      }
+    }
+  ]
+}

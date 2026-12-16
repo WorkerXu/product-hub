@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { StudioButton } from "@/components/ui/StudioButton";
 import type { SecretProfileRecord } from "./codeFlowTypes";
+import { csrfFetch } from "./csrfClient";
 
 const SECRET_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
 
@@ -164,7 +165,7 @@ export function SecretProfilesPanel({
     setLoading(true);
     setLoadError("");
     try {
-      const resp = await fetch("/api/actuator/desktop/secrets", { cache: "no-store", signal });
+      const resp = await csrfFetch("/api/actuator/desktop/secrets", { cache: "no-store", signal });
       if (!resp.ok) {
         const body = await resp.json().catch(() => null);
         throw new Error(typeof body?.detail === "string" ? body.detail : `加载凭据失败（HTTP ${resp.status}）`);
@@ -271,7 +272,7 @@ export function SecretProfilesPanel({
     setSaving(true);
     try {
       const resp = isCreate
-        ? await fetch("/api/actuator/desktop/secrets", {
+        ? await csrfFetch("/api/actuator/desktop/secrets", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -281,7 +282,7 @@ export function SecretProfilesPanel({
               createOnly: true,
             }),
           })
-        : await fetch(`/api/actuator/desktop/secrets/${encodeURIComponent(activeProfile.id)}`, {
+        : await csrfFetch(`/api/actuator/desktop/secrets/${encodeURIComponent(activeProfile.id)}`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -345,7 +346,7 @@ export function SecretProfilesPanel({
     const deletingId = activeProfile.id;
     const deletedName = activeProfile.name;
     try {
-      const resp = await fetch(`/api/actuator/desktop/secrets/${encodeURIComponent(deletingId)}`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/secrets/${encodeURIComponent(deletingId)}`, {
         method: "DELETE",
       });
       if (!resp.ok) {

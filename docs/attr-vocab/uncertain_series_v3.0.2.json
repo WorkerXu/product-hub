@@ -1,0 +1,939 @@
+{
+  "version": "3.0.2",
+  "generated_at": "2026-12-13T01:26:20.331701+00:00",
+  "total_uncertain": 98,
+  "note": "Uncertain items retained in concepts.json with original concept_id.",
+  "items": [
+    {
+      "concept_id": "series_balenciaga_7",
+      "canonical_name": "7",
+      "brand_scope": [
+        "brand_balenciaga"
+      ],
+      "synonyms": [
+        "24",
+        "24/7"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_balenciaga_classic_continental",
+      "canonical_name": "Classic Continental",
+      "brand_scope": [
+        "brand_balenciaga"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_balenciaga_essential",
+      "canonical_name": "ESSENTIAL",
+      "brand_scope": [
+        "brand_balenciaga"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_balenciaga_everyday",
+      "canonical_name": "Everyday",
+      "brand_scope": [
+        "brand_balenciaga"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_bell_ross_vintage",
+      "canonical_name": "VINTAGE",
+      "brand_scope": [
+        "brand_bell_ross"
+      ],
+      "synonyms": [
+        "柏莱士VINTAGE"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_bottega_veneta_tote",
+      "canonical_name": "Tote",
+      "brand_scope": [
+        "brand_bottega_veneta"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_boucheron_timeless",
+      "canonical_name": "Timeless",
+      "brand_scope": [
+        "brand_boucheron"
+      ],
+      "synonyms": [
+        "TIMELESS系列"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_breguet_heritage",
+      "canonical_name": "Heritage",
+      "brand_scope": [
+        "brand_breguet"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_burberry_belt",
+      "canonical_name": "Belt",
+      "brand_scope": [
+        "brand_burberry"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_burberry_heritage",
+      "canonical_name": "Heritage",
+      "brand_scope": [
+        "brand_burberry"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_burberry_the_belt",
+      "canonical_name": "The Belt",
+      "brand_scope": [
+        "brand_burberry"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_burberry_vintage",
+      "canonical_name": "vintage",
+      "brand_scope": [
+        "brand_burberry"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_burberry_立方包",
+      "canonical_name": "立方包",
+      "brand_scope": [
+        "brand_burberry"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_cartier_高级制表",
+      "canonical_name": "高级制表",
+      "brand_scope": [
+        "brand_cartier"
+      ],
+      "synonyms": [
+        "高级制表系列"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_celine_belt",
+      "canonical_name": "Belt",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_celine_essentials",
+      "canonical_name": "ESSENTIALS",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_celine_heritage",
+      "canonical_name": "HERITAGE",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_celine_pouch",
+      "canonical_name": "Pouch",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_celine_tote",
+      "canonical_name": "Tote",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_celine_triomphe_canvas",
+      "canonical_name": "Triomphe Canvas",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_chanel_hobo",
+      "canonical_name": "Hobo",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "synonyms": [
+        "嬉皮包/Hobo"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_chanel_messenger",
+      "canonical_name": "Messenger",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "synonyms": [
+        "邮差"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_chanel_高级制表",
+      "canonical_name": "高级制表",
+      "brand_scope": [
+        "brand_chanel"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_chaumet_classics",
+      "canonical_name": "CLASSICS",
+      "brand_scope": [
+        "brand_chaumet"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_coach_19",
+      "canonical_name": "19",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_coach_24",
+      "canonical_name": "24",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_coach_essential",
+      "canonical_name": "Essential",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_coach_heritage",
+      "canonical_name": "Heritage",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_coach_originals",
+      "canonical_name": "Originals",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "synonyms": [
+        "Coach Originals"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_coach_pouch",
+      "canonical_name": "Pouch",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_coach_tote",
+      "canonical_name": "Tote",
+      "brand_scope": [
+        "brand_coach"
+      ],
+      "synonyms": [
+        "Tote 系列"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_dior_book",
+      "canonical_name": "Book",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_dior_collection_priv_e",
+      "canonical_name": "collection privée",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "synonyms": [
+        "collection privée系列"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_dior_essential",
+      "canonical_name": "Essential",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_dior_essentials",
+      "canonical_name": "Essentials",
+      "brand_scope": [
+        "brand_dior"
+      ],
+      "synonyms": [
+        "Essentials系列"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_fendi_tote",
+      "canonical_name": "Tote",
+      "brand_scope": [
+        "brand_fendi"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_fendi_保龄球手袋",
+      "canonical_name": "保龄球手袋",
+      "brand_scope": [
+        "brand_fendi"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_franck_muller_vintage",
+      "canonical_name": "VINTAGE",
+      "brand_scope": [
+        "brand_franck_muller"
+      ],
+      "synonyms": [
+        "法穆兰VINTAGE"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_girard_perregaux_chronograph",
+      "canonical_name": "CHRONOGRAPH",
+      "brand_scope": [
+        "brand_girard_perregaux"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_girard_perregaux_heritage",
+      "canonical_name": "HERITAGE",
+      "brand_scope": [
+        "brand_girard_perregaux"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_gucci_g_tote",
+      "canonical_name": "G Tote",
+      "brand_scope": [
+        "brand_gucci"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_gucci_timeless",
+      "canonical_name": "Timeless",
+      "brand_scope": [
+        "brand_gucci"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_harry_winston_classics",
+      "canonical_name": "Classics",
+      "brand_scope": [
+        "brand_harry_winston"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_hermes_bracelet",
+      "canonical_name": "Bracelet",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_hermes_essential",
+      "canonical_name": "Essential",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_hermes_messenger",
+      "canonical_name": "Messenger",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_hermes_马术包",
+      "canonical_name": "马术包",
+      "brand_scope": [
+        "brand_hermes"
+      ],
+      "synonyms": [
+        "Hermes 马术包"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_loewe_a5",
+      "canonical_name": "A5",
+      "brand_scope": [
+        "brand_loewe"
+      ],
+      "synonyms": [
+        "A5 手提包"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_loewe_belt",
+      "canonical_name": "Belt",
+      "brand_scope": [
+        "brand_loewe"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_loewe_pouch",
+      "canonical_name": "Pouch",
+      "brand_scope": [
+        "brand_loewe"
+      ],
+      "synonyms": [
+        "圆筒包/Pouch"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_loewe_tote",
+      "canonical_name": "Tote",
+      "brand_scope": [
+        "brand_loewe"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_longines_heritage",
+      "canonical_name": "HERITAGE",
+      "brand_scope": [
+        "brand_longines"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_longines_经典复刻",
+      "canonical_name": "经典复刻",
+      "brand_scope": [
+        "brand_longines"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_longines_经典复古",
+      "canonical_name": "经典复古",
+      "brand_scope": [
+        "brand_longines"
+      ],
+      "synonyms": [
+        "经典复古系列"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_louis_vuitton_bumbag",
+      "canonical_name": "Bumbag",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_louis_vuitton_messenger",
+      "canonical_name": "Messenger",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_louis_vuitton_mini_bumbag",
+      "canonical_name": "Mini Bumbag",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_louis_vuitton_pouch",
+      "canonical_name": "Pouch",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_louis_vuitton_vintage",
+      "canonical_name": "Vintage",
+      "brand_scope": [
+        "brand_louis_vuitton"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_mcm_6",
+      "canonical_name": "6",
+      "brand_scope": [
+        "brand_mcm"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_mcm_essential",
+      "canonical_name": "Essential",
+      "brand_scope": [
+        "brand_mcm"
+      ],
+      "synonyms": [
+        "Essential系列"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_mcm_essentials",
+      "canonical_name": "Essentials",
+      "brand_scope": [
+        "brand_mcm"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_mcm_heritage",
+      "canonical_name": "Heritage",
+      "brand_scope": [
+        "brand_mcm"
+      ],
+      "synonyms": [
+        "传承",
+        "传承/Heritage"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_mcm_original",
+      "canonical_name": "Original",
+      "brand_scope": [
+        "brand_mcm"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_michael_kors_luggage",
+      "canonical_name": "LUGGAGE",
+      "brand_scope": [
+        "brand_michael_kors"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_miu_miu_hobo",
+      "canonical_name": "HOBO",
+      "brand_scope": [
+        "brand_miu_miu"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_montblanc_142",
+      "canonical_name": "142",
+      "brand_scope": [
+        "brand_montblanc"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_montblanc_都市包",
+      "canonical_name": "都市包",
+      "brand_scope": [
+        "brand_montblanc"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_movado_现代经典",
+      "canonical_name": "现代经典",
+      "brand_scope": [
+        "brand_movado"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_orient_ac0j",
+      "canonical_name": "AC0J",
+      "brand_scope": [
+        "brand_orient"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_oris_heritage",
+      "canonical_name": "HERITAGE",
+      "brand_scope": [
+        "brand_oris"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_parmigiani_chronograph",
+      "canonical_name": "CHRONOGRAPH",
+      "brand_scope": [
+        "brand_parmigiani"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_piaget_vintage",
+      "canonical_name": "VINTAGE",
+      "brand_scope": [
+        "brand_piaget"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_prada_hobo",
+      "canonical_name": "Hobo",
+      "brand_scope": [
+        "brand_prada"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_prada_saffiano",
+      "canonical_name": "Saffiano",
+      "brand_scope": [
+        "brand_prada"
+      ],
+      "synonyms": [
+        "Saffiano 钱包"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_prada_tote",
+      "canonical_name": "Tote",
+      "brand_scope": [
+        "brand_prada"
+      ],
+      "synonyms": [
+        "沙滩包/Tote"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_prada_蝙蝠包",
+      "canonical_name": "蝙蝠包",
+      "brand_scope": [
+        "brand_prada"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_rado_original",
+      "canonical_name": "Original",
+      "brand_scope": [
+        "brand_rado"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_rado_金表",
+      "canonical_name": "金表",
+      "brand_scope": [
+        "brand_rado"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_saint_laurent_hobo",
+      "canonical_name": "hobo",
+      "brand_scope": [
+        "brand_saint_laurent"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_saint_laurent_旗帜包",
+      "canonical_name": "旗帜包",
+      "brand_scope": [
+        "brand_saint_laurent"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_saint_laurent_玩具包",
+      "canonical_name": "玩具包",
+      "brand_scope": [
+        "brand_saint_laurent"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_seagull_码表",
+      "canonical_name": "码表",
+      "brand_scope": [
+        "brand_seagull"
+      ],
+      "synonyms": [
+        "多功能/码表系列",
+        "海鸥多功能/码表系列"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_seagull_陀飞轮金表",
+      "canonical_name": "陀飞轮金表",
+      "brand_scope": [
+        "brand_seagull"
+      ],
+      "synonyms": [
+        "海鸥陀飞轮金表"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_seiko_chronograph",
+      "canonical_name": "CHRONOGRAPH",
+      "brand_scope": [
+        "brand_seiko"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_seiko_essentials",
+      "canonical_name": "Essentials",
+      "brand_scope": [
+        "brand_seiko"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_swatch_originals",
+      "canonical_name": "ORIGINALS",
+      "brand_scope": [
+        "brand_swatch"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_tag_heuer_概念表",
+      "canonical_name": "概念表",
+      "brand_scope": [
+        "brand_tag_heuer"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_tag_heuer_高级制表",
+      "canonical_name": "高级制表",
+      "brand_scope": [
+        "brand_tag_heuer"
+      ],
+      "synonyms": [
+        "高级制表系列"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_tiffany_essential",
+      "canonical_name": "Essential",
+      "brand_scope": [
+        "brand_tiffany"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_tissot_heritage",
+      "canonical_name": "HERITAGE",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_tissot_怀旧经典",
+      "canonical_name": "怀旧经典",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_tissot_金表",
+      "canonical_name": "金表",
+      "brand_scope": [
+        "brand_tissot"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_tods_hobo",
+      "canonical_name": "Hobo",
+      "brand_scope": [
+        "brand_tods"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_tods_timeless",
+      "canonical_name": "Timeless",
+      "brand_scope": [
+        "brand_tods"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_valentino_heritage",
+      "canonical_name": "Heritage",
+      "brand_scope": [
+        "brand_valentino"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_versace_hobo",
+      "canonical_name": "Hobo",
+      "brand_scope": [
+        "brand_versace"
+      ],
+      "synonyms": [],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    },
+    {
+      "concept_id": "series_zenith_heritage",
+      "canonical_name": "HERITAGE",
+      "brand_scope": [
+        "brand_zenith"
+      ],
+      "synonyms": [
+        "HERITAGE系列"
+      ],
+      "reason": "UNCERTAIN_BORDERLINE_GENERIC_OR_CATEGORY_OVERLAP"
+    }
+  ]
+}

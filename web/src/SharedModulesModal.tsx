@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { StudioButton } from "@/components/ui/StudioButton";
 import type { SharedModuleRecord } from "./codeFlowTypes";
+import { csrfFetch } from "./csrfClient";
 
 const MODULE_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const PYTHON_KEYWORDS = new Set([
@@ -109,7 +110,7 @@ export function SharedModulesModal({
     setLoading(true);
     setLoadError("");
     try {
-      const resp = await fetch("/api/actuator/desktop/shared-modules", { cache: "no-store", signal });
+      const resp = await csrfFetch("/api/actuator/desktop/shared-modules", { cache: "no-store", signal });
       if (!resp.ok) {
         const body = await resp.json().catch(() => null);
         throw new Error(typeof body?.detail === "string" ? body.detail : `加载失败（HTTP ${resp.status}）`);
@@ -245,7 +246,7 @@ export function SharedModulesModal({
         description: description.trim(),
         expectedVersion: isCreating ? 0 : (loadedVersion ?? activeModule.version ?? 1),
       };
-      const resp = await fetch(`/api/actuator/desktop/shared-modules/${encodeURIComponent(cleanName)}`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/shared-modules/${encodeURIComponent(cleanName)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -305,7 +306,7 @@ export function SharedModulesModal({
     const removedName = activeModule.name;
     try {
       const qs = force ? "?force=true" : "";
-      const resp = await fetch(`/api/actuator/desktop/shared-modules/${encodeURIComponent(removedName)}${qs}`, {
+      const resp = await csrfFetch(`/api/actuator/desktop/shared-modules/${encodeURIComponent(removedName)}${qs}`, {
         method: "DELETE",
       });
       if (resp.status === 409 && !force) {

@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
+from csrf_test_helpers import attach_csrf
 import httpx
 import pytest
 
@@ -275,6 +276,7 @@ def test_cookie_and_header_redaction_boundaries():
 def test_reject_cdp_on_extension_bridge_and_external_connect(tmp_path: Path):
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as tc:
+        attach_csrf(tc)
         wf_cdp = {
             "kind": "code_flow",
             "id": "wf_cdp_invalid",
@@ -477,6 +479,7 @@ async def test_local_cdp_preserves_cloak_args_and_routes_auth_proxy_via_bridge(t
 def test_preview_endpoints_never_spawn_orphan_sessions_for_managed_ids(tmp_path: Path):
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
     with TestClient(app) as tc:
+        attach_csrf(tc)
         hub = app.state.hub
         for sid in ("task_nonexistent_123", "dry_nonexistent_456"):
             r_nav = tc.post(
@@ -592,6 +595,7 @@ def test_managed_browser_ctx_sdk_full_e2e_and_redaction(tmp_path: Path, browser_
 """
 
     with TestClient(app) as tc:
+        attach_csrf(tc)
         wf = {
             "kind": "code_flow",
             "id": "wf_browser_e2e",
@@ -676,6 +680,7 @@ def test_cdp_escape_hatch_sync_async_redaction_and_non_destructive_disconnect(tm
 """
 
     with TestClient(app) as tc:
+        attach_csrf(tc)
         # 1. Sync CDP escape hatch
         r1 = tc.post(
             "/desktop/code-flows/dry-run",
@@ -750,6 +755,7 @@ def test_dry_run_storage_snapshot_readonly_and_inline_clean_isolation(tmp_path: 
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
 
     with TestClient(app) as tc:
+        attach_csrf(tc)
         store = app.state.desktop_store
         chrome_rt = store.get_runtime("rt_local_chrome")
         prof_dir = Path(chrome_rt["userDataDir"]).expanduser().resolve()
@@ -843,6 +849,7 @@ def test_interactive_dry_run_wait_for_human_preview_ws_and_takeover(tmp_path: Pa
     return {{"cp": cp, "url": ctx.browser.url()}}
 """
     with TestClient(app) as tc:
+        attach_csrf(tc)
         save_r = tc.post(
             "/desktop/rules",
             json={
@@ -952,6 +959,7 @@ def test_zero_zombie_teardown_on_script_error_and_timeout(tmp_path: Path, browse
     ctx.browser.sleep(30000)
 """
     with TestClient(app) as tc:
+        attach_csrf(tc)
         r_err = tc.post(
             "/desktop/code-flows/dry-run",
             json={
@@ -1000,6 +1008,7 @@ async def test_mcp_40_tools_browser_recon_inspect_and_managed_code_flow(tmp_path
     app = create_desktop_app(data_dir=tmp_path / "data", dist_dir=REPO_ROOT / "dist-web")
 
     with TestClient(app) as tc:
+        attach_csrf(tc)
         client = ProductHubClient(base_url="http://testserver", transport=_TestClientTransport(tc))
         mcp = create_mcp_server(client=client, export_dir=tmp_path / "data" / "exports")
 

@@ -1,0 +1,1537 @@
+{
+  "version": "3.0.2",
+  "generated_at": "2026-12-13T01:26:20.331701+00:00",
+  "total_added": 141,
+  "counts_by_source": {
+    "conventions_v3_alignment": 18,
+    "product_hub_corpus": 123
+  },
+  "counts_by_attr": {
+    "apparel_style": 66,
+    "bag_style": 9,
+    "color": 15,
+    "jewelry_style": 13,
+    "metal": 1,
+    "shoe_style": 37
+  },
+  "items": [
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_socks",
+      "canonical_name": "袜子",
+      "added_synonym": "针织长袜",
+      "frequency": 30,
+      "dataset_breakdown": {
+        "lxa_market_products": 30
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_trousers",
+      "canonical_name": "长裤",
+      "added_synonym": "运动裤",
+      "frequency": 331,
+      "dataset_breakdown": {
+        "lxa_market_products": 331
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_trousers",
+      "canonical_name": "长裤",
+      "added_synonym": "直筒休闲裤",
+      "frequency": 263,
+      "dataset_breakdown": {
+        "lxa_market_products": 263
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_trousers",
+      "canonical_name": "长裤",
+      "added_synonym": "直筒休闲长裤",
+      "frequency": 159,
+      "dataset_breakdown": {
+        "lxa_market_products": 159
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_trousers",
+      "canonical_name": "长裤",
+      "added_synonym": "运动卫裤",
+      "frequency": 143,
+      "dataset_breakdown": {
+        "lxa_market_products": 143
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_trousers",
+      "canonical_name": "长裤",
+      "added_synonym": "直筒牛仔裤",
+      "frequency": 137,
+      "dataset_breakdown": {
+        "lxa_market_products": 137
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_trousers",
+      "canonical_name": "长裤",
+      "added_synonym": "束脚运动裤",
+      "frequency": 96,
+      "dataset_breakdown": {
+        "lxa_market_products": 96
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_trousers",
+      "canonical_name": "长裤",
+      "added_synonym": "西装长裤",
+      "frequency": 51,
+      "dataset_breakdown": {
+        "lxa_market_products": 51
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_trousers",
+      "canonical_name": "长裤",
+      "added_synonym": "直筒长裤",
+      "frequency": 50,
+      "dataset_breakdown": {
+        "lxa_market_products": 50
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_shorts",
+      "canonical_name": "短裤",
+      "added_synonym": "休闲短裤",
+      "frequency": 266,
+      "dataset_breakdown": {
+        "lxa_market_products": 266
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_shorts",
+      "canonical_name": "短裤",
+      "added_synonym": "百慕大短裤",
+      "frequency": 74,
+      "dataset_breakdown": {
+        "lxa_market_products": 74
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_shorts",
+      "canonical_name": "短裤",
+      "added_synonym": "运动短裤",
+      "frequency": 52,
+      "dataset_breakdown": {
+        "lxa_market_products": 52
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_shorts",
+      "canonical_name": "短裤",
+      "added_synonym": "五分短裤",
+      "frequency": 42,
+      "dataset_breakdown": {
+        "lxa_market_products": 42
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_skirt",
+      "canonical_name": "半身裙",
+      "added_synonym": "半身短裙",
+      "frequency": 123,
+      "dataset_breakdown": {
+        "lxa_market_products": 123
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_skirt",
+      "canonical_name": "半身裙",
+      "added_synonym": "短款半身裙",
+      "frequency": 121,
+      "dataset_breakdown": {
+        "lxa_market_products": 121
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_skirt",
+      "canonical_name": "半身裙",
+      "added_synonym": "长款半身裙",
+      "frequency": 118,
+      "dataset_breakdown": {
+        "lxa_market_products": 118
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_skirt",
+      "canonical_name": "半身裙",
+      "added_synonym": "中长款半身裙",
+      "frequency": 89,
+      "dataset_breakdown": {
+        "lxa_market_products": 89
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_skirt",
+      "canonical_name": "半身裙",
+      "added_synonym": "半身中裙",
+      "frequency": 60,
+      "dataset_breakdown": {
+        "lxa_market_products": 60
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_skirt",
+      "canonical_name": "半身裙",
+      "added_synonym": "牛仔裙",
+      "frequency": 38,
+      "dataset_breakdown": {
+        "lxa_market_products": 38
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_skirt",
+      "canonical_name": "半身裙",
+      "added_synonym": "百褶半身裙",
+      "frequency": 28,
+      "dataset_breakdown": {
+        "lxa_market_products": 28
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_dress",
+      "canonical_name": "连衣裙",
+      "added_synonym": "长袖连衣裙",
+      "frequency": 545,
+      "dataset_breakdown": {
+        "lxa_market_products": 545
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_dress",
+      "canonical_name": "连衣裙",
+      "added_synonym": "A字连衣裙",
+      "frequency": 303,
+      "dataset_breakdown": {
+        "lxa_market_products": 303
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "宽松针织衫",
+      "frequency": 324,
+      "dataset_breakdown": {
+        "lxa_market_products": 324
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "长袖毛衣",
+      "frequency": 275,
+      "dataset_breakdown": {
+        "lxa_market_products": 275
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "套头毛衣",
+      "frequency": 261,
+      "dataset_breakdown": {
+        "lxa_market_products": 261
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "套头羊毛衫",
+      "frequency": 247,
+      "dataset_breakdown": {
+        "lxa_market_products": 247
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "长袖羊毛衫",
+      "frequency": 241,
+      "dataset_breakdown": {
+        "lxa_market_products": 241
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "宽松毛衣",
+      "frequency": 233,
+      "dataset_breakdown": {
+        "lxa_market_products": 233
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "长袖针织衫",
+      "frequency": 194,
+      "dataset_breakdown": {
+        "lxa_market_products": 194
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "修身针织衫",
+      "frequency": 184,
+      "dataset_breakdown": {
+        "lxa_market_products": 184
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "修身毛衣",
+      "frequency": 124,
+      "dataset_breakdown": {
+        "lxa_market_products": 124
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "圆领套头毛衣",
+      "frequency": 92,
+      "dataset_breakdown": {
+        "lxa_market_products": 92
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "针织毛衣",
+      "frequency": 77,
+      "dataset_breakdown": {
+        "lxa_market_products": 77
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_knitwear",
+      "canonical_name": "针织衫",
+      "added_synonym": "圆领毛衣",
+      "frequency": 50,
+      "dataset_breakdown": {
+        "lxa_market_products": 50
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_hoodie",
+      "canonical_name": "卫衣",
+      "added_synonym": "印花连帽卫衣",
+      "frequency": 145,
+      "dataset_breakdown": {
+        "lxa_market_products": 145
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_hoodie",
+      "canonical_name": "卫衣",
+      "added_synonym": "圆领卫衣",
+      "frequency": 143,
+      "dataset_breakdown": {
+        "lxa_market_products": 143
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_hoodie",
+      "canonical_name": "卫衣",
+      "added_synonym": "长袖连帽卫衣",
+      "frequency": 97,
+      "dataset_breakdown": {
+        "lxa_market_products": 97
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_hoodie",
+      "canonical_name": "卫衣",
+      "added_synonym": "拉链连帽卫衣",
+      "frequency": 82,
+      "dataset_breakdown": {
+        "lxa_market_products": 82
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_hoodie",
+      "canonical_name": "卫衣",
+      "added_synonym": "套头连帽卫衣",
+      "frequency": 80,
+      "dataset_breakdown": {
+        "lxa_market_products": 80
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_polo",
+      "canonical_name": "Polo衫",
+      "added_synonym": "短袖Polo衫",
+      "frequency": 689,
+      "dataset_breakdown": {
+        "lxa_market_products": 689
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_polo",
+      "canonical_name": "Polo衫",
+      "added_synonym": "长袖Polo衫",
+      "frequency": 70,
+      "dataset_breakdown": {
+        "lxa_market_products": 70
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "夹克外套",
+      "frequency": 2979,
+      "dataset_breakdown": {
+        "lxa_market_products": 2979
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "长袖夹克",
+      "frequency": 668,
+      "dataset_breakdown": {
+        "lxa_market_products": 668
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "连帽夹克",
+      "frequency": 509,
+      "dataset_breakdown": {
+        "lxa_market_products": 509
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "拉链夹克",
+      "frequency": 218,
+      "dataset_breakdown": {
+        "lxa_market_products": 218
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "长袖西装",
+      "frequency": 210,
+      "dataset_breakdown": {
+        "lxa_market_products": 210
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "飞行员夹克",
+      "frequency": 192,
+      "dataset_breakdown": {
+        "lxa_market_products": 192
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "单排扣西装",
+      "frequency": 157,
+      "dataset_breakdown": {
+        "lxa_market_products": 157
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "立领夹克",
+      "frequency": 104,
+      "dataset_breakdown": {
+        "lxa_market_products": 104
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "牛仔夹克",
+      "frequency": 100,
+      "dataset_breakdown": {
+        "lxa_market_products": 100
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "西装夹克",
+      "frequency": 88,
+      "dataset_breakdown": {
+        "lxa_market_products": 88
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "双排扣西装",
+      "frequency": 86,
+      "dataset_breakdown": {
+        "lxa_market_products": 86
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "休闲西装",
+      "frequency": 46,
+      "dataset_breakdown": {
+        "lxa_market_products": 46
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "针织背心",
+      "frequency": 32,
+      "dataset_breakdown": {
+        "lxa_market_products": 32
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "无袖背心",
+      "frequency": 30,
+      "dataset_breakdown": {
+        "lxa_market_products": 30
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_coat",
+      "canonical_name": "大衣",
+      "added_synonym": "长袖大衣",
+      "frequency": 203,
+      "dataset_breakdown": {
+        "lxa_market_products": 203
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_coat",
+      "canonical_name": "大衣",
+      "added_synonym": "派克大衣",
+      "frequency": 132,
+      "dataset_breakdown": {
+        "lxa_market_products": 132
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_coat",
+      "canonical_name": "大衣",
+      "added_synonym": "中长款大衣",
+      "frequency": 119,
+      "dataset_breakdown": {
+        "lxa_market_products": 119
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_down_jacket",
+      "canonical_name": "羽绒服",
+      "added_synonym": "连帽羽绒服",
+      "frequency": 619,
+      "dataset_breakdown": {
+        "lxa_market_products": 619
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_down_jacket",
+      "canonical_name": "羽绒服",
+      "added_synonym": "羽绒夹克",
+      "frequency": 210,
+      "dataset_breakdown": {
+        "lxa_market_products": 210
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_down_jacket",
+      "canonical_name": "羽绒服",
+      "added_synonym": "立领羽绒服",
+      "frequency": 153,
+      "dataset_breakdown": {
+        "lxa_market_products": 153
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_down_jacket",
+      "canonical_name": "羽绒服",
+      "added_synonym": "长袖羽绒服",
+      "frequency": 149,
+      "dataset_breakdown": {
+        "lxa_market_products": 149
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_down_jacket",
+      "canonical_name": "羽绒服",
+      "added_synonym": "长款羽绒服",
+      "frequency": 111,
+      "dataset_breakdown": {
+        "lxa_market_products": 111
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_down_jacket",
+      "canonical_name": "羽绒服",
+      "added_synonym": "派克羽绒服",
+      "frequency": 92,
+      "dataset_breakdown": {
+        "lxa_market_products": 92
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_down_jacket",
+      "canonical_name": "羽绒服",
+      "added_synonym": "短款羽绒服",
+      "frequency": 69,
+      "dataset_breakdown": {
+        "lxa_market_products": 69
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_skate_shoe",
+      "canonical_name": "板鞋",
+      "added_synonym": "时尚板鞋",
+      "frequency": 1108,
+      "dataset_breakdown": {
+        "lxa_market_products": 1108
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_skate_shoe",
+      "canonical_name": "板鞋",
+      "added_synonym": "休闲板鞋",
+      "frequency": 51,
+      "dataset_breakdown": {
+        "lxa_market_products": 51
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_skate_shoe",
+      "canonical_name": "板鞋",
+      "added_synonym": "帆布鞋",
+      "frequency": 38,
+      "dataset_breakdown": {
+        "lxa_market_products": 38
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_skate_shoe",
+      "canonical_name": "板鞋",
+      "added_synonym": "运动板鞋",
+      "frequency": 24,
+      "dataset_breakdown": {
+        "lxa_market_products": 24
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sneaker",
+      "canonical_name": "运动鞋",
+      "added_synonym": "阔型运动鞋",
+      "frequency": 220,
+      "dataset_breakdown": {
+        "lxa_market_products": 220
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sneaker",
+      "canonical_name": "运动鞋",
+      "added_synonym": "低帮运动鞋",
+      "frequency": 50,
+      "dataset_breakdown": {
+        "lxa_market_products": 50
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sneaker",
+      "canonical_name": "运动鞋",
+      "added_synonym": "休闲运动鞋",
+      "frequency": 29,
+      "dataset_breakdown": {
+        "lxa_market_products": 29
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sneaker",
+      "canonical_name": "运动鞋",
+      "added_synonym": "针织运动鞋",
+      "frequency": 23,
+      "dataset_breakdown": {
+        "lxa_market_products": 23
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_slipper",
+      "canonical_name": "拖鞋",
+      "added_synonym": "时尚凉拖",
+      "frequency": 897,
+      "dataset_breakdown": {
+        "lxa_market_products": 897
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_slipper",
+      "canonical_name": "拖鞋",
+      "added_synonym": "一字拖鞋",
+      "frequency": 82,
+      "dataset_breakdown": {
+        "lxa_market_products": 82
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_slipper",
+      "canonical_name": "拖鞋",
+      "added_synonym": "时尚拖鞋",
+      "frequency": 37,
+      "dataset_breakdown": {
+        "lxa_market_products": 37
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_slipper",
+      "canonical_name": "拖鞋",
+      "added_synonym": "包头拖鞋",
+      "frequency": 33,
+      "dataset_breakdown": {
+        "lxa_market_products": 33
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_slipper",
+      "canonical_name": "拖鞋",
+      "added_synonym": "高跟拖鞋",
+      "frequency": 21,
+      "dataset_breakdown": {
+        "lxa_market_products": 21
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sandal",
+      "canonical_name": "凉鞋",
+      "added_synonym": "时尚凉鞋",
+      "frequency": 132,
+      "dataset_breakdown": {
+        "lxa_market_products": 132
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sandal",
+      "canonical_name": "凉鞋",
+      "added_synonym": "牛皮凉鞋",
+      "frequency": 39,
+      "dataset_breakdown": {
+        "lxa_market_products": 39
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sandal",
+      "canonical_name": "凉鞋",
+      "added_synonym": "平底凉鞋",
+      "frequency": 39,
+      "dataset_breakdown": {
+        "lxa_market_products": 39
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sandal",
+      "canonical_name": "凉鞋",
+      "added_synonym": "运动凉鞋",
+      "frequency": 33,
+      "dataset_breakdown": {
+        "lxa_market_products": 33
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sandal",
+      "canonical_name": "凉鞋",
+      "added_synonym": "皮革凉鞋",
+      "frequency": 32,
+      "dataset_breakdown": {
+        "lxa_market_products": 32
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sandal",
+      "canonical_name": "凉鞋",
+      "added_synonym": "羊皮凉鞋",
+      "frequency": 24,
+      "dataset_breakdown": {
+        "lxa_market_products": 24
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_flat",
+      "canonical_name": "单鞋",
+      "added_synonym": "休闲单鞋",
+      "frequency": 62,
+      "dataset_breakdown": {
+        "lxa_market_products": 62
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_flat",
+      "canonical_name": "单鞋",
+      "added_synonym": "芭蕾舞平底鞋",
+      "frequency": 58,
+      "dataset_breakdown": {
+        "lxa_market_products": 58
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_flat",
+      "canonical_name": "单鞋",
+      "added_synonym": "芭蕾平底鞋",
+      "frequency": 39,
+      "dataset_breakdown": {
+        "lxa_market_products": 39
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_flat",
+      "canonical_name": "单鞋",
+      "added_synonym": "休闲皮鞋",
+      "frequency": 32,
+      "dataset_breakdown": {
+        "lxa_market_products": 32
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_flat",
+      "canonical_name": "单鞋",
+      "added_synonym": "休闲平底鞋",
+      "frequency": 31,
+      "dataset_breakdown": {
+        "lxa_market_products": 31
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_flat",
+      "canonical_name": "单鞋",
+      "added_synonym": "牛皮乐福鞋",
+      "frequency": 26,
+      "dataset_breakdown": {
+        "lxa_market_products": 26
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_flat",
+      "canonical_name": "单鞋",
+      "added_synonym": "平底乐福鞋",
+      "frequency": 21,
+      "dataset_breakdown": {
+        "lxa_market_products": 21
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_heels",
+      "canonical_name": "高跟鞋",
+      "added_synonym": "休闲高跟鞋",
+      "frequency": 56,
+      "dataset_breakdown": {
+        "lxa_market_products": 56
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_heels",
+      "canonical_name": "高跟鞋",
+      "added_synonym": "尖头高跟鞋",
+      "frequency": 51,
+      "dataset_breakdown": {
+        "lxa_market_products": 51
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_heels",
+      "canonical_name": "高跟鞋",
+      "added_synonym": "漆皮高跟鞋",
+      "frequency": 30,
+      "dataset_breakdown": {
+        "lxa_market_products": 30
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_heels",
+      "canonical_name": "高跟鞋",
+      "added_synonym": "细跟高跟鞋",
+      "frequency": 20,
+      "dataset_breakdown": {
+        "lxa_market_products": 20
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_boot",
+      "canonical_name": "靴子",
+      "added_synonym": "中筒靴",
+      "frequency": 59,
+      "dataset_breakdown": {
+        "lxa_market_products": 59
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_boot",
+      "canonical_name": "靴子",
+      "added_synonym": "时尚短靴",
+      "frequency": 55,
+      "dataset_breakdown": {
+        "lxa_market_products": 55
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_boot",
+      "canonical_name": "靴子",
+      "added_synonym": "踝靴",
+      "frequency": 33,
+      "dataset_breakdown": {
+        "lxa_market_products": 33
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_boot",
+      "canonical_name": "靴子",
+      "added_synonym": "休闲短靴",
+      "frequency": 25,
+      "dataset_breakdown": {
+        "lxa_market_products": 25
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_boot",
+      "canonical_name": "靴子",
+      "added_synonym": "系带短靴",
+      "frequency": 22,
+      "dataset_breakdown": {
+        "lxa_market_products": 22
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_boot",
+      "canonical_name": "靴子",
+      "added_synonym": "高跟靴子",
+      "frequency": 20,
+      "dataset_breakdown": {
+        "lxa_market_products": 20
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "bag_style",
+      "concept_id": "bag_style_backpack",
+      "canonical_name": "双肩包",
+      "added_synonym": "双肩背包",
+      "frequency": 69,
+      "dataset_breakdown": {
+        "lxa_market_products": 67,
+        "ahs_unmapped_sku_products": 2
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "bag_style",
+      "concept_id": "bag_style_tote_bag",
+      "canonical_name": "托特包",
+      "added_synonym": "购物包",
+      "frequency": 120,
+      "dataset_breakdown": {
+        "lxa_market_products": 110,
+        "std_sku_products": 8,
+        "ahs_unmapped_sku_products": 2
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "bag_style",
+      "concept_id": "bag_style_tote_bag",
+      "canonical_name": "托特包",
+      "added_synonym": "子母托特包",
+      "frequency": 45,
+      "dataset_breakdown": {
+        "std_sku_products": 37,
+        "ahs_unmapped_sku_products": 8
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "bag_style",
+      "concept_id": "bag_style_shoulder_bag",
+      "canonical_name": "单肩包",
+      "added_synonym": "抽绳水桶包",
+      "frequency": 123,
+      "dataset_breakdown": {
+        "lxa_market_products": 118,
+        "ahs_unmapped_sku_products": 5
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "bag_style",
+      "concept_id": "bag_style_crossbody_bag",
+      "canonical_name": "斜挎包",
+      "added_synonym": "加衬斜挎包",
+      "frequency": 53,
+      "dataset_breakdown": {
+        "lxa_market_products": 53
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "bag_style",
+      "concept_id": "bag_style_handbag",
+      "canonical_name": "手提包",
+      "added_synonym": "饺子包",
+      "frequency": 176,
+      "dataset_breakdown": {
+        "std_sku_products": 103,
+        "ahs_unmapped_sku_products": 39,
+        "lxa_market_products": 34
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "bag_style",
+      "concept_id": "bag_style_wallet",
+      "canonical_name": "钱包",
+      "added_synonym": "拉链钱夹",
+      "frequency": 125,
+      "dataset_breakdown": {
+        "std_sku_products": 125
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "bag_style",
+      "concept_id": "bag_style_card_holder",
+      "canonical_name": "卡包",
+      "added_synonym": "卡套",
+      "frequency": 34,
+      "dataset_breakdown": {
+        "lxa_market_products": 30,
+        "ahs_unmapped_sku_products": 4
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "bag_style",
+      "concept_id": "bag_style_clutch",
+      "canonical_name": "手拿包",
+      "added_synonym": "手包",
+      "frequency": 65,
+      "dataset_breakdown": {
+        "std_sku_products": 60,
+        "lxa_market_products": 3,
+        "ahs_unmapped_sku_products": 2
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_ring",
+      "canonical_name": "戒指",
+      "added_synonym": "婚戒",
+      "frequency": 337,
+      "dataset_breakdown": {
+        "lxa_market_products": 255,
+        "ahs_unmapped_sku_products": 82
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_ring",
+      "canonical_name": "戒指",
+      "added_synonym": "结婚戒指",
+      "frequency": 152,
+      "dataset_breakdown": {
+        "lxa_market_products": 134,
+        "ahs_unmapped_sku_products": 18
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_ring",
+      "canonical_name": "戒指",
+      "added_synonym": "窄式戒指",
+      "frequency": 99,
+      "dataset_breakdown": {
+        "ahs_unmapped_sku_products": 87,
+        "lxa_market_products": 12
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_ring",
+      "canonical_name": "戒指",
+      "added_synonym": "钻石戒指",
+      "frequency": 89,
+      "dataset_breakdown": {
+        "lxa_market_products": 89
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_ring",
+      "canonical_name": "戒指",
+      "added_synonym": "结婚对戒",
+      "frequency": 57,
+      "dataset_breakdown": {
+        "ahs_unmapped_sku_products": 52,
+        "lxa_market_products": 5
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_ring",
+      "canonical_name": "戒指",
+      "added_synonym": "订婚钻戒",
+      "frequency": 57,
+      "dataset_breakdown": {
+        "lxa_market_products": 52,
+        "ahs_unmapped_sku_products": 5
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_ring",
+      "canonical_name": "戒指",
+      "added_synonym": "开口戒",
+      "frequency": 23,
+      "dataset_breakdown": {
+        "ahs_unmapped_sku_products": 22,
+        "lxa_market_products": 1
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_necklace",
+      "canonical_name": "项链",
+      "added_synonym": "钻石项链",
+      "frequency": 95,
+      "dataset_breakdown": {
+        "lxa_market_products": 91,
+        "ahs_unmapped_sku_products": 4
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_necklace",
+      "canonical_name": "项链",
+      "added_synonym": "金镶钻项链",
+      "frequency": 23,
+      "dataset_breakdown": {
+        "lxa_market_products": 21,
+        "ahs_unmapped_sku_products": 2
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_pendant",
+      "canonical_name": "吊坠",
+      "added_synonym": "钥匙吊坠",
+      "frequency": 295,
+      "dataset_breakdown": {
+        "lxa_market_products": 265,
+        "ahs_unmapped_sku_products": 30
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_pendant",
+      "canonical_name": "吊坠",
+      "added_synonym": "心形吊坠",
+      "frequency": 51,
+      "dataset_breakdown": {
+        "lxa_market_products": 41,
+        "ahs_unmapped_sku_products": 10
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_pendant",
+      "canonical_name": "吊坠",
+      "added_synonym": "圆形吊坠",
+      "frequency": 27,
+      "dataset_breakdown": {
+        "lxa_market_products": 25,
+        "ahs_unmapped_sku_products": 2
+      }
+    },
+    {
+      "source": "product_hub_corpus",
+      "applicable_attr": "jewelry_style",
+      "concept_id": "jewelry_style_earring",
+      "canonical_name": "耳环",
+      "added_synonym": "圈形耳环",
+      "frequency": 25,
+      "dataset_breakdown": {
+        "lxa_market_products": 25
+      }
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_white",
+      "canonical_name": "白色",
+      "added_synonym": "奶油白",
+      "rule_ref": "conventions_v3 R5.1"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_white",
+      "canonical_name": "白色",
+      "added_synonym": "奶油白盘",
+      "rule_ref": "conventions_v3 R5.1/R5.2"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_white",
+      "canonical_name": "白色",
+      "added_synonym": "奶油白表盘",
+      "rule_ref": "conventions_v3 R5.1/R5.2"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_gold",
+      "canonical_name": "金色",
+      "added_synonym": "香槟",
+      "rule_ref": "conventions_v3 R5.1"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_gold",
+      "canonical_name": "金色",
+      "added_synonym": "香槟盘",
+      "rule_ref": "conventions_v3 R5.1/R5.2"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_gold",
+      "canonical_name": "金色",
+      "added_synonym": "香槟表盘",
+      "rule_ref": "conventions_v3 R5.1/R5.2"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_silver",
+      "canonical_name": "银色",
+      "added_synonym": "钯金银",
+      "rule_ref": "conventions_v3 R5.1"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_silver",
+      "canonical_name": "银色",
+      "added_synonym": "钯金银盘",
+      "rule_ref": "conventions_v3 R5.1/R5.2"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_silver",
+      "canonical_name": "银色",
+      "added_synonym": "钯金银表盘",
+      "rule_ref": "conventions_v3 R5.1/R5.2"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_multicolor",
+      "canonical_name": "拼色",
+      "added_synonym": "格纹",
+      "rule_ref": "conventions_v3 R5.1"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_multicolor",
+      "canonical_name": "拼色",
+      "added_synonym": "格纹盘",
+      "rule_ref": "conventions_v3 R5.1/R5.2"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_multicolor",
+      "canonical_name": "拼色",
+      "added_synonym": "格纹表盘",
+      "rule_ref": "conventions_v3 R5.1/R5.2"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_multicolor",
+      "canonical_name": "拼色",
+      "added_synonym": "老花",
+      "rule_ref": "conventions_v3 R5.1"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_multicolor",
+      "canonical_name": "拼色",
+      "added_synonym": "老花盘",
+      "rule_ref": "conventions_v3 R5.1/R5.2"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "color",
+      "concept_id": "color_multicolor",
+      "canonical_name": "拼色",
+      "added_synonym": "老花表盘",
+      "rule_ref": "conventions_v3 R5.1/R5.2"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "apparel_style",
+      "concept_id": "apparel_style_jacket",
+      "canonical_name": "外套",
+      "added_synonym": "羽绒背心",
+      "rule_ref": "conventions_v3 R5.4"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "shoe_style",
+      "concept_id": "shoe_style_sneaker",
+      "canonical_name": "运动鞋",
+      "added_synonym": "缓震老爹鞋",
+      "rule_ref": "conventions_v3 R5.4"
+    },
+    {
+      "source": "conventions_v3_alignment",
+      "applicable_attr": "metal",
+      "concept_id": "mat_18k_gold",
+      "canonical_name": "18K金",
+      "added_synonym": "18Kt",
+      "rule_ref": "conventions_v3 R9.3"
+    }
+  ]
+}

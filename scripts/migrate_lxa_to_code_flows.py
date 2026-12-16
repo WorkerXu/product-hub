@@ -77,6 +77,74 @@ _LXA_DATASET_TO_DEDUPE_NS: dict[str, str] = {
 }
 
 
+_CSRF_COOKIE_NAME = "ph_csrf_token"
+_CSRF_HEADER_NAME = "X-Product-Hub-CSRF"
+_CSRF_RETRY_CODES = frozenset({"csrf_token_invalid", "csrf_subject_mismatch"})
+
+
+def _get_cookie_value(cookies: httpx.Cookies, name: str) -> str | None:
+    value: str | None = None
+    for cookie in cookies.jar:
+        if cookie.name == name:
+            value = cookie.value
+    return value
+
+
+def _set_single_cookie(cookies: httpx.Cookies, name: str, value: str) -> None:
+    cookies.delete(name)
+    cookies.set(name, value)
+
+
+def _ensure_csrf_token(client: httpx.Client, *, force: bool = False) -> str | None:
+    if not force:
+        existing = _get_cookie_value(client.cookies, _CSRF_COOKIE_NAME)
+        if existing:
+            return existing
+    for endpoint in ("/desktop/csrf-token", "/desktop/product-intel/csrf-token"):
+        resp = client.get(endpoint)
+        if resp.status_code == 404:
+            continue
+        if not resp.is_success:
+            return None
+        token = _get_cookie_value(resp.cookies, _CSRF_COOKIE_NAME) or _get_cookie_value(
+            client.cookies, _CSRF_COOKIE_NAME
+        )
+        if not token:
+            try:
+                payload = resp.json()
+                if isinstance(payload, dict) and isinstance(payload.get("csrfToken"), str):
+                    token = payload["csrfToken"]
+            except Exception:
+                token = None
+        if token:
+            _set_single_cookie(client.cookies, _CSRF_COOKIE_NAME, token)
+            return token
+        return None
+    return None
+
+
+def _request_with_csrf(client: httpx.Client, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    base_headers = dict(kwargs.pop("headers", None) or {})
+    for attempt in range(2):
+        token = _ensure_csrf_token(client, force=attempt > 0)
+        req_headers = dict(base_headers)
+        if token:
+            _set_single_cookie(client.cookies, _CSRF_COOKIE_NAME, token)
+            req_headers[_CSRF_HEADER_NAME] = token
+            req_headers["X-Requested-With"] = "fetch"
+        resp = client.request(method, path, headers=req_headers or None, **kwargs)
+        if attempt == 0 and resp.status_code == 403:
+            try:
+                detail = resp.json().get("detail")
+                code = detail.get("code") if isinstance(detail, dict) else None
+            except Exception:
+                code = None
+            if code in _CSRF_RETRY_CODES:
+                continue
+        return resp
+    return resp  # pragma: no cover
+
+
 def _build_auth(user: str | None, password_file: str | None) -> httpx.BasicAuth | None:
     if not user and not password_file:
         return None
@@ -574,7 +642,7 @@ def run_migration(
             }
             if plan["sharedModule"].get("existingVersion") is not None:
                 mod_put_body["expectedVersion"] = plan["sharedModule"]["existingVersion"]
-            mod_resp = client.put(f"/desktop/shared-modules/{LXA_SHARED_MODULE_NAME}", json=mod_put_body)
+            mod_resp = _request_with_csrf(client, "PUT", f"/desktop/shared-modules/{LXA_SHARED_MODULE_NAME}", json=mod_put_body)
             mod_resp.raise_for_status()
             saved_mod = mod_resp.json()
             plan["sharedModule"]["savedVersion"] = saved_mod.get("version")
@@ -583,7 +651,9 @@ def run_migration(
 
         # 8. Ensure `lxa_api` secret profile placeholder exists WITHOUT overwriting existing secrets
         if plan["secretProfile"]["action"] == "create_placeholder":
-            sec_resp = client.put(
+            sec_resp = _request_with_csrf(
+                client,
+                "PUT",
                 f"/desktop/secrets/{LXA_SECRET_PROFILE_NAME}",
                 json={
                     "name": LXA_SECRET_PROFILE_NAME,
@@ -605,7 +675,7 @@ def run_migration(
                 put_body["expectedVersion"] = existing["version"]
             elif existing is None:
                 put_body["expectedVersion"] = 0
-            r_resp = client.put(f"/desktop/rules/{rid}", json=put_body)
+            r_resp = _request_with_csrf(client, "PUT", f"/desktop/rules/{rid}", json=put_body)
             r_resp.raise_for_status()
 
         # 10. Verify read-back of shared module, secret profile, and all migrated rules

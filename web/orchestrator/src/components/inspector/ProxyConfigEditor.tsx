@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Globe, Info, Settings2 } from "lucide-react";
 import { t, useI18n } from "@/i18n";
 import type { GFlowNode } from "@/protocol/types";
+import { csrfFetch } from "@desktop/csrfClient";
 
 interface ProxyProfileSummary {
   id: string;
@@ -69,7 +70,7 @@ export function useAvailableProxies() {
 
   const load = useCallback(async () => {
     try {
-      const resp = await fetch("/api/actuator/desktop/proxies?enabledOnly=true", {
+      const resp = await csrfFetch("/api/actuator/desktop/proxies?enabledOnly=true", {
         cache: "no-store",
         signal: AbortSignal.timeout(2500),
       });

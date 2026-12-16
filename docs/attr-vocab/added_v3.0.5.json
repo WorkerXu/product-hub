@@ -1,0 +1,38 @@
+{
+  "version": "3.0.5",
+  "generated_at": "2026-12-13T03:21:43.095569+00:00",
+  "rule_basis": [
+    "R6.2",
+    "R6.4"
+  ],
+  "summary": {
+    "added_concepts": 1,
+    "series_count_v3_0_4": 8605,
+    "series_count_v3_0_5": 8606,
+    "total_concepts_v3_0_4": 9235,
+    "total_concepts_v3_0_5": 9236
+  },
+  "items": [
+    {
+      "concept_id": "series_celine_block_triomphe",
+      "canonical_name": "BLOCK TRIOMPHE",
+      "brand_scope": [
+        "brand_celine"
+      ],
+      "change_type": "add_concept",
+      "source": "标注员提案",
+      "requires_brand_scope": false,
+      "export_global_key": true,
+      "rule_refs": [
+        "R6.1",
+        "R6.2",
+        "R6.3",
+        "R6.4",
+        "R9.2"
+      ],
+      "related_removed_concept_id": "series_celine_block_triomphe小号光滑牛皮革",
+      "related_removed_ref": "docs/attr-vocab/removed_series_v3.0.2.json",
+      "reason": "两位标注员各自独立提出 CELINE「BLOCK TRIOMPHE」；按 R6.2 剥掉尾部描述后确认为官方系列名，与已有 TWIN TRIOMPHE（series_celine_twin_triomphe）对应（3.0.2 曾删除污染长串但未补干净概念）。按 R6.4 检查全词表唯一且不命中受限通用词，设 requires_brand_scope=false、export_global_key=true。（仅记录来源为标注员提案，不写记录 id）"
+    }
+  ]
+}

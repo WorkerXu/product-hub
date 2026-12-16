@@ -1,0 +1,292 @@
+{
+  "name": "鞋靴",
+  "routeAttrCode": "category",
+  "routeCanonicalName": "鞋靴",
+  "sortOrder": 50,
+  "terminal": false,
+  "disabledAttrCodes": [],
+  "attributes": [
+    {
+      "code": "color",
+      "label": "主颜色",
+      "description": "鞋靴鞋面主体颜色（16 个标准颜色大类之一；条纹/鞋底/后跟/鞋带等局部部件色不当主色）",
+      "extractionHint": "提取鞋靴鞋面主体颜色并归入 16 个标准颜色大类之一；局部部件色（如红绿条纹、红底、绿色鞋底、蓝红织带、鞋带色）严禁当作主颜色或误判拼色！无明确鞋面主色依据留空。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 40,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "main_body",
+        "regionDescription": "primary shoe upper body excluding sole, background, and small stripes",
+        "valueField": "primaryColor",
+        "abstainToken": "不确定",
+        "visualSchema": {
+          "type": "object",
+          "properties": {
+            "primaryColor": {
+              "type": "string",
+              "enum": [
+                "黑色", "白色", "灰色", "银色", "金色", "玫瑰金色", "蓝色", "绿色",
+                "红色", "粉色", "紫色", "黄色", "橙色", "棕色", "米色", "拼色", "不确定"
+              ]
+            }
+          }
+        },
+        "observationValueRules": [
+          {"when": {"primaryColor": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["color", "main_color"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "canonicalizeToCoarse": true,
+        "nestedKeyAliases": ["主颜色", "颜色", "色系", "色彩"],
+        "rejectDigits": false,
+        "stripSuffixes": ["系"],
+        "excludeSpanPatterns": [
+          "条纹", "织带", "缝线", "内衬", "鞋底", "外底", "内底", "大底", "(?:红|白|黑|绿|蓝|棕|黄|灰|金|银)底", "鞋带", "鞋跟", "后跟", "(?:绿|黑|红|蓝|粉|金|银)尾", "五金", "金扣", "银扣"
+        ],
+        "excludeLocalPrefixPatterns": [
+          "(?:条纹|织带|缝线|内衬|鞋底|外底|大底|内底|鞋带|鞋跟|后跟|五金)[:：\\s]*$"
+        ],
+        "excludeLocalSuffixPatterns": [
+          "^(?:色)?(?:条纹|织带|缝线|内衬|鞋底|外底|大底|内底|底|鞋带|鞋跟|后跟|尾|扣|五金)"
+        ],
+        "localPrefixWindowChars": 6,
+        "localSuffixWindowChars": 6,
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "multiDistinctTargetConceptId": "color_multicolor",
+          "multiSplitRegex": "[/／、,，;；+＋&＆与和及配拼撞]+",
+          "compactTwoTokenMap": {
+            "黑": "color_black", "白": "color_white", "红": "color_red", "蓝": "color_blue",
+            "绿": "color_green", "黄": "color_yellow", "棕": "color_brown", "咖": "color_brown",
+            "灰": "color_gray", "粉": "color_pink", "紫": "color_purple", "橙": "color_orange",
+            "橘": "color_orange", "米": "color_beige", "金": "color_gold", "银": "color_silver"
+          },
+          "compactTwoTokenExclude": ["蓝绿", "绿蓝", "黄绿", "绿黄", "灰蓝", "灰绿", "红棕", "灰棕", "米灰", "紫蓝", "青蓝"],
+          "compactTwoTokenStripSuffixes": ["色", "系"],
+          "detectConcatenatedMultiDistinct": true,
+          "stripParentheticals": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "negativeSuffixPatterns": ["^(?:条纹|织带|缝线|内衬|鞋底|外底|底|鞋带|鞋跟|尾|扣|五金)"]
+        },
+        "fallbackScan": {
+          "fields": ["title", "sku_name"],
+          "mode": "lexicon_scan",
+          "minScanSurfaceLen": 2,
+          "maskRegexes": [
+            "(?:红绿|蓝红|黑白|绿红|红白|红蓝)?条纹",
+            "(?:配|搭)?(?:白色|黑色|绿色|红色|棕色|蓝色|黄色|粉色|灰色|米色|橙色|紫色)?(?:鞋底|外底|大底|内底|鞋带|鞋跟|后跟|内衬|织带|缝线)",
+            "(?:红|白|黑|绿|蓝|棕)底",
+            "(?:绿|黑|红|蓝|粉|金|银)尾"
+          ]
+        }
+      }
+    },
+    {
+      "code": "material",
+      "label": "主材质",
+      "description": "鞋靴鞋面主体最具体物理材质（忽略鞋底/内衬/鞋垫）",
+      "extractionHint": "依据 R2.1、R4.2 提取鞋靴鞋面主体最具体的物理材质（如小牛皮、粒面小牛皮、光滑小牛皮、小羊皮、麂皮/绒面、漆皮、帆布、网布、橡胶、牛仔布）；若结构化材质是鞋底材质（如 EVA、橡胶、TPU、聚氨酯）而标题写了鞋面材质，必须取标题中的鞋面主体材质；标题给出带工艺前缀的更细同一实体材质时按同实体细分取细；忽略鞋底与内衬材质。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 50,
+      "valueType": "composite",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["material_name", "material"],
+      "groupingConfig": {
+        "archetype": "composite",
+        "granularity": "specific"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "nestedKeyAliases": ["鞋面材质", "主材质", "材质", "帮面材质", "面料"],
+        "secondaryStructuredValues": ["EVA", "橡胶", "天然橡胶", "氟橡胶", "TPU", "聚氨酯", "PU", "发泡", "泡沫", "TPE"],
+        "valueMap": {
+          "绒面": "麂皮",
+          "绒面皮": "麂皮",
+          "绒面革": "麂皮",
+          "反绒": "麂皮",
+          "粒面皮": "粒面皮革",
+          "皮制": "皮革"
+        },
+        "cpuRefineFromFields": ["title", "sku_name"],
+        "cpuRefineTextToo": true,
+        "refineViaLexiconHierarchy": true,
+        "excludePatterns": [
+          "^[^,，;；/／、+＋]+(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))$"
+        ],
+        "excludeSpanPatterns": [
+          "^[^,，;；/／、+＋]+(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))$"
+        ],
+        "excludeLocalSuffixPatterns": [
+          "^\\s*(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))"
+        ],
+        "localSuffixWindowChars": 8,
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "percentBlendRule": true,
+          "strictFirstItemOnComposite": true,
+          "subSplitRegex": "(?:拼接|[/／、+＋及与]|(?<![温柔])和(?!田)|(?<!^)拼(?!色)|(?<!^)(?<!搭)配(?!皮|饰|件)|\\s+-\\s+|(?<=[\\u4e00-\\u9fff])-(?=[\\u4e00-\\u9fff]))+",
+          "enableUniqueChildTailMatch": true,
+          "preferLongerEnclosingSurface": true,
+          "stripParentheticals": true,
+          "preNormalizePatterns": [
+            {"pattern": "(?<!路易斯安那)绒面(?!(?:鳄鱼|革|皮))", "replacement": "麂皮"}
+          ],
+          "primaryPartPatterns": ["鞋面", "帮面", "主体", "外层"],
+          "secondaryPartPatterns": ["鞋底", "外底", "大底", "内底", "内衬", "里料", "鞋垫", "鞋带", "饰边", "鞋跟"],
+          "negativeSuffixPatterns": [
+            "^(?:纹|样|般|式)?(?:效果|质感(?!细腻|柔软|十足|极佳|出众|优良|上乘)|感(?!谢|恩|受))"
+          ],
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "preferMostSpecificAmongRelated": true
+        },
+        "coarseValues": [
+          "皮革", "皮", "皮质", "皮制", "真皮", "牛皮", "牛皮革", "小牛皮", "小牛皮革",
+          "羊皮", "羊皮革", "小羊皮", "小羊皮革", "织物", "帆布", "网布"
+        ],
+        "refinementFamilies": {
+          "皮革": ["牛皮", "小牛皮", "粒面小牛皮", "光滑小牛皮", "压纹牛皮", "复古牛皮革", "羊皮", "小羊皮", "山羊皮", "麂皮", "漆皮", "纳帕皮"],
+          "牛皮": ["小牛皮", "粒面牛皮", "粒面小牛皮", "光滑牛皮革", "光滑小牛皮", "压纹牛皮", "复古牛皮革", "牛剖层皮革"],
+          "小牛皮": ["粒面小牛皮", "光滑小牛皮"],
+          "羊皮": ["小羊皮", "山羊皮", "麂皮"],
+          "帆布": ["涂层帆布"],
+          "织物": ["棉", "帆布", "涂层帆布", "网布", "牛仔布", "丝绒", "尼龙", "羊毛", "针织"]
+        },
+        "fallbackScan": {
+          "fields": ["title", "sku_name"],
+          "mode": "lexicon_scan",
+          "minScanSurfaceLen": 2,
+          "maskRegexes": ["[^,，;；\\s]{0,6}(?:鞋底|外底|大底|内底|内衬|鞋垫|鞋带)"]
+        }
+      }
+    },
+    {
+      "code": "shoe_style",
+      "label": "鞋靴款式",
+      "description": "鞋靴款式类型（7 个标准大类之一：单鞋/运动鞋/板鞋/高跟鞋/凉鞋/拖鞋/靴子）",
+      "extractionHint": "依据 R5.4 提取鞋靴款式并归入 7 个标准大类之一：单鞋（含平底鞋/乐福鞋/莫卡辛鞋/牛津鞋/德比鞋/玛丽珍鞋/穆勒鞋/豆豆鞋/渔夫鞋/皮鞋）、运动鞋（含跑步鞋/老爹鞋/针织运动鞋/篮球鞋/训练鞋/德训鞋）、板鞋（含低帮/高帮/时尚板鞋/小白鞋/脏脏鞋/帆布鞋）、高跟鞋（含浅口高跟鞋/细跟鞋/粗跟鞋/坡跟鞋）、凉鞋（含一字带凉鞋/高跟凉鞋/平底凉鞋）、拖鞋（含凉拖/一字拖鞋/人字拖/橡胶拖鞋）、靴子（含短靴/长靴/高筒靴/马丁靴/切尔西靴/雪地靴/袜靴）；注意「休闲鞋/生活休闲鞋」属于跨类泛称，不能直接输出，若原文仅写「休闲鞋」且无更具体鞋款词则留空（null）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 100,
+      "valueType": "enum",
+      "imagePolicy": "on_missing",
+      "imageConfig": {
+        "targetRegion": "whole_shoe",
+        "regionDescription": "entire shoe silhouette",
+        "valueField": "shoeStyle",
+        "abstainToken": "不确定",
+        "visualSchema": {
+          "type": "object",
+          "properties": {
+            "shoeStyle": {
+              "type": "string",
+              "enum": ["单鞋", "运动鞋", "板鞋", "高跟鞋", "凉鞋", "拖鞋", "靴子", "不确定"]
+            }
+          }
+        },
+        "observationValueRules": [
+          {"when": {"shoeStyle": "不确定"}, "abstain": true}
+        ]
+      },
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": [],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse"
+      },
+      "parseConfig": {
+        "structuredMode": "refinable",
+        "canonicalizeToCoarse": true,
+        "nestedKeyAliases": ["款式", "鞋款", "鞋靴款式", "类别"],
+        "rejectDigits": true,
+        "rejectExactValues": ["休闲鞋", "生活休闲鞋", "鞋", "鞋子"],
+        "rejectPatterns": ["^(?:生活)?休闲鞋$"],
+        "lexiconResolvePolicy": {
+          "enablePhraseResolution": true,
+          "allowSubstringScan": true,
+          "minScanSurfaceLen": 2,
+          "priorityConceptIds": [
+            "shoe_style_boot", "shoe_style_slipper", "shoe_style_sandal",
+            "shoe_style_skate_shoe", "shoe_style_sneaker", "shoe_style_heels", "shoe_style_flat"
+          ]
+        },
+        "coarseCategoryRules": [
+          {"category": "靴子", "patterns": ["靴"]},
+          {"category": "凉鞋", "patterns": ["高跟凉鞋", "一字带凉鞋", "平底凉鞋", "厚底凉鞋", "凉鞋"]},
+          {"category": "拖鞋", "patterns": ["拖鞋", "凉拖", "人字拖"]},
+          {"category": "高跟鞋", "patterns": ["高跟鞋", "细跟鞋", "粗跟鞋", "坡跟鞋", "猫跟鞋"]},
+          {"category": "板鞋", "patterns": ["运动板鞋", "低帮板鞋", "高帮板鞋", "时尚板鞋", "帆布板鞋", "滑板鞋", "板鞋", "小白鞋", "脏脏鞋", "帆布鞋"]},
+          {"category": "运动鞋", "patterns": ["运动鞋", "跑步鞋", "跑鞋", "慢跑鞋", "老爹鞋", "球鞋", "篮球鞋", "网球鞋", "训练鞋", "户外鞋", "德训鞋"]},
+          {"category": "单鞋", "patterns": ["单鞋", "平底鞋", "乐福鞋", "莫卡辛鞋", "牛津鞋", "德比鞋", "布洛克鞋", "玛丽珍鞋", "穆勒鞋", "芭蕾舞鞋", "豆豆鞋", "渔夫鞋", "船鞋", "一脚蹬", "皮鞋", "正装鞋"]}
+        ],
+        "fallbackScan": {
+          "fields": ["title", "sku_name"],
+          "mode": "coarse_rules"
+        }
+      }
+    },
+    {
+      "code": "sex",
+      "label": "适用性别",
+      "description": "鞋靴适用性别（男/女/中性）",
+      "extractionHint": "提取鞋靴适用性别（男款/男士、女款/女士、中性/男女同款、儿童/童装；无明确表述留空）。",
+      "required": false,
+      "multiValue": false,
+      "enabled": true,
+      "sortOrder": 110,
+      "valueType": "enum",
+      "imagePolicy": "never",
+      "imageConfig": {},
+      "groupingMode": "dict_then_llm_full",
+      "extractionStrategy": "standard_guided",
+      "sourceFieldHints": ["sex"],
+      "groupingConfig": {
+        "archetype": "taxonomic",
+        "granularity": "coarse"
+      },
+      "parseConfig": {
+        "structuredMode": "lock",
+        "nestedKeyAliases": ["适用性别", "性别", "适用人群"],
+        "rejectDigits": true,
+        "valueMap": {
+          "男": "男款",
+          "男士": "男款",
+          "男性": "男款",
+          "男鞋": "男款",
+          "男款": "男款",
+          "女": "女款",
+          "女士": "女款",
+          "女性": "女款",
+          "女鞋": "女款",
+          "女款": "女款",
+          "中性": "中性",
+          "中性款": "中性",
+          "男女": "中性",
+          "男女同款": "中性",
+          "男女通用": "中性",
+          "男女鞋": "中性",
+          "情侣款": "中性"
+        }
+      }
+    }
+  ]
+}
