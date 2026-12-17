@@ -1,9 +1,10 @@
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, X } from "lucide-react";
+import { ArrowUpRight, Ban, Check, Copy, Pencil, Power, RotateCcw, Trash2, X } from "lucide-react";
 import {
   classifyV4Attribute,
   formatV4Granularity,
+  isV4RouteAttr,
   resolveV4VisualDetail,
   resolveV4VisualPolicy,
   type V4ProfileMeta,
@@ -82,9 +83,18 @@ export interface ProductIntelAttrDrawerProps {
   profileTree: PiProfileTree | null;
   isV4Profile: boolean;
   v4Meta: V4ProfileMeta | null;
+  isSelectedNodeTerminal?: boolean;
+  locked?: boolean;
+  actionBusy?: boolean;
   attrLabelByCode: Map<string, string>;
   copiedKey: string | null;
   onCopy: (key: string, text: string, label?: string) => void;
+  onEdit?: (attr: PiAttributeDef) => void;
+  onToggleEnabled?: (attr: PiAttributeDef) => void;
+  onDelete?: (attr: PiAttributeDef) => void;
+  onOverrideInherited?: (attr: PiAttributeDef) => void;
+  onToggleDisableInherited?: (attr: PiAttributeDef, shouldDisable: boolean) => void;
+  onJumpToSourceNode?: (sourceNodeId: string, attrCode: string) => void;
   onClose: () => void;
 }
 
@@ -95,9 +105,18 @@ export function ProductIntelAttrDrawer({
   profileTree,
   isV4Profile,
   v4Meta,
+  isSelectedNodeTerminal = false,
+  locked = false,
+  actionBusy = false,
   attrLabelByCode,
   copiedKey,
   onCopy,
+  onEdit,
+  onToggleEnabled,
+  onDelete,
+  onOverrideInherited,
+  onToggleDisableInherited,
+  onJumpToSourceNode,
   onClose,
 }: ProductIntelAttrDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
@@ -121,7 +140,7 @@ export function ProductIntelAttrDrawer({
       if (!target) return;
       if (drawerRef.current?.contains(target)) return;
       if (target.closest(".pi-attr-row")) return;
-      if (target.closest(".arco-modal-wrapper, .arco-select-popup, .desktop-notice")) return;
+      if (target.closest(".arco-modal-wrapper, .arco-modal-mask, .arco-select-popup, .desktop-notice, .run-feedback")) return;
       onClose();
     };
     window.addEventListener("keydown", onKeyDown);
@@ -134,7 +153,11 @@ export function ProductIntelAttrDrawer({
 
   if (!attr || typeof document === "undefined") return null;
 
-  const isDisabled = Boolean(attr.disabledByThisNode || attr.disabledByAncestor);
+  const isDisabledHere = Boolean(attr.disabledByThisNode);
+  const isDisabledUp = Boolean(attr.disabledByAncestor);
+  const isDisabled = isDisabledHere || isDisabledUp;
+  const isRouteAttr = isV4Profile && isV4RouteAttr(attr);
+  const writeDisabled = locked || actionBusy;
   const strat = resolveAttrStrategy(attr);
   const v4Mech = isV4Profile ? classifyV4Attribute(attr) : null;
   const v4Vis = isV4Profile
@@ -266,6 +289,87 @@ export function ProductIntelAttrDrawer({
               {isDisabled ? "已屏蔽" : attr.enabled ? "启用" : "停用"}
             </span>
           </div>
+          {isV4Profile && (
+            <div className="pi-attr-drawer-actions" data-testid="pi-drawer-actions">
+              {!isInherited ? (
+                <>
+                  {onEdit && (
+                    <button
+                      type="button"
+                      className="pi-drawer-action-btn is-primary"
+                      disabled={writeDisabled}
+                      onClick={() => onEdit(attr)}
+                    >
+                      <Pencil size={12} aria-hidden="true" />
+                      <span>编辑</span>
+                    </button>
+                  )}
+                  {!isRouteAttr && onToggleEnabled && (
+                    <button
+                      type="button"
+                      className="pi-drawer-action-btn"
+                      disabled={writeDisabled}
+                      onClick={() => onToggleEnabled(attr)}
+                    >
+                      <Power size={12} aria-hidden="true" />
+                      <span>{attr.enabled ? "停用" : "启用"}</span>
+                    </button>
+                  )}
+                  {!isRouteAttr && onDelete && (
+                    <button
+                      type="button"
+                      className="pi-drawer-action-btn is-danger"
+                      disabled={writeDisabled}
+                      onClick={() => onDelete(attr)}
+                    >
+                      <Trash2 size={12} aria-hidden="true" />
+                      <span>{attr.overridesAncestor ? "删除覆写" : "删除"}</span>
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  {!isSelectedNodeTerminal && !isRouteAttr && !isDisabled && onOverrideInherited && (
+                    <button
+                      type="button"
+                      className="pi-drawer-action-btn is-primary"
+                      disabled={writeDisabled}
+                      onClick={() => onOverrideInherited(attr)}
+                    >
+                      <Copy size={12} aria-hidden="true" />
+                      <span>本层覆写</span>
+                    </button>
+                  )}
+                  {!isSelectedNodeTerminal && !isRouteAttr && onToggleDisableInherited && (
+                    <button
+                      type="button"
+                      className="pi-drawer-action-btn"
+                      disabled={writeDisabled || isDisabledUp}
+                      title={isDisabledUp ? "上级节点已屏蔽此属性" : undefined}
+                      onClick={() => onToggleDisableInherited(attr, !isDisabledHere)}
+                    >
+                      {isDisabledHere ? (
+                        <RotateCcw size={12} aria-hidden="true" />
+                      ) : (
+                        <Ban size={12} aria-hidden="true" />
+                      )}
+                      <span>{isDisabledHere ? "恢复继承" : "屏蔽"}</span>
+                    </button>
+                  )}
+                  {attr.sourceNodeId && onJumpToSourceNode && (
+                    <button
+                      type="button"
+                      className="pi-drawer-action-btn is-ghost"
+                      onClick={() => onJumpToSourceNode(attr.sourceNodeId!, attr.code)}
+                    >
+                      <ArrowUpRight size={12} aria-hidden="true" />
+                      <span>跳至根层</span>
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
         </header>
 
         <div ref={bodyRef} className="pi-attr-drawer-body">

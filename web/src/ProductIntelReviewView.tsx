@@ -331,7 +331,7 @@ export function ProductIntelReviewView({ profileId, session, onNotice, progressR
               <span>{row.attrLabel}</span>
               <span>{row.distinctItemCount} 件</span>
               <span className="review-ballot">9B · {voteLabel(row.vote9bSummary, row)}<br /> 4B · {voteLabel(row.vote4bSummary, row)}</span>
-              <span className="review-target">{row.suggestedTargetName || "—"}
+              <span className="review-target">{row.suggestedTargetName || "-"}
                 {row.guardWarning && <small>需核对品牌或去向</small>}</span>
               <span className="review-state">
                 {pendingCheck(row) ? <span className="review-badge is-warning">待人抽查</span>

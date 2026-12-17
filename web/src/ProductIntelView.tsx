@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Modal, Switch } from "@arco-design/web-react";
 import {
+  AlertTriangle,
   ArrowRight,
   Ban,
   Check,
@@ -41,21 +42,30 @@ import {
   JOB_STATUS_LABELS,
   V4_ATTR_CATEGORY_OPTIONS,
   V4_VISUAL_FILTER_OPTIONS,
+  attrToV4Draft,
+  buildV4AttrPayload,
+  canRestoreInheritedVisualAttr,
   canResumeJob,
   classifyV4Attribute,
+  createEmptyV4AttrDraft,
   detectV4Profile,
+  findV4AttrDependents,
   formatJobTriggerLabel,
+  formatV4AttrDependentsError,
   formatV4AttrSource,
   formatV4RouteMethod,
   formatV4VisualReason,
   formatV4VisualStage,
   formatVisualPart,
   isV4Job,
+  isV4RouteAttr,
   isV4SingleRunResult,
   resolveV4VisualPolicy,
   shortDigest,
+  type V4AttrFormDraft,
 } from "./productIntelV4";
 import { ProductIntelAttrDrawer, formatScopeText } from "./ProductIntelAttrDrawer";
+import { ProductIntelV4AttrModal } from "./ProductIntelV4AttrModal";
 import type { OperationNotice } from "./DesktopNotice";
 import type {
   PiAlias,
@@ -611,7 +621,22 @@ export function ProductIntelView({
   } | null>(null);
   const [attrModal, setAttrModal] = useState<AttrFormDraft | null>(null);
   const [attrModalError, setAttrModalError] = useState<string | null>(null);
+  const [v4AttrModal, setV4AttrModal] = useState<V4AttrFormDraft | null>(null);
+  const [v4AttrModalError, setV4AttrModalError] = useState<string | null>(null);
   const [savingAttr, setSavingAttr] = useState(false);
+  const [drawerActionBusy, setDrawerActionBusy] = useState(false);
+  const [deleteAttrConfirmModal, setDeleteAttrConfirmModal] = useState<{
+    attr: PiAttributeDef;
+    deleting: boolean;
+  } | null>(null);
+  const [activeJobConfirmModal, setActiveJobConfirmModal] = useState<{
+    actionLabel: string;
+    activeJobs: PiJob[];
+    executing: boolean;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const pendingJumpAttrCodeRef = useRef<string | null>(null);
+  const selectedNodeRef = useRef<PiTreeNode | null>(null);
   const [branchModal, setBranchModal] = useState<{
     mode: "create" | "edit";
     nodeId?: string;
@@ -746,7 +771,18 @@ export function ProductIntelView({
     }
   }, [selectedProfile?.id, isV4Profile]);
 
+  selectedNodeRef.current = selectedNode;
+
   useEffect(() => {
+    const jumpCode = pendingJumpAttrCodeRef.current;
+    if (jumpCode && subTab === "profiles" && selectedNodeRef.current) {
+      pendingJumpAttrCodeRef.current = null;
+      const target = (selectedNodeRef.current.attributes || []).find((a) => a.code === jumpCode);
+      if (target) {
+        setDetailAttrState({ attrId: target.id, code: target.code, isInherited: false });
+        return;
+      }
+    }
     setDetailAttrState(null);
   }, [selectedProfile?.id, selectedNode?.id, subTab]);
 
@@ -1292,27 +1328,371 @@ export function ProductIntelView({
     }
   };
 
-  const handleToggleDisableInherited = async (node: PiTreeNode, attrCode: string, shouldDisable: boolean) => {
-    if (!selectedProfile) return;
+  const fetchActiveProfileJobs = useCallback(
+    async (profileId: string): Promise<PiJob[]> => {
+      let list: PiJob[] = jobs;
+      try {
+        const res = await apiJson<{ jobs: PiJob[] }>("/jobs");
+        if (Array.isArray(res.jobs)) {
+          list = res.jobs;
+          setJobs(res.jobs);
+        }
+      } catch {
+        // Fallback to in-memory jobs when fetch fails
+      }
+      return list.filter((job) => {
+        if (job.profileId !== profileId) return false;
+        const st = String(job.status || "").toLowerCase();
+        return st === "running" || st === "queued" || st === "pending" || Boolean(job.waitingMaintenance);
+      });
+    },
+    [jobs],
+  );
+
+  const knownSourceFields = useMemo(() => {
+    const set = new Set<string>();
+    if (selectedProfile) {
+      for (const b of bindings) {
+        if (b.profileId === selectedProfile.id) {
+          for (const f of b.textFields || []) {
+            const clean = String(f || "").trim();
+            if (clean) set.add(clean);
+          }
+        }
+      }
+    }
+    if (profileTree && profileTree.profileId === selectedProfile?.id) {
+      for (const n of profileTree.nodes || []) {
+        for (const a of n.attributes || []) {
+          for (const h of a.sourceFieldHints || []) {
+            const clean = String(h || "").trim();
+            if (clean) set.add(clean);
+          }
+        }
+      }
+    }
+    for (const f of datasetFieldOptions) {
+      const clean = String(f || "").trim();
+      if (clean) set.add(clean);
+    }
+    return Array.from(set);
+  }, [selectedProfile, bindings, profileTree, datasetFieldOptions]);
+
+  const openCreateV4AttrModal = () => {
+    if (!selectedNode || isSelectedNodeTerminal || locked) return;
+    const maxOrder = (selectedNode.attributes || []).reduce(
+      (acc, a) => Math.max(acc, Number(a.sortOrder) || 0),
+      0,
+    );
+    setV4AttrModalError(null);
+    setV4AttrModal(createEmptyV4AttrDraft(selectedNode, maxOrder + 10));
+  };
+
+  const openEditV4AttrModal = (attr: PiAttributeDef) => {
+    if (!selectedNode || locked) return;
+    setV4AttrModalError(null);
+    setV4AttrModal(attrToV4Draft(attr, { mode: "edit", node: selectedNode }));
+  };
+
+  const openOverrideV4AttrModal = (attr: PiAttributeDef) => {
+    if (!selectedNode || isSelectedNodeTerminal || isV4RouteAttr(attr) || locked) return;
+    setV4AttrModalError(null);
+    setV4AttrModal(attrToV4Draft(attr, { mode: "override", node: selectedNode }));
+  };
+
+  const handleJumpToSourceNode = (sourceNodeId: string, attrCode: string) => {
+    if (!sourceNodeId) return;
+    pendingJumpAttrCodeRef.current = attrCode;
+    setSelectedNodeId(sourceNodeId);
+  };
+
+  const handleConfirmActiveJobMutation = async () => {
+    if (!activeJobConfirmModal || activeJobConfirmModal.executing) return;
+    setActiveJobConfirmModal((prev) => (prev ? { ...prev, executing: true } : prev));
+    try {
+      await activeJobConfirmModal.onConfirm();
+      setActiveJobConfirmModal(null);
+    } catch {
+      setActiveJobConfirmModal(null);
+    }
+  };
+
+  const handleToggleDisableInherited = async (
+    node: PiTreeNode,
+    attrCode: string,
+    shouldDisable: boolean,
+    attr?: PiAttributeDef,
+  ) => {
+    if (!selectedProfile || locked || drawerActionBusy) return;
+    if (isV4Profile) {
+      if (isSelectedNodeTerminal) return;
+      const targetAttr = attr || (node.inheritedAttributes || []).find((a) => a.code === attrCode);
+      if (targetAttr && isV4RouteAttr(targetAttr)) {
+        onNotice({ state: "error", title: "根路由属性不可屏蔽" });
+        return;
+      }
+      if (shouldDisable && targetAttr) {
+        const deps = findV4AttrDependents(profileTree, v4Meta, node, targetAttr, "mask_inherited");
+        if (deps.length > 0) {
+          onNotice({ state: "error", title: formatV4AttrDependentsError(deps, "屏蔽") });
+          return;
+        }
+      }
+      if (!shouldDisable && targetAttr) {
+        const branchCat = node.routeCanonicalName || node.name || "";
+        const check = canRestoreInheritedVisualAttr(targetAttr, branchCat, v4Meta);
+        if (!check.ok) {
+          onNotice({ state: "error", title: check.reason });
+          return;
+        }
+      }
+    }
+
     const current = new Set(node.disabledAttrCodes || []);
     if (shouldDisable) current.add(attrCode);
     else current.delete(attrCode);
+
+    const attrName = attr?.label || attrLabelByCode.get(attrCode) || attrCode;
+    const executeToggle = async () => {
+      setDrawerActionBusy(true);
+      try {
+        const res = await apiJson<{ tree: PiProfileTree }>(
+          `/profiles/${encodeURIComponent(selectedProfile.id)}/nodes/${encodeURIComponent(node.id)}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ disabledAttrCodes: Array.from(current) }),
+          },
+        );
+        setProfileTree(res.tree);
+        await Promise.all([fetchProfiles(), fetchDebugPanelData()]);
+        onNotice({
+          state: "success",
+          title: shouldDisable ? `已在本分支屏蔽「${attrName}」` : `已恢复继承「${attrName}」`,
+        });
+      } catch (err) {
+        onNotice({ state: "error", title: err instanceof Error ? err.message : "更新屏蔽状态失败" });
+        throw err;
+      } finally {
+        setDrawerActionBusy(false);
+      }
+    };
+
+    const activeJobs = await fetchActiveProfileJobs(selectedProfile.id);
+    if (activeJobs.length > 0) {
+      setActiveJobConfirmModal({
+        actionLabel: shouldDisable ? `屏蔽继承属性「${attrName}」` : `恢复继承属性「${attrName}」`,
+        activeJobs,
+        executing: false,
+        onConfirm: executeToggle,
+      });
+      return;
+    }
+    await executeToggle().catch(() => {});
+  };
+
+  const handleSaveV4Attribute = async () => {
+    if (!v4AttrModal || !selectedProfile || savingAttr) return;
+    const targetNode =
+      (v4AttrModal.nodeId && profileTree?.root
+        ? findTreeNodeById(profileTree.root, v4AttrModal.nodeId)
+        : null) || selectedNode;
+    if (!targetNode) return;
+
+    const built = buildV4AttrPayload(v4AttrModal, {
+      profileTree,
+      targetNode,
+      v4Meta,
+    });
+    if (built.error || !built.payload) {
+      setV4AttrModalError(built.error || "属性配置校验未通过");
+      return;
+    }
+
+    const snapshotDraft = v4AttrModal;
+    const payload = built.payload;
+    const executeSave = async () => {
+      setSavingAttr(true);
+      setV4AttrModalError(null);
+      try {
+        const res = await apiJson<{ attribute?: PiAttributeDef; tree?: PiProfileTree }>(
+          `/profiles/${encodeURIComponent(selectedProfile.id)}/attributes`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+        );
+        if (res.tree) setProfileTree(res.tree);
+        if (snapshotDraft.mode === "override" && res.attribute) {
+          setDetailAttrState({
+            attrId: res.attribute.id,
+            code: res.attribute.code,
+            isInherited: false,
+          });
+        }
+        setV4AttrModal(null);
+        setV4AttrModalError(null);
+        onNotice({
+          state: "success",
+          title:
+            snapshotDraft.mode === "override"
+              ? `已创建本层覆写「${snapshotDraft.label.trim()}」`
+              : snapshotDraft.mode === "edit"
+                ? `已更新属性「${snapshotDraft.label.trim()}」`
+                : `已新增属性「${snapshotDraft.label.trim()}」`,
+        });
+        await Promise.all([
+          fetchProfiles(),
+          fetchProfileTree(selectedProfile.id),
+          fetchDebugPanelData(),
+        ]);
+      } catch (err) {
+        setV4AttrModalError(err instanceof Error ? err.message : "保存属性失败");
+        throw err;
+      } finally {
+        setSavingAttr(false);
+      }
+    };
+
+    const activeJobs = await fetchActiveProfileJobs(selectedProfile.id);
+    if (activeJobs.length > 0) {
+      const verb =
+        snapshotDraft.mode === "override"
+          ? "创建本层覆写"
+          : snapshotDraft.mode === "edit"
+            ? "更新属性"
+            : "新增属性";
+      setActiveJobConfirmModal({
+        actionLabel: `${verb}「${snapshotDraft.label.trim()}」`,
+        activeJobs,
+        executing: false,
+        onConfirm: executeSave,
+      });
+      return;
+    }
+    await executeSave().catch(() => {});
+  };
+
+  const handleToggleV4AttrEnabled = async (attr: PiAttributeDef) => {
+    if (!selectedProfile || !selectedNode || locked || drawerActionBusy) return;
+    if (isV4RouteAttr(attr)) {
+      onNotice({ state: "error", title: "根路由属性不可停用" });
+      return;
+    }
+    const nextEnabled = !attr.enabled;
+    if (!nextEnabled) {
+      if (attr.imagePolicy === "on_missing") {
+        onNotice({ state: "error", title: "该属性已启用视觉补全，请先在编辑中关闭看图后再停用" });
+        return;
+      }
+      const deps = findV4AttrDependents(profileTree, v4Meta, selectedNode, attr, "disable");
+      if (deps.length > 0) {
+        onNotice({ state: "error", title: formatV4AttrDependentsError(deps, "停用") });
+        return;
+      }
+    }
+
+    const executeToggle = async () => {
+      setDrawerActionBusy(true);
+      try {
+        const res = await apiJson<{ tree?: PiProfileTree }>(
+          `/profiles/${encodeURIComponent(selectedProfile.id)}/attributes/${encodeURIComponent(attr.id)}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ enabled: nextEnabled }),
+          },
+        );
+        if (res.tree) setProfileTree(res.tree);
+        onNotice({
+          state: "success",
+          title: nextEnabled ? `已启用属性「${attr.label}」` : `已停用属性「${attr.label}」`,
+        });
+        await Promise.all([
+          fetchProfiles(),
+          fetchProfileTree(selectedProfile.id),
+          fetchDebugPanelData(),
+        ]);
+      } catch (err) {
+        onNotice({ state: "error", title: err instanceof Error ? err.message : "更新属性状态失败" });
+        throw err;
+      } finally {
+        setDrawerActionBusy(false);
+      }
+    };
+
+    const activeJobs = await fetchActiveProfileJobs(selectedProfile.id);
+    if (activeJobs.length > 0) {
+      setActiveJobConfirmModal({
+        actionLabel: nextEnabled ? `启用属性「${attr.label}」` : `停用属性「${attr.label}」`,
+        activeJobs,
+        executing: false,
+        onConfirm: executeToggle,
+      });
+      return;
+    }
+    await executeToggle().catch(() => {});
+  };
+
+  const executeDeleteV4Attr = async (attr: PiAttributeDef) => {
+    if (!selectedProfile) return;
+    setDrawerActionBusy(true);
     try {
-      const res = await apiJson<{ tree: PiProfileTree }>(
-        `/profiles/${encodeURIComponent(selectedProfile.id)}/nodes/${encodeURIComponent(node.id)}`,
-        {
-          method: "PUT",
-          body: JSON.stringify({ disabledAttrCodes: Array.from(current) }),
-        },
+      const res = await apiJson<{ tree?: PiProfileTree }>(
+        `/profiles/${encodeURIComponent(selectedProfile.id)}/attributes/${encodeURIComponent(attr.id)}`,
+        { method: "DELETE" },
       );
-      setProfileTree(res.tree);
-      await fetchProfiles();
+      if (res.tree) setProfileTree(res.tree);
+      setDetailAttrState(null);
+      setDeleteAttrConfirmModal(null);
       onNotice({
         state: "success",
-        title: shouldDisable ? `已在本分支屏蔽「${attrCode}」` : `已恢复继承「${attrCode}」`,
+        title: attr.overridesAncestor ? `已删除覆写「${attr.label}」` : `已删除属性「${attr.label}」`,
       });
+      await Promise.all([
+        fetchProfiles(),
+        fetchProfileTree(selectedProfile.id),
+        fetchDebugPanelData(),
+      ]);
     } catch (err) {
-      onNotice({ state: "error", title: err instanceof Error ? err.message : "更新屏蔽状态失败" });
+      onNotice({ state: "error", title: err instanceof Error ? err.message : "删除属性失败" });
+      throw err;
+    } finally {
+      setDrawerActionBusy(false);
+    }
+  };
+
+  const handleRequestDeleteV4Attr = async (attr: PiAttributeDef) => {
+    if (!selectedProfile || !selectedNode || locked || drawerActionBusy) return;
+    if (isV4RouteAttr(attr)) {
+      onNotice({ state: "error", title: "根路由属性不可删除" });
+      return;
+    }
+    const deps = findV4AttrDependents(profileTree, v4Meta, selectedNode, attr, "delete");
+    if (deps.length > 0) {
+      onNotice({ state: "error", title: formatV4AttrDependentsError(deps, "删除") });
+      return;
+    }
+
+    const activeJobs = await fetchActiveProfileJobs(selectedProfile.id);
+    if (activeJobs.length > 0) {
+      setActiveJobConfirmModal({
+        actionLabel: attr.overridesAncestor ? `删除覆写「${attr.label}」` : `删除属性「${attr.label}」`,
+        activeJobs,
+        executing: false,
+        onConfirm: () => executeDeleteV4Attr(attr),
+      });
+      return;
+    }
+    setDeleteAttrConfirmModal({ attr, deleting: false });
+  };
+
+  const handleConfirmDeleteV4Attr = async () => {
+    if (!deleteAttrConfirmModal || deleteAttrConfirmModal.deleting) return;
+    const target = deleteAttrConfirmModal.attr;
+    setDeleteAttrConfirmModal((prev) => (prev ? { ...prev, deleting: true } : prev));
+    try {
+      await executeDeleteV4Attr(target);
+    } catch {
+      setDeleteAttrConfirmModal((prev) => (prev ? { ...prev, deleting: false } : prev));
     }
   };
 
@@ -1322,58 +1702,102 @@ export function ProductIntelView({
       setAttrModalError("请填写属性编码与显示名称");
       return;
     }
-    setSavingAttr(true);
-    setAttrModalError(null);
+    let payload: Record<string, unknown>;
     try {
-      const payload = buildAttributePayload({
+      payload = buildAttributePayload({
         ...attrModal,
         nodeId: attrModal.nodeId || selectedNode?.id || selectedProfile.rootNodeId || undefined,
       });
-      if (attrModal.adoptDiscoveryId) {
-        await apiJson(`/discoveries/${encodeURIComponent(attrModal.adoptDiscoveryId)}/adopt`, {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-        onNotice({ state: "success", title: `已采纳并新增属性「${attrModal.label}」` });
-        await fetchDiscoveries(selectedProfile.id);
-      } else {
-        const res = await apiJson<{ tree?: PiProfileTree }>(
-          `/profiles/${encodeURIComponent(selectedProfile.id)}/attributes`,
-          {
-            method: "POST",
-            body: JSON.stringify(payload),
-          },
-        );
-        if (res.tree) setProfileTree(res.tree);
-        onNotice({
-          state: "success",
-          title: attrModal.isOverride ? "已为当前节点创建属性覆写" : attrModal.id ? "属性定义已更新" : "属性定义已添加",
-        });
-      }
-      setAttrModal(null);
-      setAttrModalError(null);
-      await fetchProfiles();
-      await fetchProfileTree(selectedProfile.id);
     } catch (err) {
       setAttrModalError(err instanceof Error ? err.message : "保存属性失败");
-    } finally {
-      setSavingAttr(false);
+      return;
     }
+
+    const snapshotDraft = attrModal;
+    const executeSave = async () => {
+      setSavingAttr(true);
+      setAttrModalError(null);
+      try {
+        if (snapshotDraft.adoptDiscoveryId) {
+          await apiJson(`/discoveries/${encodeURIComponent(snapshotDraft.adoptDiscoveryId)}/adopt`, {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          onNotice({ state: "success", title: `已采纳并新增属性「${snapshotDraft.label}」` });
+          await fetchDiscoveries(selectedProfile.id);
+        } else {
+          const res = await apiJson<{ tree?: PiProfileTree }>(
+            `/profiles/${encodeURIComponent(selectedProfile.id)}/attributes`,
+            {
+              method: "POST",
+              body: JSON.stringify(payload),
+            },
+          );
+          if (res.tree) setProfileTree(res.tree);
+          onNotice({
+            state: "success",
+            title: snapshotDraft.isOverride ? "已为当前节点创建属性覆写" : snapshotDraft.id ? "属性定义已更新" : "属性定义已添加",
+          });
+        }
+        setAttrModal(null);
+        setAttrModalError(null);
+        await Promise.all([
+          fetchProfiles(),
+          fetchProfileTree(selectedProfile.id),
+          fetchDebugPanelData(),
+        ]);
+      } catch (err) {
+        setAttrModalError(err instanceof Error ? err.message : "保存属性失败");
+        throw err;
+      } finally {
+        setSavingAttr(false);
+      }
+    };
+
+    const activeJobs = await fetchActiveProfileJobs(selectedProfile.id);
+    if (activeJobs.length > 0) {
+      setActiveJobConfirmModal({
+        actionLabel: snapshotDraft.isOverride
+          ? `覆写属性「${snapshotDraft.label}」`
+          : snapshotDraft.id
+            ? `更新属性「${snapshotDraft.label}」`
+            : `新增属性「${snapshotDraft.label}」`,
+        activeJobs,
+        executing: false,
+        onConfirm: executeSave,
+      });
+      return;
+    }
+    await executeSave().catch(() => {});
   };
 
   const handleDeleteAttribute = async (attr: PiAttributeDef) => {
     if (!selectedProfile) return;
-    try {
-      const res = await apiJson<{ tree?: PiProfileTree }>(
-        `/profiles/${encodeURIComponent(selectedProfile.id)}/attributes/${encodeURIComponent(attr.id)}`,
-        { method: "DELETE" },
-      );
-      if (res.tree) setProfileTree(res.tree);
-      onNotice({ state: "success", title: `已删除属性「${attr.label}」` });
-      await fetchProfiles();
-    } catch (err) {
-      onNotice({ state: "error", title: err instanceof Error ? err.message : "删除属性失败" });
+    const executeDelete = async () => {
+      try {
+        const res = await apiJson<{ tree?: PiProfileTree }>(
+          `/profiles/${encodeURIComponent(selectedProfile.id)}/attributes/${encodeURIComponent(attr.id)}`,
+          { method: "DELETE" },
+        );
+        if (res.tree) setProfileTree(res.tree);
+        onNotice({ state: "success", title: `已删除属性「${attr.label}」` });
+        await Promise.all([fetchProfiles(), fetchDebugPanelData()]);
+      } catch (err) {
+        onNotice({ state: "error", title: err instanceof Error ? err.message : "删除属性失败" });
+        throw err;
+      }
+    };
+    const activeJobs = await fetchActiveProfileJobs(selectedProfile.id);
+    if (activeJobs.length > 0) {
+      setActiveJobConfirmModal({
+        actionLabel: `删除属性「${attr.label}」`,
+        activeJobs,
+        executing: false,
+        onConfirm: executeDelete,
+      });
+      return;
     }
+    await executeDelete().catch(() => {});
   };
 
   // ------------------------------------------------------------------
@@ -2394,7 +2818,20 @@ export function ProductIntelView({
                             })()}
                           </div>
 
-                          {!isV4Profile && (
+                          {isV4Profile ? (
+                            !isSelectedNodeTerminal && (
+                              <div className="pi-inline-actions">
+                                <StudioButton
+                                  className="studio-button primary-button"
+                                  disabled={locked}
+                                  onClick={openCreateV4AttrModal}
+                                >
+                                  <Plus size={13} aria-hidden="true" />
+                                  <span>新增属性</span>
+                                </StudioButton>
+                              </div>
+                            )
+                          ) : (
                             <div className="pi-inline-actions">
                               <StudioButton
                                 className="studio-button"
@@ -5770,6 +6207,134 @@ export function ProductIntelView({
           </div>
         </Modal>
       )}
+      {!locked && v4AttrModal && selectedNode && (
+        <ProductIntelV4AttrModal
+          draft={v4AttrModal}
+          targetNode={
+            (v4AttrModal.nodeId && profileTree?.root
+              ? findTreeNodeById(profileTree.root, v4AttrModal.nodeId)
+              : null) || selectedNode
+          }
+          profileTree={profileTree}
+          knownSourceFields={knownSourceFields}
+          error={v4AttrModalError}
+          saving={savingAttr}
+          onChange={setV4AttrModal}
+          onClearError={() => setV4AttrModalError(null)}
+          onCancel={() => {
+            if (!savingAttr) {
+              setV4AttrModal(null);
+              setV4AttrModalError(null);
+            }
+          }}
+          onSubmit={() => void handleSaveV4Attribute()}
+        />
+      )}
+
+      {!locked && deleteAttrConfirmModal && (
+        <Modal
+          visible
+          alignCenter
+          className="workbench-modal workflow-delete-dialog"
+          title={deleteAttrConfirmModal.attr.overridesAncestor ? "删除覆写" : "删除属性"}
+          getChildrenPopupContainer={() => document.body}
+          closable={!deleteAttrConfirmModal.deleting}
+          onCancel={() => !deleteAttrConfirmModal.deleting && setDeleteAttrConfirmModal(null)}
+          footer={
+            <div className="workflow-delete-actions">
+              <StudioButton
+                className="studio-button"
+                disabled={deleteAttrConfirmModal.deleting}
+                onClick={() => setDeleteAttrConfirmModal(null)}
+              >
+                取消
+              </StudioButton>
+              <StudioButton
+                className="studio-button workflow-delete-confirm"
+                disabled={deleteAttrConfirmModal.deleting}
+                onClick={() => void handleConfirmDeleteV4Attr()}
+              >
+                {deleteAttrConfirmModal.deleting ? "删除中…" : "确认删除"}
+              </StudioButton>
+            </div>
+          }
+        >
+          <div data-testid="pi-delete-attr-confirm-modal">
+            <p className="break-words">
+              确认{deleteAttrConfirmModal.attr.overridesAncestor ? "删除本层覆写" : "删除属性"}「
+              <strong>{deleteAttrConfirmModal.attr.label}</strong>」（
+              <span className="pi-code-quiet">{deleteAttrConfirmModal.attr.code}</span>）？
+            </p>
+            {deleteAttrConfirmModal.attr.overridesAncestor && (
+              <p className="pi-muted-line" style={{ marginTop: 8 }}>
+                删除后将自动恢复继承父层定义。
+              </p>
+            )}
+          </div>
+        </Modal>
+      )}
+
+      {activeJobConfirmModal && (
+        <Modal
+          visible
+          alignCenter
+          style={{ width: 480, maxWidth: "calc(100vw - 32px)" }}
+          wrapStyle={{ zIndex: 1080 }}
+          maskStyle={{ zIndex: 1079 }}
+          className="workbench-modal pi-active-job-confirm-dialog"
+          title={
+            <div className="pi-risk-modal-title">
+              <AlertTriangle size={16} className="pi-risk-modal-icon" aria-hidden="true" />
+              <span>存在运行或排队中的批跑任务</span>
+            </div>
+          }
+          getChildrenPopupContainer={() => document.body}
+          closable={!activeJobConfirmModal.executing}
+          onCancel={() => !activeJobConfirmModal.executing && setActiveJobConfirmModal(null)}
+          footer={
+            <div className="workflow-delete-actions">
+              <StudioButton
+                className="studio-button"
+                disabled={activeJobConfirmModal.executing}
+                onClick={() => setActiveJobConfirmModal(null)}
+              >
+                取消
+              </StudioButton>
+              <StudioButton
+                className="studio-button workflow-delete-confirm"
+                disabled={activeJobConfirmModal.executing}
+                onClick={() => void handleConfirmActiveJobMutation()}
+              >
+                {activeJobConfirmModal.executing ? "执行中…" : "确认变更并中断"}
+              </StudioButton>
+            </div>
+          }
+        >
+          <div className="pi-risk-modal-body" data-testid="pi-active-job-confirm-modal">
+            <p className="pi-risk-modal-lead">
+              当前方案有 <strong className="tabular-nums">{activeJobConfirmModal.activeJobs.length}</strong>{" "}
+              个批跑任务正在运行或排队。提交此变更会升级方案版本，并中断当前正在运行或排队的批跑任务。
+            </p>
+            <div className="pi-risk-job-list">
+              {activeJobConfirmModal.activeJobs.slice(0, 5).map((job) => (
+                <div key={job.id} className="pi-risk-job-row">
+                  <span className="pi-risk-job-ds">{job.datasetName}</span>
+                  <span className="pi-chip pi-chip-warn">
+                    {JOB_STATUS_LABELS[job.status] || job.status}
+                  </span>
+                </div>
+              ))}
+              {activeJobConfirmModal.activeJobs.length > 5 && (
+                <div className="pi-muted-line">
+                  另有 {activeJobConfirmModal.activeJobs.length - 5} 个任务
+                </div>
+              )}
+            </div>
+            <p className="pi-risk-modal-action">待执行操作：{activeJobConfirmModal.actionLabel}</p>
+          </div>
+        </Modal>
+      )}
+
       {subTab === "profiles" && detailAttr && (
         <ProductIntelAttrDrawer
           attr={detailAttr}
@@ -5778,9 +6343,22 @@ export function ProductIntelView({
           profileTree={profileTree}
           isV4Profile={isV4Profile}
           v4Meta={v4Meta}
+          isSelectedNodeTerminal={isSelectedNodeTerminal}
+          locked={locked}
+          actionBusy={drawerActionBusy}
           attrLabelByCode={attrLabelByCode}
           copiedKey={copiedKey}
           onCopy={(key, text, label) => void handleCopyText(key, text, label)}
+          onEdit={isV4Profile ? openEditV4AttrModal : undefined}
+          onToggleEnabled={isV4Profile ? (a) => void handleToggleV4AttrEnabled(a) : undefined}
+          onDelete={isV4Profile ? (a) => void handleRequestDeleteV4Attr(a) : undefined}
+          onOverrideInherited={isV4Profile ? openOverrideV4AttrModal : undefined}
+          onToggleDisableInherited={
+            isV4Profile && selectedNode
+              ? (a, shouldDisable) => void handleToggleDisableInherited(selectedNode, a.code, shouldDisable, a)
+              : undefined
+          }
+          onJumpToSourceNode={isV4Profile ? handleJumpToSourceNode : undefined}
           onClose={handleCloseAttrDetail}
         />
       )}

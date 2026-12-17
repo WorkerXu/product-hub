@@ -13,7 +13,11 @@ from playwright.sync_api import expect
 import uvicorn
 
 from backend.server import create_desktop_app
-from product_intel.v4_profile import import_v4_bundle_to_store, load_v4_bundle_from_dir
+from product_intel.v4_profile import (
+    import_v4_bundle_to_store,
+    load_v4_bundle_from_dir,
+    load_v4_profile_from_store,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 VISUAL_PROFILE_DIR = ROOT / "product_intel" / "profiles" / "v4" / "visual"
@@ -117,7 +121,7 @@ def v42_server(work: Path):
         time.sleep(0.02)
     assert srv.started, "v4.2 test server failed to start"
     try:
-        yield f"http://127.0.0.1:{port}", pid
+        yield f"http://127.0.0.1:{port}", pid, pi_store
     finally:
         srv.should_exit = True
         thread.join(timeout=5)
@@ -125,7 +129,7 @@ def v42_server(work: Path):
 
 
 def test_v42_profile_readonly_visual_contract_jobs_and_trace(browser, tmp_path):
-    with v42_server(tmp_path) as (url, pid):
+    with v42_server(tmp_path) as (url, pid, _pi_store):
         context = browser.new_context(viewport={"width": 1440, "height": 900}, locale="zh-CN")
         errors: list[str] = []
         context.on("weberror", lambda err: errors.append(str(err.error)))
@@ -168,9 +172,9 @@ def test_v42_profile_readonly_visual_contract_jobs_and_trace(browser, tmp_path):
             expect(sidebar).not_to_contain_text("品类 = 箱包")
             expect(sidebar.get_by_role("button", name="示例", exact=True)).to_have_count(0)
 
-            # Read-only guard on Tab 1 for v4
-            for forbidden in ("新增下级分支", "新增属性"):
-                expect(page.get_by_role("button", name=forbidden, exact=True)).to_have_count(0)
+            # Node-level "+ 新增属性" enabled on non-terminal nodes, while branch creation & legacy switches remain hidden
+            expect(page.get_by_role("button", name="新增下级分支", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="新增属性", exact=True)).to_be_visible()
             expect(page.locator(".pi-switch-label").filter(has_text="新属性发现")).to_have_count(0)
             expect(page.locator(".pi-tree-add-btn")).to_have_count(0)
 
@@ -341,9 +345,10 @@ def test_v42_profile_readonly_visual_contract_jobs_and_trace(browser, tmp_path):
             expect(attr_row("material")).to_contain_text("源自 metal")
             expect(attr_row("metal")).to_contain_text("文本专取")
 
-            # 8. Terminal branch: 非主品类
+            # 8. Terminal branch: 非主品类 (no "+ 新增属性" button)
             page.locator(".pi-tree-select-btn").filter(has_text="非主品类").click()
             expect(detail_panel).to_contain_text("终止分支")
+            expect(page.get_by_role("button", name="新增属性", exact=True)).to_have_count(0)
 
             # 9. Tab 4: jobs (paused + v4Kind + resume via csrfFetch) & v4 single-run trace
             page.get_by_role("tab", name="试跑与批跑", exact=True).click()
@@ -437,6 +442,398 @@ def test_v42_profile_readonly_visual_contract_jobs_and_trace(browser, tmp_path):
             expect(trace_stack.locator(".pi-trace-detail-row")).not_to_contain_text("分批数")
 
             # No horizontal overflow
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert not errors, errors
+        finally:
+            context.close()
+
+
+def test_v42_attribute_crud_guardrails_visual_lossless_and_active_job_confirm(browser, tmp_path):
+    with v42_server(tmp_path) as (url, pid, pi_store):
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, locale="zh-CN")
+        errors: list[str] = []
+        context.on("weberror", lambda err: errors.append(str(err.error)))
+        page = context.new_page()
+        page.set_default_timeout(8000)
+
+        attr_posts: list[dict[str, str]] = []
+        attr_puts: list[dict[str, str]] = []
+        attr_deletes: list[dict[str, str]] = []
+        node_puts: list[dict[str, str]] = []
+
+        def track_request(req):
+            if "/api/actuator/desktop/product-intel/" not in req.url:
+                return
+            if req.method == "POST" and req.url.endswith("/attributes"):
+                attr_posts.append(dict(req.headers))
+            elif req.method == "PUT" and "/attributes/" in req.url:
+                attr_puts.append(dict(req.headers))
+            elif req.method == "DELETE" and "/attributes/" in req.url:
+                attr_deletes.append(dict(req.headers))
+            elif req.method == "PUT" and "/nodes/" in req.url:
+                node_puts.append(dict(req.headers))
+
+        page.on("request", track_request)
+
+        try:
+            page.goto(url)
+            page.locator('[aria-label="属性中心"],[title="属性中心"]').first.click()
+            page.get_by_role("tab", name="方案与字段", exact=True).wait_for()
+
+            detail_panel = page.locator(".pi-profile-detail")
+            table = detail_panel.locator(".pi-table")
+            drawer = page.get_by_test_id("pi-attr-detail-drawer")
+            v4_modal = page.get_by_test_id("pi-v4-attr-modal")
+            risk_modal = page.get_by_test_id("pi-active-job-confirm-modal")
+            delete_modal = page.get_by_test_id("pi-delete-attr-confirm-modal")
+
+            def attr_row(code: str):
+                return table.locator("tbody tr").filter(
+                    has=page.locator(".pi-code-copy-btn", has_text=re.compile(rf"^{re.escape(code)}$"))
+                )
+
+            # 1. Clean 5-column table check (no 操作 col, no per-row edit/delete buttons, no em-dash, no v3 copy)
+            expect(table.locator("thead th")).to_have_count(5)
+            expect(table.locator("thead")).not_to_contain_text("操作")
+            expect(table.locator("tbody .cf-task-row-btn")).to_have_count(0)
+            expect(table).not_to_contain_text("—")
+            for legacy_txt in ("40组/批", "自动沉淀", "OCR", "最低置信度", "标准词分批"):
+                expect(table).not_to_contain_text(legacy_txt)
+
+            # Terminal branch hides "+ 新增属性"
+            page.locator(".pi-tree-select-btn").filter(has_text="非主品类").click()
+            expect(page.get_by_role("button", name="新增属性", exact=True)).to_have_count(0)
+
+            # 2. Safety guardrails: root `category` (route attr)
+            page.locator(".pi-tree-select-btn").filter(has_text="根层").click()
+            attr_row("category").click()
+            expect(drawer).to_be_visible()
+            drawer_actions = drawer.get_by_test_id("pi-drawer-actions")
+            expect(drawer_actions.get_by_role("button", name="编辑", exact=True)).to_be_visible()
+            expect(drawer_actions.get_by_role("button", name="停用", exact=True)).to_have_count(0)
+            expect(drawer_actions.get_by_role("button", name="删除", exact=True)).to_have_count(0)
+            drawer_actions.get_by_role("button", name="编辑", exact=True).click()
+            expect(v4_modal).to_be_visible()
+            expect(v4_modal).to_contain_text("路由分类")
+            assert "—" not in v4_modal.inner_text()
+            expect(v4_modal.locator("#pi-v4-code")).to_be_disabled()
+            enabled_switch = v4_modal.locator(".pi-switch-label").filter(has_text="启用").locator(".arco-switch")
+            expect(enabled_switch).to_be_disabled()
+            expect(enabled_switch).to_have_attribute("aria-checked", "true")
+            page.locator(".arco-modal-footer").get_by_role("button", name="取消", exact=True).click()
+            expect(v4_modal).to_have_count(0)
+
+            # Safety guardrails: root `brand` blocked by `series` scope reference
+            attr_row("brand").click()
+            expect(drawer).to_contain_text("品牌")
+            posts_before = len(attr_posts)
+            puts_before = len(attr_puts)
+            deletes_before = len(attr_deletes)
+            drawer_actions.get_by_role("button", name="停用", exact=True).click()
+            expect(page.locator(".run-feedback")).to_contain_text("series")
+            expect(page.locator(".run-feedback")).to_contain_text("作用域")
+            drawer_actions.get_by_role("button", name="删除", exact=True).click()
+            expect(page.locator(".run-feedback")).to_contain_text("series")
+            assert len(attr_puts) == puts_before and len(attr_deletes) == deletes_before
+
+            # Safety guardrails: 首饰/饰品 `metal` blocked by `material` deriveFromAttr reference
+            page.locator(".pi-tree-select-btn").filter(has_text="首饰/饰品").click()
+            attr_row("metal").click()
+            expect(drawer).to_contain_text("贵金属材质")
+            drawer_actions.get_by_role("button", name="停用", exact=True).click()
+            expect(page.locator(".run-feedback")).to_contain_text("material")
+            expect(page.locator(".run-feedback")).to_contain_text("派生")
+            drawer_actions.get_by_role("button", name="删除", exact=True).click()
+            expect(page.locator(".run-feedback")).to_contain_text("material")
+            assert len(attr_puts) == puts_before and len(attr_deletes) == deletes_before
+            page.keyboard.press("Escape")
+            expect(drawer).to_have_count(0)
+
+            # 3. Active running job strong confirmation + create new hard-param attribute `lug_width_mm`
+            with closing(pi_store._connect()) as conn, conn:
+                conn.execute(
+                    """
+                    INSERT INTO pi_jobs (
+                        id, profile_id, dataset_name, rule_id, binding_id, trigger_source,
+                        v4_kind, status, total, processed, succeeded, failed, cache_hit_count,
+                        image_triggered_count, dict_hit_count, llm_group_calls,
+                        new_groups_created, discoveries_found, resume_cursor_json, job_params_json,
+                        error_message, created_at
+                    ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, NULL, ?, NULL, ?)
+                    """,
+                    (
+                        "pijob_v4_running_test",
+                        pid,
+                        "xbiao_watch_products",
+                        "v4_backfill",
+                        "backfill",
+                        "running",
+                        500,
+                        120,
+                        120,
+                        0,
+                        json.dumps({"kind": "backfill"}),
+                        "2026-12-17T03:00:00Z",
+                    ),
+                )
+
+            page.locator(".pi-tree-select-btn").filter(has_text="腕表").click()
+            page.get_by_role("button", name="新增属性", exact=True).click()
+            expect(v4_modal).to_be_visible()
+            expect(v4_modal).not_to_contain_text("—")
+            for legacy_txt in ("40组/批", "标准词分批", "自动沉淀", "OCR", "最低置信度", "新组默认状态"):
+                expect(v4_modal).not_to_contain_text(legacy_txt)
+            # Non-visual new attr locks imagePolicy to 不看图
+            expect(v4_modal.get_by_test_id("pi-v4-visual-section")).to_contain_text("不看图")
+            expect(v4_modal.get_by_test_id("pi-v4-visual-slot-fields")).to_have_count(0)
+
+            # Switch to 硬参数 -> 归组作用域 hides
+            v4_modal.get_by_role("radio", name="硬参数", exact=True).click()
+            expect(v4_modal.get_by_test_id("pi-v4-scope-field")).to_have_count(0)
+
+            # Fill lug_width_mm
+            v4_modal.locator("#pi-v4-code").fill("lug_width_mm")
+            v4_modal.locator("#pi-v4-label").fill("表耳宽度")
+            v4_modal.locator("#pi-v4-hint").fill("提取腕表表耳内宽，统一换算为毫米")
+            v4_modal.locator("#pi-v4-target-unit").fill("mm")
+            v4_modal.locator("#pi-v4-min-val").fill("8")
+            v4_modal.locator("#pi-v4-max-val").fill("30")
+            v4_modal.get_by_role("button", name="添加换算", exact=True).click()
+            v4_modal.get_by_label("换算单位 1", exact=True).fill("mm")
+            v4_modal.get_by_label("换算系数 1", exact=True).fill("1")
+            v4_modal.get_by_role("button", name="添加换算", exact=True).click()
+            v4_modal.get_by_label("换算单位 2", exact=True).fill("cm")
+            v4_modal.get_by_label("换算系数 2", exact=True).fill("10")
+
+            # Source field hint via chip input
+            src_input = v4_modal.locator("#pi-v4-source-hints")
+            src_input.fill("raw_specs")
+            src_input.press("Enter")
+
+            # Enable 文本专取
+            v4_modal.get_by_test_id("pi-v4-visual-section").locator(".arco-switch").click()
+
+            # Expand Layer 2 Advanced Rules and verify visual-limit guard before setting valid JSON
+            adv = v4_modal.get_by_test_id("pi-v4-advanced-rules")
+            adv.locator("summary").click()
+            adv.get_by_label("嵌套键别名", exact=True).fill("表耳宽")
+            adv.get_by_label("嵌套键别名", exact=True).press("Enter")
+            adv.locator("#pi-v4-extra-json").fill('{"minContrast": 10}')
+            page.locator(".pi-v4-attr-modal .arco-modal-footer").get_by_role("button", name="保存属性", exact=True).click()
+            expect(v4_modal).to_contain_text("禁止的视觉阈值键")
+            assert len(attr_posts) == posts_before
+
+            # Fix JSON to valid parseConfig key
+            adv.locator("#pi-v4-extra-json").fill('{"maxDecimals": 1}')
+
+            # Click save -> must trigger active-job strong confirmation WITHOUT sending POST yet
+            page.locator(".pi-v4-attr-modal .arco-modal-footer").get_by_role("button", name="保存属性", exact=True).click()
+            expect(risk_modal).to_be_visible()
+            expect(risk_modal).to_contain_text("xbiao_watch_products")
+            expect(risk_modal).to_contain_text("提交此变更会升级方案版本，并中断当前正在运行或排队的批跑任务")
+            expect(risk_modal).not_to_contain_text("—")
+            assert len(attr_posts) == posts_before
+
+            # Click Cancel on risk modal -> no POST sent, form still open with data intact
+            page.locator(".pi-active-job-confirm-dialog .arco-modal-footer").get_by_role("button", name="取消", exact=True).click()
+            expect(risk_modal).to_have_count(0)
+            expect(v4_modal).to_be_visible()
+            expect(v4_modal.locator("#pi-v4-code")).to_have_value("lug_width_mm")
+            assert len(attr_posts) == posts_before
+
+            # Click save again -> confirm interrupt -> POST /attributes sent with CSRF
+            page.locator(".pi-v4-attr-modal .arco-modal-footer").get_by_role("button", name="保存属性", exact=True).click()
+            expect(risk_modal).to_be_visible()
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/attributes") and r.ok
+            ):
+                page.locator(".pi-active-job-confirm-dialog .arco-modal-footer").get_by_role(
+                    "button", name="确认变更并中断", exact=True
+                ).click()
+            expect(risk_modal).to_have_count(0)
+            expect(v4_modal).to_have_count(0)
+            assert len(attr_posts) == posts_before + 1
+            assert attr_posts[-1].get("x-product-hub-csrf")
+            expect(attr_row("lug_width_mm")).to_be_visible()
+            expect(attr_row("lug_width_mm")).to_contain_text("硬参数")
+            expect(attr_row("lug_width_mm")).to_contain_text("单位 mm")
+            expect(attr_row("lug_width_mm")).to_contain_text("文本专取")
+
+            # Real backend compile verification!
+            compiled = load_v4_profile_from_store(pi_store, pid)
+            lug_attr = compiled.branches_by_category["腕表"].effective_attrs_by_code.get("lug_width_mm")
+            assert lug_attr is not None
+            assert lug_attr["parseConfig"]["targetUnit"] == "mm"
+            assert lug_attr["parseConfig"]["unitConversions"] == {"mm": 1, "cm": 10}
+            assert lug_attr["parseConfig"]["minValue"] == 8
+            assert lug_attr["parseConfig"]["maxValue"] == 30
+            assert lug_attr["parseConfig"]["textOnly"] is True
+            assert lug_attr["parseConfig"]["maxDecimals"] == 1
+
+            # Mark the running job completed so remaining edits test normal (non-interrupted) flow
+            with closing(pi_store._connect()) as conn, conn:
+                conn.execute("UPDATE pi_jobs SET status = 'completed' WHERE id = 'pijob_v4_running_test'")
+
+            # 4. Lossless edit of visual slot `strap_material` on 腕表
+            attr_row("strap_material").click()
+            expect(drawer).to_be_visible()
+            drawer_actions.get_by_role("button", name="编辑", exact=True).click()
+            expect(v4_modal).to_be_visible()
+            expect(v4_modal.get_by_test_id("pi-v4-visual-slot-fields")).to_be_visible()
+            expect(v4_modal.get_by_test_id("pi-v4-visual-section")).to_contain_text("部位 表带")
+            cb_box = v4_modal.locator("#pi-v4-contrast-boundary")
+            orig_cb = cb_box.input_value()
+            cb_box.fill(orig_cb + "（复核边界）")
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/attributes") and r.ok
+            ):
+                page.locator(".pi-v4-attr-modal .arco-modal-footer").get_by_role(
+                    "button", name="保存属性", exact=True
+                ).click()
+            expect(v4_modal).to_have_count(0)
+            compiled = load_v4_profile_from_store(pi_store, pid)
+            watch_slots = {s.code: s for s in compiled.visual_contract.branches["腕表"]}
+            assert "strap_material" in watch_slots
+            assert watch_slots["strap_material"].contrast_boundary.endswith("（复核边界）")
+            page.keyboard.press("Escape")
+
+            # Lossless edit of root `color` with `byCategory` visual config
+            page.locator(".pi-tree-select-btn").filter(has_text="根层").click()
+            attr_row("color").click()
+            expect(drawer).to_be_visible()
+            drawer_actions.get_by_role("button", name="编辑", exact=True).click()
+            expect(v4_modal).to_be_visible()
+            expect(v4_modal.get_by_test_id("pi-v4-visual-bycat-fields")).to_be_visible()
+            v4_modal.get_by_role("tab", name="配饰", exact=True).click()
+            vp_box = v4_modal.locator("#pi-v4-bycat-prompt")
+            orig_vp = vp_box.input_value()
+            vp_box.fill(orig_vp + "（复核规则）")
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/attributes") and r.ok
+            ):
+                page.locator(".pi-v4-attr-modal .arco-modal-footer").get_by_role(
+                    "button", name="保存属性", exact=True
+                ).click()
+            expect(v4_modal).to_have_count(0)
+            compiled = load_v4_profile_from_store(pi_store, pid)
+            for cat in ("箱包", "服装", "鞋靴", "配饰"):
+                cat_slot_codes = {s.code for s in compiled.visual_contract.branches[cat]}
+                assert "color" in cat_slot_codes, f"color visual slot lost in {cat}"
+            acc_color_slot = next(s for s in compiled.visual_contract.branches["配饰"] if s.code == "color")
+            assert acc_color_slot.visual_prompt.endswith("（复核规则）")
+            page.keyboard.press("Escape")
+
+            # 5. Inherited attribute mask/restore, branch override + delete override fallback, jump to root
+            page.locator(".pi-tree-select-btn").filter(has_text="箱包").click()
+            inh_switch = page.locator(".pi-switch-label").filter(has_text="显示上级继承属性").locator(".arco-switch")
+            if inh_switch.get_attribute("aria-checked") != "true":
+                inh_switch.click()
+
+            # Mask & restore inherited `material`
+            attr_row("material").click()
+            expect(drawer).to_be_visible()
+            with page.expect_response(
+                lambda r: r.request.method == "PUT" and "/nodes/" in r.url and r.ok
+            ):
+                drawer_actions.get_by_role("button", name="屏蔽", exact=True).click()
+            expect(drawer).to_contain_text("已屏蔽")
+            compiled = load_v4_profile_from_store(pi_store, pid)
+            assert "material" not in compiled.branches_by_category["箱包"].effective_attrs_by_code
+
+            with page.expect_response(
+                lambda r: r.request.method == "PUT" and "/nodes/" in r.url and r.ok
+            ):
+                drawer_actions.get_by_role("button", name="恢复继承", exact=True).click()
+            compiled = load_v4_profile_from_store(pi_store, pid)
+            assert "material" in compiled.branches_by_category["箱包"].effective_attrs_by_code
+
+            # Override inherited `color` (byCategory -> single slot extraction for 箱包) then delete override
+            attr_row("color").click()
+            expect(drawer).to_contain_text("根层 · 继承")
+            drawer_actions.get_by_role("button", name="本层覆写", exact=True).click()
+            expect(v4_modal).to_be_visible()
+            expect(v4_modal.locator("#pi-v4-code")).to_be_disabled()
+            expect(v4_modal.get_by_test_id("pi-v4-visual-slot-fields")).to_be_visible()
+            expect(v4_modal.get_by_test_id("pi-v4-visual-section")).to_contain_text("部位 包身")
+            hint_box = v4_modal.locator("#pi-v4-hint")
+            hint_box.fill(hint_box.input_value() + "（箱包覆写）")
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/attributes") and r.ok
+            ):
+                page.locator(".pi-v4-attr-modal .arco-modal-footer").get_by_role(
+                    "button", name="保存属性", exact=True
+                ).click()
+            expect(v4_modal).to_have_count(0)
+            expect(drawer).to_contain_text("覆写上级")
+            expect(drawer_actions.get_by_role("button", name="删除覆写", exact=True)).to_be_visible()
+            compiled = load_v4_profile_from_store(pi_store, pid)
+            bag_slots = {s.code for s in compiled.visual_contract.branches["箱包"]}
+            assert "color" in bag_slots
+
+            # Delete override -> falls back to inherited root `color`
+            drawer_actions.get_by_role("button", name="删除覆写", exact=True).click()
+            expect(delete_modal).to_be_visible()
+            with page.expect_response(
+                lambda r: r.request.method == "DELETE" and "/attributes/" in r.url and r.ok
+            ):
+                page.locator(".workflow-delete-dialog .arco-modal-footer").get_by_role(
+                    "button", name="确认删除", exact=True
+                ).click()
+            expect(delete_modal).to_have_count(0)
+            expect(drawer).to_have_count(0)
+            compiled = load_v4_profile_from_store(pi_store, pid)
+            assert "color" in {s.code for s in compiled.visual_contract.branches["箱包"]}
+
+            # Jump to root from inherited `brand`
+            attr_row("brand").click()
+            drawer_actions.get_by_role("button", name="跳至根层", exact=True).click()
+            expect(detail_panel.locator(".pi-breadcrumb")).to_contain_text("根层")
+            expect(drawer).to_contain_text("品牌")
+            expect(drawer).not_to_contain_text("根层 · 继承")
+            page.keyboard.press("Escape")
+
+            # 6. Enable/Disable -> Re-enable -> Delete lifecycle on `lug_width_mm` in 腕表
+            page.locator(".pi-tree-select-btn").filter(has_text="腕表").click()
+            attr_row("lug_width_mm").click()
+            expect(drawer).to_be_visible()
+
+            # Disable
+            with page.expect_response(
+                lambda r: r.request.method == "PUT" and "/attributes/" in r.url and r.ok
+            ):
+                drawer_actions.get_by_role("button", name="停用", exact=True).click()
+            expect(drawer).to_contain_text("停用")
+            compiled = load_v4_profile_from_store(pi_store, pid)
+            assert "lug_width_mm" not in compiled.branches_by_category["腕表"].effective_attrs_by_code
+
+            # Re-enable
+            with page.expect_response(
+                lambda r: r.request.method == "PUT" and "/attributes/" in r.url and r.ok
+            ):
+                drawer_actions.get_by_role("button", name="启用", exact=True).click()
+            expect(drawer).to_contain_text("启用")
+            compiled = load_v4_profile_from_store(pi_store, pid)
+            assert "lug_width_mm" in compiled.branches_by_category["腕表"].effective_attrs_by_code
+
+            # Delete with lightweight confirmation
+            drawer_actions.get_by_role("button", name="删除", exact=True).click()
+            expect(delete_modal).to_be_visible()
+            with page.expect_response(
+                lambda r: r.request.method == "DELETE" and "/attributes/" in r.url and r.ok
+            ):
+                page.locator(".workflow-delete-dialog .arco-modal-footer").get_by_role(
+                    "button", name="确认删除", exact=True
+                ).click()
+            expect(delete_modal).to_have_count(0)
+            expect(drawer).to_have_count(0)
+            expect(attr_row("lug_width_mm")).to_have_count(0)
+            compiled = load_v4_profile_from_store(pi_store, pid)
+            assert "lug_width_mm" not in compiled.branches_by_category["腕表"].effective_attrs_by_code
+
+            # Every write carried CSRF
+            assert len(node_puts) >= 2 and all(h.get("x-product-hub-csrf") for h in node_puts)
+            assert len(attr_puts) >= 2 and all(h.get("x-product-hub-csrf") for h in attr_puts)
+            assert len(attr_deletes) >= 2 and all(h.get("x-product-hub-csrf") for h in attr_deletes)
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert not errors, errors
         finally:

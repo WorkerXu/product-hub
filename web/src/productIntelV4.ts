@@ -1,12 +1,14 @@
 import type {
   PiAttributeDef,
   PiExtractionStrategy,
+  PiImagePolicy,
   PiJob,
   PiModelSettings,
   PiProfile,
   PiProfileTree,
   PiSingleRunResult,
   PiTreeNode,
+  PiValueType,
 } from "./productIntelTypes";
 
 export interface V4VisualCompletionMeta {
@@ -698,4 +700,1255 @@ export function formatV4AttrSource(source?: string | null, m2RuleFilled?: boolea
   if (source === "derived") return "派生";
   if (source === "fallback" || source === "cpu_scan") return "规则扫描";
   return "9B 文本";
+}
+
+// ---------------------------------------------------------------------------
+// V4.2 Attribute Authoring, Guardrails, Dependency Checks & Payload Builders
+// ---------------------------------------------------------------------------
+
+export const V4_RESERVED_ATTR_CODES = new Set([
+  "subject",
+  "part",
+  "bbox",
+  "visible",
+  "confused",
+  "observation",
+  "risk",
+  "unknown",
+  "other",
+]);
+
+export const V4_ATTR_CODE_RE = /^[a-z][a-z0-9_]*$/;
+
+export const V4_IMAGE_CONFIG_KEYS = new Set([
+  "part",
+  "targetRegion",
+  "regionDescription",
+  "contrastBoundary",
+  "visualPrompt",
+  "textEvidence",
+  "valueField",
+  "visualSchema",
+  "abstainToken",
+  "abstainTokens",
+  "observationValueRules",
+]);
+
+export const V4_EXTRA_IMAGE_LIMIT_RE = /pixel|sharpness|confidence|bbox|contrast|(?:area|variance|px)$/i;
+
+export const V42_VISUAL_DOMAIN_ATTR_SPECS: Record<
+  string,
+  { valueType: PiValueType; granularity: "specific" | "coarse" }
+> = {
+  dial_color: { valueType: "enum", granularity: "coarse" },
+  dial_shape: { valueType: "enum", granularity: "coarse" },
+  strap_material: { valueType: "composite", granularity: "specific" },
+  color: { valueType: "enum", granularity: "coarse" },
+  bag_style: { valueType: "enum", granularity: "coarse" },
+  hardware_color: { valueType: "enum", granularity: "coarse" },
+  jewelry_style: { valueType: "enum", granularity: "coarse" },
+  gemstone: { valueType: "enum", granularity: "specific" },
+  apparel_style: { valueType: "enum", granularity: "coarse" },
+  shoe_style: { valueType: "enum", granularity: "coarse" },
+  accessory_style: { valueType: "enum", granularity: "coarse" },
+};
+
+export type V4Mechanism = "dict_m2" | "code" | "measure" | "derived" | "route";
+export type V4DictGranularity = "specific" | "coarse" | "entity" | "multi_atomic";
+export type V4MeasureSubMode = "scalar" | "multi_axis" | "pattern" | "subfields";
+export type V4VisualMode = "none" | "route" | "slot" | "by_category";
+
+export interface V4UnitConversionRow {
+  unit: string;
+  factor: string;
+}
+
+export interface V4SubFieldRow {
+  key: string;
+  label: string;
+  valueType: "numeric" | "text";
+  minValue: string;
+  maxValue: string;
+}
+
+export interface V4AttrFormDraft {
+  mode: "create" | "edit" | "override";
+  original?: PiAttributeDef;
+  id?: string;
+  nodeId: string;
+  isRootNode: boolean;
+  branchCategory: string;
+  code: string;
+  label: string;
+  description: string;
+  sortOrder: number;
+  required: boolean;
+  enabled: boolean;
+  extractionHint: string;
+  mechanism: V4Mechanism;
+  granularity: V4DictGranularity;
+  valueType: PiValueType;
+  multiValue: boolean;
+  deriveFromAttr: string;
+  measureSubMode: V4MeasureSubMode;
+  targetUnit: string;
+  unitConversions: V4UnitConversionRow[];
+  preserveUnits: string[];
+  minValue: string;
+  maxValue: string;
+  axisOrder: string[];
+  normalize: string;
+  subFields: V4SubFieldRow[];
+  codeUppercase: boolean;
+  codeStripSpaces: boolean;
+  scopeAttrCodes: string[];
+  sourceFieldHints: string[];
+  visualMode: V4VisualMode;
+  imagePolicy: PiImagePolicy;
+  routeVisualHint: string;
+  slotImageConfig: Record<string, any> | null;
+  byCategoryImageConfig: Record<string, Record<string, any>> | null;
+  textOnly: boolean;
+  structuredMode: "" | "lock" | "refinable";
+  preferFieldOrder: string[];
+  nestedKeyAliases: string[];
+  stripPrefixes: string[];
+  stripSuffixes: string[];
+  stripTrailingMarkers: string[];
+  stripQuotes: boolean;
+  splitDelimiters: string[];
+  splitOnWhitespace: boolean;
+  checkTextConflict: boolean;
+  conflictMarksUnverifiable: boolean;
+  conflictCheckFields: string[];
+  rejectDigits: boolean;
+  includePatterns: string[];
+  excludePatterns: string[];
+  rejectPatterns: string[];
+  rejectExactValues: string[];
+  extraRulesJson: string;
+}
+
+export interface V4AttrDependent {
+  code: string;
+  label: string;
+  kind: "scope" | "derive";
+  nodeName: string;
+  isRoot: boolean;
+}
+
+function deepCloneJson<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val)) as T;
+}
+
+export function isV4RouteAttr(attr: PiAttributeDef | null | undefined): boolean {
+  if (!attr) return false;
+  const gc = attr.groupingConfig || {};
+  const pc = attr.parseConfig || {};
+  return gc.archetype === "route" || gc.granularity === "route" || isPlainRecord(pc.routeConfig);
+}
+
+export function findV4RouteAttrCode(profileTree: PiProfileTree | null | undefined): string {
+  const found = (profileTree?.root?.attributes || []).find((a) => isV4RouteAttr(a));
+  return found?.code || "";
+}
+
+export function hasCompleteV4VisualSlotConfig(cfg: unknown): cfg is Record<string, any> {
+  if (!isPlainRecord(cfg)) return false;
+  const keys = Object.keys(cfg);
+  if (keys.length !== V4_IMAGE_CONFIG_KEYS.size) return false;
+  for (const reqKey of V4_IMAGE_CONFIG_KEYS) {
+    if (!(reqKey in cfg)) return false;
+  }
+  return true;
+}
+
+export function hasV4ByCategoryVisualConfig(
+  imageConfig: unknown,
+): imageConfig is { byCategory: Record<string, Record<string, any>> } {
+  if (!isPlainRecord(imageConfig)) return false;
+  const keys = Object.keys(imageConfig);
+  if (keys.length !== 1 || keys[0] !== "byCategory") return false;
+  const byCat = imageConfig.byCategory;
+  if (!isPlainRecord(byCat)) return false;
+  const entries = Object.entries(byCat);
+  if (entries.length === 0) return false;
+  return entries.every(([, cfg]) => hasCompleteV4VisualSlotConfig(cfg));
+}
+
+export function canRestoreInheritedVisualAttr(
+  attr: PiAttributeDef,
+  branchCategory: string,
+  v4Meta: V4ProfileMeta | null,
+): { ok: true } | { ok: false; reason: string } {
+  if (attr.imagePolicy !== "on_missing") return { ok: true };
+  const domainParts = getReviewedVisualDomainParts(v4Meta);
+  const hasDomainSpec = Object.keys(domainParts).length > 0;
+  if (hasDomainSpec && !domainParts[branchCategory]?.[attr.code]) {
+    return {
+      ok: false,
+      reason: `根层属性「${attr.label}」开启了看图，当前分支不支持该视觉槽，请改用本层覆写并关闭看图`,
+    };
+  }
+  if (isPlainRecord(attr.imageConfig?.byCategory)) {
+    const entry = attr.imageConfig.byCategory[branchCategory];
+    if (!hasCompleteV4VisualSlotConfig(entry)) {
+      return {
+        ok: false,
+        reason: `根层属性「${attr.label}」未为「${branchCategory}」配置视觉规则，暂不可直接恢复继承`,
+      };
+    }
+    return { ok: true };
+  }
+  if (!hasCompleteV4VisualSlotConfig(attr.imageConfig)) {
+    return {
+      ok: false,
+      reason: `属性「${attr.label}」缺少完整视觉配置，暂不可直接恢复继承`,
+    };
+  }
+  return { ok: true };
+}
+
+export function findForbiddenVisualLimitKey(obj: unknown, path = ""): string | null {
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i += 1) {
+      const hit = findForbiddenVisualLimitKey(obj[i], `${path}[${i}]`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (isPlainRecord(obj)) {
+    for (const [k, v] of Object.entries(obj)) {
+      if (V4_EXTRA_IMAGE_LIMIT_RE.test(k)) {
+        return path ? `${path}.${k}` : k;
+      }
+      const hit = findForbiddenVisualLimitKey(v, path ? `${path}.${k}` : k);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function computeSimulatedBranchEffectiveAttrs(
+  rootAttrs: PiAttributeDef[],
+  branch: { enabled: boolean; disabledAttrCodes?: string[]; attributes?: PiAttributeDef[] },
+  routeAttrCode: string,
+): Map<string, PiAttributeDef> {
+  const out = new Map<string, PiAttributeDef>();
+  if (branch.enabled === false) return out;
+  const disabled = new Set((branch.disabledAttrCodes || []).map((c) => String(c || "").trim()).filter(Boolean));
+  for (const a of rootAttrs) {
+    const code = String(a.code || "").trim();
+    if (!code || code === routeAttrCode || disabled.has(code)) continue;
+    if (a.enabled === false) continue;
+    out.set(code, a);
+  }
+  for (const a of branch.attributes || []) {
+    const code = String(a.code || "").trim();
+    if (!code || disabled.has(code)) continue;
+    if (a.enabled === false) {
+      out.delete(code);
+      continue;
+    }
+    out.set(code, a);
+  }
+  return out;
+}
+
+export function getEffectiveActiveAttrsForNode(
+  profileTree: PiProfileTree | null | undefined,
+  node: PiTreeNode | null | undefined,
+): PiAttributeDef[] {
+  if (!profileTree || !node) return [];
+  const rootAttrs = profileTree.root?.attributes || [];
+  if (node.parentNodeId === null) {
+    return rootAttrs.filter((a) => a.enabled !== false);
+  }
+  const routeCode = findV4RouteAttrCode(profileTree);
+  const eff = computeSimulatedBranchEffectiveAttrs(rootAttrs, node, routeCode);
+  return Array.from(eff.values());
+}
+
+export function findV4AttrDependents(
+  profileTree: PiProfileTree | null | undefined,
+  v4Meta: V4ProfileMeta | null,
+  targetNode: PiTreeNode | null | undefined,
+  targetAttr: PiAttributeDef,
+  action: "disable" | "delete" | "mask_inherited",
+): V4AttrDependent[] {
+  if (!profileTree || !targetNode) return [];
+  const rootAttrs = profileTree.root?.attributes || [];
+  const routeAttrCode = findV4RouteAttrCode(profileTree);
+  const terminalSet = new Set(v4Meta?.terminalBranches || []);
+  const targetCode = targetAttr.code;
+  const deps: V4AttrDependent[] = [];
+  const seen = new Set<string>();
+
+  const pushDep = (dep: V4AttrDependent) => {
+    const key = `${dep.code}:${dep.kind}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    deps.push(dep);
+  };
+
+  if (targetNode.parentNodeId === null) {
+    const simRootAttrs =
+      action === "delete"
+        ? rootAttrs.filter((a) => a.code !== targetCode)
+        : rootAttrs.map((a) => (a.code === targetCode ? { ...a, enabled: false } : a));
+
+    for (const other of simRootAttrs) {
+      if (other.enabled === false || other.code === targetCode) continue;
+      if ((other.scopeAttrCodes || []).includes(targetCode)) {
+        pushDep({
+          code: other.code,
+          label: other.label,
+          kind: "scope",
+          nodeName: targetNode.name || "根层",
+          isRoot: true,
+        });
+      }
+      if (String(other.parseConfig?.deriveFromAttr || "").trim() === targetCode) {
+        pushDep({
+          code: other.code,
+          label: other.label,
+          kind: "derive",
+          nodeName: targetNode.name || "根层",
+          isRoot: true,
+        });
+      }
+    }
+
+    for (const branch of profileTree.nodes || []) {
+      if (branch.parentNodeId === null || branch.enabled === false) continue;
+      const cat = branch.routeCanonicalName || branch.name || "";
+      if (terminalSet.has(cat)) continue;
+      const eff = computeSimulatedBranchEffectiveAttrs(simRootAttrs, branch, routeAttrCode);
+      if (eff.has(targetCode)) continue;
+      for (const other of eff.values()) {
+        if ((other.scopeAttrCodes || []).includes(targetCode)) {
+          pushDep({
+            code: other.code,
+            label: other.label,
+            kind: "scope",
+            nodeName: branch.name,
+            isRoot: false,
+          });
+        }
+        if (String(other.parseConfig?.deriveFromAttr || "").trim() === targetCode) {
+          pushDep({
+            code: other.code,
+            label: other.label,
+            kind: "derive",
+            nodeName: branch.name,
+            isRoot: false,
+          });
+        }
+      }
+    }
+    return deps;
+  }
+
+  const branchCat = targetNode.routeCanonicalName || targetNode.name || "";
+  if (terminalSet.has(branchCat)) return [];
+
+  const simBranch =
+    action === "mask_inherited"
+      ? {
+          enabled: targetNode.enabled,
+          disabledAttrCodes: [...(targetNode.disabledAttrCodes || []), targetCode],
+          attributes: targetNode.attributes || [],
+        }
+      : action === "delete"
+        ? {
+            enabled: targetNode.enabled,
+            disabledAttrCodes: targetNode.disabledAttrCodes || [],
+            attributes: (targetNode.attributes || []).filter((a) => a.code !== targetCode),
+          }
+        : {
+            enabled: targetNode.enabled,
+            disabledAttrCodes: targetNode.disabledAttrCodes || [],
+            attributes: (targetNode.attributes || []).map((a) =>
+              a.code === targetCode ? { ...a, enabled: false } : a,
+            ),
+          };
+
+  const eff = computeSimulatedBranchEffectiveAttrs(rootAttrs, simBranch, routeAttrCode);
+  if (eff.has(targetCode)) return [];
+  for (const other of eff.values()) {
+    if ((other.scopeAttrCodes || []).includes(targetCode)) {
+      pushDep({
+        code: other.code,
+        label: other.label,
+        kind: "scope",
+        nodeName: targetNode.name,
+        isRoot: false,
+      });
+    }
+    if (String(other.parseConfig?.deriveFromAttr || "").trim() === targetCode) {
+      pushDep({
+        code: other.code,
+        label: other.label,
+        kind: "derive",
+        nodeName: targetNode.name,
+        isRoot: false,
+      });
+    }
+  }
+  return deps;
+}
+
+export function formatV4AttrDependentsError(
+  deps: V4AttrDependent[],
+  actionVerb: "停用" | "删除" | "屏蔽",
+): string {
+  if (deps.length === 0) return "";
+  const scopeDeps = deps.filter((d) => d.kind === "scope");
+  const deriveDeps = deps.filter((d) => d.kind === "derive");
+  const fmtList = (items: V4AttrDependent[]) =>
+    items
+      .slice(0, 3)
+      .map((d) => `「${d.label} (${d.code})」`)
+      .join("、") + (items.length > 3 ? ` 等 ${items.length} 项` : "");
+  const parts: string[] = [];
+  if (scopeDeps.length > 0) parts.push(`被${fmtList(scopeDeps)}引用为作用域`);
+  if (deriveDeps.length > 0) parts.push(`被${fmtList(deriveDeps)}引用为派生来源`);
+  return `${parts.join("，且")}，无法${actionVerb}`;
+}
+
+export function findCycleBlockingCodes(
+  attrs: PiAttributeDef[],
+  currentCode: string,
+  edgeSelector: (attr: PiAttributeDef) => string[],
+): Set<string> {
+  const blocked = new Set<string>();
+  const cleanCurrent = currentCode.trim();
+  if (!cleanCurrent) return blocked;
+  // Build reverse graph: target -> sources that depend on target.
+  // Any node X that can reach currentCode via edges cannot be chosen as a dependency of currentCode.
+  const reverse = new Map<string, string[]>();
+  for (const a of attrs) {
+    if (a.code === cleanCurrent) continue;
+    for (const dep of edgeSelector(a)) {
+      const cleanDep = String(dep || "").trim();
+      if (!cleanDep) continue;
+      const list = reverse.get(cleanDep) || [];
+      list.push(a.code);
+      reverse.set(cleanDep, list);
+    }
+  }
+  const queue = [cleanCurrent];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const parent of reverse.get(cur) || []) {
+      if (!blocked.has(parent)) {
+        blocked.add(parent);
+        queue.push(parent);
+      }
+    }
+  }
+  return blocked;
+}
+
+export function hasDependencyCycle(graph: Map<string, string[]>): string[] | null {
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+
+  const dfs = (node: string, trail: string[]): string[] | null => {
+    if (visiting.has(node)) {
+      return [...trail, node];
+    }
+    if (visited.has(node)) return null;
+    visiting.add(node);
+    for (const nxt of graph.get(node) || []) {
+      if (graph.has(nxt)) {
+        const hit = dfs(nxt, [...trail, node]);
+        if (hit) return hit;
+      }
+    }
+    visiting.delete(node);
+    visited.add(node);
+    return null;
+  };
+
+  for (const start of graph.keys()) {
+    if (!visited.has(start)) {
+      const hit = dfs(start, []);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+const V4_ALWAYS_MANAGED_PARSE_KEYS = new Set([
+  "_v4Meta",
+  "measureKind",
+  "targetUnit",
+  "unitConversions",
+  "preserveUnits",
+  "minValue",
+  "maxValue",
+  "axisOrder",
+  "subFields",
+  "deriveFromAttr",
+  "textOnly",
+  "structuredMode",
+  "preferFieldOrder",
+  "nestedKeyAliases",
+  "stripPrefixes",
+  "stripSuffixes",
+  "stripTrailingMarkers",
+  "stripQuotes",
+  "splitDelimiters",
+  "splitOnWhitespace",
+  "checkTextConflict",
+  "conflictMarksUnverifiable",
+  "conflictCheckFields",
+  "rejectDigits",
+  "includePatterns",
+  "excludePatterns",
+  "rejectPatterns",
+  "rejectExactValues",
+]);
+
+function extractExtraParseConfig(
+  pc: Record<string, any>,
+  mechanism: V4Mechanism,
+): Record<string, any> {
+  const extra: Record<string, any> = {};
+  for (const [k, v] of Object.entries(pc || {})) {
+    if (V4_ALWAYS_MANAGED_PARSE_KEYS.has(k)) continue;
+    if (k === "normalize" && typeof v === "string") continue;
+    if (mechanism === "code" && (k === "uppercase" || k === "stripSpaces")) continue;
+    extra[k] = deepCloneJson(v);
+  }
+  return extra;
+}
+
+export function createEmptyV4AttrDraft(
+  node: PiTreeNode,
+  nextSortOrder = 100,
+): V4AttrFormDraft {
+  const isRootNode = node.parentNodeId === null;
+  const branchCategory = isRootNode ? "" : node.routeCanonicalName || node.name || "";
+  return {
+    mode: "create",
+    nodeId: node.id,
+    isRootNode,
+    branchCategory,
+    code: "",
+    label: "",
+    description: "",
+    sortOrder: nextSortOrder,
+    required: false,
+    enabled: true,
+    extractionHint: "",
+    mechanism: "dict_m2",
+    granularity: "specific",
+    valueType: "enum",
+    multiValue: false,
+    deriveFromAttr: "",
+    measureSubMode: "scalar",
+    targetUnit: "",
+    unitConversions: [],
+    preserveUnits: [],
+    minValue: "",
+    maxValue: "",
+    axisOrder: [],
+    normalize: "",
+    subFields: [
+      { key: "length", label: "长", valueType: "numeric", minValue: "", maxValue: "" },
+      { key: "width", label: "宽", valueType: "numeric", minValue: "", maxValue: "" },
+      { key: "height", label: "高", valueType: "numeric", minValue: "", maxValue: "" },
+    ],
+    codeUppercase: true,
+    codeStripSpaces: false,
+    scopeAttrCodes: [],
+    sourceFieldHints: [],
+    visualMode: "none",
+    imagePolicy: "never",
+    routeVisualHint: "",
+    slotImageConfig: null,
+    byCategoryImageConfig: null,
+    textOnly: false,
+    structuredMode: "",
+    preferFieldOrder: [],
+    nestedKeyAliases: [],
+    stripPrefixes: [],
+    stripSuffixes: [],
+    stripTrailingMarkers: [],
+    stripQuotes: false,
+    splitDelimiters: [],
+    splitOnWhitespace: false,
+    checkTextConflict: false,
+    conflictMarksUnverifiable: false,
+    conflictCheckFields: [],
+    rejectDigits: false,
+    includePatterns: [],
+    excludePatterns: [],
+    rejectPatterns: [],
+    rejectExactValues: [],
+    extraRulesJson: "{}",
+  };
+}
+
+export function attrToV4Draft(
+  attr: PiAttributeDef,
+  options: {
+    mode: "edit" | "override";
+    node: PiTreeNode;
+  },
+): V4AttrFormDraft {
+  const { mode, node } = options;
+  const isRootNode = node.parentNodeId === null;
+  const branchCategory = isRootNode ? "" : node.routeCanonicalName || node.name || "";
+  const pc = attr.parseConfig || {};
+  const gc = attr.groupingConfig || {};
+  const ic = attr.imageConfig || {};
+  const mech = classifyV4Attribute(attr).category;
+
+  const rawGran = String(gc.granularity || "").toLowerCase();
+  const granularity: V4DictGranularity =
+    rawGran === "coarse"
+      ? "coarse"
+      : rawGran === "entity"
+        ? "entity"
+        : rawGran === "multi_atomic"
+          ? "multi_atomic"
+          : "specific";
+
+  const rawMeasureKind = String(pc.measureKind || "").toLowerCase();
+  const measureSubMode: V4MeasureSubMode =
+    rawMeasureKind === "multi_axis"
+      ? "multi_axis"
+      : rawMeasureKind === "pattern"
+        ? "pattern"
+        : rawMeasureKind === "scalar"
+          ? "scalar"
+          : Array.isArray(pc.subFields) && pc.subFields.length > 0
+            ? "subfields"
+            : attr.valueType === "composite" && mech === "measure"
+              ? "subfields"
+              : "scalar";
+
+  const unitConversions: V4UnitConversionRow[] = isPlainRecord(pc.unitConversions)
+    ? Object.entries(pc.unitConversions).map(([u, f]) => ({
+        unit: String(u),
+        factor: String(f),
+      }))
+    : [];
+
+  const subFields: V4SubFieldRow[] =
+    Array.isArray(pc.subFields) && pc.subFields.length > 0
+      ? pc.subFields.map((s: any) => ({
+          key: String(s?.key ?? ""),
+          label: String(s?.label ?? ""),
+          valueType: s?.valueType === "text" ? "text" : "numeric",
+          minValue: s?.minValue != null ? String(s.minValue) : "",
+          maxValue: s?.maxValue != null ? String(s.maxValue) : "",
+        }))
+      : [
+          { key: "length", label: "长", valueType: "numeric", minValue: "", maxValue: "" },
+          { key: "width", label: "宽", valueType: "numeric", minValue: "", maxValue: "" },
+          { key: "height", label: "高", valueType: "numeric", minValue: "", maxValue: "" },
+        ];
+
+  let visualMode: V4VisualMode = "none";
+  let imagePolicy: PiImagePolicy = "never";
+  let routeVisualHint = "";
+  let slotImageConfig: Record<string, any> | null = null;
+  let byCategoryImageConfig: Record<string, Record<string, any>> | null = null;
+
+  if (mech === "route") {
+    visualMode = "route";
+    imagePolicy = attr.imagePolicy === "on_ambiguous" ? "on_ambiguous" : "never";
+    routeVisualHint = String(ic.visualHint || "");
+  } else if (mode === "override" && !isRootNode) {
+    if (isPlainRecord(ic.byCategory)) {
+      const branchEntry = ic.byCategory[branchCategory];
+      if (hasCompleteV4VisualSlotConfig(branchEntry)) {
+        visualMode = "slot";
+        slotImageConfig = deepCloneJson(branchEntry);
+        imagePolicy = attr.imagePolicy === "on_missing" ? "on_missing" : "never";
+      } else {
+        visualMode = "none";
+        imagePolicy = "never";
+      }
+    } else if (hasCompleteV4VisualSlotConfig(ic)) {
+      visualMode = "slot";
+      slotImageConfig = deepCloneJson(ic);
+      imagePolicy = attr.imagePolicy === "on_missing" ? "on_missing" : "never";
+    }
+  } else if (isRootNode && hasV4ByCategoryVisualConfig(ic)) {
+    visualMode = "by_category";
+    byCategoryImageConfig = deepCloneJson(ic.byCategory);
+    imagePolicy = attr.imagePolicy === "on_missing" ? "on_missing" : "never";
+  } else if (hasCompleteV4VisualSlotConfig(ic)) {
+    visualMode = "slot";
+    slotImageConfig = deepCloneJson(ic);
+    imagePolicy = attr.imagePolicy === "on_missing" ? "on_missing" : "never";
+  }
+
+  const scopeCodes =
+    Array.isArray(attr.scopeAttrCodes) && attr.scopeAttrCodes.length > 0
+      ? [...attr.scopeAttrCodes]
+      : gc.scopeAttrCode
+        ? [String(gc.scopeAttrCode)]
+        : [];
+
+  const stripSuffixes = toStringList(
+    Array.isArray(pc.stripSuffixes)
+      ? pc.stripSuffixes
+      : Array.isArray(gc.stripSuffixes)
+        ? gc.stripSuffixes
+        : [],
+  );
+
+  const extraObj = extractExtraParseConfig(pc, mech);
+  const extraRulesJson = Object.keys(extraObj).length > 0 ? JSON.stringify(extraObj, null, 2) : "{}";
+
+  const structuredModeRaw = String(pc.structuredMode || "").trim();
+  const structuredMode: "" | "lock" | "refinable" =
+    structuredModeRaw === "lock" || structuredModeRaw === "refinable" ? structuredModeRaw : "";
+
+  return {
+    mode,
+    original: attr,
+    id: mode === "edit" ? attr.id : undefined,
+    nodeId: node.id,
+    isRootNode,
+    branchCategory,
+    code: attr.code,
+    label: attr.label,
+    description: attr.description || "",
+    sortOrder: Number.isFinite(Number(attr.sortOrder)) ? Math.trunc(Number(attr.sortOrder)) : 0,
+    required: Boolean(attr.required),
+    enabled: mech === "route" || imagePolicy === "on_missing" ? true : attr.enabled !== false,
+    extractionHint: attr.extractionHint || "",
+    mechanism: mech,
+    granularity,
+    valueType: attr.valueType,
+    multiValue: Boolean(attr.multiValue),
+    deriveFromAttr: typeof pc.deriveFromAttr === "string" ? pc.deriveFromAttr.trim() : "",
+    measureSubMode,
+    targetUnit: String(pc.targetUnit ?? ""),
+    unitConversions,
+    preserveUnits: toStringList(pc.preserveUnits),
+    minValue: pc.minValue != null ? String(pc.minValue) : "",
+    maxValue: pc.maxValue != null ? String(pc.maxValue) : "",
+    axisOrder: toStringList(pc.axisOrder),
+    normalize: typeof pc.normalize === "string" ? pc.normalize : "",
+    subFields,
+    codeUppercase: pc.uppercase !== false,
+    codeStripSpaces: Boolean(pc.stripSpaces),
+    scopeAttrCodes: mech === "measure" || mech === "route" ? [] : scopeCodes,
+    sourceFieldHints: toStringList(attr.sourceFieldHints),
+    visualMode,
+    imagePolicy,
+    routeVisualHint,
+    slotImageConfig,
+    byCategoryImageConfig,
+    textOnly: imagePolicy === "never" && pc.textOnly === true,
+    structuredMode,
+    preferFieldOrder: toStringList(pc.preferFieldOrder),
+    nestedKeyAliases: toStringList(pc.nestedKeyAliases),
+    stripPrefixes: toStringList(pc.stripPrefixes),
+    stripSuffixes,
+    stripTrailingMarkers: toStringList(pc.stripTrailingMarkers),
+    stripQuotes: Boolean(pc.stripQuotes),
+    splitDelimiters: toStringList(pc.splitDelimiters),
+    splitOnWhitespace: Boolean(pc.splitOnWhitespace),
+    checkTextConflict: Boolean(pc.checkTextConflict),
+    conflictMarksUnverifiable: Boolean(pc.conflictMarksUnverifiable),
+    conflictCheckFields: toStringList(pc.conflictCheckFields),
+    rejectDigits: Boolean(pc.rejectDigits),
+    includePatterns: toStringList(pc.includePatterns),
+    excludePatterns: toStringList(pc.excludePatterns),
+    rejectPatterns: toStringList(pc.rejectPatterns),
+    rejectExactValues: toStringList(pc.rejectExactValues),
+    extraRulesJson,
+  };
+}
+
+function buildServerDiffDict(
+  original: Record<string, any> | undefined,
+  next: Record<string, any>,
+  options?: { preserveKeys?: Set<string> },
+): Record<string, any> {
+  const preserveKeys = options?.preserveKeys || new Set<string>();
+  const orig = original || {};
+  const diff: Record<string, any> = {};
+
+  for (const key of Object.keys(orig)) {
+    if (preserveKeys.has(key)) continue;
+    if (!(key in next)) {
+      diff[key] = null;
+    }
+  }
+  for (const [key, val] of Object.entries(next)) {
+    if (preserveKeys.has(key)) continue;
+    if (!(key in orig) || JSON.stringify(orig[key]) !== JSON.stringify(val)) {
+      diff[key] = val;
+    }
+  }
+  return diff;
+}
+
+export function buildV4AttrPayload(
+  draft: V4AttrFormDraft,
+  context: {
+    profileTree: PiProfileTree | null;
+    targetNode: PiTreeNode;
+    v4Meta: V4ProfileMeta | null;
+  },
+): { payload?: Record<string, unknown>; error?: string } {
+  const { profileTree, targetNode, v4Meta } = context;
+  const code = draft.code.trim();
+  const label = draft.label.trim();
+  const routeAttrCode = findV4RouteAttrCode(profileTree);
+
+  if (!code) return { error: "请填写属性编码" };
+  if (!label) return { error: "请填写显示名称" };
+
+  if (draft.mode === "create") {
+    if (!V4_ATTR_CODE_RE.test(code)) {
+      return { error: "属性编码需以小写字母开头，仅含小写字母、数字和下划线" };
+    }
+    if (V4_RESERVED_ATTR_CODES.has(code)) {
+      return { error: `属性编码「${code}」为系统保留词，请换用其他编码` };
+    }
+    if (!draft.isRootNode && routeAttrCode && code === routeAttrCode) {
+      return { error: `分支属性不能与根路由属性「${routeAttrCode}」重名` };
+    }
+    if ((targetNode.attributes || []).some((a) => a.code === code)) {
+      return { error: `当前节点已存在属性编码「${code}」` };
+    }
+    // Check collision with active visual valueFields in this node
+    const effAttrs = getEffectiveActiveAttrsForNode(profileTree, targetNode);
+    for (const eff of effAttrs) {
+      if (eff.imagePolicy !== "on_missing") continue;
+      const ic = draft.isRootNode ? eff.imageConfig : getEffectiveImageConfigForBranch(eff, draft.branchCategory);
+      if (ic && typeof ic.valueField === "string" && ic.valueField === code) {
+        return { error: `属性编码「${code}」与视觉槽位输出字段冲突，请换用其他编码` };
+      }
+    }
+  }
+
+  // Parse extraRulesJson
+  let extraParse: Record<string, any> = {};
+  const rawJson = draft.extraRulesJson.trim();
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (!isPlainRecord(parsed)) {
+        return { error: "附加声明规则必须是 JSON 对象" };
+      }
+      extraParse = parsed;
+    } catch (err) {
+      return {
+        error: `附加声明规则 JSON 语法错误：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+  if ("_v4Meta" in extraParse) {
+    return { error: "附加声明规则中不能修改内部字段 _v4Meta" };
+  }
+  const forbiddenLimit = findForbiddenVisualLimitKey(extraParse);
+  if (forbiddenLimit) {
+    return { error: `附加声明规则包含禁止的视觉阈值键「${forbiddenLimit}」` };
+  }
+
+  // Route attr protection
+  if (draft.mechanism === "route") {
+    const rc = extraParse.routeConfig ?? draft.original?.parseConfig?.routeConfig;
+    if (!isPlainRecord(rc)) {
+      return { error: "根路由属性缺少 routeConfig 配置" };
+    }
+    const targets = toStringList(rc.targetCategories);
+    const terminal = String(rc.terminalCategory || "").trim();
+    if (targets.length === 0 || !terminal) {
+      return { error: "routeConfig 必须保留非空的 targetCategories 与 terminalCategory" };
+    }
+    if (targets.includes(terminal)) {
+      return { error: "terminalCategory 不能出现在 targetCategories 中" };
+    }
+  }
+
+  // Visual slot guardrails
+  const isActiveVisual =
+    (draft.visualMode === "slot" || draft.visualMode === "by_category") &&
+    draft.imagePolicy === "on_missing";
+  const visualDomainSpec = isActiveVisual ? V42_VISUAL_DOMAIN_ATTR_SPECS[code] : undefined;
+
+  if (draft.visualMode === "slot" && draft.imagePolicy === "on_missing") {
+    if (!hasCompleteV4VisualSlotConfig(draft.slotImageConfig)) {
+      return { error: "当前视觉槽缺少完整视觉配置，无法启用看图" };
+    }
+    const cb = String(draft.slotImageConfig.contrastBoundary || "").trim();
+    const vp = String(draft.slotImageConfig.visualPrompt || "").trim();
+    if (!cb || !vp) {
+      return { error: "启用看图时，对比边界与看图规则不能为空" };
+    }
+  }
+  if (draft.visualMode === "by_category" && draft.imagePolicy === "on_missing") {
+    if (!draft.byCategoryImageConfig || Object.keys(draft.byCategoryImageConfig).length === 0) {
+      return { error: "缺少品类视觉配置，无法启用看图" };
+    }
+    for (const [cat, cfg] of Object.entries(draft.byCategoryImageConfig)) {
+      if (!hasCompleteV4VisualSlotConfig(cfg)) {
+        return { error: `品类「${cat}」缺少完整视觉配置` };
+      }
+      if (!String(cfg.contrastBoundary || "").trim() || !String(cfg.visualPrompt || "").trim()) {
+        return { error: `品类「${cat}」的对比边界与看图规则不能为空` };
+      }
+    }
+  }
+
+  // Effective enabled check & dependency check if disabling
+  const finalEnabled = draft.mechanism === "route" || isActiveVisual ? true : Boolean(draft.enabled);
+  if (draft.mode === "edit" && draft.original && draft.original.enabled !== false && !finalEnabled) {
+    const deps = findV4AttrDependents(profileTree, v4Meta, targetNode, draft.original, "disable");
+    if (deps.length > 0) {
+      return { error: formatV4AttrDependentsError(deps, "停用") };
+    }
+  }
+
+  // Build parseConfig
+  const finalParseConfig: Record<string, any> = deepCloneJson(extraParse);
+  const origPc = draft.original?.parseConfig || {};
+
+  // Clean managed keys before writing active ones
+  for (const mk of V4_ALWAYS_MANAGED_PARSE_KEYS) {
+    delete finalParseConfig[mk];
+  }
+  if (typeof finalParseConfig.normalize === "string") {
+    delete finalParseConfig.normalize;
+  }
+
+  let finalValueType: PiValueType = draft.valueType;
+  let finalMultiValue = Boolean(draft.multiValue);
+  let finalExtractionStrategy: PiExtractionStrategy = "standard_guided";
+  let finalGroupingMode: "none" | "exact_dict" | "dict_then_llm_full" = "dict_then_llm_full";
+  let finalScopeCodes: string[] = [];
+  const finalGroupingConfig: Record<string, any> = {};
+
+  if (draft.mechanism === "route") {
+    finalValueType = "enum";
+    finalMultiValue = false;
+    finalExtractionStrategy = "standard_guided";
+    finalGroupingMode = "exact_dict";
+    finalGroupingConfig.archetype = "route";
+    finalGroupingConfig.granularity = "route";
+    finalScopeCodes = [];
+  } else if (draft.mechanism === "code") {
+    finalValueType = "identifier";
+    finalMultiValue = false;
+    finalExtractionStrategy = "exact_code";
+    finalGroupingMode = "exact_dict";
+    finalGroupingConfig.archetype = "code";
+    finalGroupingConfig.granularity = "identifier";
+    finalParseConfig.uppercase = Boolean(draft.codeUppercase);
+    finalParseConfig.stripSpaces = Boolean(draft.codeStripSpaces);
+    finalScopeCodes = toStringList(draft.scopeAttrCodes);
+  } else if (draft.mechanism === "measure") {
+    finalMultiValue = false;
+    finalExtractionStrategy = "raw_only";
+    finalGroupingMode = "none";
+    finalGroupingConfig.archetype = "measure";
+    finalGroupingConfig.granularity = "measure";
+    finalScopeCodes = [];
+
+    if (draft.measureSubMode === "scalar" || draft.measureSubMode === "multi_axis") {
+      finalParseConfig.measureKind = draft.measureSubMode;
+      finalValueType =
+        draft.measureSubMode === "multi_axis" && draft.valueType === "composite" ? "composite" : "numeric";
+      if (draft.targetUnit.trim()) finalParseConfig.targetUnit = draft.targetUnit.trim();
+      const convObj: Record<string, number> = {};
+      for (const row of draft.unitConversions) {
+        const u = row.unit.trim();
+        const fStr = row.factor.trim();
+        if (!u && !fStr) continue;
+        if (!u) return { error: "单位换算中存在未填写的单位名称" };
+        const num = Number(fStr);
+        if (!fStr || !Number.isFinite(num) || num <= 0) {
+          return { error: `单位「${u}」的换算系数必须是大于 0 的数字` };
+        }
+        convObj[u] = num;
+      }
+      if (Object.keys(convObj).length > 0) finalParseConfig.unitConversions = convObj;
+      const preserve = toStringList(draft.preserveUnits);
+      if (preserve.length > 0) finalParseConfig.preserveUnits = preserve;
+      if (draft.minValue.trim() !== "") {
+        const mn = Number(draft.minValue.trim());
+        if (!Number.isFinite(mn)) return { error: "最小值必须是有效数字" };
+        finalParseConfig.minValue = mn;
+      }
+      if (draft.maxValue.trim() !== "") {
+        const mx = Number(draft.maxValue.trim());
+        if (!Number.isFinite(mx)) return { error: "最大值必须是有效数字" };
+        finalParseConfig.maxValue = mx;
+      }
+      if (
+        finalParseConfig.minValue != null &&
+        finalParseConfig.maxValue != null &&
+        finalParseConfig.minValue > finalParseConfig.maxValue
+      ) {
+        return { error: "最小值不能大于最大值" };
+      }
+      if (draft.measureSubMode === "multi_axis") {
+        const axes = toStringList(draft.axisOrder);
+        if (axes.length > 0) finalParseConfig.axisOrder = axes;
+      }
+    } else if (draft.measureSubMode === "pattern") {
+      finalParseConfig.measureKind = "pattern";
+      finalValueType = "text";
+      if (draft.normalize.trim()) finalParseConfig.normalize = draft.normalize.trim();
+    } else {
+      finalValueType = "composite";
+      const validSubs: Record<string, any>[] = [];
+      for (const sf of draft.subFields) {
+        if (!sf.key.trim()) continue;
+        const entry: Record<string, any> = {
+          key: sf.key.trim(),
+          label: sf.label.trim() || sf.key.trim(),
+          valueType: sf.valueType,
+        };
+        if (sf.minValue.trim() !== "") {
+          const mn = Number(sf.minValue.trim());
+          if (!Number.isFinite(mn)) return { error: `子字段「${entry.label}」最小值无效` };
+          entry.minValue = mn;
+        }
+        if (sf.maxValue.trim() !== "") {
+          const mx = Number(sf.maxValue.trim());
+          if (!Number.isFinite(mx)) return { error: `子字段「${entry.label}」最大值无效` };
+          entry.maxValue = mx;
+        }
+        if (entry.minValue != null && entry.maxValue != null && entry.minValue > entry.maxValue) {
+          return { error: `子字段「${entry.label}」最小值不能大于最大值` };
+        }
+        validSubs.push(entry);
+      }
+      if (validSubs.length > 0) finalParseConfig.subFields = validSubs;
+    }
+  } else if (draft.mechanism === "derived") {
+    const derivSrc = draft.deriveFromAttr.trim();
+    if (!derivSrc) return { error: "请选择派生来源属性" };
+    if (derivSrc === code) return { error: "派生来源不能指向属性自身" };
+    const gran =
+      draft.granularity === "coarse" || draft.granularity === "entity" ? draft.granularity : "specific";
+    finalValueType =
+      draft.valueType === "text" || draft.valueType === "composite" ? draft.valueType : "enum";
+    finalMultiValue = false;
+    finalExtractionStrategy = "standard_guided";
+    finalGroupingMode = "dict_then_llm_full";
+    finalGroupingConfig.granularity = gran;
+    finalGroupingConfig.archetype =
+      finalValueType === "composite"
+        ? "composite"
+        : gran === "entity"
+          ? "entity"
+          : draft.original?.groupingConfig?.archetype === "taxonomic"
+            ? "taxonomic"
+            : "concept";
+    finalParseConfig.deriveFromAttr = derivSrc;
+    finalScopeCodes = toStringList(draft.scopeAttrCodes);
+  } else {
+    // dict_m2
+    const gran = visualDomainSpec ? visualDomainSpec.granularity : draft.granularity;
+    finalValueType = visualDomainSpec
+      ? visualDomainSpec.valueType
+      : draft.valueType === "text" || draft.valueType === "composite"
+        ? draft.valueType
+        : "enum";
+    finalMultiValue = isActiveVisual ? false : gran === "multi_atomic" ? true : Boolean(draft.multiValue);
+    finalExtractionStrategy = "standard_guided";
+    finalGroupingMode = "dict_then_llm_full";
+    finalGroupingConfig.granularity = gran;
+    finalGroupingConfig.archetype =
+      finalValueType === "composite"
+        ? "composite"
+        : gran === "entity"
+          ? "entity"
+          : draft.original?.groupingConfig?.archetype === "taxonomic"
+            ? "taxonomic"
+            : "concept";
+    finalScopeCodes = toStringList(draft.scopeAttrCodes);
+  }
+
+  // Validate scopeAttrCodes & deriveFromAttr graphs (no missing refs, no cycles)
+  const effAttrs = getEffectiveActiveAttrsForNode(profileTree, targetNode);
+  const effCodeSet = new Set(effAttrs.map((a) => a.code));
+  effCodeSet.add(code);
+
+  if (finalScopeCodes.includes(code)) {
+    return { error: "归组作用域不能包含属性自身" };
+  }
+  for (const sc of finalScopeCodes) {
+    if (!effCodeSet.has(sc) && sc !== routeAttrCode) {
+      return { error: `归组作用域引用了当前节点未生效的属性「${sc}」` };
+    }
+  }
+  if (finalScopeCodes.length > 0) {
+    const scopeGraph = new Map<string, string[]>();
+    for (const a of effAttrs) {
+      if (a.code !== code) scopeGraph.set(a.code, toStringList(a.scopeAttrCodes));
+    }
+    scopeGraph.set(code, finalScopeCodes);
+    const scopeCycle = hasDependencyCycle(scopeGraph);
+    if (scopeCycle) {
+      return { error: `归组作用域存在循环依赖：${scopeCycle.join(" -> ")}` };
+    }
+  }
+
+  if (draft.mechanism === "derived" && finalParseConfig.deriveFromAttr) {
+    const derivSrc = String(finalParseConfig.deriveFromAttr);
+    if (!effCodeSet.has(derivSrc)) {
+      return { error: `派生来源「${derivSrc}」在当前节点未生效` };
+    }
+    const deriveGraph = new Map<string, string[]>();
+    for (const a of effAttrs) {
+      if (a.code !== code) {
+        const d = String(a.parseConfig?.deriveFromAttr || "").trim();
+        deriveGraph.set(a.code, d ? [d] : []);
+      }
+    }
+    deriveGraph.set(code, [derivSrc]);
+    const deriveCycle = hasDependencyCycle(deriveGraph);
+    if (deriveCycle) {
+      return { error: `派生来源存在循环依赖：${deriveCycle.join(" -> ")}` };
+    }
+  }
+
+  // Visual policy & textOnly
+  let finalImagePolicy: PiImagePolicy = "never";
+  let finalImageConfig: Record<string, any> = {};
+
+  if (draft.visualMode === "route") {
+    finalImagePolicy = draft.imagePolicy === "on_ambiguous" ? "on_ambiguous" : "never";
+    if (finalImagePolicy === "on_ambiguous") {
+      finalImageConfig = {
+        ...(draft.routeVisualHint.trim() ? { visualHint: draft.routeVisualHint.trim() } : {}),
+        requiresOcr: false,
+      };
+    } else {
+      finalImageConfig = {};
+    }
+  } else if (draft.visualMode === "slot" && draft.slotImageConfig) {
+    finalImagePolicy = draft.imagePolicy === "on_missing" ? "on_missing" : "never";
+    const cloned = deepCloneJson(draft.slotImageConfig);
+    cloned.contrastBoundary = String(cloned.contrastBoundary || "").trim();
+    cloned.visualPrompt = String(cloned.visualPrompt || "").trim();
+    finalImageConfig = cloned;
+  } else if (draft.visualMode === "by_category" && draft.byCategoryImageConfig) {
+    finalImagePolicy = draft.imagePolicy === "on_missing" ? "on_missing" : "never";
+    const clonedByCat: Record<string, Record<string, any>> = {};
+    for (const [cat, cfg] of Object.entries(draft.byCategoryImageConfig)) {
+      const entry = deepCloneJson(cfg);
+      entry.contrastBoundary = String(entry.contrastBoundary || "").trim();
+      entry.visualPrompt = String(entry.visualPrompt || "").trim();
+      clonedByCat[cat] = entry;
+    }
+    finalImageConfig = { byCategory: clonedByCat };
+  } else {
+    finalImagePolicy = "never";
+    finalImageConfig = {};
+  }
+
+  if (finalImagePolicy === "never" && draft.textOnly) {
+    finalParseConfig.textOnly = true;
+  }
+
+  // Layer 2 structured fields
+  if (draft.structuredMode) finalParseConfig.structuredMode = draft.structuredMode;
+  const preferFields = toStringList(draft.preferFieldOrder);
+  if (preferFields.length > 0) finalParseConfig.preferFieldOrder = preferFields;
+  const nestedAliases = toStringList(draft.nestedKeyAliases);
+  if (nestedAliases.length > 0) finalParseConfig.nestedKeyAliases = nestedAliases;
+  const stripPrefixes = toStringList(draft.stripPrefixes);
+  if (stripPrefixes.length > 0) finalParseConfig.stripPrefixes = stripPrefixes;
+  const stripSuffixes = toStringList(draft.stripSuffixes);
+  if (stripSuffixes.length > 0) {
+    finalParseConfig.stripSuffixes = stripSuffixes;
+    if (draft.mechanism !== "measure" && draft.mechanism !== "route") {
+      finalGroupingConfig.stripSuffixes = stripSuffixes;
+    }
+  }
+  const stripTrailingMarkers = toStringList(draft.stripTrailingMarkers);
+  if (stripTrailingMarkers.length > 0) finalParseConfig.stripTrailingMarkers = stripTrailingMarkers;
+  if (draft.stripQuotes) finalParseConfig.stripQuotes = true;
+  else if (origPc.stripQuotes === false) finalParseConfig.stripQuotes = false;
+
+  if (finalMultiValue) {
+    const delims = toStringList(draft.splitDelimiters);
+    if (delims.length > 0) finalParseConfig.splitDelimiters = delims;
+    if (draft.splitOnWhitespace) finalParseConfig.splitOnWhitespace = true;
+    else if (origPc.splitOnWhitespace === false) finalParseConfig.splitOnWhitespace = false;
+  }
+
+  if (draft.checkTextConflict) {
+    finalParseConfig.checkTextConflict = true;
+    if (draft.conflictMarksUnverifiable) finalParseConfig.conflictMarksUnverifiable = true;
+    else if (origPc.conflictMarksUnverifiable === false) finalParseConfig.conflictMarksUnverifiable = false;
+    const conflictFields = toStringList(draft.conflictCheckFields);
+    if (conflictFields.length > 0) finalParseConfig.conflictCheckFields = conflictFields;
+  }
+
+  if (draft.rejectDigits) finalParseConfig.rejectDigits = true;
+  else if (origPc.rejectDigits === false) finalParseConfig.rejectDigits = false;
+
+  const includePats = toStringList(draft.includePatterns);
+  if (includePats.length > 0) finalParseConfig.includePatterns = includePats;
+  const excludePats = toStringList(draft.excludePatterns);
+  if (excludePats.length > 0) finalParseConfig.excludePatterns = excludePats;
+  const rejectPats = toStringList(draft.rejectPatterns);
+  if (rejectPats.length > 0) finalParseConfig.rejectPatterns = rejectPats;
+  const rejectExacts = toStringList(draft.rejectExactValues);
+  if (rejectExacts.length > 0) finalParseConfig.rejectExactValues = rejectExacts;
+
+  if (finalScopeCodes.length > 0) {
+    finalGroupingConfig.scopeAttrCode = finalScopeCodes[0];
+  }
+
+  const isExistingV4Edit =
+    draft.mode === "edit" && Boolean(draft.id) && Boolean(draft.original?.groupingConfig?.archetype);
+
+  const parseConfigPayload = isExistingV4Edit
+    ? buildServerDiffDict(draft.original?.parseConfig, finalParseConfig, {
+        preserveKeys: new Set(["_v4Meta"]),
+      })
+    : finalParseConfig;
+
+  const groupingConfigPayload = isExistingV4Edit
+    ? buildServerDiffDict(draft.original?.groupingConfig, finalGroupingConfig)
+    : finalGroupingConfig;
+
+  const imageConfigPayload = isExistingV4Edit
+    ? buildServerDiffDict(draft.original?.imageConfig, finalImageConfig)
+    : finalImageConfig;
+
+  const sortOrder = Number.isFinite(Number(draft.sortOrder)) ? Math.trunc(Number(draft.sortOrder)) : 0;
+
+  return {
+    payload: {
+      ...(draft.id ? { id: draft.id } : {}),
+      nodeId: draft.nodeId,
+      code,
+      label,
+      description: draft.description.trim(),
+      extractionHint: draft.extractionHint.trim(),
+      required: Boolean(draft.required),
+      multiValue: finalMultiValue,
+      enabled: finalEnabled,
+      sortOrder,
+      valueType: finalValueType,
+      parseConfig: parseConfigPayload,
+      imagePolicy: finalImagePolicy,
+      imageConfig: imageConfigPayload,
+      extractionStrategy: finalExtractionStrategy,
+      groupingMode: finalGroupingMode,
+      groupingConfig: groupingConfigPayload,
+      scopeAttrCodes: finalScopeCodes,
+      sourceFieldHints: toStringList(draft.sourceFieldHints),
+    },
+  };
 }
