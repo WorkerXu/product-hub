@@ -48,8 +48,9 @@ def test_profiles_attributes_nodes_and_renewal(ui):
     with write(ui, "DELETE", profile):
         ui.btn("删除方案 编辑后的方案").click()
     expect(ui.btn("删除方案 编辑后的方案")).to_have_count(0)
+    ui.btn("新建方案").click()
     with write(ui, "POST", "/profiles/example-template") as example:
-        ui.btn("示例").click()
+        ui.btn("载入示例").click()
     data = example.value.json()
     ui.btn("编辑方案 " + data["name"]).wait_for()
     profile = "/profiles/" + data["id"]

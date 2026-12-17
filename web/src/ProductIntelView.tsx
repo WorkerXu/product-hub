@@ -14,7 +14,6 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
-  Lock,
   Pencil,
   Play,
   Plus,
@@ -55,8 +54,8 @@ import {
   isV4SingleRunResult,
   resolveV4VisualPolicy,
   shortDigest,
-  summarizeV4VisualSlots,
 } from "./productIntelV4";
+import { ProductIntelAttrDrawer, formatScopeText } from "./ProductIntelAttrDrawer";
 import type { OperationNotice } from "./DesktopNotice";
 import type {
   PiAlias,
@@ -499,7 +498,7 @@ function serializeAttributeForm(draft: AttrFormDraft) {
 }
 
 function formatVal(val: unknown): string {
-  if (val === null || val === undefined || val === "") return "—";
+  if (val === null || val === undefined || val === "") return "-";
   if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") return String(val);
   try {
     return JSON.stringify(val);
@@ -539,7 +538,11 @@ export function ProductIntelView({
   const [attrTypeFilter, setAttrTypeFilter] = useState<string>("all");
   const [attrStrategyFilter, setAttrStrategyFilter] = useState<string>("all");
   const [attrVisualFilter, setAttrVisualFilter] = useState<string>("all");
-  const [contractExpanded, setContractExpanded] = useState(false);
+  const [detailAttrState, setDetailAttrState] = useState<{
+    attrId: string;
+    code: string;
+    isInherited: boolean;
+  } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const lastAutoInheritProfileRef = useRef<string>("");
@@ -690,15 +693,9 @@ export function ProductIntelView({
   const {
     isV4: isV4Profile,
     meta: v4Meta,
-    schemaLabel: v4SchemaLabel,
   } = useMemo(
     () => detectV4Profile(selectedProfile, profileTree, settings),
     [selectedProfile, profileTree, settings],
-  );
-
-  const v4VisualSummary = useMemo(
-    () => (isV4Profile && profileTree?.profileId === selectedProfile?.id ? summarizeV4VisualSlots(profileTree, v4Meta) : null),
-    [isV4Profile, profileTree, selectedProfile?.id, v4Meta],
   );
 
   const hideDiscoveriesTab = useMemo(
@@ -744,10 +741,14 @@ export function ProductIntelView({
       lastAutoInheritProfileRef.current = pid;
       setAttrStrategyFilter("all");
       setAttrVisualFilter("all");
-      setContractExpanded(false);
+      setDetailAttrState(null);
       setShowInheritedAttrs(isV4Profile);
     }
   }, [selectedProfile?.id, isV4Profile]);
+
+  useEffect(() => {
+    setDetailAttrState(null);
+  }, [selectedProfile?.id, selectedNode?.id, subTab]);
 
   const handleCopyText = useCallback(
     async (key: string, text: string, label?: string) => {
@@ -1088,6 +1089,7 @@ export function ProductIntelView({
   const handleLoadExample = async () => {
     try {
       const created = await apiJson<PiProfile>("/profiles/example-template", { method: "POST" });
+      setProfileModal(null);
       await fetchProfiles();
       setSelectedProfileId(created.id);
       setSelectedNodeId(created.rootNodeId || "");
@@ -1784,6 +1786,24 @@ export function ProductIntelView({
     [selectedNode],
   );
 
+  const detailAttr = useMemo<PiAttributeDef | null>(() => {
+    if (!detailAttrState) return null;
+    const pool = detailAttrState.isInherited ? currentNodeInheritedAttrs : currentNodeOwnAttrs;
+    return (
+      pool.find((a) => a.id === detailAttrState.attrId) ||
+      pool.find((a) => a.code === detailAttrState.code) ||
+      null
+    );
+  }, [detailAttrState, currentNodeOwnAttrs, currentNodeInheritedAttrs]);
+
+  const handleOpenAttrDetail = useCallback((attr: PiAttributeDef, isInherited: boolean) => {
+    setDetailAttrState({ attrId: attr.id, code: attr.code, isInherited });
+  }, []);
+
+  const handleCloseAttrDetail = useCallback(() => {
+    setDetailAttrState(null);
+  }, []);
+
   const filterAttrPredicate = useCallback(
     (attr: PiAttributeDef) => {
       if (attrTypeFilter !== "all" && attr.valueType !== attrTypeFilter) return false;
@@ -1878,6 +1898,7 @@ export function ProductIntelView({
     const isRoot = node.parentNodeId === null;
     const routeLabel = node.routeAttrLabel || node.routeAttrCode;
     const routeTarget = node.routeCanonicalName || node.routeGroupCode || "未绑定";
+    const showRouteBadge = !isRoot && Boolean(routeLabel) && node.name.trim() !== routeTarget.trim();
     const isTerminalNode = !isRoot && Boolean(v4Meta?.terminalBranches.includes(node.routeCanonicalName || node.name));
     return (
       <div key={node.id} className="pi-tree-node-wrap">
@@ -1909,7 +1930,7 @@ export function ProductIntelView({
               {isTerminalNode && <span className="pi-chip">终止</span>}
               {!node.enabled && <span className="pi-chip">停用</span>}
             </span>
-            {!isRoot && routeLabel && (
+            {showRouteBadge && (
               <span className="pi-tree-route-badge" title={`${routeLabel} = ${routeTarget}`}>
                 {routeLabel} = {routeTarget}
               </span>
@@ -2047,10 +2068,7 @@ export function ProductIntelView({
   return (
     <section className="desktop-page-view pi-page" data-subtab={subTab} aria-label="属性中心">
       <div className="desktop-data-header-row">
-        <DesktopPageHeading
-          title="属性中心"
-          description="管理属性方案、归组与别名，审核候选并发布新版。"
-        />
+        <DesktopPageHeading title="属性中心" />
         <div className="pi-heading-actions">
           {profiles.length > 0 && (
             <StudioSelect
@@ -2065,13 +2083,20 @@ export function ProductIntelView({
                 setSelectedGroupIds([]);
                 setGroupAttrCounts({});
               }}
-              style={{ width: 220 }}
+              style={{ width: 248 }}
             >
-              {profiles.map((p) => (
-                <StudioSelect.Option key={p.id} value={p.id}>
-                  {p.name} · v{p.version}
-                </StudioSelect.Option>
-              ))}
+              {profiles.map((p) => {
+                const isOptionV4 = detectV4Profile(
+                  p,
+                  p.id === profileTree?.profileId ? profileTree : null,
+                  settings,
+                ).isV4;
+                return (
+                  <StudioSelect.Option key={p.id} value={p.id}>
+                    {isOptionV4 ? p.name : `${p.name} · v${p.version}`}
+                  </StudioSelect.Option>
+                );
+              })}
             </StudioSelect>
           )}
           <StudioButton
@@ -2113,9 +2138,6 @@ export function ProductIntelView({
           >
             <span className="cf-task-stat-label">
               <span>属性字段</span>
-              <span className="cf-task-stat-sub tabular-nums">
-                {isV4Profile ? v4SchemaLabel : `v${selectedProfile.version}`}
-              </span>
             </span>
             <strong className="cf-task-stat-value tabular-nums">{formatPiCount(selectedProfile.stats.ownAttributeCount)}</strong>
           </button>
@@ -2146,7 +2168,7 @@ export function ProductIntelView({
               <span className="cf-task-stat-label">
                 <span className="cf-task-stat-dot" data-tone={selectedProfile.activeReleaseId ? "success" : "idle"} aria-hidden="true" />
                 <span>已解析商品</span>
-                {selectedProfile.activeReleaseId && <span className="cf-task-stat-sub">M2 已发布</span>}
+                {selectedProfile.activeReleaseId && <span className="cf-task-stat-sub">已发布</span>}
               </span>
               <strong className="cf-task-stat-value tabular-nums">{formatPiCount(selectedProfile.stats.itemCount)}</strong>
             </button>
@@ -2287,14 +2309,6 @@ export function ProductIntelView({
                             <span>{collapsedNodeIds.size > 0 ? "展开" : "收起"}</span>
                           </StudioButton>
                         )}
-                        <StudioButton
-                          className="studio-button"
-                          onClick={() => void handleLoadExample()}
-                          title="创建含腕表与箱包分支的示例方案"
-                        >
-                          <Wand2 size={12} aria-hidden="true" />
-                          <span>示例</span>
-                        </StudioButton>
                       </div>
                     </div>
 
@@ -2340,36 +2354,44 @@ export function ProductIntelView({
                                   </Fragment>
                                 );
                               })}
-                              <span className="pi-profile-ver tabular-nums">v{selectedProfile.version}</span>
-                              {isV4Profile && (
-                                <span
-                                  className="pi-chip pi-chip-frozen"
-                                  data-testid="v4-frozen-badge"
-                                  title="冻结方案包以只读契约呈现，避免运行期版本漂移"
-                                >
-                                  <Lock size={11} aria-hidden="true" />
-                                  <span>{v4SchemaLabel} 冻结方案</span>
-                                </span>
-                              )}
                               {isSelectedNodeTerminal && (
                                 <span className="pi-chip pi-chip-warn">终止分支</span>
                               )}
                             </nav>
 
-                            <div className="pi-node-meta-strip">
-                              {selectedNode.parentNodeId !== null && selectedNode.routeAttrCode ? (
-                                <span className="pi-chip pi-chip-accent">
-                                  触发：{selectedNode.routeAttrLabel || selectedNode.routeAttrCode} ={" "}
-                                  {selectedNode.routeCanonicalName || selectedNode.routeGroupCode || "未绑定"}
-                                </span>
-                              ) : (
-                                <span className="pi-muted-line" style={{ marginTop: 0 }}>
-                                  {selectedProfile.name}
-                                  {!isV4Profile && selectedProfile.description ? ` · ${selectedProfile.description}` : ""}
-                                </span>
-                              )}
-                              {!selectedNode.enabled && <span className="pi-chip pi-chip-warn">当前分支已停用</span>}
-                            </div>
+                            {(() => {
+                              const selectedRouteTarget =
+                                selectedNode.routeCanonicalName || selectedNode.routeGroupCode || "未绑定";
+                              const showNodeTriggerBadge =
+                                !isV4Profile &&
+                                selectedNode.parentNodeId !== null &&
+                                Boolean(selectedNode.routeAttrCode) &&
+                                selectedNode.name.trim() !== selectedRouteTarget.trim();
+                              const showRootDesc =
+                                !isV4Profile &&
+                                selectedNode.parentNodeId === null &&
+                                Boolean(selectedProfile.description?.trim());
+                              const showDisabledChip = !selectedNode.enabled;
+                              if (!showNodeTriggerBadge && !showRootDesc && !showDisabledChip) {
+                                return null;
+                              }
+                              return (
+                                <div className="pi-node-meta-strip">
+                                  {showNodeTriggerBadge && (
+                                    <span className="pi-chip pi-chip-accent">
+                                      触发：{selectedNode.routeAttrLabel || selectedNode.routeAttrCode} ={" "}
+                                      {selectedRouteTarget}
+                                    </span>
+                                  )}
+                                  {showRootDesc && (
+                                    <span className="pi-muted-line" style={{ marginTop: 0 }}>
+                                      {selectedProfile.description}
+                                    </span>
+                                  )}
+                                  {showDisabledChip && <span className="pi-chip pi-chip-warn">已停用</span>}
+                                </div>
+                              );
+                            })()}
                           </div>
 
                           {!isV4Profile && (
@@ -2458,211 +2480,13 @@ export function ProductIntelView({
                           )}
                         </div>
 
-                        {isV4Profile && v4Meta && (
-                          <div className="pi-contract-box" data-testid="v4-contract-summary">
-                            <button
-                              type="button"
-                              className="pi-contract-toggle"
-                              aria-expanded={contractExpanded}
-                              data-testid="v4-contract-toggle"
-                              onClick={() => setContractExpanded((v) => !v)}
-                            >
-                              <span className="pi-contract-toggle-left">
-                                {contractExpanded ? (
-                                  <ChevronDown size={13} aria-hidden="true" />
-                                ) : (
-                                  <ChevronRight size={13} aria-hidden="true" />
-                                )}
-                                <span className="pi-contract-title">方案契约摘要</span>
-                                {v4Meta.digests.lexiconVersion && (
-                                  <span className="pi-chip tabular-nums">词表 {v4Meta.digests.lexiconVersion}</span>
-                                )}
-                                {v4Meta.digests.bundleDigest && (
-                                  <span className="pi-code-quiet">bundle {shortDigest(v4Meta.digests.bundleDigest, 8)}</span>
-                                )}
-                                {v4Meta.globalConfig.visualCompletion && v4VisualSummary && (
-                                  <span className="pi-chip pi-chip-ok tabular-nums">
-                                    视觉 {v4VisualSummary.enabledCount} 启用 · {v4VisualSummary.abstainedCount} 弃权
-                                  </span>
-                                )}
-                              </span>
-                              <span className="pi-contract-toggle-hint">{contractExpanded ? "收起" : "展开"}</span>
-                            </button>
-
-                            {contractExpanded && (
-                              <div className="pi-contract-body" data-testid="v4-contract-body">
-                                <div className="pi-contract-section">
-                                  <span className="pi-contract-label">摘要与词表</span>
-                                  <div className="pi-contract-chips">
-                                    <span className="pi-chip">{v4Meta.schemaVersion}</span>
-                                    {v4Meta.globalConfig.publicLexiconPath && (
-                                      <button
-                                        type="button"
-                                        className="pi-copy-chip"
-                                        title={`点击复制：${v4Meta.globalConfig.publicLexiconPath}`}
-                                        onClick={() =>
-                                          void handleCopyText(
-                                            "lexiconPath",
-                                            String(v4Meta.globalConfig.publicLexiconPath),
-                                            "词典路径",
-                                          )
-                                        }
-                                      >
-                                        <span className="pi-copy-chip-key">词典</span>
-                                        <span className="pi-code-quiet">{v4Meta.globalConfig.publicLexiconPath}</span>
-                                        {copiedKey === "lexiconPath" ? (
-                                          <Check size={11} aria-hidden="true" />
-                                        ) : (
-                                          <Copy size={11} aria-hidden="true" />
-                                        )}
-                                      </button>
-                                    )}
-                                    {(
-                                      [
-                                        ["bundleDigest", "bundle"],
-                                        ["logicConfigDigest", "logic"],
-                                        ["extractionPolicyDigest", "policy"],
-                                        ["vocabDigest", "vocab"],
-                                        ["lexiconManifestSha256", "lexicon"],
-                                      ] as const
-                                    ).map(([key, label]) => {
-                                      const val = v4Meta.digests[key];
-                                      if (!val) return null;
-                                      const copyId = `digest:${key}`;
-                                      return (
-                                        <button
-                                          key={key}
-                                          type="button"
-                                          className="pi-copy-chip"
-                                          title={`${key}: ${val}（点击复制）`}
-                                          onClick={() => void handleCopyText(copyId, String(val), key)}
-                                        >
-                                          <span className="pi-copy-chip-key">{label}</span>
-                                          <span className="pi-code-quiet">{shortDigest(String(val), 10)}</span>
-                                          {copiedKey === copyId ? (
-                                            <Check size={11} aria-hidden="true" />
-                                          ) : (
-                                            <Copy size={11} aria-hidden="true" />
-                                          )}
-                                        </button>
-                                      );
-                                    })}
-                                    {v4Meta.globalConfig.visualCompletion?.domainDigest && (
-                                      <button
-                                        type="button"
-                                        className="pi-copy-chip"
-                                        title={`visualDomain: ${v4Meta.globalConfig.visualCompletion.domainDigest}（点击复制）`}
-                                        onClick={() =>
-                                          void handleCopyText(
-                                            "digest:visualDomain",
-                                            String(v4Meta.globalConfig.visualCompletion?.domainDigest),
-                                            "visualDomainDigest",
-                                          )
-                                        }
-                                      >
-                                        <span className="pi-copy-chip-key">visualDomain</span>
-                                        <span className="pi-code-quiet">
-                                          {shortDigest(v4Meta.globalConfig.visualCompletion.domainDigest, 10)}
-                                        </span>
-                                        {copiedKey === "digest:visualDomain" ? (
-                                          <Check size={11} aria-hidden="true" />
-                                        ) : (
-                                          <Copy size={11} aria-hidden="true" />
-                                        )}
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-
-                                {v4Meta.globalConfig.pixelParams &&
-                                  Object.keys(v4Meta.globalConfig.pixelParams).length > 0 && (
-                                    <div className="pi-contract-section">
-                                      <span className="pi-contract-label">视觉参数</span>
-                                      <div className="pi-contract-chips tabular-nums">
-                                        {v4Meta.globalConfig.pixelParams.minOriginalShortEdgePx != null && (
-                                          <span className="pi-chip">
-                                            原图短边 ≥ {v4Meta.globalConfig.pixelParams.minOriginalShortEdgePx}px
-                                          </span>
-                                        )}
-                                        {v4Meta.globalConfig.pixelParams.minTargetBoxShortEdgePx != null && (
-                                          <span className="pi-chip">
-                                            框短边 ≥ {v4Meta.globalConfig.pixelParams.minTargetBoxShortEdgePx}px
-                                          </span>
-                                        )}
-                                        {v4Meta.globalConfig.pixelParams.minSharpnessEdgeVar != null && (
-                                          <span className="pi-chip">
-                                            清晰度 ≥ {v4Meta.globalConfig.pixelParams.minSharpnessEdgeVar}
-                                          </span>
-                                        )}
-                                        {v4Meta.globalConfig.pixelParams.sharpnessThumbPx != null && (
-                                          <span className="pi-chip">
-                                            缩略边 {v4Meta.globalConfig.pixelParams.sharpnessThumbPx}px
-                                          </span>
-                                        )}
-                                        {v4Meta.globalConfig.pixelParams.maxModelPixels != null && (
-                                          <span className="pi-chip">
-                                            像素上限 {formatPiCount(Number(v4Meta.globalConfig.pixelParams.maxModelPixels))}
-                                          </span>
-                                        )}
-                                        {Array.isArray(v4Meta.globalConfig.visualCompletion?.riskTokens) &&
-                                          v4Meta.globalConfig.visualCompletion.riskTokens.length > 0 && (
-                                            <span
-                                              className="pi-chip"
-                                              title={v4Meta.globalConfig.visualCompletion.riskTokens.join(" / ")}
-                                            >
-                                              风险词 {v4Meta.globalConfig.visualCompletion.riskTokens.length} 项
-                                            </span>
-                                          )}
-                                      </div>
-                                    </div>
-                                  )}
-
-                                {Object.keys(v4Meta.fieldContractsByDataset).length > 0 && (
-                                  <div className="pi-contract-section">
-                                    <span className="pi-contract-label">数据集契约</span>
-                                    <div className="pi-contract-chips tabular-nums">
-                                      {Object.entries(v4Meta.fieldContractsByDataset).map(([ds, fc]) => {
-                                        const nestedCount = Array.isArray(fc?.nestedMapFields) ? fc.nestedMapFields.length : 0;
-                                        const descCount = Array.isArray(fc?.descriptiveTextFields)
-                                          ? fc.descriptiveTextFields.length
-                                          : 0;
-                                        const hint = fc?.datasetDefaultCategoryHint ? ` · ${fc.datasetDefaultCategoryHint}` : "";
-                                        return (
-                                          <button
-                                            key={ds}
-                                            type="button"
-                                            className="pi-copy-chip"
-                                            title={`${ds}：嵌套 ${nestedCount} / 描述 ${descCount}${hint}（点击复制数据集名）`}
-                                            onClick={() => void handleCopyText(`ds:${ds}`, ds, ds)}
-                                          >
-                                            <span className="pi-code-quiet">{ds}</span>
-                                            <span className="pi-copy-chip-key">
-                                              {hint ? `${fc.datasetDefaultCategoryHint} · ` : ""}
-                                              嵌套{nestedCount}/描述{descCount}
-                                            </span>
-                                            {copiedKey === `ds:${ds}` ? (
-                                              <Check size={11} aria-hidden="true" />
-                                            ) : (
-                                              <Copy size={11} aria-hidden="true" />
-                                            )}
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        )}
-
                         <div className="pi-toolbar pi-attr-filter-bar">
                           <div className="pi-toolbar-left">
                             <div className="desktop-search-box pi-search-box-unified">
                               <Search size={14} aria-hidden="true" />
                               <input
                                 type="text"
-                                placeholder="搜索属性名、编码或源字段..."
+                                placeholder="搜索属性、编码或源字段"
                                 aria-label="搜索属性字段"
                                 value={attrQuery}
                                 onChange={(e) => setAttrQuery(e.target.value)}
@@ -2686,7 +2510,7 @@ export function ProductIntelView({
                                   value={attrStrategyFilter}
                                   onChange={setAttrStrategyFilter}
                                   getPopupContainer={() => document.body}
-                                  style={{ width: 132 }}
+                                  style={{ width: 118 }}
                                 >
                                   {V4_ATTR_CATEGORY_OPTIONS.map((opt) => (
                                     <StudioSelect.Option key={opt.value} value={opt.value}>
@@ -2823,11 +2647,36 @@ export function ProductIntelView({
                                   const v4Vis = isV4Profile
                                     ? resolveV4VisualPolicy(attr, selectedNode, profileTree, v4Meta)
                                     : null;
-                                  const scopes = attr.scopeAttrCodes || [];
-                                  const hints = attr.sourceFieldHints || [];
+                                  const scopeInfo = formatScopeText(
+                                    attr.scopeAttrCodes,
+                                    attrLabelByCode,
+                                    isV4Profile,
+                                    v4Mech?.category,
+                                    strat,
+                                  );
+                                  const hints = (attr.sourceFieldHints || [])
+                                    .map((s) => String(s || "").trim())
+                                    .filter(Boolean);
                                   const codeCopyId = `attr:${attr.id}`;
+                                  const isDetailOpen =
+                                    Boolean(detailAttr) &&
+                                    !detailAttrState?.isInherited &&
+                                    detailAttr?.id === attr.id;
                                   return (
-                                    <tr key={attr.id}>
+                                    <tr
+                                      key={attr.id}
+                                      tabIndex={0}
+                                      data-attr-code={attr.code}
+                                      className={`pi-attr-row ${isDetailOpen ? "is-detail-open" : ""}`}
+                                      onClick={() => handleOpenAttrDetail(attr, false)}
+                                      onKeyDown={(e) => {
+                                        if (e.target !== e.currentTarget) return;
+                                        if (e.key === "Enter" || e.key === " ") {
+                                          e.preventDefault();
+                                          handleOpenAttrDetail(attr, false);
+                                        }
+                                      }}
+                                    >
                                       <td>
                                         <div className="pi-cell-title">
                                           <strong>{attr.label}</strong>
@@ -2835,7 +2684,10 @@ export function ProductIntelView({
                                             type="button"
                                             className="pi-code-quiet pi-code-copy-btn"
                                             title={`点击复制编码 ${attr.code}`}
-                                            onClick={() => void handleCopyText(codeCopyId, attr.code, attr.code)}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handleCopyText(codeCopyId, attr.code, attr.code);
+                                            }}
                                           >
                                             <span>{attr.code}</span>
                                             {copiedKey === codeCopyId ? (
@@ -2849,11 +2701,6 @@ export function ProductIntelView({
                                           {attr.required && <span className="pi-chip pi-chip-warn">必填</span>}
                                           {attr.multiValue && <span className="pi-chip">多值</span>}
                                         </div>
-                                        {attr.extractionHint && (
-                                          <div className="pi-cell-sub pi-hint-clamp" title={attr.extractionHint}>
-                                            {attr.extractionHint}
-                                          </div>
-                                        )}
                                       </td>
                                       <td>
                                         {isV4Profile && v4Mech ? (
@@ -2917,25 +2764,19 @@ export function ProductIntelView({
                                         )}
                                       </td>
                                       <td>
-                                        {scopes.length > 0 ? (
-                                          <div className="pi-cell-primary">作用域：{scopes.join(" + ")}</div>
-                                        ) : isV4Profile ? (
-                                          v4Mech?.category === "measure" || v4Mech?.category === "route" ? (
-                                            <div className="pi-cell-muted">—</div>
-                                          ) : (
-                                            <div className="pi-cell-muted">全局</div>
-                                          )
-                                        ) : strat !== "raw_only" ? (
-                                          <div className="pi-cell-muted">全局共享</div>
-                                        ) : (
-                                          <div className="pi-cell-muted">—</div>
-                                        )}
-                                        {hints.length > 0 && (
-                                          <div className="pi-cell-sub" title={hints.join(", ")}>
-                                            源字段：{hints.slice(0, 3).join(", ")}
-                                            {hints.length > 3 ? ` +${hints.length - 3}` : ""}
-                                          </div>
-                                        )}
+                                        <div className="pi-scope-source-cell">
+                                          <span className={scopeInfo.isScoped ? "pi-cell-primary" : "pi-cell-muted"}>
+                                            {scopeInfo.text}
+                                          </span>
+                                          {hints.length === 1 && (
+                                            <span className="pi-source-pill">{hints[0]}</span>
+                                          )}
+                                          {hints.length >= 2 && (
+                                            <span className="pi-source-count tabular-nums" title={hints.join(", ")}>
+                                              {hints.length} 个源字段
+                                            </span>
+                                          )}
+                                        </div>
                                       </td>
                                       <td>
                                         {isV4Profile && v4Vis ? (
@@ -2967,9 +2808,12 @@ export function ProductIntelView({
                                         )}
                                       </td>
                                       <td className="pi-col-status">
-                                        <span className={`pi-status-dot ${attr.enabled ? "is-ok" : "is-muted"}`}>
-                                          {attr.enabled ? "启用" : "停用"}
-                                        </span>
+                                        <div className="pi-status-cell">
+                                          <span className={`pi-status-dot ${attr.enabled ? "is-ok" : "is-muted"}`}>
+                                            {attr.enabled ? "启用" : "停用"}
+                                          </span>
+                                          <ChevronRight size={14} className="pi-row-chevron" aria-hidden="true" />
+                                        </div>
                                       </td>
                                       {!isV4Profile && (
                                         <td className="pi-col-actions">
@@ -2978,7 +2822,8 @@ export function ProductIntelView({
                                               className="studio-icon-button cf-task-row-btn cf-task-row-detail"
                                               title="编辑属性"
                                               aria-label={`编辑属性 ${attr.label}`}
-                                              onClick={() => {
+                                              onClick={(e) => {
+                                                e.stopPropagation();
                                                 setAttrModalError(null);
                                                 setAttrModal(attrToDraft(attr));
                                               }}
@@ -2989,7 +2834,10 @@ export function ProductIntelView({
                                               className="studio-icon-button cf-task-row-btn cf-task-row-danger"
                                               title="删除属性"
                                               aria-label={`删除属性 ${attr.label}`}
-                                              onClick={() => void handleDeleteAttribute(attr)}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                void handleDeleteAttribute(attr);
+                                              }}
                                             >
                                               <Trash2 size={13} aria-hidden="true" />
                                             </StudioButton>
@@ -3010,11 +2858,37 @@ export function ProductIntelView({
                                         isDisabled: isDisabledHere || isDisabledUp,
                                       })
                                     : null;
+                                  const scopeInfo = formatScopeText(
+                                    attr.scopeAttrCodes,
+                                    attrLabelByCode,
+                                    isV4Profile,
+                                    v4Mech?.category,
+                                    strat,
+                                  );
+                                  const hints = (attr.sourceFieldHints || [])
+                                    .map((s) => String(s || "").trim())
+                                    .filter(Boolean);
                                   const inhCopyId = `inh:${attr.id}`;
+                                  const isDetailOpen =
+                                    Boolean(detailAttr) &&
+                                    Boolean(detailAttrState?.isInherited) &&
+                                    detailAttr?.id === attr.id;
                                   return (
                                     <tr
                                       key={`inh_${attr.id}`}
-                                      className={`is-inherited-row ${isDisabledHere || isDisabledUp ? "is-inherited-disabled" : ""}`}
+                                      tabIndex={0}
+                                      data-attr-code={attr.code}
+                                      className={`pi-attr-row is-inherited-row ${
+                                        isDisabledHere || isDisabledUp ? "is-inherited-disabled" : ""
+                                      } ${isDetailOpen ? "is-detail-open" : ""}`}
+                                      onClick={() => handleOpenAttrDetail(attr, true)}
+                                      onKeyDown={(e) => {
+                                        if (e.target !== e.currentTarget) return;
+                                        if (e.key === "Enter" || e.key === " ") {
+                                          e.preventDefault();
+                                          handleOpenAttrDetail(attr, true);
+                                        }
+                                      }}
                                     >
                                       <td>
                                         <div className="pi-cell-title">
@@ -3023,7 +2897,10 @@ export function ProductIntelView({
                                             type="button"
                                             className="pi-code-quiet pi-code-copy-btn"
                                             title={`点击复制编码 ${attr.code}`}
-                                            onClick={() => void handleCopyText(inhCopyId, attr.code, attr.code)}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void handleCopyText(inhCopyId, attr.code, attr.code);
+                                            }}
                                           >
                                             <span>{attr.code}</span>
                                             {copiedKey === inhCopyId ? (
@@ -3032,15 +2909,11 @@ export function ProductIntelView({
                                               <Copy size={10} aria-hidden="true" />
                                             )}
                                           </button>
+                                          <span className="pi-chip">{VALUE_TYPE_LABELS[attr.valueType]}</span>
                                           <span className="pi-chip">继承自 {attr.sourceNodeName || "上级"}</span>
                                           {isDisabledHere && <span className="pi-chip pi-chip-warn">本分支已屏蔽</span>}
                                           {!isDisabledHere && isDisabledUp && <span className="pi-chip">上级已屏蔽</span>}
                                         </div>
-                                        {attr.extractionHint && (
-                                          <div className="pi-cell-sub pi-hint-clamp" title={attr.extractionHint}>
-                                            {attr.extractionHint}
-                                          </div>
-                                        )}
                                       </td>
                                       <td>
                                         {isV4Profile && v4Mech ? (
@@ -3054,12 +2927,20 @@ export function ProductIntelView({
                                           <span className="pi-chip">{STRATEGY_SHORT_LABELS[strat]}</span>
                                         )}
                                       </td>
-                                      <td className="pi-cell-sub">
-                                        {(attr.scopeAttrCodes || []).length > 0
-                                          ? `作用域：${(attr.scopeAttrCodes || []).join(" + ")}`
-                                          : isV4Profile
-                                            ? "全局"
-                                            : "全局共享"}
+                                      <td>
+                                        <div className="pi-scope-source-cell">
+                                          <span className={scopeInfo.isScoped ? "pi-cell-primary" : "pi-cell-muted"}>
+                                            {scopeInfo.text}
+                                          </span>
+                                          {hints.length === 1 && (
+                                            <span className="pi-source-pill">{hints[0]}</span>
+                                          )}
+                                          {hints.length >= 2 && (
+                                            <span className="pi-source-count tabular-nums" title={hints.join(", ")}>
+                                              {hints.length} 个源字段
+                                            </span>
+                                          )}
+                                        </div>
                                       </td>
                                       <td>
                                         {isV4Profile && v4Vis ? (
@@ -3084,9 +2965,12 @@ export function ProductIntelView({
                                         )}
                                       </td>
                                       <td className="pi-col-status">
-                                        <span className="pi-status-dot is-muted">
-                                          {isDisabledHere || isDisabledUp ? "已屏蔽" : "继承"}
-                                        </span>
+                                        <div className="pi-status-cell">
+                                          <span className="pi-status-dot is-muted">
+                                            {isDisabledHere || isDisabledUp ? "已屏蔽" : "继承"}
+                                          </span>
+                                          <ChevronRight size={14} className="pi-row-chevron" aria-hidden="true" />
+                                        </div>
                                       </td>
                                       {!isV4Profile && (
                                         <td className="pi-col-actions">
@@ -3094,7 +2978,10 @@ export function ProductIntelView({
                                             {isDisabledHere ? (
                                               <StudioButton
                                                 className="studio-button"
-                                                onClick={() => void handleToggleDisableInherited(selectedNode, attr.code, false)}
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  void handleToggleDisableInherited(selectedNode, attr.code, false);
+                                                }}
                                               >
                                                 <RotateCcw size={12} aria-hidden="true" />
                                                 <span>恢复</span>
@@ -3104,7 +2991,10 @@ export function ProductIntelView({
                                                 <StudioButton
                                                   className="studio-button"
                                                   title="在本分支屏蔽此上级属性"
-                                                  onClick={() => void handleToggleDisableInherited(selectedNode, attr.code, true)}
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    void handleToggleDisableInherited(selectedNode, attr.code, true);
+                                                  }}
                                                 >
                                                   <Ban size={12} aria-hidden="true" />
                                                   <span>屏蔽</span>
@@ -3112,7 +3002,8 @@ export function ProductIntelView({
                                                 <StudioButton
                                                   className="studio-button"
                                                   title="在本分支覆写此属性配置"
-                                                  onClick={() => {
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
                                                     setAttrModalError(null);
                                                     setAttrModal(attrToDraft(attr, selectedNode.id));
                                                   }}
@@ -4005,7 +3896,7 @@ export function ProductIntelView({
                                             </span>
                                           )}
                                           {!grp && !vSlot && !attr.m2RuleFilled && (
-                                            <span className="cf-task-rows-empty">—</span>
+                                            <span className="cf-task-rows-empty">-</span>
                                           )}
                                         </div>
                                         {grp?.groupCode && (
@@ -4039,7 +3930,7 @@ export function ProductIntelView({
                                         )}
                                       </>
                                     ) : (
-                                      <span className="cf-task-rows-empty">—</span>
+                                      <span className="cf-task-rows-empty">-</span>
                                     )}
                                   </td>
                                   <td className="pi-col-actions">
@@ -4109,7 +4000,7 @@ export function ProductIntelView({
                                       ) : gTrace ? (
                                         <div className="pi-trace-kv-grid tabular-nums">
                                           <span>
-                                            策略：<strong>{gTrace.strategy ? STRATEGY_LABELS[gTrace.strategy] : "—"}</strong>
+                                            策略：<strong>{gTrace.strategy ? STRATEGY_LABELS[gTrace.strategy] : "-"}</strong>
                                           </span>
                                           <span>
                                             路径：<strong>{PATH_LABELS[gTrace.path] || gTrace.path}</strong>
@@ -4171,7 +4062,7 @@ export function ProductIntelView({
                               <div className="pi-cell-title">
                                 <strong>{attrLabelByCode.get(ev.attrCode) || ev.attrCode}</strong>
                                 <span className="pi-code-quiet">{ev.attrCode}</span>
-                                <span className="pi-alias-chip">{ev.rawValue || ev.normalizedSurface || "—"}</span>
+                                <span className="pi-alias-chip">{ev.rawValue || ev.normalizedSurface || "-"}</span>
                                 {ev.sourceField && <span className="pi-cell-sub">{ev.sourceField}</span>}
                                 {ev.missReason && <span className="pi-chip">{ev.missReason}</span>}
                               </div>
@@ -4533,7 +4424,7 @@ export function ProductIntelView({
                               <td>
                                 <div className="cf-task-progress">
                                   <span className="cf-task-progress-text tabular-nums" data-tone={jobTone}>
-                                    {formatPiCount(j.processed)} / {j.total > 0 ? formatPiCount(j.total) : "—"}
+                                    {formatPiCount(j.processed)} / {j.total > 0 ? formatPiCount(j.total) : "-"}
                                   </span>
                                   {jobRatio !== null && (
                                     <div className="cf-task-progress-track" aria-hidden="true">
@@ -4598,7 +4489,7 @@ export function ProductIntelView({
                                     已续跑
                                   </span>
                                 ) : (
-                                  <span className="pi-cell-muted">—</span>
+                                  <span className="pi-cell-muted">-</span>
                                 )}
                               </td>
                             </tr>
@@ -4656,6 +4547,12 @@ export function ProductIntelView({
           onCancel={() => setProfileModal(null)}
           footer={
             <div className="workflow-delete-actions">
+              {profileModal.mode === "create" && (
+                <StudioButton className="studio-button" onClick={() => void handleLoadExample()}>
+                  <Wand2 size={12} aria-hidden="true" />
+                  <span>载入示例</span>
+                </StudioButton>
+              )}
               <StudioButton className="studio-button" onClick={() => setProfileModal(null)}>
                 取消
               </StudioButton>
@@ -5872,6 +5769,20 @@ export function ProductIntelView({
             </div>
           </div>
         </Modal>
+      )}
+      {subTab === "profiles" && detailAttr && (
+        <ProductIntelAttrDrawer
+          attr={detailAttr}
+          isInherited={Boolean(detailAttrState?.isInherited)}
+          selectedNode={selectedNode}
+          profileTree={profileTree}
+          isV4Profile={isV4Profile}
+          v4Meta={v4Meta}
+          attrLabelByCode={attrLabelByCode}
+          copiedKey={copiedKey}
+          onCopy={(key, text, label) => void handleCopyText(key, text, label)}
+          onClose={handleCloseAttrDetail}
+        />
       )}
     </section>
   );

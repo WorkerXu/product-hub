@@ -15,38 +15,13 @@ export interface V4VisualCompletionMeta {
   riskTokens?: string[];
 }
 
-export interface V4PixelParamsMeta {
-  minOriginalShortEdgePx?: number;
-  sharpnessThumbPx?: number;
-  minSharpnessEdgeVar?: number;
-  minTargetBoxShortEdgePx?: number;
-  maxModelPixels?: number;
-  [key: string]: unknown;
-}
-
-export interface V4ProfileDigestsMeta {
-  bundleDigest?: string;
-  logicConfigDigest?: string;
-  extractionPolicyDigest?: string;
-  vocabDigest?: string;
-  lexiconVersion?: string;
-  lexiconManifestSha256?: string;
-  [key: string]: unknown;
-}
-
 export interface V4ProfileMeta {
   schemaVersion: string;
   globalConfig: {
-    publicLexiconPath?: string;
-    pixelParams?: V4PixelParamsMeta;
     visualCompletion?: V4VisualCompletionMeta;
     [key: string]: unknown;
   };
-  digests: V4ProfileDigestsMeta;
-  fieldContractsByDataset: Record<string, Record<string, any>>;
-  fieldContractsByRule?: Record<string, Record<string, Record<string, any>>>;
   terminalBranches: string[];
-  vocabFromLexicon?: boolean;
 }
 
 export type V4AttrCategory = "route" | "derived" | "measure" | "code" | "dict_m2";
@@ -67,10 +42,20 @@ export interface V4VisualPolicyView {
   title?: string;
 }
 
-export interface V4VisualSlotSummary {
-  enabledCount: number;
-  abstainedCount: number;
-  textOnlyCount: number;
+export interface V4VisualBranchSummary {
+  category: string;
+  partLabel?: string;
+}
+
+export interface V4VisualDetailView {
+  partLabel?: string;
+  targetRegionLabel?: string;
+  contrastBoundary?: string;
+  visualPrompt?: string;
+  allowedValues: string[];
+  abstainConditions: string[];
+  enabledBranches: V4VisualBranchSummary[];
+  abstainedBranches: string[];
 }
 
 // Reviewed visual domain v1 (`product_intel/profiles/v4/visual/domains.json`).
@@ -99,13 +84,25 @@ const V4_VISUAL_PART_LABELS: Record<string, string> = {
   accessory_body: "配饰主体",
 };
 
+const V4_VISUAL_REGION_LABELS: Record<string, string> = {
+  strap: "表带",
+  dial: "表盘",
+  hardware: "五金",
+  main_body: "商品主体",
+  whole_bag: "箱包整体",
+  whole_jewelry: "首饰整体",
+  garment: "衣物主体",
+  whole_shoe: "鞋靴整体",
+  whole_accessory: "配饰整体",
+};
+
 export const V4_ATTR_CATEGORY_OPTIONS: Array<{ value: "all" | V4AttrCategory; label: string }> = [
   { value: "all", label: "全部机制" },
-  { value: "dict_m2", label: "词典+M2归组" },
+  { value: "dict_m2", label: "词典归组" },
   { value: "code", label: "型号编码" },
-  { value: "measure", label: "硬参数解析" },
+  { value: "measure", label: "硬参数" },
   { value: "derived", label: "派生字段" },
-  { value: "route", label: "路由锚点" },
+  { value: "route", label: "路由分类" },
 ];
 
 export const V4_VISUAL_FILTER_OPTIONS: Array<{ value: "all" | V4VisualKind; label: string }> = [
@@ -123,14 +120,33 @@ export function formatVisualPart(part?: string | null): string {
   return V4_VISUAL_PART_LABELS[clean] || clean;
 }
 
+export function formatVisualRegion(region?: string | null): string {
+  const clean = String(region || "").trim();
+  if (!clean) return "";
+  return V4_VISUAL_REGION_LABELS[clean] || V4_VISUAL_PART_LABELS[clean] || clean;
+}
+
 export function shortDigest(hash?: string | null, len = 10): string {
   const clean = String(hash || "").trim();
-  if (!clean) return "—";
+  if (!clean) return "-";
   return clean.length > len ? clean.slice(0, len) : clean;
 }
 
 function isPlainRecord(val: unknown): val is Record<string, any> {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function toStringList(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of val) {
+    const clean = String(item ?? "").trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
 }
 
 export function extractV4ProfileMeta(
@@ -152,24 +168,13 @@ export function extractV4ProfileMeta(
     const raw = attr?.parseConfig?._v4Meta;
     if (!isPlainRecord(raw)) continue;
     const globalConfig = isPlainRecord(raw.globalConfig) ? raw.globalConfig : {};
-    const digests = isPlainRecord(raw.digests) ? raw.digests : {};
-    const fieldContractsByDataset = isPlainRecord(raw.fieldContractsByDataset)
-      ? raw.fieldContractsByDataset
-      : {};
-    const fieldContractsByRule = isPlainRecord(raw.fieldContractsByRule)
-      ? raw.fieldContractsByRule
-      : undefined;
     const terminalBranches = Array.isArray(raw.terminalBranches)
       ? raw.terminalBranches.map((x) => String(x || "").trim()).filter(Boolean)
       : [];
     return {
       schemaVersion: String(raw.schemaVersion || (globalConfig.visualCompletion ? "v4.2" : "v4.1")),
       globalConfig,
-      digests,
-      fieldContractsByDataset,
-      fieldContractsByRule,
       terminalBranches,
-      vocabFromLexicon: Boolean(raw.vocabFromLexicon),
     };
   }
   return null;
@@ -236,9 +241,8 @@ export function classifyV4Attribute(attr: PiAttributeDef): V4AttrMechanismView {
     const targets = Array.isArray(pc.routeConfig?.targetCategories)
       ? pc.routeConfig.targetCategories.length
       : 0;
-    const hasTerminal = Boolean(pc.routeConfig?.terminalCategory);
-    const sub = targets > 0 ? `${targets} 品类${hasTerminal ? " · 含终止" : ""}` : "一级路由";
-    return { category: "route", label: "路由锚点", subLabel: sub, tone: "accent" };
+    const sub = targets > 0 ? `${targets} 品类` : "";
+    return { category: "route", label: "路由分类", subLabel: sub, tone: "accent" };
   }
 
   if (typeof pc.deriveFromAttr === "string" && pc.deriveFromAttr.trim()) {
@@ -253,7 +257,7 @@ export function classifyV4Attribute(attr: PiAttributeDef): V4AttrMechanismView {
   if (arch === "measure" || gran === "measure" || strat === "raw_only") {
     const unit = String(pc.targetUnit ?? pc.unit ?? "").trim();
     const mk = String(pc.measureKind || "").toLowerCase();
-    let sub = "规则解析";
+    let sub = "";
     if (unit) {
       sub = mk === "multi_axis" ? `多轴 ${unit}` : `单位 ${unit}`;
     } else if (mk === "pattern") {
@@ -263,29 +267,43 @@ export function classifyV4Attribute(attr: PiAttributeDef): V4AttrMechanismView {
     } else if (attr.valueType === "composite" && Array.isArray(pc.subFields) && pc.subFields.length > 0) {
       sub = pc.subFields.map((s: any) => s.label || s.key).join("/");
     }
-    return { category: "measure", label: "硬参数解析", subLabel: sub, tone: "neutral" };
+    return { category: "measure", label: "硬参数", subLabel: sub, tone: "neutral" };
   }
 
   if (arch === "code" || gran === "identifier" || attr.valueType === "identifier" || strat === "exact_code") {
-    return { category: "code", label: "词典+M2归组", subLabel: "型号编码", tone: "ok" };
+    return { category: "code", label: "型号编码", subLabel: "", tone: "ok" };
   }
 
-  let sub = "概念";
+  let sub = "";
   if (arch === "entity" || gran === "entity") {
-    sub = attr.code === "brand" ? "品牌" : attr.code === "series" ? "系列" : "实体";
-  } else if (gran === "multi_atomic" || attr.multiValue) {
-    sub = "多值概念";
-  } else if (arch === "composite") {
-    sub = "复合细粒";
-  } else if (gran === "specific") {
-    sub = "细粒概念";
+    sub = "实体";
+  } else if (gran === "multi_atomic") {
+    sub = "";
+  } else if (gran === "specific" || arch === "composite") {
+    sub = "细粒";
   } else if (gran === "coarse") {
-    sub = "粗粒概念";
+    sub = "粗粒";
   }
-  return { category: "dict_m2", label: "词典+M2归组", subLabel: sub, tone: "accent" };
+  return { category: "dict_m2", label: "词典归组", subLabel: sub, tone: "accent" };
 }
 
-function getEffectiveImageConfigForBranch(
+export function formatV4Granularity(attr: PiAttributeDef): string {
+  const gc = attr.groupingConfig || {};
+  const arch = String(gc.archetype || "").toLowerCase();
+  const gran = String(gc.granularity || "").toLowerCase();
+  if (arch === "route" || gran === "route" || arch === "measure" || gran === "measure") {
+    return attr.multiValue ? "多值" : "";
+  }
+  const card = attr.multiValue ? "多值" : "单值";
+  if (gran === "multi_atomic") return "多值原子";
+  if (arch === "entity" || gran === "entity") return `实体 · ${card}`;
+  if (gran === "specific" || arch === "composite") return `细粒 · ${card}`;
+  if (gran === "coarse") return `粗粒 · ${card}`;
+  if (arch === "code" || gran === "identifier") return `精确编码 · ${card}`;
+  return attr.multiValue ? "多值" : "";
+}
+
+export function getEffectiveImageConfigForBranch(
   attr: PiAttributeDef,
   branchCategory: string,
 ): Record<string, any> | null {
@@ -317,7 +335,7 @@ export function resolveV4VisualPolicy(
     return {
       kind: "text_only",
       label: "文本专取",
-      title: "parseConfig.textOnly = true，严禁看图",
+      title: "仅文本提取，不看图",
     };
   }
 
@@ -327,8 +345,7 @@ export function resolveV4VisualPolicy(
       return {
         kind: "route_visual",
         label: "路由看图",
-        subLabel: "4B 歧义补判",
-        title: String(attr.imageConfig?.visualHint || "文本品类歧义时触发 4B 路由看图"),
+        title: String(attr.imageConfig?.visualHint || "文本品类不清时结合主图判断"),
       };
     }
     return { kind: "never", label: "不看图" };
@@ -387,18 +404,11 @@ export function resolveV4VisualPolicy(
   if (attr.imagePolicy !== "never" && (!hasByCategory || hasSlotConfig)) {
     const rawPart = String(effConfig?.part || domainParts[branchCategory]?.[attr.code] || "");
     const partLabel = formatVisualPart(rawPart);
-    const abstainTokens = Array.isArray(effConfig?.abstainTokens) ? effConfig.abstainTokens : [];
-    const targetRegion = String(effConfig?.targetRegion || "");
-    const titleParts = [
-      rawPart ? `部位 ${rawPart}` : "",
-      targetRegion && targetRegion !== rawPart ? `区域 ${targetRegion}` : "",
-      abstainTokens.length > 0 ? `弃权词 ${abstainTokens.length} 项` : "",
-    ].filter(Boolean);
     return {
       kind: "enabled",
       label: "视觉启用",
       subLabel: partLabel || undefined,
-      title: titleParts.join(" · ") || "v4.2 视觉补全启用槽位",
+      title: partLabel ? `看图部位：${partLabel}` : "视觉补全已启用",
     };
   }
 
@@ -412,58 +422,148 @@ export function resolveV4VisualPolicy(
     return {
       kind: "abstained",
       label: "视觉弃权",
-      subLabel: partLabel || "配置弃权",
-      title: `视觉契约域内保留，当前配置弃权${domainPart ? ` · 部位 ${domainPart}` : ""}`,
+      subLabel: partLabel || undefined,
+      title: partLabel ? `${partLabel} · 已弃权` : "视觉弃权",
     };
   }
 
   return { kind: "never", label: "不看图" };
 }
 
-export function summarizeV4VisualSlots(
-  profileTree: PiProfileTree | null | undefined,
-  v4Meta: V4ProfileMeta | null,
-): V4VisualSlotSummary {
-  const summary: V4VisualSlotSummary = { enabledCount: 0, abstainedCount: 0, textOnlyCount: 0 };
-  if (!profileTree) return summary;
+function extractVisualCandidatesAndAbstains(config: Record<string, any> | null): {
+  allowedValues: string[];
+  abstainConditions: string[];
+} {
+  if (!config) return { allowedValues: [], abstainConditions: [] };
 
-  const terminalSet = new Set(v4Meta?.terminalBranches || []);
-  const routeAttr = profileTree.root?.attributes?.find(
-    (a) => a.groupingConfig?.archetype === "route" || isPlainRecord(a.parseConfig?.routeConfig),
-  );
-  const routeCode = routeAttr?.code || "";
+  const abstainConditions = toStringList([
+    ...toStringList(config.abstainWhen),
+    ...toStringList(config.abstainTokens),
+    ...(typeof config.abstainToken === "string" ? [config.abstainToken] : []),
+  ]);
+  const abstainSet = new Set(abstainConditions);
 
-  for (const node of profileTree.nodes || []) {
-    if (node.parentNodeId === null || !node.enabled) continue;
-    const cat = node.routeCanonicalName || node.name || "";
-    if (!cat || terminalSet.has(cat)) continue;
+  let allowedValues = toStringList([
+    ...toStringList(config.allowedConcepts),
+    ...toStringList(config.allowedValues),
+  ]);
 
-    const disabledSet = new Set(node.effectiveDisabledAttrCodes || node.disabledAttrCodes || []);
-    const byCode = new Map<string, PiAttributeDef>();
-    for (const inh of node.inheritedAttributes || []) {
-      if (inh.code === routeCode || disabledSet.has(inh.code) || inh.disabledByThisNode || inh.disabledByAncestor) {
-        continue;
-      }
-      if (inh.enabled === false) continue;
-      byCode.set(inh.code, inh);
-    }
-    for (const own of node.attributes || []) {
-      if (own.code === routeCode || disabledSet.has(own.code)) continue;
-      if (own.enabled === false) {
-        byCode.delete(own.code);
-        continue;
-      }
-      byCode.set(own.code, own);
-    }
-
-    for (const attr of byCode.values()) {
-      const vp = resolveV4VisualPolicy(attr, node as PiTreeNode, profileTree, v4Meta);
-      if (vp.kind === "enabled") summary.enabledCount += 1;
-      else if (vp.kind === "abstained") summary.abstainedCount += 1;
-      else if (vp.kind === "text_only") summary.textOnlyCount += 1;
+  if (allowedValues.length === 0 && isPlainRecord(config.visualSchema?.properties)) {
+    const props = config.visualSchema.properties as Record<string, any>;
+    const preferredKey = typeof config.valueField === "string" ? config.valueField : "";
+    const targetSpec = (preferredKey && isPlainRecord(props[preferredKey]) ? props[preferredKey] : Object.values(props)[0]) as
+      | Record<string, any>
+      | undefined;
+    if (targetSpec && Array.isArray(targetSpec.enum)) {
+      allowedValues = toStringList(targetSpec.enum).filter((item) => !abstainSet.has(item));
     }
   }
-  return summary;
+
+  return { allowedValues, abstainConditions };
+}
+
+export function resolveV4VisualDetail(
+  attr: PiAttributeDef,
+  selectedNode: PiTreeNode | null | undefined,
+  profileTree: PiProfileTree | null | undefined,
+  v4Meta: V4ProfileMeta | null,
+  policy: V4VisualPolicyView,
+): V4VisualDetailView | null {
+  if (policy.kind !== "enabled" && policy.kind !== "route_visual") {
+    return null;
+  }
+
+  if (policy.kind === "route_visual") {
+    const ic = isPlainRecord(attr.imageConfig) ? attr.imageConfig : {};
+    const prompt = String(ic.visualPrompt || ic.visualHint || ic.prompt || ic.hint || "").trim();
+    const boundary = String(ic.contrastBoundary || ic.boundaryHint || "").trim();
+    const { allowedValues, abstainConditions } = extractVisualCandidatesAndAbstains(ic);
+    return {
+      contrastBoundary: boundary || undefined,
+      visualPrompt: prompt || undefined,
+      allowedValues,
+      abstainConditions,
+      enabledBranches: [],
+      abstainedBranches: [],
+    };
+  }
+
+  const domainParts = getReviewedVisualDomainParts(v4Meta);
+  const terminalSet = new Set(v4Meta?.terminalBranches || []);
+  const isRoot = !selectedNode || selectedNode.parentNodeId === null;
+
+  if (isRoot) {
+    const enabledBranches: V4VisualBranchSummary[] = [];
+    const abstainedBranches: string[] = [];
+    const branchNodes = (profileTree?.nodes || []).filter((n) => n.parentNodeId !== null && n.enabled);
+    let sampleConfig: Record<string, any> | null = null;
+
+    for (const branch of branchNodes) {
+      const cat = branch.routeCanonicalName || branch.name;
+      if (!cat || terminalSet.has(cat)) continue;
+      if ((branch.effectiveDisabledAttrCodes || branch.disabledAttrCodes || []).includes(attr.code)) continue;
+      const own = (branch.attributes || []).find((a) => a.code === attr.code);
+      const eff = own || attr;
+      if (eff.enabled === false) continue;
+      const res = resolveV4VisualPolicy(eff, branch as PiTreeNode, profileTree, v4Meta);
+      if (res.kind === "enabled") {
+        enabledBranches.push({ category: cat, partLabel: res.subLabel });
+        if (!sampleConfig) {
+          sampleConfig = getEffectiveImageConfigForBranch(eff, cat);
+        }
+      } else if (res.kind === "abstained") {
+        abstainedBranches.push(cat);
+      }
+    }
+
+    if (enabledBranches.length > 0) {
+      const { allowedValues, abstainConditions } = extractVisualCandidatesAndAbstains(sampleConfig);
+      return {
+        allowedValues,
+        abstainConditions,
+        enabledBranches,
+        abstainedBranches,
+      };
+    }
+  }
+
+  const branchCategory = selectedNode?.routeCanonicalName || selectedNode?.name || "";
+  const effConfig = getEffectiveImageConfigForBranch(attr, branchCategory);
+  if (!effConfig) {
+    return policy.subLabel
+      ? {
+          partLabel: policy.subLabel,
+          allowedValues: [],
+          abstainConditions: [],
+          enabledBranches: [],
+          abstainedBranches: [],
+        }
+      : null;
+  }
+
+  const rawPart = String(effConfig.part || domainParts[branchCategory]?.[attr.code] || "").trim();
+  const partLabel = formatVisualPart(rawPart) || policy.subLabel || undefined;
+  const rawRegionHint = String(effConfig.regionHint || "").trim();
+  const rawTargetRegion = String(effConfig.targetRegion || "").trim();
+  const translatedRegion = rawRegionHint || formatVisualRegion(rawTargetRegion);
+  const targetRegionLabel =
+    translatedRegion && translatedRegion !== partLabel ? translatedRegion : undefined;
+  const contrastBoundary = String(effConfig.contrastBoundary || effConfig.boundaryHint || "").trim() || undefined;
+  const visualPrompt =
+    String(effConfig.visualPrompt || effConfig.visualHint || effConfig.prompt || effConfig.hint || "").trim() ||
+    undefined;
+  const { allowedValues, abstainConditions } = extractVisualCandidatesAndAbstains(effConfig);
+
+  return {
+    partLabel,
+    targetRegionLabel,
+    contrastBoundary,
+    visualPrompt,
+    allowedValues,
+    abstainConditions,
+    enabledBranches: [],
+    abstainedBranches: [],
+  };
 }
 
 export const JOB_STATUS_LABELS: Record<string, string> = {
