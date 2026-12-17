@@ -685,7 +685,8 @@ def test_parsed_items_workbench_filters_bboxes_rewrites_and_decision_paths(brows
             expect(items_list).not_to_contain_text("4B看图")
             source_panel = page.get_by_test_id("pi-source-text-panel")
             expect(source_panel).to_be_visible()
-            expect(source_panel).to_contain_text("原始输入文字")
+            expect(source_panel).to_contain_text("原文对照")
+            expect(source_panel).not_to_contain_text("title")
             expect(source_panel.locator('mark.pi-src-span[data-attr-code="brand"]')).to_have_text("Jaeger/积家")
 
             # 3. Verify visual canvas bbox overlay renders with real >0 dimensions & bidirectional highlight
@@ -706,24 +707,24 @@ def test_parsed_items_workbench_filters_bboxes_rewrites_and_decision_paths(brows
             expect(rec_summary).to_contain_text("金属")
             expect(rec_summary).to_contain_text("双表耳相连金属链节与活动接合")
             expect(rec_summary).to_contain_text("表盘颜色")
-            expect(rec_summary).to_contain_text("看图弃权")
+            expect(rec_summary).to_contain_text("未采用")
             expect(rec_summary).to_contain_text("银白表盘镜面强反光偏色风险")
 
             # Hovering dial_color in recognition summary activates dial_color bbox on image
             page.get_by_test_id("pi-visual-slot-dial_color").hover()
             expect(dial_bbox).to_have_attribute("data-active", "true")
 
-            # Clicking dial_color bbox switches 4-node decision path to visual abstention
+            # Clicking dial_color bbox switches decision path to visual abstention
             dial_bbox.click()
             decision = page.get_by_test_id("pi-decision-path")
             expect(decision).to_have_attribute("data-attr-code", "dial_color")
-            expect(page.get_by_test_id("pi-decision-node-extract")).to_contain_text("看图门控弃权")
+            expect(page.get_by_test_id("pi-decision-node-extract")).to_contain_text("看图未用")
             expect(page.get_by_test_id("pi-decision-node-extract")).to_contain_text("银白表盘镜面强反光偏色风险")
 
             # Clicking strap_material bbox upper exposed strap region switches back to visual adoption
             strap_bbox.click(position={"x": max(10, strap_rect["width"] * 0.5), "y": 24})
             expect(decision).to_have_attribute("data-attr-code", "strap_material")
-            expect(page.get_by_test_id("pi-decision-node-extract")).to_contain_text("看图识别采纳")
+            expect(page.get_by_test_id("pi-decision-node-extract")).to_contain_text("看图采用")
             expect(page.get_by_test_id("pi-decision-node-extract")).to_contain_text("双表耳相连金属链节与活动接合")
 
             # 4. Verify Attribute Matrix raw->canonical rewrites & 4-node paths (span mark + unit normalization)
@@ -749,13 +750,21 @@ def test_parsed_items_workbench_filters_bboxes_rewrites_and_decision_paths(brows
             snippet = page.get_by_test_id("pi-source-snippet")
             expect(snippet.locator("mark.pi-span-mark")).to_have_text("Jaeger/积家")
             expect(source_panel.locator('mark.pi-src-span.is-active[data-attr-code="brand"]')).to_be_visible()
-            expect(page.get_by_test_id("pi-decision-node-extract")).to_contain_text("源表字段直读")
+            expect(page.get_by_test_id("pi-decision-node-extract")).to_contain_text("直接读源表")
             expect(page.get_by_test_id("pi-decision-node-projection")).to_contain_text("Jaeger-LeCoultre/积家")
+
+            # Verify Raw DB JSON modal opens from source compare card
+            page.get_by_test_id("pi-raw-json-btn").click()
+            raw_modal = page.get_by_test_id("pi-raw-json-modal")
+            expect(raw_modal).to_be_visible()
+            expect(page.get_by_test_id("pi-raw-json-content")).to_contain_text("Jaeger/积家")
+            page.keyboard.press("Escape")
+            expect(raw_modal).to_have_count(0)
 
             # Click case_diameter_mm -> verify unit parse node
             diam_row.click()
             expect(decision).to_have_attribute("data-attr-code", "case_diameter_mm")
-            expect(page.get_by_test_id("pi-parse-unit-info")).to_contain_text("轴值 42")
+            expect(page.get_by_test_id("pi-parse-unit-info")).to_contain_text("数值 42")
             expect(page.get_by_test_id("pi-decision-node-parse")).to_contain_text("42毫米")
             expect(page.get_by_test_id("pi-decision-node-parse")).to_contain_text("42mm")
 
@@ -772,7 +781,7 @@ def test_parsed_items_workbench_filters_bboxes_rewrites_and_decision_paths(brows
             bezel_row.click()
             oov_fork = page.get_by_test_id("pi-decision-oov-fork")
             expect(oov_fork).to_be_visible()
-            expect(oov_fork).to_contain_text("词典未收录")
+            expect(oov_fork).to_contain_text("未收录")
             expect(oov_fork).to_contain_text("镶嵌54颗长方型切割彩色宝石")
             expect(page.get_by_test_id("pi-source-snippet").locator("mark.pi-span-mark")).to_have_text(
                 "镶嵌54颗长方型切割彩色宝石"
@@ -841,13 +850,13 @@ def test_parsed_items_workbench_filters_bboxes_rewrites_and_decision_paths(brows
             else:
                 page.keyboard.press("Escape")
 
-            # 7. Visual quick filters (看图采纳 / 看图弃权) & Advanced filters (仅看经图片确认品类 / 待审词) + Reset
+            # 7. Visual quick filters (看图采用 / 看图未用) & Advanced filters (靠首图定品类 / 待审) + Reset
             vis_seg = page.get_by_test_id("pi-filter-visual-segment")
-            vis_seg.get_by_role("button", name="看图采纳", exact=True).click()
+            vis_seg.get_by_role("button", name="看图采用", exact=True).click()
             expect(items_list.locator('[role="option"]')).to_have_count(1)
             expect(page.get_by_test_id("pi-parsed-item-row-item_vis_ok")).to_be_visible()
 
-            vis_seg.get_by_role("button", name="看图弃权", exact=True).click()
+            vis_seg.get_by_role("button", name="看图未用", exact=True).click()
             expect(items_list.locator('[role="option"]')).to_have_count(1)
             expect(page.get_by_test_id("pi-parsed-item-row-item_oov_abst")).to_be_visible()
 
@@ -856,7 +865,7 @@ def test_parsed_items_workbench_filters_bboxes_rewrites_and_decision_paths(brows
 
             page.get_by_test_id("pi-filter-advanced-trigger").click()
             adv_pop = page.get_by_test_id("pi-filter-advanced-popover")
-            adv_pop.get_by_label("仅看经图片确认品类").check()
+            adv_pop.get_by_label("靠首图定品类").check()
             expect(items_list.locator('[role="option"]')).to_have_count(1)
             expect(page.get_by_test_id("pi-parsed-item-row-item_4b_img")).to_be_visible()
 
@@ -874,16 +883,12 @@ def test_parsed_items_workbench_filters_bboxes_rewrites_and_decision_paths(brows
             expect(items_list.locator('[role="option"]')).to_have_count(3)
             expect(page.get_by_test_id("pi-filter-advanced-count")).to_have_count(0)
 
-            # 7b. Verify Stepped Dual-Core Relay SVG (7 edges) + 4-Beat Action-Playback Dock + pause disc
+            # 7b. Verify active-only Stepped Z-Cascade SVG (3 active edges, zero grayed-out nodes, zero footer bar)
             pause_btn = page.get_by_test_id("pi-dg-pause-btn")
             expect(pause_btn).to_be_visible()
-            expect(page.locator("svg.pi-dg-svg path.pi-dg-line")).to_have_count(7)
-            expect(page.get_by_test_id("pi-dg-playback-bar")).to_be_visible()
-            beat2 = page.get_by_test_id("pi-dg-beat-2")
-            beat2.click()
-            expect(beat2).to_have_attribute("aria-pressed", "true")
-            beat2.click()
-            expect(beat2).to_have_attribute("aria-pressed", "false")
+            expect(page.locator("svg.pi-dg-svg path.pi-dg-line")).to_have_count(3)
+            expect(page.locator(".pi-dg-node.is-idle")).to_have_count(0)
+            expect(page.get_by_test_id("pi-dg-playback-bar")).to_have_count(0)
             pause_btn.click()
             expect(pause_btn).to_have_attribute("aria-pressed", "true")
             pause_btn.click()

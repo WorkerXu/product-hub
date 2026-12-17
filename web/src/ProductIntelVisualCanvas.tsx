@@ -84,20 +84,20 @@ function buildSlotToneMap(slots: ParsedItemVisualSlot[]): Map<string, BoxTone> {
 }
 
 function formatSlotOutcomeLabel(outcome: string): string {
-  if (outcome === "adopted") return "看图采纳";
-  if (outcome === "abstained") return "看图弃权";
-  if (outcome === "text_satisfied") return "文本已取";
-  return "未触发";
+  if (outcome === "adopted") return "采用";
+  if (outcome === "abstained") return "未用";
+  if (outcome === "text_satisfied") return "正文已取";
+  return "未走";
 }
 
 function formatBoxTag(slot: ParsedItemVisualSlot): string {
   const part = slot.partLabel || slot.attrLabel;
   if (slot.outcome === "adopted") {
     const val = slot.finalValue || slot.candidateValue;
-    return val ? `${part} · ${val}` : `${part} · 采纳`;
+    return val ? `${part} · ${val}` : part;
   }
   if (slot.outcome === "abstained") {
-    return `${part} · 弃权`;
+    return `${part} · 未用`;
   }
   return part;
 }
@@ -342,8 +342,6 @@ export function ProductIntelVisualCanvas({
     return [...list].sort((a, b) => rank(a.outcome) - rank(b.outcome));
   }, [visualCanvas.slots]);
 
-  const adoptedCount = useMemo(() => summarySlots.filter((s) => s.outcome === "adopted").length, [summarySlots]);
-  const abstainedCount = useMemo(() => summarySlots.filter((s) => s.outcome === "abstained").length, [summarySlots]);
   const showRecognitionCard = summarySlots.length > 0;
 
   return (
@@ -439,15 +437,11 @@ export function ProductIntelVisualCanvas({
       </div>
 
       {showRecognitionCard && (
-        <section className="pi-vis-summary-card" data-testid="pi-visual-recognition-summary" aria-label="图像识别结果">
+        <section className="pi-vis-summary-card" data-testid="pi-visual-recognition-summary" aria-label="看图结果">
           <header className="pi-vis-summary-head">
             <div className="pi-vis-summary-title">
               <Scan size={13} aria-hidden="true" />
-              <span>图像识别结果</span>
-            </div>
-            <div className="pi-vis-summary-meta tabular-nums">
-              {adoptedCount > 0 && <span className="pi-chip-mini is-visual">采纳 {adoptedCount}</span>}
-              {abstainedCount > 0 && <span className="pi-chip-mini is-warn">弃权 {abstainedCount}</span>}
+              <span>看图结果</span>
             </div>
           </header>
 
@@ -459,7 +453,7 @@ export function ProductIntelVisualCanvas({
                 const isHovered = hoveredAttrCode === slot.attrCode;
                 const displayVal =
                   slot.outcome === "abstained"
-                    ? "看图弃权"
+                    ? "未采用"
                     : slot.finalValue || slot.candidateValue || "未检出";
                 const obsLine =
                   slot.outcome === "text_satisfied"

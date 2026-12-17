@@ -1,4 +1,5 @@
 import { apiJson } from "./productIntelApiClient";
+import { csrfFetch } from "./csrfClient";
 
 export type ParsedVisualFilter = "all" | "triggered" | "adopted" | "abstained" | "route_image";
 export type ParsedOovFilter = "all" | "has_oov" | "no_oov";
@@ -415,4 +416,41 @@ export function fetchParsedItemsList(
 
 export function fetchParsedItemDetail(itemId: string, signal?: AbortSignal): Promise<ParsedItemDetail> {
   return apiJson<ParsedItemDetail>(`/parsed-items/${encodeURIComponent(itemId)}`, { signal });
+}
+
+export interface RawEmittedRecordResponse {
+  record: {
+    id: string;
+    datasetName?: string | null;
+    ruleName?: string | null;
+    businessKey?: string | null;
+    emittedAt?: string | null;
+    payload?: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+}
+
+export async function fetchRawSourceRecord(
+  recordId: string,
+  signal?: AbortSignal,
+): Promise<RawEmittedRecordResponse> {
+  const response = await csrfFetch(`/api/actuator/desktop/data/records/${encodeURIComponent(recordId)}`, {
+    signal,
+    credentials: "same-origin",
+    cache: "no-store",
+    redirect: "error",
+  });
+  const text = await response.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    throw new Error(`读取原始记录失败（HTTP ${response.status}）`);
+  }
+  if (!response.ok) {
+    const detail = (data as { detail?: unknown } | null)?.detail;
+    const msg = typeof detail === "string" ? detail : `未找到原始记录（HTTP ${response.status}）`;
+    throw new Error(msg);
+  }
+  return data as RawEmittedRecordResponse;
 }

@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   Check,
   CheckCircle2,
-  Copy,
   Database,
   FileText,
   GitFork,
@@ -17,6 +16,7 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
+import { resolveFieldLabel } from "./ProductIntelSourceCompare";
 import type {
   ParsedItemMatrixRow,
   ParsedItemVisualSlot,
@@ -57,82 +57,102 @@ function humanizeExtractTitle(mode: string, fallback: string): string {
   switch (mode) {
     case "structured_locked":
     case "structured_lock":
-      return "源表字段直读";
+      return "直接读源表";
     case "structured_refinable":
-      return "源表初读可细化";
+      return "优先读源表";
     case "llm_9b_text":
-      return "文本语义提取";
+      return "正文提取";
     case "llm_9b_visual":
     case "llm_9b_visual_adopted":
-      return "看图识别采纳";
+      return "看图采用";
     case "llm_9b_visual_abstained":
-      return "看图门控弃权";
+      return "看图未用";
     case "route_cpu":
-      return "规则快判定类";
+      return "规则定类";
     case "route_4b_image":
-      return "看图确认品类";
+      return "首图定类";
     case "route_4b_text":
-      return "文本判定品类";
+      return "正文定类";
     case "derived":
     case "derived_rule":
-      return "属性规则派生";
+      return "规则推算";
     case "m2_rule_scan":
     case "m2_rule_fill":
-      return "已审规则补填";
+      return "规则补全";
+    case "missing_text_only":
+      return "正文无值";
+    case "missing":
+      return "无依据";
     default:
       return fallback
+        .replace(/9B\s*联合看图采纳/g, "看图采用")
         .replace(/9B\s*联合看图/g, "看图识别")
-        .replace(/9B\s*文本/g, "文本")
+        .replace(/9B\s*文本抽取/g, "正文提取")
+        .replace(/9B\s*文本/g, "正文")
         .replace(/4B\s*/g, "")
         .replace(/M2\s*/g, "");
   }
 }
 
 function humanizeSourcePill(attr: ParsedItemMatrixRow): string {
-  if (attr.finalStatus === "pending_oov") return "待审新词";
-  if (attr.decisionPath.extractNode.mode === "llm_9b_visual_abstained") return "看图弃权";
-  if (attr.finalStatus === "unverifiable") return "多源冲突";
+  if (attr.finalStatus === "pending_oov") return "待审核";
+  if (attr.decisionPath.extractNode.mode === "llm_9b_visual_abstained") return "看图未用";
+  if (attr.finalStatus === "unverifiable") return "冲突";
   if (attr.finalStatus === "missing") return "未检出";
   switch (attr.source) {
     case "structured":
-      return "源表直读";
+      return "源表";
     case "image":
-      return "看图采纳";
+      return "看图";
     case "derived":
-      return "规则派生";
+      return "推算";
     case "route":
-      return "品类判定";
+      return "定类";
     default:
-      return "文本提取";
+      return "正文";
   }
 }
 
+function humanizeRuleTag(label: string | null | undefined): string {
+  const s = (label || "").trim();
+  if (!s) return "";
+  if (s === "公共词典标准词") return "标准词";
+  if (s === "已审同义词规则") return "同义词";
+  if (s === "已审俗称规则") return "俗称";
+  if (s === "开放值确定性归一") return "数值归一";
+  if (s === "一级路由树分支") return "类目分支";
+  return s;
+}
+
 function humanizeAbstainText(code: string | null | undefined, label: string | null | undefined): string {
-  if (label && label.trim() && label.trim() !== code) return label.trim();
   switch ((code || "").trim()) {
     case "lexicon_oov":
-      return "词典未收录，原词保留待审";
+      return "保留原词";
     case "conflict_unverifiable":
-      return "多源字段冲突，标记不可核实";
+      return "多源冲突";
     case "m2_r65_logo_or_pattern":
-      return "通用花纹或标识不作系列";
+      return "非系列词";
     case "m2_retired_concept_invalidated":
-      return "旧概念已退役留空";
+      return "旧词已停用";
     default:
-      return label?.trim() || code?.trim() || "";
+      if (label && label.trim() && label.trim() !== code) return label.trim();
+      return "";
   }
+}
+
+function humanizeUnitInfo(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw.replace(/^轴值\s*/, "数值 ");
 }
 
 type ChannelId = "structured" | "text" | "image";
 type OutcomeId = "canonical" | "oov" | "abstain";
 type NodeId = ChannelId | "extract" | "clean" | OutcomeId;
-type BeatIndex = 0 | 1 | 2 | 3;
 
 interface EdgeGeom {
   id: string;
   from: NodeId;
   to: NodeId;
-  active: boolean;
   vertical?: boolean;
   tone: "cobalt" | "amber" | "muted";
   d: string;
@@ -144,10 +164,8 @@ interface EdgeGeom {
   midY: number;
   phaseStart: number;
   phaseEnd: number;
-  beatIdx: BeatIndex;
 }
 
-/** Orthogonal rounded-elbow SVG bus path matching tasteskill 2.5 diagram aesthetics. */
 function buildElbowPath(x1: number, y1: number, x2: number, y2: number, midX: number, radius = 12): string {
   const dy = y2 - y1;
   if (Math.abs(dy) < 2) {
@@ -170,7 +188,7 @@ function buildElbowPath(x1: number, y1: number, x2: number, y2: number, midX: nu
   ].join(" ");
 }
 
-const CYCLE_MS = 3800;
+const CYCLE_MS = 3400;
 
 export interface ProductIntelDecisionPathProps {
   itemId: string;
@@ -187,8 +205,6 @@ export function ProductIntelDecisionPath({
   itemId,
   attr,
   visualSlot,
-  copiedKey,
-  onCopy,
   onHoverAttr,
   onOpenInGroups,
 }: ProductIntelDecisionPathProps) {
@@ -201,14 +217,12 @@ export function ProductIntelDecisionPath({
   const gradRefs = useRef<Record<string, SVGLinearGradientElement | null>>({});
   const sparkRefs = useRef<Record<string, SVGCircleElement | null>>({});
   const haloRefs = useRef<Record<string, SVGCircleElement | null>>({});
-  const scrubFillRef = useRef<HTMLDivElement | null>(null);
 
   const [edges, setEdges] = useState<EdgeGeom[]>([]);
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [hoveredNode, setHoveredNode] = useState<NodeId | null>(null);
   const [paused, setPaused] = useState(false);
-  const [pinnedBeat, setPinnedBeat] = useState<BeatIndex | null>(null);
-  const [liveBeat, setLiveBeat] = useState<BeatIndex>(0);
+  const [liveBeat, setLiveBeat] = useState<0 | 1 | 2 | 3>(0);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [cycleStartMs, setCycleStartMs] = useState<number>(() => performance.now());
 
@@ -223,7 +237,6 @@ export function ProductIntelDecisionPath({
 
   useEffect(() => {
     setHoveredNode(null);
-    setPinnedBeat(null);
     setLiveBeat(0);
     setCycleStartMs(performance.now());
   }, [itemId, attr?.code]);
@@ -286,48 +299,9 @@ export function ProductIntelDecisionPath({
     const abstainMsg = humanizeAbstainText(parseNode.abstainReason, parseNode.abstainLabel);
     const extractTitle = humanizeExtractTitle(extractNode.mode, extractNode.title);
     const oovSurface = projectionNode.rawSurface || attr.rawValue || attr.displayValue;
-
-    const beatMeta: Array<{ idx: BeatIndex; stage: string; caption: string; nodeId: NodeId | null }> = [
-      {
-        idx: 0,
-        stage: "证据取证",
-        caption:
-          activeChannel === "image"
-            ? visualSlot?.partLabel || "首图判读"
-            : sourceNode.matchedField || (activeChannel === "text" ? "商品文本" : "未命中"),
-        nodeId: activeChannel,
-      },
-      {
-        idx: 1,
-        stage: "提取判定",
-        caption: extractTitle,
-        nodeId: "extract",
-      },
-      {
-        idx: 2,
-        stage: "清洗规整",
-        caption: parseChanged
-          ? `${parseNode.rawInput} → ${parseNode.parsedOutput}`
-          : parseNode.parsedOutput
-            ? "原值规整"
-            : isOovFork
-              ? "原词保留"
-              : "无需清洗",
-        nodeId: "clean",
-      },
-      {
-        idx: 3,
-        stage: isOovFork ? "分叉待审" : activeOutcome === "abstain" ? "门控留空" : "标准归组",
-        caption: isOovFork
-          ? "待审词池"
-          : activeOutcome === "canonical"
-            ? projectionNode.canonicalName || "标准词库"
-            : isVisualAbstained
-              ? "看图弃权"
-              : "未检出",
-        nodeId: activeOutcome,
-      },
-    ];
+    const unitInfo = humanizeUnitInfo(parseNode.unitInfo);
+    const ruleTag = humanizeRuleTag(projectionNode.ruleKindLabel);
+    const matchedFieldFriendly = sourceNode.matchedField ? resolveFieldLabel(sourceNode.matchedField) : "";
 
     return {
       sourceNode,
@@ -343,9 +317,11 @@ export function ProductIntelDecisionPath({
       abstainMsg,
       extractTitle,
       oovSurface,
-      beatMeta,
+      unitInfo,
+      ruleTag,
+      matchedFieldFriendly,
     };
-  }, [attr, visualSlot]);
+  }, [attr]);
 
   const measureEdges = useCallback(() => {
     const stage = stageRef.current;
@@ -372,51 +348,44 @@ export function ProductIntelDecisionPath({
     if (!extBox || !clnBox) return;
 
     const nextEdges: EdgeGeom[] = [];
-    const leftIds: ChannelId[] = ["structured", "text", "image"];
-    const rightIds: OutcomeId[] = ["canonical", "oov", "abstain"];
 
-    // 1. Left channels fan IN -> Upper-Center Extract Core (Beat 0 -> Beat 1)
-    const leftOffsets = [-16, 0, 16];
-    leftIds.forEach((cid, idx) => {
-      const n = boxOf(cid);
-      if (!n) return;
-      const x1 = n.right;
-      const y1 = n.cy;
-      const x2 = extBox.left;
-      const y2 = extBox.cy + leftOffsets[idx];
-      const midX = x1 + (x2 - x1) * 0.5;
-      const isActive = flowSpec.activeChannel === cid;
-      nextEdges.push({
-        id: `e-${cid}-extract`,
-        from: cid,
-        to: "extract",
-        active: isActive,
-        tone: isActive ? flowSpec.flowTone : "muted",
-        d: buildElbowPath(x1, y1, x2, y2, midX, 12),
-        x1,
-        y1,
-        x2,
-        y2,
-        midX,
-        midY: (y1 + y2) / 2,
-        phaseStart: 0.02,
-        phaseEnd: 0.28,
-        beatIdx: 0,
-      });
-    });
+    // 1. Active Left Channel -> Upper Extract Core
+    if (flowSpec.activeChannel) {
+      const srcBox = boxOf(flowSpec.activeChannel);
+      if (srcBox) {
+        const x1 = srcBox.right;
+        const y1 = srcBox.cy;
+        const x2 = extBox.left;
+        const y2 = extBox.cy;
+        const midX = x1 + (x2 - x1) * 0.5;
+        nextEdges.push({
+          id: `e-${flowSpec.activeChannel}-extract`,
+          from: flowSpec.activeChannel,
+          to: "extract",
+          tone: flowSpec.flowTone,
+          d: buildElbowPath(x1, y1, x2, y2, midX, 12),
+          x1,
+          y1,
+          x2,
+          y2,
+          midX,
+          midY: (y1 + y2) / 2,
+          phaseStart: 0.02,
+          phaseEnd: 0.28,
+        });
+      }
+    }
 
-    // 2. Explicit Vertical Relay Conduit: Upper Extract Core -> Lower Clean Core (Beat 1 -> Beat 2)
+    // 2. Vertical Center Relay: Upper Extract Core -> Lower Clean Core
     const vX = (extBox.cx + clnBox.cx) / 2;
     const vY1 = extBox.bottom;
     const vY2 = clnBox.top;
-    const hasRelay = flowSpec.activeChannel !== null;
     nextEdges.push({
       id: "e-extract-clean",
       from: "extract",
       to: "clean",
-      active: hasRelay,
       vertical: true,
-      tone: hasRelay ? flowSpec.flowTone : "muted",
+      tone: flowSpec.flowTone,
       d: `M ${vX.toFixed(1)} ${vY1.toFixed(1)} L ${vX.toFixed(1)} ${vY2.toFixed(1)}`,
       x1: vX,
       y1: vY1,
@@ -425,27 +394,22 @@ export function ProductIntelDecisionPath({
       midX: vX,
       midY: (vY1 + vY2) / 2,
       phaseStart: 0.30,
-      phaseEnd: 0.52,
-      beatIdx: 1,
+      phaseEnd: 0.54,
     });
 
-    // 3. Lower Clean Core fans OUT -> Right Outcome Branches (Beat 2 -> Beat 3)
-    const rightOffsets = [-12, 0, 12];
-    rightIds.forEach((oid, idx) => {
-      const n = boxOf(oid);
-      if (!n) return;
+    // 3. Lower Clean Core -> Active Right Outcome
+    const outBox = boxOf(flowSpec.activeOutcome);
+    if (outBox) {
       const x1 = clnBox.right;
-      const y1 = clnBox.cy + rightOffsets[idx];
-      const x2 = n.left;
-      const y2 = n.cy;
-      const midX = x1 + (x2 - x1) * 0.48;
-      const isActive = flowSpec.activeOutcome === oid && (hasRelay || oid === "abstain");
+      const y1 = clnBox.cy;
+      const x2 = outBox.left;
+      const y2 = outBox.cy;
+      const midX = x1 + (x2 - x1) * 0.5;
       nextEdges.push({
-        id: `e-clean-${oid}`,
+        id: `e-clean-${flowSpec.activeOutcome}`,
         from: "clean",
-        to: oid,
-        active: isActive,
-        tone: isActive ? flowSpec.flowTone : "muted",
+        to: flowSpec.activeOutcome,
+        tone: flowSpec.flowTone,
         d: buildElbowPath(x1, y1, x2, y2, midX, 12),
         x1,
         y1,
@@ -453,11 +417,10 @@ export function ProductIntelDecisionPath({
         y2,
         midX,
         midY: (y1 + y2) / 2,
-        phaseStart: 0.56,
-        phaseEnd: 0.84,
-        beatIdx: 2,
+        phaseStart: 0.58,
+        phaseEnd: 0.86,
       });
-    });
+    }
 
     setStageSize({ w: sRect.width, h: sRect.height });
     setEdges(nextEdges);
@@ -476,29 +439,19 @@ export function ProductIntelDecisionPath({
     };
   }, [measureEdges, itemId, attr?.code]);
 
-  const isStill = paused || reducedMotion || pinnedBeat !== null;
-  const activeBeat: BeatIndex = pinnedBeat !== null ? pinnedBeat : isStill ? 3 : liveBeat;
+  const isStill = paused || reducedMotion;
 
-  // Live 3.8s multi-beat comet relay physics engine (Horizontal fan-in -> Vertical drop -> Right fork)
   useEffect(() => {
-    const activeEdges = edges.filter((e) => e.active);
-    if (activeEdges.length === 0) return;
+    if (edges.length === 0) return;
 
     if (isStill) {
-      const targetEdgeThreshold = pinnedBeat !== null ? pinnedBeat : 3;
-      if (scrubFillRef.current) {
-        const pct = pinnedBeat !== null ? ((pinnedBeat + 1) / 4) * 100 : 100;
-        scrubFillRef.current.style.transform = `scaleX(${(pct / 100).toFixed(3)})`;
-      }
-      for (const e of activeEdges) {
+      for (const e of edges) {
         const lit = litRefs.current[e.id];
         const comet = cometRefs.current[e.id];
         const glow = glowRefs.current[e.id];
         const spark = sparkRefs.current[e.id];
         const halo = haloRefs.current[e.id];
-        const reached = e.beatIdx < targetEdgeThreshold || (pinnedBeat === null && paused);
-        const currentEdge = pinnedBeat !== null && e.beatIdx === pinnedBeat - 1;
-        if (lit) lit.style.opacity = currentEdge ? "0.88" : reached ? "0.68" : "0.14";
+        if (lit) lit.style.opacity = "0.72";
         if (comet) comet.style.opacity = "0";
         if (glow) glow.style.opacity = "0";
         if (spark) spark.style.opacity = "0";
@@ -508,23 +461,19 @@ export function ProductIntelDecisionPath({
     }
 
     let rafId = 0;
-    let lastBeat: BeatIndex = 0;
+    let lastBeat: 0 | 1 | 2 | 3 = 0;
 
     const tick = (now: number) => {
       const elapsed = (now - cycleStartMs) % CYCLE_MS;
       const p = elapsed / CYCLE_MS;
 
-      if (scrubFillRef.current) {
-        scrubFillRef.current.style.transform = `scaleX(${Math.min(1, p / 0.92).toFixed(4)})`;
-      }
-
-      const nextBeat: BeatIndex = p < 0.26 ? 0 : p < 0.50 ? 1 : p < 0.78 ? 2 : 3;
+      const nextBeat: 0 | 1 | 2 | 3 = p < 0.26 ? 0 : p < 0.52 ? 1 : p < 0.80 ? 2 : 3;
       if (nextBeat !== lastBeat) {
         lastBeat = nextBeat;
         setLiveBeat(nextBeat);
       }
 
-      for (const e of activeEdges) {
+      for (const e of edges) {
         const pathEl = pathRefs.current[e.id];
         const cometEl = cometRefs.current[e.id];
         const glowEl = glowRefs.current[e.id];
@@ -538,7 +487,7 @@ export function ProductIntelDecisionPath({
         if (totalLen < 4) continue;
         const cometLen = e.vertical
           ? Math.max(18, Math.min(totalLen * 0.65, 34))
-          : Math.max(28, Math.min(totalLen * 0.45, 92));
+          : Math.max(28, Math.min(totalLen * 0.45, 90));
 
         const segSpan = e.phaseEnd - e.phaseStart;
         const u = (p - e.phaseStart) / segSpan;
@@ -607,7 +556,7 @@ export function ProductIntelDecisionPath({
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [edges, isStill, pinnedBeat, paused, cycleStartMs]);
+  }, [edges, isStill, cycleStartMs]);
 
   if (!attr || !flowSpec) {
     return null;
@@ -627,21 +576,20 @@ export function ProductIntelDecisionPath({
     abstainMsg,
     extractTitle,
     oovSurface,
-    beatMeta,
+    unitInfo,
+    ruleTag,
+    matchedFieldFriendly,
   } = flowSpec;
 
-  // Focus node can come from hover OR from clicking a beat in the action-playback bar
-  const focusedNode: NodeId | null = hoveredNode ?? (pinnedBeat !== null ? beatMeta[pinnedBeat]?.nodeId ?? null : null);
-
   const isEdgeFocused = (e: EdgeGeom) => {
-    if (!focusedNode) return false;
-    return e.from === focusedNode || e.to === focusedNode;
+    if (!hoveredNode) return false;
+    return e.from === hoveredNode || e.to === hoveredNode;
   };
 
   const isNodeFocused = (id: NodeId) => {
-    if (!focusedNode) return false;
-    if (id === focusedNode) return true;
-    return edges.some((e) => (e.from === focusedNode && e.to === id) || (e.to === focusedNode && e.from === id));
+    if (!hoveredNode) return false;
+    if (id === hoveredNode) return true;
+    return edges.some((e) => (e.from === hoveredNode && e.to === id) || (e.to === hoveredNode && e.from === id));
   };
 
   const handleNodeEnter = (id: NodeId) => {
@@ -657,63 +605,23 @@ export function ProductIntelDecisionPath({
   };
 
   const handleReplay = () => {
-    setPinnedBeat(null);
     setPaused(false);
     setLiveBeat(0);
     setCycleStartMs(performance.now());
   };
 
-  const handleBeatClick = (idx: BeatIndex) => {
-    if (pinnedBeat === idx) {
-      setPinnedBeat(null);
-      setPaused(false);
-      setCycleStartMs(performance.now());
-    } else {
-      setPinnedBeat(idx);
-    }
-  };
-
-  const startSummary =
-    activeChannel === "image"
-      ? `商品首图 · ${visualSlot?.partLabel || "识别区域"}`
-      : attr.rawValue || sourceNode.span || "源表输入";
-  const endSummary = isOovFork
-    ? "待审词池"
-    : isVisualAbstained
-      ? "安全弃权"
-      : attr.canonicalValue || attr.displayValue || "未检出";
-
-  const structuredIdleHint =
-    activeChannel === "image"
-      ? "源表未提供"
-      : activeChannel === "text"
-        ? "源表无此字段"
-        : "未命中源列";
-  const textIdleHint =
-    activeChannel === "structured"
-      ? "已由源表直读"
-      : activeChannel === "image"
-        ? "正文未提及"
-        : "原文未提及";
-  const imageIdleHint =
-    extractNode.mode === "missing_text_only"
-      ? "文本专取槽"
-      : activeChannel === "structured" || activeChannel === "text"
-        ? "无需看图"
-        : "未触发看图";
-
-  const sourceHit = activeBeat === 0 && (!isStill || pinnedBeat === 0);
-  const extractHit = activeBeat === 1 && (!isStill || pinnedBeat === 1);
-  const cleanHit = activeBeat === 2 && (!isStill || pinnedBeat === 2);
-  const outcomeHit = activeBeat === 3 && (!isStill || pinnedBeat === 3);
-  const outcomeDone = activeBeat === 3 || (isStill && pinnedBeat === null);
+  const sourceHit = liveBeat === 0 && !isStill;
+  const extractHit = liveBeat === 1 && !isStill;
+  const cleanHit = liveBeat === 2 && !isStill;
+  const outcomeHit = liveBeat === 3 && !isStill;
+  const outcomeDone = liveBeat === 3 || isStill;
 
   return (
     <section
       className={`pi-dg-section is-tone-${flowTone}`}
       data-testid="pi-decision-path"
       data-attr-code={attr.code}
-      aria-label="属性动态数据流与动作回放"
+      aria-label="属性流转"
     >
       <header className="pi-dg-topbar">
         <div className="pi-dg-topbar-left">
@@ -721,30 +629,14 @@ export function ProductIntelDecisionPath({
           <span className={`pi-attr-status-pill is-${attr.finalStatus}`}>
             {humanizeSourcePill(attr)}
           </span>
-          <div className="pi-dg-summary-chip">
-            <span className="pi-dg-from">{startSummary}</span>
-            <ArrowRight size={11} className="pi-dg-arrow" aria-hidden="true" />
-            <strong className={`pi-dg-to is-${flowTone}`}>{endSummary}</strong>
-          </div>
         </div>
 
         <div className="pi-dg-topbar-right">
-          {projectionNode.conceptId && (
-            <button
-              type="button"
-              className="pi-copy-mini-btn"
-              title="复制标准概念编码"
-              onClick={() => onCopy(`cid-${attr.code}`, projectionNode.conceptId || "", "概念编码")}
-            >
-              <code>{projectionNode.conceptId}</code>
-              {copiedKey === `cid-${attr.code}` ? <Check size={10} /> : <Copy size={10} />}
-            </button>
-          )}
           <button
             type="button"
             className="pi-dg-pause-btn"
-            title="从头重播数据流"
-            aria-label="从头重播数据流"
+            title="重播"
+            aria-label="重播"
             onClick={handleReplay}
           >
             <RotateCcw size={11} aria-hidden="true" />
@@ -753,11 +645,10 @@ export function ProductIntelDecisionPath({
             type="button"
             className="pi-dg-pause-btn"
             data-testid="pi-dg-pause-btn"
-            aria-label={paused ? "继续播放数据流" : "暂停数据流动画"}
+            aria-label={paused ? "继续播放" : "暂停"}
             aria-pressed={paused}
-            title={paused ? "继续播放" : "暂停动画"}
+            title={paused ? "继续播放" : "暂停"}
             onClick={() => {
-              setPinnedBeat(null);
               setPaused((v) => {
                 if (v) setCycleStartMs(performance.now());
                 return !v;
@@ -771,9 +662,8 @@ export function ProductIntelDecisionPath({
 
       <div
         ref={stageRef}
-        className={`pi-dg-stage is-tone-${flowTone} ${focusedNode ? "is-focus" : ""} ${isStill ? "is-still" : ""}`}
+        className={`pi-dg-stage is-tone-${flowTone} ${hoveredNode ? "is-focus" : ""} ${isStill ? "is-still" : ""}`}
       >
-        {/* Architectural SVG Bus: Left Fan-In -> Vertical Center Relay -> Right Fan-Out */}
         {stageSize.w > 0 && stageSize.h > 0 && (
           <svg
             className="pi-dg-svg"
@@ -783,7 +673,7 @@ export function ProductIntelDecisionPath({
             aria-hidden="true"
           >
             <defs>
-              {edges.filter((e) => e.active).map((e) => (
+              {edges.map((e) => (
                 <linearGradient
                   key={`grad-${e.id}`}
                   id={`pi-dg-grad-${attr.code}-${e.id}`}
@@ -807,7 +697,7 @@ export function ProductIntelDecisionPath({
                 return (
                   <g
                     key={e.id}
-                    className={`pi-dg-edge ${e.active ? "is-active" : "is-idle"} ${e.vertical ? "is-vertical" : ""} is-${e.tone} ${edgeLit ? "is-focus" : ""}`}
+                    className={`pi-dg-edge is-active ${e.vertical ? "is-vertical" : ""} is-${e.tone} ${edgeLit ? "is-focus" : ""}`}
                   >
                     <path
                       ref={(el) => { pathRefs.current[e.id] = el; }}
@@ -817,44 +707,40 @@ export function ProductIntelDecisionPath({
                     {e.vertical && (
                       <path
                         d={`M ${(e.midX - 4).toFixed(1)} ${(e.midY - 2).toFixed(1)} L ${e.midX.toFixed(1)} ${(e.midY + 3).toFixed(1)} L ${(e.midX + 4).toFixed(1)} ${(e.midY - 2).toFixed(1)}`}
-                        className={`pi-dg-relay-chevron ${e.active ? `is-active is-${e.tone}` : ""}`}
+                        className={`pi-dg-relay-chevron is-active is-${e.tone}`}
                       />
                     )}
-                    {e.active && (
-                      <>
-                        <path
-                          ref={(el) => { litRefs.current[e.id] = el; }}
-                          d={e.d}
-                          className={`pi-dg-lit is-${e.tone}`}
-                        />
-                        <path
-                          ref={(el) => { glowRefs.current[e.id] = el; }}
-                          d={e.d}
-                          className={`pi-dg-glow is-${e.tone}`}
-                          stroke={`url(#pi-dg-grad-${attr.code}-${e.id})`}
-                        />
-                        <path
-                          ref={(el) => { cometRefs.current[e.id] = el; }}
-                          d={e.d}
-                          className={`pi-dg-comet is-${e.tone}`}
-                          stroke={`url(#pi-dg-grad-${attr.code}-${e.id})`}
-                        />
-                        <circle
-                          ref={(el) => { haloRefs.current[e.id] = el; }}
-                          className={`pi-dg-spark-halo is-${e.tone}`}
-                          r={6.2}
-                          cx={-50}
-                          cy={-50}
-                        />
-                        <circle
-                          ref={(el) => { sparkRefs.current[e.id] = el; }}
-                          className={`pi-dg-spark is-${e.tone}`}
-                          r={2.4}
-                          cx={-50}
-                          cy={-50}
-                        />
-                      </>
-                    )}
+                    <path
+                      ref={(el) => { litRefs.current[e.id] = el; }}
+                      d={e.d}
+                      className={`pi-dg-lit is-${e.tone}`}
+                    />
+                    <path
+                      ref={(el) => { glowRefs.current[e.id] = el; }}
+                      d={e.d}
+                      className={`pi-dg-glow is-${e.tone}`}
+                      stroke={`url(#pi-dg-grad-${attr.code}-${e.id})`}
+                    />
+                    <path
+                      ref={(el) => { cometRefs.current[e.id] = el; }}
+                      d={e.d}
+                      className={`pi-dg-comet is-${e.tone}`}
+                      stroke={`url(#pi-dg-grad-${attr.code}-${e.id})`}
+                    />
+                    <circle
+                      ref={(el) => { haloRefs.current[e.id] = el; }}
+                      className={`pi-dg-spark-halo is-${e.tone}`}
+                      r={6.2}
+                      cx={-50}
+                      cy={-50}
+                    />
+                    <circle
+                      ref={(el) => { sparkRefs.current[e.id] = el; }}
+                      className={`pi-dg-spark is-${e.tone}`}
+                      r={2.4}
+                      cx={-50}
+                      cy={-50}
+                    />
                   </g>
                 );
               })}
@@ -863,101 +749,100 @@ export function ProductIntelDecisionPath({
             <g className="pi-dg-ports">
               {edges.map((e) => (
                 <Fragment key={`ports-${e.id}`}>
-                  <circle
-                    cx={e.x1}
-                    cy={e.y1}
-                    r={e.active ? 3 : 2.2}
-                    className={`pi-dg-port ${e.active ? `is-active is-${e.tone}` : ""}`}
-                  />
-                  <circle
-                    cx={e.x2}
-                    cy={e.y2}
-                    r={e.active ? 3 : 2.2}
-                    className={`pi-dg-port ${e.active ? `is-active is-${e.tone}` : ""}`}
-                  />
+                  <circle cx={e.x1} cy={e.y1} r={3} className={`pi-dg-port is-active is-${e.tone}`} />
+                  <circle cx={e.x2} cy={e.y2} r={3} className={`pi-dg-port is-active is-${e.tone}`} />
                 </Fragment>
               ))}
             </g>
           </svg>
         )}
 
-        {/* Stepped S-Relay Spatial Grid: Left Evidence -> Upper Core (Extract) ⬇ Lower Core (Clean) -> Right Outcomes */}
-        <div className="pi-dg-grid">
-          {/* LEFT COLUMN: 3 Evidence Channels Fanning Into Upper Core A */}
+        {/* Stepped Z-Cascade Grid: Active Source (top-left) -> Upper Core (Extract) ⬇ Lower Core (Clean) -> Active Outcome (bottom-right) */}
+        <div className="pi-dg-grid pi-dg-grid-cascade">
+          {/* LEFT: Only the actually executed evidence channel */}
           <div className="pi-dg-col pi-dg-col-left">
-            <article
-              ref={(el) => { nodeRefs.current.structured = el; }}
-              className={`pi-dg-node pi-dg-channel ${activeChannel === "structured" ? `is-active is-${flowTone}` : "is-idle"} ${activeChannel === "structured" && sourceHit ? "is-hit" : ""} ${isNodeFocused("structured") ? "is-focus" : ""}`}
-              data-testid={activeChannel === "structured" ? "pi-decision-node-source" : undefined}
-              onMouseEnter={() => handleNodeEnter("structured")}
-              onMouseLeave={handleNodeLeave}
-            >
-              <div className="pi-dg-node-head">
-                <span className="pi-dg-ic" aria-hidden="true"><Database size={13} /></span>
-                <span className="pi-dg-label">源表字段</span>
-                {activeChannel === "structured" && sourceNode.matchedField ? (
-                  <code className="pi-dg-code-pill">{sourceNode.matchedField}</code>
-                ) : (
-                  <span className="pi-dg-idle-meta">{structuredIdleHint}</span>
-                )}
-              </div>
-              {activeChannel === "structured" && sourceNode.fieldRawText && (
-                <div className="pi-source-snippet pi-dg-snippet" data-testid="pi-source-snippet">
-                  {renderHighlightedSnippet(sourceNode.fieldRawText, sourceNode.highlightRanges)}
+            {activeChannel === "structured" && (
+              <article
+                ref={(el) => { nodeRefs.current.structured = el; }}
+                className={`pi-dg-node pi-dg-channel is-active is-${flowTone} ${sourceHit ? "is-hit" : ""} ${isNodeFocused("structured") ? "is-focus" : ""}`}
+                data-testid="pi-decision-node-source"
+                onMouseEnter={() => handleNodeEnter("structured")}
+                onMouseLeave={handleNodeLeave}
+              >
+                <div className="pi-dg-node-head">
+                  <span className="pi-dg-ic" aria-hidden="true"><Database size={13} /></span>
+                  <span className="pi-dg-label">源表</span>
+                  {matchedFieldFriendly && (
+                    <span className="pi-dg-part-pill" title={sourceNode.matchedField || undefined}>
+                      {matchedFieldFriendly}
+                    </span>
+                  )}
                 </div>
-              )}
-            </article>
+                {sourceNode.fieldRawText && (
+                  <div className="pi-source-snippet pi-dg-snippet" data-testid="pi-source-snippet">
+                    {renderHighlightedSnippet(sourceNode.fieldRawText, sourceNode.highlightRanges)}
+                  </div>
+                )}
+              </article>
+            )}
 
-            <article
-              ref={(el) => { nodeRefs.current.text = el; }}
-              className={`pi-dg-node pi-dg-channel ${activeChannel === "text" ? `is-active is-${flowTone}` : "is-idle"} ${activeChannel === "text" && sourceHit ? "is-hit" : ""} ${isNodeFocused("text") ? "is-focus" : ""}`}
-              data-testid={activeChannel === "text" || activeChannel === null ? "pi-decision-node-source" : undefined}
-              onMouseEnter={() => handleNodeEnter("text")}
-              onMouseLeave={handleNodeLeave}
-            >
-              <div className="pi-dg-node-head">
-                <span className="pi-dg-ic" aria-hidden="true"><FileText size={13} /></span>
-                <span className="pi-dg-label">商品文本</span>
-                {activeChannel === "text" && sourceNode.matchedField ? (
-                  <code className="pi-dg-code-pill">{sourceNode.matchedField}</code>
-                ) : (
-                  <span className="pi-dg-idle-meta">{textIdleHint}</span>
-                )}
-              </div>
-              {activeChannel === "text" && sourceNode.fieldRawText && (
-                <div className="pi-source-snippet pi-dg-snippet" data-testid="pi-source-snippet">
-                  {renderHighlightedSnippet(sourceNode.fieldRawText, sourceNode.highlightRanges)}
+            {activeChannel === "text" && (
+              <article
+                ref={(el) => { nodeRefs.current.text = el; }}
+                className={`pi-dg-node pi-dg-channel is-active is-${flowTone} ${sourceHit ? "is-hit" : ""} ${isNodeFocused("text") ? "is-focus" : ""}`}
+                data-testid="pi-decision-node-source"
+                onMouseEnter={() => handleNodeEnter("text")}
+                onMouseLeave={handleNodeLeave}
+              >
+                <div className="pi-dg-node-head">
+                  <span className="pi-dg-ic" aria-hidden="true"><FileText size={13} /></span>
+                  <span className="pi-dg-label">正文</span>
+                  {matchedFieldFriendly && (
+                    <span className="pi-dg-part-pill" title={sourceNode.matchedField || undefined}>
+                      {matchedFieldFriendly}
+                    </span>
+                  )}
                 </div>
-              )}
-            </article>
+                {sourceNode.fieldRawText && (
+                  <div className="pi-source-snippet pi-dg-snippet" data-testid="pi-source-snippet">
+                    {renderHighlightedSnippet(sourceNode.fieldRawText, sourceNode.highlightRanges)}
+                  </div>
+                )}
+              </article>
+            )}
 
-            <article
-              ref={(el) => { nodeRefs.current.image = el; }}
-              className={`pi-dg-node pi-dg-channel ${activeChannel === "image" ? `is-active is-${flowTone}` : "is-idle"} ${activeChannel === "image" && sourceHit ? "is-hit" : ""} ${isNodeFocused("image") ? "is-focus" : ""}`}
-              data-testid={activeChannel === "image" ? "pi-decision-node-source" : undefined}
-              onMouseEnter={() => handleNodeEnter("image")}
-              onMouseLeave={handleNodeLeave}
-            >
-              <div className="pi-dg-node-head">
-                <span className="pi-dg-ic" aria-hidden="true"><ImageIcon size={13} /></span>
-                <span className="pi-dg-label">商品图像</span>
-                {activeChannel === "image" ? (
-                  <span className="pi-dg-part-pill">{visualSlot?.partLabel || "首图判读"}</span>
-                ) : (
-                  <span className="pi-dg-idle-meta">{imageIdleHint}</span>
-                )}
-              </div>
-              {activeChannel === "image" && sourceNode.bbox && (
-                <div className="pi-dg-bbox-meta tabular-nums">
-                  定位框 [{sourceNode.bbox.join(", ")}]
+            {activeChannel === "image" && (
+              <article
+                ref={(el) => { nodeRefs.current.image = el; }}
+                className={`pi-dg-node pi-dg-channel is-active is-${flowTone} ${sourceHit ? "is-hit" : ""} ${isNodeFocused("image") ? "is-focus" : ""}`}
+                data-testid="pi-decision-node-source"
+                onMouseEnter={() => handleNodeEnter("image")}
+                onMouseLeave={handleNodeLeave}
+              >
+                <div className="pi-dg-node-head">
+                  <span className="pi-dg-ic" aria-hidden="true"><ImageIcon size={13} /></span>
+                  <span className="pi-dg-label">首图</span>
+                  <span className="pi-dg-part-pill">{visualSlot?.partLabel || "画面"}</span>
                 </div>
-              )}
-            </article>
+              </article>
+            )}
+
+            {activeChannel === null && (
+              <article
+                ref={(el) => { nodeRefs.current.text = el; }}
+                className="pi-dg-node pi-dg-channel is-active is-muted"
+                data-testid="pi-decision-node-source"
+              >
+                <div className="pi-dg-node-head">
+                  <span className="pi-dg-ic" aria-hidden="true"><FileText size={13} /></span>
+                  <span className="pi-dg-label">无依据</span>
+                </div>
+              </article>
+            )}
           </div>
 
-          {/* CENTER COLUMN: Spatially Separated Dual-Stage Relay (Upper Extract Core ⬇ Lower Clean Node) */}
+          {/* CENTER: Independent Upper Extraction Monolith ⬇ Independent Lower Format Card */}
           <div className="pi-dg-col pi-dg-col-center">
-            {/* Stage A: Upper Extraction & Gating Monolith */}
             <article
               ref={(el) => { nodeRefs.current.extract = el; }}
               className={`pi-dg-node pi-dg-core is-ink is-${flowTone} ${extractHit ? "is-hit" : ""} ${isNodeFocused("extract") ? "is-focus" : ""}`}
@@ -971,41 +856,34 @@ export function ProductIntelDecisionPath({
                   <Sparkles size={13} />
                 </span>
                 <div className="pi-dg-core-titles">
-                  <span className="pi-dg-core-kicker">提取判定</span>
+                  <span className="pi-dg-core-kicker">取值</span>
                   <strong className="pi-dg-core-title">{extractTitle}</strong>
                 </div>
               </div>
 
-              {visualSlot && (visualSlot.outcome === "adopted" || visualSlot.outcome === "abstained") ? (
+              {visualSlot && (visualSlot.outcome === "adopted" || visualSlot.outcome === "abstained") && (
                 <div className="pi-dg-core-body">
                   {visualSlot.observation && (
                     <p className="pi-dg-core-note">{visualSlot.observation}</p>
                   )}
                   <div className="pi-dg-core-tags">
                     {visualSlot.visible !== null && (
-                      <span>{visualSlot.visible ? "部位清晰" : "不可见"}</span>
+                      <span>{visualSlot.visible ? "清晰" : "看不清"}</span>
                     )}
                     {visualSlot.confused !== null && (
-                      <span>{visualSlot.confused ? "存在混淆" : "无遮挡"}</span>
+                      <span>{visualSlot.confused ? "易混" : "无遮挡"}</span>
                     )}
                     {visualSlot.outcome === "abstained" && visualSlot.reasonLabel && (
                       <span className="is-warn">{visualSlot.reasonLabel}</span>
                     )}
                   </div>
                 </div>
-              ) : (
-                <p className="pi-dg-core-note">
-                  {extractNode.mode === "structured_locked" || extractNode.mode === "structured_lock"
-                    ? "命中高可信源列，锁定直读"
-                    : extractNode.summary}
-                </p>
               )}
             </article>
 
-            {/* Stage B: Independent Lower Cleaning & Normalization Node (connected via vertical SVG relay) */}
             <article
               ref={(el) => { nodeRefs.current.clean = el; }}
-              className={`pi-dg-node pi-dg-clean-node ${activeChannel ? `is-active is-${flowTone}` : "is-idle"} ${cleanHit ? "is-hit" : ""} ${isNodeFocused("clean") ? "is-focus" : ""}`}
+              className={`pi-dg-node pi-dg-clean-node is-active is-${flowTone} ${cleanHit ? "is-hit" : ""} ${isNodeFocused("clean") ? "is-focus" : ""}`}
               data-testid="pi-decision-node-parse"
               data-status={parseNode.status}
               onMouseEnter={() => handleNodeEnter("clean")}
@@ -1015,7 +893,7 @@ export function ProductIntelDecisionPath({
                 <span className="pi-dg-ic" aria-hidden="true">
                   <SlidersHorizontal size={12} />
                 </span>
-                <span className="pi-dg-label">清洗规整</span>
+                <span className="pi-dg-label">清洗</span>
                 {parseChanged && <span className="pi-dg-morph-badge">已改写</span>}
               </div>
 
@@ -1029,76 +907,68 @@ export function ProductIntelDecisionPath({
                 ) : parseNode.parsedOutput ? (
                   <div className="pi-dg-parse-clean">
                     <CheckCircle2 size={12} aria-hidden="true" />
-                    <span>原值规整，无需改写</span>
+                    <span>直接沿用</span>
                   </div>
                 ) : (
                   <span className="pi-dg-parse-muted">
-                    {abstainMsg || "无待清洗内容"}
+                    {abstainMsg || "无内容"}
                   </span>
                 )}
-                {parseNode.unitInfo && (
+                {unitInfo && (
                   <span className="pi-dg-unit-badge tabular-nums" data-testid="pi-parse-unit-info">
-                    {parseNode.unitInfo}
+                    {unitInfo}
                   </span>
                 )}
               </div>
             </article>
           </div>
 
-          {/* RIGHT COLUMN: 3 Outcome Branches Fanning Out From Lower Core B */}
+          {/* RIGHT: Only the actually reached outcome */}
           <div className="pi-dg-col pi-dg-col-right">
-            <article
-              ref={(el) => { nodeRefs.current.canonical = el; }}
-              className={`pi-dg-node pi-dg-outcome ${activeOutcome === "canonical" ? "is-active is-cobalt" : "is-idle"} ${activeOutcome === "canonical" && outcomeDone ? "is-done" : ""} ${activeOutcome === "canonical" && outcomeHit ? "is-hit" : ""} ${isNodeFocused("canonical") ? "is-focus" : ""}`}
-              data-testid={activeOutcome === "canonical" ? "pi-decision-node-projection" : undefined}
-              data-outcome={activeOutcome === "canonical" ? projectionNode.outcome : "idle"}
-              onMouseEnter={() => handleNodeEnter("canonical")}
-              onMouseLeave={handleNodeLeave}
-            >
-              <div className="pi-dg-node-head">
-                <span className="pi-dg-ic" aria-hidden="true"><Layers size={13} /></span>
-                <span className="pi-dg-label">标准词库</span>
-                {activeOutcome === "canonical" ? (
+            {activeOutcome === "canonical" && (
+              <article
+                ref={(el) => { nodeRefs.current.canonical = el; }}
+                className={`pi-dg-node pi-dg-outcome is-active is-cobalt ${outcomeDone ? "is-done" : ""} ${outcomeHit ? "is-hit" : ""} ${isNodeFocused("canonical") ? "is-focus" : ""}`}
+                data-testid="pi-decision-node-projection"
+                data-outcome={projectionNode.outcome}
+                onMouseEnter={() => handleNodeEnter("canonical")}
+                onMouseLeave={handleNodeLeave}
+              >
+                <div className="pi-dg-node-head">
+                  <span className="pi-dg-ic" aria-hidden="true"><Layers size={13} /></span>
+                  <span className="pi-dg-label">标准名</span>
                   <span className="pi-dg-st" aria-hidden="true"><Check size={9} /></span>
-                ) : (
-                  <span className="pi-dg-idle-meta">未命中</span>
-                )}
-              </div>
-              {activeOutcome === "canonical" && projectionNode.canonicalName && (
-                <div className="pi-dg-outcome-body">
-                  <div className="pi-dg-final-val">{projectionNode.canonicalName}</div>
-                  <div className="pi-dg-outcome-tags">
-                    <span>{projectionNode.scopeLabel || "全局"}</span>
-                    {projectionNode.ruleKindLabel && (
-                      <span className="is-accent">{projectionNode.ruleKindLabel}</span>
-                    )}
-                  </div>
                 </div>
-              )}
-            </article>
-
-            <article
-              ref={(el) => { nodeRefs.current.oov = el; }}
-              className={`pi-dg-node pi-dg-outcome ${activeOutcome === "oov" ? "is-active is-amber" : "is-idle"} ${activeOutcome === "oov" && outcomeDone ? "is-done" : ""} ${activeOutcome === "oov" && outcomeHit ? "is-hit" : ""} ${isNodeFocused("oov") ? "is-focus" : ""}`}
-              data-testid={activeOutcome === "oov" ? "pi-decision-node-projection" : undefined}
-              data-outcome={activeOutcome === "oov" ? "pending_oov" : "idle"}
-              onMouseEnter={() => handleNodeEnter("oov")}
-              onMouseLeave={handleNodeLeave}
-            >
-              <div className="pi-dg-node-head">
-                <span className="pi-dg-ic" aria-hidden="true"><GitFork size={13} /></span>
-                <span className="pi-dg-label">待审词池</span>
-                {activeOutcome === "oov" ? (
-                  <span className="pi-dg-st is-amber" aria-hidden="true">!</span>
-                ) : (
-                  <span className="pi-dg-idle-meta">未触发</span>
+                {projectionNode.canonicalName && (
+                  <div className="pi-dg-outcome-body">
+                    <div className="pi-dg-final-val">{projectionNode.canonicalName}</div>
+                    <div className="pi-dg-outcome-tags">
+                      <span>{projectionNode.scopeLabel || "全局"}</span>
+                      {ruleTag && <span className="is-accent">{ruleTag}</span>}
+                    </div>
+                  </div>
                 )}
-              </div>
-              {activeOutcome === "oov" && (
+              </article>
+            )}
+
+            {activeOutcome === "oov" && (
+              <article
+                ref={(el) => { nodeRefs.current.oov = el; }}
+                className={`pi-dg-node pi-dg-outcome is-active is-amber ${outcomeDone ? "is-done" : ""} ${outcomeHit ? "is-hit" : ""} ${isNodeFocused("oov") ? "is-focus" : ""}`}
+                data-testid="pi-decision-node-projection"
+                data-outcome="pending_oov"
+                onMouseEnter={() => handleNodeEnter("oov")}
+                onMouseLeave={handleNodeLeave}
+              >
+                <div className="pi-dg-node-head">
+                  <span className="pi-dg-ic" aria-hidden="true"><GitFork size={13} /></span>
+                  <span className="pi-dg-label">待审核</span>
+                  <span className="pi-dg-st is-amber" aria-hidden="true">!</span>
+                </div>
                 <div className="pi-dg-outcome-body" data-testid="pi-decision-oov-fork">
                   <div className="pi-dg-oov-surface">{oovSurface}</div>
                   <div className="pi-dg-oov-foot">
-                    <span className="pi-dg-oov-note">词典未收录</span>
+                    <span className="pi-dg-oov-note">未收录</span>
                     {onOpenInGroups && oovSurface && (
                       <button
                         type="button"
@@ -1111,65 +981,34 @@ export function ProductIntelDecisionPath({
                     )}
                   </div>
                 </div>
-              )}
-            </article>
+              </article>
+            )}
 
-            <article
-              ref={(el) => { nodeRefs.current.abstain = el; }}
-              className={`pi-dg-node pi-dg-outcome ${activeOutcome === "abstain" ? (isVisualAbstained ? "is-active is-amber" : "is-active is-muted") : "is-idle"} ${activeOutcome === "abstain" && outcomeHit ? "is-hit" : ""} ${isNodeFocused("abstain") ? "is-focus" : ""}`}
-              data-testid={activeOutcome === "abstain" ? "pi-decision-node-projection" : undefined}
-              data-outcome={activeOutcome === "abstain" ? projectionNode.outcome : "idle"}
-              onMouseEnter={() => handleNodeEnter("abstain")}
-              onMouseLeave={handleNodeLeave}
-            >
-              <div className="pi-dg-node-head">
-                <span className="pi-dg-ic" aria-hidden="true"><ShieldAlert size={13} /></span>
-                <span className="pi-dg-label">{isVisualAbstained ? "看图弃权" : "安全留空"}</span>
-                {activeOutcome !== "abstain" && (
-                  <span className="pi-dg-idle-meta">未触发</span>
-                )}
-              </div>
-              {activeOutcome === "abstain" && (
+            {activeOutcome === "abstain" && (
+              <article
+                ref={(el) => { nodeRefs.current.abstain = el; }}
+                className={`pi-dg-node pi-dg-outcome is-active ${isVisualAbstained ? "is-amber" : "is-muted"} ${outcomeHit ? "is-hit" : ""} ${isNodeFocused("abstain") ? "is-focus" : ""}`}
+                data-testid="pi-decision-node-projection"
+                data-outcome={projectionNode.outcome}
+                onMouseEnter={() => handleNodeEnter("abstain")}
+                onMouseLeave={handleNodeLeave}
+              >
+                <div className="pi-dg-node-head">
+                  <span className="pi-dg-ic" aria-hidden="true"><ShieldAlert size={13} /></span>
+                  <span className="pi-dg-label">{isVisualAbstained ? "看图未用" : "未检出"}</span>
+                </div>
                 <div className="pi-dg-outcome-body">
                   <div className="pi-dg-abstain-note">
                     {isVisualAbstained
-                      ? visualSlot?.reasonLabel || "图像特征不足，按安全规则留空"
-                      : "未检出有效值"}
+                      ? visualSlot?.reasonLabel || "画面特征不足"
+                      : "无有效依据"}
                   </div>
                 </div>
-              )}
-            </article>
+              </article>
+            )}
           </div>
         </div>
       </div>
-
-      {/* Live 4-Beat Action-Playback Scrubber Dock */}
-      <footer className="pi-dg-playback-bar" data-testid="pi-dg-playback-bar" aria-label="动作回放控制">
-        <div className="pi-dg-scrub-track" aria-hidden="true">
-          <div ref={scrubFillRef} className={`pi-dg-scrub-fill is-${flowTone}`} />
-        </div>
-        <div className="pi-dg-beats-row">
-          {beatMeta.map((b) => {
-            const isCurrent = activeBeat === b.idx;
-            const isPassed = activeBeat > b.idx;
-            const isPinned = pinnedBeat === b.idx;
-            return (
-              <button
-                key={b.idx}
-                type="button"
-                className={`pi-dg-beat-btn ${isCurrent ? "is-current" : ""} ${isPassed ? "is-passed" : ""} ${isPinned ? "is-pinned" : ""}`}
-                data-testid={`pi-dg-beat-${b.idx}`}
-                aria-pressed={isPinned}
-                onClick={() => handleBeatClick(b.idx)}
-              >
-                <span className="pi-dg-beat-dot" aria-hidden="true" />
-                <span className="pi-dg-beat-stage">{b.stage}</span>
-                <span className="pi-dg-beat-cap" title={b.caption}>{b.caption}</span>
-              </button>
-            );
-          })}
-        </div>
-      </footer>
     </section>
   );
 }

@@ -1,12 +1,16 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, FileText } from "lucide-react";
-import type { ParsedItemMatrixRow } from "./productIntelParsedItemsTypes";
+import { Braces, Check, ChevronDown, ChevronRight, Copy, FileText, Loader2, Search, X } from "lucide-react";
+import {
+  fetchRawSourceRecord,
+  type ParsedItemMatrixRow,
+  type RawEmittedRecordResponse,
+} from "./productIntelParsedItemsTypes";
 
 const FIELD_LABEL_MAP: Record<string, string> = {
-  title: "商品标题",
-  sku_name: "商品标题",
-  name: "商品名称",
-  product_name: "商品名称",
+  title: "标题",
+  sku_name: "标题",
+  name: "名称",
+  product_name: "名称",
   alias_name: "别名",
   sub_name: "副标题",
   brand_name: "源表品牌",
@@ -30,15 +34,17 @@ const FIELD_LABEL_MAP: Record<string, string> = {
   dial_shape: "表盘形状",
   strap_material: "表带材质",
   strap_color: "表带颜色",
-  buckle_type: "表扣类型",
-  water_resistance: "防水深度",
-  power_reserve: "动力储备",
+  clasp_type: "表扣类型",
+  clasp_material: "表扣材质",
+  water_resistance_raw: "防水深度",
+  functions_text: "功能",
+  properties_text: "商品参数",
+  description: "商品描述",
+  remark: "备注",
   color: "颜色",
   material: "材质",
-  metal: "贵金属",
-  gemstone: "宝石",
-  size: "尺码/尺寸",
-  description: "商品描述",
+  size: "尺寸",
+  input_text: "输入文本",
 };
 
 const FIELD_PRIORITY: string[] = [
@@ -46,25 +52,24 @@ const FIELD_PRIORITY: string[] = [
   "sku_name",
   "name",
   "product_name",
+  "sub_name",
+  "alias_name",
   "category_name",
   "parent_category_name",
   "brand_name",
   "series_name",
   "model",
-  "sex",
-  "color",
-  "material",
-  "strap_material",
-  "case_material",
-  "bezel_material",
-  "dial_color",
-  "dial_shape",
-  "case_diameter_raw",
-  "movement_type",
+  "properties_text",
   "description",
+  "remark",
+  "input_text",
 ];
 
 const COLLAPSE_FIELD_LIMIT = 6;
+
+export function resolveFieldLabel(key: string): string {
+  return FIELD_LABEL_MAP[key] || key;
+}
 
 interface SpanHit {
   start: number;
@@ -76,86 +81,110 @@ interface SpanHit {
 }
 
 function findSpanInText(text: string, needle: string): [number, number] | null {
-  if (!text || !needle) return null;
-  const trimmed = needle.trim();
-  if (!trimmed) return null;
-  const idx = text.indexOf(trimmed);
-  if (idx >= 0) return [idx, idx + trimmed.length];
-  const lowIdx = text.toLowerCase().indexOf(trimmed.toLowerCase());
-  if (lowIdx >= 0) return [lowIdx, lowIdx + trimmed.length];
+  const clean = needle.trim();
+  if (!text || !clean || clean.length < 1) return null;
+  let idx = text.indexOf(clean);
+  if (idx >= 0) return [idx, idx + clean.length];
+  idx = text.toLowerCase().indexOf(clean.toLowerCase());
+  if (idx >= 0) return [idx, idx + clean.length];
   return null;
-}
-
-function resolveFieldLabel(key: string): string {
-  if (FIELD_LABEL_MAP[key]) return FIELD_LABEL_MAP[key];
-  const dotIdx = key.lastIndexOf(".");
-  if (dotIdx >= 0 && dotIdx < key.length - 1) {
-    return key.slice(dotIdx + 1);
-  }
-  return key;
 }
 
 function renderAnnotatedText(
   text: string,
   hits: SpanHit[],
-  activeAttrCode: string | null,
+  focusCode: string | null,
   onSelectAttr: (code: string) => void,
   onHoverAttr: (code: string | null) => void,
 ): ReactNode {
-  if (!text || hits.length === 0) return text;
+  if (!text) return null;
+  if (hits.length === 0) return text;
 
-  // Prefer the active attribute's span when overlapping; otherwise longest span first
   const sorted = [...hits].sort((a, b) => {
-    const aAct = a.attrCode === activeAttrCode ? 0 : 1;
-    const bAct = b.attrCode === activeAttrCode ? 0 : 1;
-    if (aAct !== bAct) return aAct - bAct;
+    const aFocus = a.attrCode === focusCode ? 0 : 1;
+    const bFocus = b.attrCode === focusCode ? 0 : 1;
+    if (aFocus !== bFocus) return aFocus - bFocus;
     if (a.start !== b.start) return a.start - b.start;
-    return b.end - b.start - (a.end - a.start);
+    return b.end - a.end;
   });
 
-  const accepted: SpanHit[] = [];
-  for (const h of sorted) {
-    if (h.end <= h.start || h.start < 0 || h.end > text.length) continue;
-    const overlaps = accepted.some((x) => !(h.end <= x.start || h.start >= x.end));
-    if (!overlaps) accepted.push(h);
+  const nonOverlapping: SpanHit[] = [];
+  for (const hit of sorted) {
+    const overlaps = nonOverlapping.some((prev) => !(hit.end <= prev.start || hit.start >= prev.end));
+    if (!overlaps && hit.end > hit.start) {
+      nonOverlapping.push(hit);
+    }
   }
-  accepted.sort((a, b) => a.start - b.start);
-  if (accepted.length === 0) return text;
+  nonOverlapping.sort((a, b) => a.start - b.start);
 
   const nodes: ReactNode[] = [];
   let cursor = 0;
-  accepted.forEach((h, idx) => {
-    if (h.start > cursor) {
-      nodes.push(<Fragment key={`t-${idx}`}>{text.slice(cursor, h.start)}</Fragment>);
+  nonOverlapping.forEach((hit, idx) => {
+    const start = Math.max(0, Math.min(text.length, hit.start));
+    const end = Math.max(start, Math.min(text.length, hit.end));
+    if (start > cursor) {
+      nodes.push(<Fragment key={`plain-${idx}`}>{text.slice(cursor, start)}</Fragment>);
     }
-    const isActive = h.attrCode === activeAttrCode;
+    const isActive = focusCode === hit.attrCode;
     nodes.push(
       <mark
-        key={`h-${idx}-${h.attrCode}`}
-        className={`pi-src-span ${isActive ? "is-active" : ""} ${h.isOov ? "is-oov" : ""}`}
-        data-attr-code={h.attrCode}
-        title={`${h.attrLabel}: ${h.displayValue || text.slice(h.start, h.end)}`}
-        onMouseEnter={() => onHoverAttr(h.attrCode)}
+        key={`hit-${hit.attrCode}-${idx}`}
+        className={`pi-src-span ${isActive ? "is-active" : ""} ${hit.isOov ? "is-oov" : ""}`}
+        data-attr-code={hit.attrCode}
+        title={`${hit.attrLabel}: ${hit.displayValue}`}
+        onMouseEnter={() => onHoverAttr(hit.attrCode)}
         onMouseLeave={() => onHoverAttr(null)}
         onClick={(e) => {
           e.stopPropagation();
-          onSelectAttr(h.attrCode);
+          onSelectAttr(hit.attrCode);
         }}
       >
-        {text.slice(h.start, h.end)}
-        {isActive && <span className="pi-src-span-tag">{h.attrLabel}</span>}
+        {text.slice(start, end)}
+        {isActive && <span className="pi-src-span-tag">{hit.attrLabel}</span>}
       </mark>,
     );
-    cursor = h.end;
+    cursor = end;
   });
+
   if (cursor < text.length) {
-    nodes.push(<Fragment key="t-tail">{text.slice(cursor)}</Fragment>);
+    nodes.push(<Fragment key="plain-tail">{text.slice(cursor)}</Fragment>);
   }
   return nodes;
 }
 
+function formatDatasetName(name: string | null | undefined): string {
+  switch (name) {
+    case "ahs_unmapped_sku_products":
+      return "爱回收未映射";
+    case "xbiao_watch_products":
+      return "腕表之家";
+    case "lxa_market_products":
+      return "雷小安行情";
+    case "std_sku_products":
+      return "标准商品库";
+    default:
+      return name || "";
+  }
+}
+
+function filterJsonObject(obj: unknown, query: string): unknown {
+  const q = query.trim().toLowerCase();
+  if (!q || !obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    const valStr = typeof v === "string" ? v : JSON.stringify(v ?? "");
+    if (k.toLowerCase().includes(q) || valStr.toLowerCase().includes(q)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 export interface ProductIntelSourceCompareProps {
   itemId: string;
+  sourceDataset?: string | null;
+  sourceRecordId?: string | null;
+  images?: string[];
   boundFields: Record<string, string>;
   inputText: string;
   attributeMatrix: ParsedItemMatrixRow[];
@@ -163,10 +192,14 @@ export interface ProductIntelSourceCompareProps {
   hoveredAttrCode: string | null;
   onSelectAttr: (code: string) => void;
   onHoverAttr: (code: string | null) => void;
+  onCopy?: (key: string, text: string, label?: string) => void;
 }
 
 export function ProductIntelSourceCompare({
   itemId,
+  sourceDataset,
+  sourceRecordId,
+  images,
   boundFields,
   inputText,
   attributeMatrix,
@@ -174,18 +207,69 @@ export function ProductIntelSourceCompare({
   hoveredAttrCode,
   onSelectAttr,
   onHoverAttr,
+  onCopy,
 }: ProductIntelSourceCompareProps) {
   const [expanded, setExpanded] = useState(false);
+  const [jsonOpen, setJsonOpen] = useState(false);
+  const [jsonTab, setJsonTab] = useState<"payload" | "full">("payload");
+  const [jsonSearch, setJsonSearch] = useState("");
+  const [jsonLoading, setJsonLoading] = useState(false);
+  const [jsonFallback, setJsonFallback] = useState(false);
+  const [rawRecord, setRawRecord] = useState<RawEmittedRecordResponse["record"] | null>(null);
+  const [copiedLocal, setCopiedLocal] = useState(false);
+
   const fieldRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const focusCode = hoveredAttrCode || selectedAttrCode;
 
   useEffect(() => {
     setExpanded(false);
+    setJsonOpen(false);
+    setRawRecord(null);
+    setJsonFallback(false);
+    setJsonSearch("");
   }, [itemId]);
 
+  useEffect(() => {
+    if (!jsonOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setJsonOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [jsonOpen]);
+
+  useEffect(() => {
+    if (!jsonOpen || rawRecord || jsonFallback) return;
+    if (!sourceRecordId) {
+      setJsonFallback(true);
+      return;
+    }
+    const ctrl = new AbortController();
+    setJsonLoading(true);
+    fetchRawSourceRecord(sourceRecordId, ctrl.signal)
+      .then((res) => {
+        setRawRecord(res.record ?? null);
+        if (!res.record) setJsonFallback(true);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setJsonFallback(true);
+      })
+      .finally(() => setJsonLoading(false));
+    return () => ctrl.abort();
+  }, [jsonOpen, sourceRecordId, rawRecord, jsonFallback]);
+
   const { fieldEntries, hitsByField, activeFieldKey, totalHitCount } = useMemo(() => {
-    const entries: Array<[string, string]> = Object.entries(boundFields || {}).filter(
+    const rawEntries: Array<[string, string]> = Object.entries(boundFields || {}).filter(
       ([k, v]) => Boolean(k.trim()) && Boolean(String(v || "").trim()),
+    );
+    const titleVal = (boundFields?.title || "").trim();
+    const entries = rawEntries.filter(
+      ([k, v]) => !(k === "sku_name" && titleVal && v.trim() === titleVal),
     );
     if (entries.length === 0 && inputText.trim()) {
       entries.push(["input_text", inputText.trim()]);
@@ -283,6 +367,37 @@ export function ProductIntelSourceCompare({
     }
   }, [activeFieldKey, expanded]);
 
+  const displayedJsonText = useMemo(() => {
+    const baseObj = rawRecord
+      ? jsonTab === "payload"
+        ? rawRecord.payload ?? rawRecord
+        : rawRecord
+      : {
+          dataset: sourceDataset || null,
+          recordId: sourceRecordId || null,
+          fields: boundFields,
+          inputText: inputText || null,
+          images: images || [],
+        };
+    const filtered = filterJsonObject(baseObj, jsonSearch);
+    try {
+      return JSON.stringify(filtered, null, 2);
+    } catch {
+      return "";
+    }
+  }, [rawRecord, jsonTab, jsonSearch, sourceDataset, sourceRecordId, boundFields, inputText, images]);
+
+  const handleCopyJson = () => {
+    if (!displayedJsonText) return;
+    if (onCopy) {
+      onCopy(`raw-json-${itemId}`, displayedJsonText, "原始 JSON");
+    } else if (navigator.clipboard) {
+      void navigator.clipboard.writeText(displayedJsonText);
+    }
+    setCopiedLocal(true);
+    window.setTimeout(() => setCopiedLocal(false), 1600);
+  };
+
   if (fieldEntries.length === 0) {
     return null;
   }
@@ -294,65 +409,171 @@ export function ProductIntelSourceCompare({
   const hiddenCount = fieldEntries.length - visibleEntries.length;
 
   return (
-    <section
-      className="pi-source-compare-card"
-      data-testid="pi-source-text-panel"
-      aria-label="原始输入文字对照"
-    >
-      <header className="pi-source-compare-head">
-        <div className="pi-source-compare-title">
-          <FileText size={13} aria-hidden="true" />
-          <span>原始输入文字</span>
-        </div>
-        <div className="pi-source-compare-meta tabular-nums">
-          <span>{fieldEntries.length} 字段</span>
-          {totalHitCount > 0 && <span className="pi-source-hit-pill">已提取 {totalHitCount} 处</span>}
-        </div>
-      </header>
-
-      <div className="pi-source-compare-list">
-        {visibleEntries.map(([fieldKey, fieldVal]) => {
-          const isTitle =
-            fieldKey === "title" ||
-            fieldKey === "sku_name" ||
-            fieldKey === "name" ||
-            fieldKey === "product_name";
-          const hits = hitsByField.get(fieldKey) || [];
-          const isActiveField = activeFieldKey === fieldKey;
-          const friendlyLabel = resolveFieldLabel(fieldKey);
-          return (
-            <div
-              key={fieldKey}
-              ref={(el) => {
-                if (el) fieldRowRefs.current.set(fieldKey, el);
-                else fieldRowRefs.current.delete(fieldKey);
+    <>
+      <section
+        className="pi-source-compare-card"
+        data-testid="pi-source-text-panel"
+        aria-label="原文对照"
+      >
+        <header className="pi-source-compare-head">
+          <div className="pi-source-compare-title">
+            <FileText size={13} aria-hidden="true" />
+            <span>原文对照</span>
+          </div>
+          <div className="pi-source-compare-meta tabular-nums">
+            {totalHitCount > 0 && <span className="pi-source-hit-pill">已提 {totalHitCount} 处</span>}
+            <button
+              type="button"
+              className="pi-raw-json-trigger"
+              data-testid="pi-raw-json-btn"
+              onClick={() => {
+                setJsonTab("payload");
+                setJsonSearch("");
+                setJsonOpen(true);
               }}
-              className={`pi-source-field-row ${isTitle ? "is-title-field" : ""} ${isActiveField ? "is-active-field" : ""}`}
-              data-source-field={fieldKey}
             >
-              <div className="pi-source-field-label" title={fieldKey}>
-                <span>{friendlyLabel}</span>
-                {isTitle && friendlyLabel !== fieldKey && <code className="pi-source-field-key">{fieldKey}</code>}
-              </div>
-              <div className="pi-source-field-val">
-                {renderAnnotatedText(fieldVal, hits, focusCode, onSelectAttr, onHoverAttr)}
-              </div>
-            </div>
-          );
-        })}
-      </div>
+              <Braces size={11} aria-hidden="true" />
+              <span>原始 JSON</span>
+            </button>
+          </div>
+        </header>
 
-      {fieldEntries.length > COLLAPSE_FIELD_LIMIT && (
-        <button
-          type="button"
-          className="pi-source-expand-btn"
-          data-testid="pi-source-expand-btn"
-          onClick={() => setExpanded((v) => !v)}
+        <div className="pi-source-compare-list">
+          {visibleEntries.map(([fieldKey, fieldVal]) => {
+            const isTitle =
+              fieldKey === "title" ||
+              fieldKey === "sku_name" ||
+              fieldKey === "name" ||
+              fieldKey === "product_name";
+            const hits = hitsByField.get(fieldKey) || [];
+            const isActiveField = activeFieldKey === fieldKey;
+            const friendlyLabel = resolveFieldLabel(fieldKey);
+            return (
+              <div
+                key={fieldKey}
+                ref={(el) => {
+                  if (el) fieldRowRefs.current.set(fieldKey, el);
+                  else fieldRowRefs.current.delete(fieldKey);
+                }}
+                className={`pi-source-field-row ${isTitle ? "is-title-field" : ""} ${isActiveField ? "is-active-field" : ""}`}
+                data-source-field={fieldKey}
+              >
+                <div className="pi-source-field-label" title={fieldKey}>
+                  <span>{friendlyLabel}</span>
+                </div>
+                <div className="pi-source-field-val">
+                  {renderAnnotatedText(fieldVal, hits, focusCode, onSelectAttr, onHoverAttr)}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {fieldEntries.length > COLLAPSE_FIELD_LIMIT && (
+          <button
+            type="button"
+            className="pi-source-expand-btn"
+            data-testid="pi-source-expand-btn"
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+            <span>{expanded ? "收起" : `展开其余 ${hiddenCount} 项`}</span>
+          </button>
+        )}
+      </section>
+
+      {jsonOpen && (
+        <div
+          className="pi-raw-json-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="原始数据库 JSON"
+          data-testid="pi-raw-json-modal"
+          onClick={() => setJsonOpen(false)}
         >
-          {expanded ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
-          <span>{expanded ? "收起多余源字段" : `展开其余 ${hiddenCount} 个源字段`}</span>
-        </button>
+          <div className="pi-raw-json-dialog" onClick={(e) => e.stopPropagation()}>
+            <header className="pi-raw-json-head">
+              <div className="pi-raw-json-head-left">
+                <Braces size={15} aria-hidden="true" />
+                <strong>原始数据</strong>
+                {sourceDataset && (
+                  <span className="pi-raw-json-ds">{formatDatasetName(sourceDataset)}</span>
+                )}
+              </div>
+              <div className="pi-raw-json-head-right">
+                <button
+                  type="button"
+                  className="pi-raw-json-action"
+                  onClick={handleCopyJson}
+                  disabled={!displayedJsonText}
+                >
+                  {copiedLocal ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                  <span>{copiedLocal ? "已复制" : "复制"}</span>
+                </button>
+                <button
+                  type="button"
+                  className="pi-raw-json-close"
+                  aria-label="关闭"
+                  onClick={() => setJsonOpen(false)}
+                >
+                  <X size={15} aria-hidden="true" />
+                </button>
+              </div>
+            </header>
+
+            <div className="pi-raw-json-toolbar">
+              {rawRecord && (
+                <div className="pi-raw-json-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={jsonTab === "payload"}
+                    className={`pi-raw-json-tab ${jsonTab === "payload" ? "is-active" : ""}`}
+                    onClick={() => setJsonTab("payload")}
+                  >
+                    业务字段
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={jsonTab === "full"}
+                    className={`pi-raw-json-tab ${jsonTab === "full" ? "is-active" : ""}`}
+                    onClick={() => setJsonTab("full")}
+                  >
+                    完整记录
+                  </button>
+                </div>
+              )}
+              <div className="pi-raw-json-search">
+                <Search size={12} aria-hidden="true" />
+                <input
+                  type="search"
+                  value={jsonSearch}
+                  placeholder="搜索字段或值"
+                  aria-label="搜索原始 JSON"
+                  onChange={(e) => setJsonSearch(e.target.value)}
+                />
+              </div>
+              {jsonFallback && !rawRecord && (
+                <span className="pi-raw-json-fallback-tag">入参快照</span>
+              )}
+            </div>
+
+            <div className="pi-raw-json-body">
+              {jsonLoading ? (
+                <div className="pi-raw-json-loading">
+                  <Loader2 size={16} className="desktop-studio-spin" aria-hidden="true" />
+                  <span>加载中</span>
+                </div>
+              ) : (
+                <pre className="pi-raw-json-pre" data-testid="pi-raw-json-content">
+                  {displayedJsonText}
+                </pre>
+              )}
+            </div>
+          </div>
+        </div>
       )}
-    </section>
+    </>
   );
 }

@@ -3,11 +3,9 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
-  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Copy,
   Image as ImageIcon,
   Layers,
   Loader2,
@@ -48,30 +46,30 @@ const PAGE_SIZE = 30;
 
 const VISUAL_FILTER_OPTIONS: Array<{ value: ParsedVisualFilter; label: string }> = [
   { value: "all", label: "全部" },
-  { value: "triggered", label: "看图提取" },
-  { value: "adopted", label: "看图采纳" },
-  { value: "abstained", label: "看图弃权" },
+  { value: "triggered", label: "看图" },
+  { value: "adopted", label: "看图采用" },
+  { value: "abstained", label: "看图未用" },
 ];
 
 const ATTR_SOURCE_OPTIONS: Array<{ value: ParsedAttrSourceFilter; label: string }> = [
-  { value: "all", label: "全部来源" },
-  { value: "structured", label: "源列直读" },
-  { value: "text", label: "文本抽取" },
-  { value: "image", label: "看图补全" },
-  { value: "derived", label: "属性派生" },
-  { value: "oov", label: "待审原词" },
+  { value: "all", label: "全部" },
+  { value: "structured", label: "源表" },
+  { value: "text", label: "正文" },
+  { value: "image", label: "看图" },
+  { value: "derived", label: "推算" },
+  { value: "oov", label: "待审" },
 ];
 
 const OOV_FILTER_OPTIONS: Array<{ value: ParsedOovFilter; label: string }> = [
   { value: "all", label: "全部" },
-  { value: "has_oov", label: "含待审词" },
-  { value: "no_oov", label: "无待审词" },
+  { value: "has_oov", label: "有待审" },
+  { value: "no_oov", label: "无待审" },
 ];
 
 const STATUS_FILTER_OPTIONS: Array<{ value: ParsedStatusFilter; label: string }> = [
-  { value: "all", label: "全部状态" },
-  { value: "completed", label: "解析成功" },
-  { value: "failed", label: "解析失败" },
+  { value: "all", label: "全部" },
+  { value: "completed", label: "成功" },
+  { value: "failed", label: "失败" },
   { value: "last_failed", label: "重试失败" },
 ];
 
@@ -1082,7 +1080,7 @@ export function ProductIntelParsedItemsView({
           <input
             type="search"
             aria-label="搜索解析商品"
-            placeholder="搜索标题、记录号或属性值..."
+            placeholder="搜索商品或属性"
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
           />
@@ -1207,10 +1205,7 @@ export function ProductIntelParsedItemsView({
             <div className="pi-adv-popover" data-testid="pi-filter-advanced-popover">
               <div className="pi-adv-grid">
                 <label className="pi-adv-field">
-                  <span>
-                    取值来源
-                    {!attrCode && <em className="pi-adv-hint">选属性后生效</em>}
-                  </span>
+                  <span>来源</span>
                   <select
                     aria-label="按取值来源筛选"
                     disabled={!attrCode}
@@ -1229,7 +1224,7 @@ export function ProductIntelParsedItemsView({
                 </label>
 
                 <label className="pi-adv-field">
-                  <span>待审词</span>
+                  <span>待审</span>
                   <select
                     aria-label="按待审词筛选"
                     value={oovFilter}
@@ -1247,7 +1242,7 @@ export function ProductIntelParsedItemsView({
                 </label>
 
                 <label className="pi-adv-field">
-                  <span>执行状态</span>
+                  <span>状态</span>
                   <select
                     aria-label="按执行状态筛选"
                     value={statusFilter}
@@ -1273,7 +1268,7 @@ export function ProductIntelParsedItemsView({
                       setPage(1);
                     }}
                   />
-                  <span>仅看经图片确认品类</span>
+                  <span>靠首图定品类</span>
                 </label>
               </div>
             </div>
@@ -1295,8 +1290,8 @@ export function ProductIntelParsedItemsView({
 
       {/* Multi-Attribute Combined AND Filter Chips Strip */}
       {pinnedAttrFilters.length > 0 && (
-        <div className="pi-pinned-filters-bar" data-testid="pi-active-attr-filters" aria-label="已叠加属性联合筛选条件">
-          <span className="pi-pinned-filters-label">联合条件 (且)</span>
+        <div className="pi-pinned-filters-bar" data-testid="pi-active-attr-filters" aria-label="已选属性条件">
+          <span className="pi-pinned-filters-label">已选条件</span>
           <div className="pi-pinned-filters-chips">
             {pinnedAttrFilters.map((clause) => (
               <span key={clause.id} className="pi-pinned-filter-chip" data-testid={`pi-pinned-filter-${clause.attrCode}`}>
@@ -1366,10 +1361,6 @@ export function ProductIntelParsedItemsView({
                   {listLoading && <Loader2 size={12} className="desktop-studio-spin" aria-hidden="true" />}
                 </div>
               </div>
-              <span className="pi-list-kbd-hint" title="键盘上下键快速切换商品">
-                <kbd>↑</kbd>
-                <kbd>↓</kbd>
-              </span>
             </header>
 
             {sameStyleOf && sameStyleMeta && (
@@ -1601,20 +1592,7 @@ export function ProductIntelParsedItemsView({
                       {detail.routedCategory && detail.routedCategory !== "FAILED" && (
                         <span className="pi-detail-cat-badge">{detail.routedCategory}</span>
                       )}
-                      {detail.status === "failed" && <span className="pi-chip-mini is-danger">解析失败</span>}
-                    </div>
-                    <div className="pi-detail-sub-line">
-                      {detail.itemKey && (
-                        <button
-                          type="button"
-                          className="pi-copy-mini-btn"
-                          title="复制商品记录键"
-                          onClick={() => onCopy(`item-key-${detail.id}`, detail.itemKey || "", "记录键")}
-                        >
-                          <code>{detail.itemKey}</code>
-                          {copiedKey === `item-key-${detail.id}` ? <Check size={10} /> : <Copy size={10} />}
-                        </button>
-                      )}
+                      {detail.status === "failed" && <span className="pi-chip-mini is-danger">失败</span>}
                       {(detail.sameStyleCount ?? 0) >= 2 && sameStyleOf !== detail.id && (
                         <button
                           type="button"
@@ -1623,7 +1601,7 @@ export function ProductIntelParsedItemsView({
                           onClick={() => handleOpenSameStyleFor(detail.id)}
                         >
                           <Layers size={11} aria-hidden="true" />
-                          <span>查看同款 ({detail.sameStyleCount})</span>
+                          <span>同款 {detail.sameStyleCount}</span>
                         </button>
                       )}
                       {detailLoading && <Loader2 size={12} className="desktop-studio-spin" aria-hidden="true" />}
@@ -1656,6 +1634,9 @@ export function ProductIntelParsedItemsView({
 
                   <ProductIntelSourceCompare
                     itemId={detail.id}
+                    sourceDataset={detail.sourceDataset}
+                    sourceRecordId={detail.sourceRecordId}
+                    images={detail.images}
                     boundFields={detail.boundFields}
                     inputText={detail.inputText}
                     attributeMatrix={detail.attributeMatrix}
@@ -1663,22 +1644,18 @@ export function ProductIntelParsedItemsView({
                     hoveredAttrCode={hoveredAttrCode}
                     onSelectAttr={handleSelectAttrFromCanvasOrMatrix}
                     onHoverAttr={setHoveredAttrCode}
+                    onCopy={onCopy}
                   />
                 </div>
 
                 <section
                   className="pi-attr-matrix-card"
                   data-testid="pi-attr-matrix"
-                  aria-label="标准名转写属性矩阵"
+                  aria-label="属性结果"
                 >
                   <header className="pi-matrix-head">
                     <div className="pi-matrix-head-left">
-                      <span className="pi-matrix-title">标准属性结果</span>
-                      <span className="pi-matrix-stats tabular-nums">
-                        有效 {detail.stats.extractedCount}
-                        {detail.stats.rewrittenCount > 0 ? ` · 转写 ${detail.stats.rewrittenCount}` : ""}
-                        {detail.stats.oovAttrCount > 0 ? ` · 待审 ${detail.stats.oovAttrCount}` : ""}
-                      </span>
+                      <span className="pi-matrix-title">属性结果</span>
                     </div>
                     {emptyRowCount > 0 && (
                       <div className="pi-matrix-mode-toggle" role="group" aria-label="属性显示范围">
@@ -1688,7 +1665,7 @@ export function ProductIntelParsedItemsView({
                           aria-pressed={!showAllAttrs}
                           onClick={() => setShowAllAttrs(false)}
                         >
-                          有效与异常
+                          已检出
                         </button>
                         <button
                           type="button"
@@ -1696,7 +1673,7 @@ export function ProductIntelParsedItemsView({
                           aria-pressed={showAllAttrs}
                           onClick={() => setShowAllAttrs(true)}
                         >
-                          全部 ({detail.attributeMatrix.length})
+                          全部
                         </button>
                       </div>
                     )}
@@ -1718,8 +1695,7 @@ export function ProductIntelParsedItemsView({
                         <div key={row.code} className="pi-matrix-row-slot">
                           {showMissingDivider && (
                             <div className="pi-matrix-missing-divider" role="separator">
-                              <span>未检出字段</span>
-                              <span className="tabular-nums">{missingRows.length}</span>
+                              <span>未检出</span>
                             </div>
                           )}
                           <button
@@ -1770,13 +1746,13 @@ export function ProductIntelParsedItemsView({
                             <div className="pi-matrix-col-tags">
                               {row.isRewritten && <span className="pi-chip-mini is-rewrite">已转写</span>}
                               {row.finalStatus === "pending_oov" && (
-                                <span className="pi-chip-mini is-warn">待审 · 词典未收录</span>
+                                <span className="pi-chip-mini is-warn">待审核</span>
                               )}
-                              {visAbstained && <span className="pi-chip-mini is-warn">看图弃权</span>}
+                              {visAbstained && <span className="pi-chip-mini is-warn">看图未用</span>}
                               {row.finalStatus === "ok" && row.source === "image" && (
                                 <span className="pi-chip-mini is-visual">
                                   <Scan size={10} aria-hidden="true" />
-                                  <span>看图采纳</span>
+                                  <span>看图</span>
                                 </span>
                               )}
                               {row.finalStatus === "ok" && row.source !== "image" && !row.isRewritten && (
@@ -1784,10 +1760,10 @@ export function ProductIntelParsedItemsView({
                                   {row.source === "structured"
                                     ? "源表"
                                     : row.source === "derived"
-                                      ? "派生"
+                                      ? "推算"
                                       : row.source === "route"
                                         ? "品类"
-                                        : "文本"}
+                                        : "正文"}
                                 </span>
                               )}
                             </div>
@@ -1801,10 +1777,10 @@ export function ProductIntelParsedItemsView({
                     <footer className="pi-matrix-footer">
                       <button
                         type="button"
-                        className="pi-matrix-expand-btn tabular-nums"
+                        className="pi-matrix-expand-btn"
                         onClick={() => setShowAllAttrs((v) => !v)}
                       >
-                        {showAllAttrs ? "收起未检出字段" : `+${emptyRowCount} 项未检出字段`}
+                        {showAllAttrs ? "收起" : "展开未检出"}
                       </button>
                     </footer>
                   )}
