@@ -920,3 +920,20 @@ def test_resolve_and_debt_queries_use_idx_v4_inbox_debt(tmp_path):
             assert "idx_v4_inbox_debt" in plan, plan
             assert "idx_v4_inbox_watermark" not in plan, plan
 
+
+def test_resources_default_and_env_override_slots(tmp_path, monkeypatch):
+    monkeypatch.delenv("PRODUCT_INTEL_V4_PRIMARY_SLOTS", raising=False)
+    monkeypatch.delenv("PRODUCT_INTEL_V4_SECONDARY_SLOTS", raising=False)
+    svc_default, _ = setup(tmp_path / "def")
+    assert svc_default.v4.pool.MODEL_SLOTS == 8
+    assert svc_default.v4.pool.primary_slots == 8
+    assert svc_default.v4.pool.secondary_slots == 8
+
+    monkeypatch.setenv("PRODUCT_INTEL_V4_PRIMARY_SLOTS", "24")
+    monkeypatch.setenv("PRODUCT_INTEL_V4_SECONDARY_SLOTS", "12")
+    svc_scaled, _ = setup(tmp_path / "scaled")
+    assert svc_scaled.v4.pool.MODEL_SLOTS == 8
+    assert svc_scaled.v4.pool.primary_slots == 24
+    assert svc_scaled.v4.pool.secondary_slots == 12
+
+

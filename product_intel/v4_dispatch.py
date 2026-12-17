@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
+import os
 from time import monotonic
 
 import httpx
@@ -92,8 +93,12 @@ class Resources:
 
     def __init__(self, service):
         self.service = service
-        self.primary = asyncio.Semaphore(self.MODEL_SLOTS)
-        self.secondary = asyncio.Semaphore(self.MODEL_SLOTS)
+        primary_slots = max(1, int(os.environ.get("PRODUCT_INTEL_V4_PRIMARY_SLOTS") or self.MODEL_SLOTS))
+        secondary_slots = max(1, int(os.environ.get("PRODUCT_INTEL_V4_SECONDARY_SLOTS") or self.MODEL_SLOTS))
+        self.primary_slots = primary_slots
+        self.secondary_slots = secondary_slots
+        self.primary = asyncio.Semaphore(primary_slots)
+        self.secondary = asyncio.Semaphore(secondary_slots)
         self.image_slots = asyncio.Semaphore(16)
         self.blocks = BlockSlots()
         self.images = None
