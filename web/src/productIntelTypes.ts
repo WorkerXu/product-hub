@@ -160,6 +160,7 @@ export interface PiGroup {
   scopeKey: string;
   groupCode: string;
   canonicalName: string;
+  isProfileConcept?: boolean;
   status: "active" | "pending" | "merged";
   mergedIntoGroupId: string | null;
   mergedIntoGroupCode?: string | null;

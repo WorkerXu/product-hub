@@ -1553,7 +1553,7 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
     # ------------------------------------------------------------------
 
     def get_settings(self, *, include_secrets: bool = False) -> dict[str, Any]:
-        with self._lock, closing(self._connect()) as conn:
+        with self._borrow_readonly_conn() as conn:
             return self.settings_from_conn(conn, include_secrets=include_secrets)
 
     @staticmethod
@@ -1715,18 +1715,36 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
             "SELECT id FROM pi_tree_nodes WHERE profile_id = ? AND parent_node_id IS NULL LIMIT 1",
             (pid,),
         ).fetchone()
-        counts = conn.execute(
-            """
-            SELECT
-                (SELECT count(*) FROM pi_attributes WHERE profile_id = ?) AS own_attr_count,
-                (SELECT count(*) FROM pi_tree_nodes WHERE profile_id = ?) AS node_count,
-                (SELECT count(*) FROM pi_attr_groups WHERE profile_id = ? AND status != 'merged') AS group_count,
-                (SELECT count(*) FROM pi_attr_groups WHERE profile_id = ? AND status = 'pending') AS pending_group_count,
-                (SELECT count(*) FROM pi_discoveries WHERE profile_id = ? AND status = 'open') AS open_discovery_count,
-                (SELECT count(*) FROM pi_items WHERE profile_id = ?) AS item_count
-            """,
-            (pid, pid, pid, pid, pid, pid),
-        ).fetchone()
+        totals_buckets = self._fetch_attr_totals_conn(conn, profile_id=pid, exclude_merged=True)
+        if totals_buckets is not None:
+            group_count_val = sum(cnt for _, cnt in totals_buckets)
+            pending_buckets = self._fetch_attr_totals_conn(conn, profile_id=pid, status="pending") or []
+            pending_group_count_val = sum(cnt for _, cnt in pending_buckets)
+            counts = conn.execute(
+                """
+                SELECT
+                    (SELECT count(*) FROM pi_attributes WHERE profile_id = ?) AS own_attr_count,
+                    (SELECT count(*) FROM pi_tree_nodes WHERE profile_id = ?) AS node_count,
+                    (SELECT count(*) FROM pi_discoveries WHERE profile_id = ? AND status = 'open') AS open_discovery_count,
+                    (SELECT count(*) FROM pi_items WHERE profile_id = ?) AS item_count
+                """,
+                (pid, pid, pid, pid),
+            ).fetchone()
+        else:
+            counts = conn.execute(
+                """
+                SELECT
+                    (SELECT count(*) FROM pi_attributes WHERE profile_id = ?) AS own_attr_count,
+                    (SELECT count(*) FROM pi_tree_nodes WHERE profile_id = ?) AS node_count,
+                    (SELECT count(*) FROM pi_attr_groups WHERE profile_id = ? AND status != 'merged') AS group_count,
+                    (SELECT count(*) FROM pi_attr_groups WHERE profile_id = ? AND status = 'pending') AS pending_group_count,
+                    (SELECT count(*) FROM pi_discoveries WHERE profile_id = ? AND status = 'open') AS open_discovery_count,
+                    (SELECT count(*) FROM pi_items WHERE profile_id = ?) AS item_count
+                """,
+                (pid, pid, pid, pid, pid, pid),
+            ).fetchone()
+            group_count_val = int(counts["group_count"])
+            pending_group_count_val = int(counts["pending_group_count"])
         row_keys = row.keys()
         data: dict[str, Any] = {
             "id": pid,
@@ -1744,8 +1762,8 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
             "stats": {
                 "ownAttributeCount": int(counts["own_attr_count"]),
                 "nodeCount": int(counts["node_count"]),
-                "groupCount": int(counts["group_count"]),
-                "pendingGroupCount": int(counts["pending_group_count"]),
+                "groupCount": int(group_count_val),
+                "pendingGroupCount": int(pending_group_count_val),
                 "openDiscoveryCount": int(counts["open_discovery_count"]),
                 "itemCount": int(counts["item_count"]),
             },
@@ -1756,16 +1774,30 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
         return data
 
     def list_profiles(self, *, include_attributes: bool = True) -> list[dict[str, Any]]:
-        with self._lock, closing(self._connect()) as conn:
-            rows = conn.execute("SELECT * FROM pi_profiles ORDER BY updated_at DESC, created_at DESC").fetchall()
-            return [self._row_to_profile(conn, r, include_attributes=include_attributes) for r in rows]
+        with self._borrow_readonly_conn() as conn:
+            conn.execute("BEGIN")
+            try:
+                rows = conn.execute("SELECT * FROM pi_profiles ORDER BY updated_at DESC, created_at DESC").fetchall()
+                return [self._row_to_profile(conn, r, include_attributes=include_attributes) for r in rows]
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
 
     def get_profile(self, profile_id: str) -> dict[str, Any]:
-        with self._lock, closing(self._connect()) as conn:
-            row = conn.execute("SELECT * FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
-            if row is None:
-                raise KeyError(f"Profile not found: {profile_id}")
-            return self._row_to_profile(conn, row, include_attributes=True)
+        with self._borrow_readonly_conn() as conn:
+            conn.execute("BEGIN")
+            try:
+                row = conn.execute("SELECT * FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
+                if row is None:
+                    raise KeyError(f"Profile not found: {profile_id}")
+                return self._row_to_profile(conn, row, include_attributes=True)
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
 
     def create_profile(
         self,
@@ -2216,7 +2248,7 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
         }
 
     def get_profile_tree(self, profile_id: str) -> dict[str, Any]:
-        with self._lock, closing(self._connect()) as conn:
+        def _read_tree(conn: sqlite3.Connection) -> dict[str, Any] | None:
             prof = conn.execute("SELECT id, name, version FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
             if prof is None:
                 raise KeyError(f"Profile not found: {profile_id}")
@@ -2226,8 +2258,7 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
                 (profile_id,),
             ).fetchone()
             if root_row is None:
-                with conn:
-                    root_row = self._ensure_root_node_conn(conn, profile_id)
+                return None
 
             node_rows = conn.execute(
                 """
@@ -2337,6 +2368,33 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
                 "totalNodes": len(flat_nodes),
                 "maxDepth": max_depth,
             }
+
+        with self._borrow_readonly_conn() as conn:
+            conn.execute("BEGIN")
+            try:
+                tree = _read_tree(conn)
+                if tree is not None:
+                    return tree
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._ensure_root_node_conn(conn, profile_id)
+        with self._borrow_readonly_conn() as conn:
+            conn.execute("BEGIN")
+            try:
+                tree = _read_tree(conn)
+                if tree is None:
+                    raise KeyError(f"Profile not found: {profile_id}")
+                return tree
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
 
     def create_tree_node(
         self,
@@ -3949,6 +4007,46 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
         )
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
+    def count_groups_by_attr(
+        self,
+        *,
+        profile_id: str,
+        status: str | None = None,
+        exclude_merged: bool = False,
+    ) -> dict[str, int]:
+        """Fast read-only per-attribute group counts (O(1) via pi_v4_group_totals, index fallback otherwise)."""
+        with self._borrow_readonly_conn() as conn:
+            conn.execute("BEGIN")
+            try:
+                self._check_profile_maintenance_conn(conn, profile_id)
+                buckets = self._fetch_attr_totals_conn(
+                    conn,
+                    profile_id=profile_id,
+                    attr_code=None,
+                    status=status,
+                    exclude_merged=exclude_merged,
+                )
+                if buckets is not None:
+                    return {attr: cnt for attr, cnt in buckets}
+                clauses = ["profile_id = ?"]
+                params: list[Any] = [profile_id]
+                if status and status != "all":
+                    clauses.append("status = ?")
+                    params.append(status)
+                elif exclude_merged:
+                    clauses.append("status != 'merged'")
+                rows = conn.execute(
+                    f"SELECT attr_code, COUNT(*) AS cnt FROM pi_attr_groups "
+                    f"WHERE {' AND '.join(clauses)} GROUP BY attr_code ORDER BY attr_code ASC",
+                    params,
+                ).fetchall()
+                return {str(r[0]): int(r[1]) for r in rows if int(r[1]) > 0}
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+
     def count_groups(
         self,
         *,
@@ -4918,7 +5016,7 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
             clauses.append("status = ?")
             params.append(status)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock, closing(self._connect()) as conn:
+        with self._borrow_readonly_conn() as conn:
             rows = conn.execute(
                 f"SELECT * FROM pi_discoveries {where} ORDER BY occurrence_count DESC, last_seen_at DESC",
                 params,
@@ -5156,7 +5254,7 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
             clauses.append("profile_id = ?")
             params.append(profile_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock, closing(self._connect()) as conn:
+        with self._borrow_readonly_conn() as conn:
             rows = conn.execute(
                 f"SELECT * FROM pi_dataset_bindings {where} ORDER BY updated_at DESC",
                 params,
@@ -5266,11 +5364,16 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
             self._notify("binding_deleted", binding_id)
         return deleted
 
-    @staticmethod
-    def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
+    _COMPACT_JOB_OMIT_PARAMS = frozenset({"attempts", "redo", "redoInputs", "config"})
+
+    @classmethod
+    def _row_to_job(cls, row: sqlite3.Row, *, compact: bool = False) -> dict[str, Any]:
         keys = row.keys()
         resume_cursor_raw = row["resume_cursor_json"] if "resume_cursor_json" in keys else None
         job_params_raw = row["job_params_json"] if "job_params_json" in keys else None
+        job_params = _json_loads(job_params_raw, None) if job_params_raw else None
+        if compact and isinstance(job_params, dict):
+            job_params = {k: v for k, v in job_params.items() if k not in cls._COMPACT_JOB_OMIT_PARAMS}
         extra = {}
         if "v4_kind" in keys and row["v4_kind"]:
             extra = {"v4Kind": row["v4_kind"], "nextJobId": row["v4_next_job_id"]}
@@ -5296,7 +5399,7 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
             "newGroupsCreated": int(row["new_groups_created"]),
             "discoveriesFound": int(row["discoveries_found"]),
             "resumeCursor": _json_loads(resume_cursor_raw, None) if resume_cursor_raw else None,
-            "jobParams": _json_loads(job_params_raw, None) if job_params_raw else None,
+            "jobParams": job_params,
             "cancelRequested": bool(row["cancel_requested"]) if "cancel_requested" in keys else False,
             "errorMessage": row["error_message"],
             "startedAt": row["started_at"],
@@ -5402,41 +5505,53 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
             row = conn.execute("SELECT cancel_requested FROM pi_jobs WHERE id = ?", (job_id,)).fetchone()
             return bool(row and row["cancel_requested"])
 
-    def list_jobs(self, *, profile_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    def list_jobs(
+        self,
+        *,
+        profile_id: str | None = None,
+        limit: int = 50,
+        compact: bool = False,
+    ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if profile_id:
             clauses.append("profile_id = ?")
             params.append(profile_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock, closing(self._connect()) as conn:
+        with self._borrow_readonly_conn() as conn:
             rows = conn.execute(
                 f"SELECT * FROM pi_jobs {where} ORDER BY created_at DESC LIMIT ?",
                 [*params, max(1, min(limit, 200))],
             ).fetchall()
-            return [self._row_to_job(r) for r in rows]
+            return [self._row_to_job(r, compact=compact) for r in rows]
 
     def get_job(self, job_id: str) -> dict[str, Any]:
-        with self._lock, closing(self._connect()) as conn:
+        with self._borrow_readonly_conn() as conn:
             conn.execute("BEGIN")
-            row = conn.execute("SELECT * FROM pi_jobs WHERE id = ?", (job_id,)).fetchone()
-            if row is None:
-                ticket = conn.execute("""SELECT profile_id,binding_id,payload_json,created_at FROM pi_v4_inbox
-                    WHERE ticket_id=? AND part_no=0 AND kind='queued'""", (job_id,)).fetchone()
-                if ticket is None:
-                    raise KeyError(f"Job not found: {job_id}")
-                meta = json.loads(ticket["payload_json"])["meta"]
-                result = dict(id=job_id, profileId=ticket["profile_id"], bindingId=ticket["binding_id"],
-                              datasetName=meta["scope"]["datasetName"], status="queued", v4Kind="manifest",
-                              total=meta["count"], processed=0, createdAt=ticket["created_at"])
-            else:
-                result = self._row_to_job(row)
-            if result.get("v4Kind"):
-                locked = conn.execute("SELECT maintenance_job_id FROM pi_profiles WHERE id=?",
-                                      (result["profileId"],)).fetchone()
-                if locked and locked[0] and result["status"] in ("queued", "running"):
-                    result["waitingMaintenance"] = True
-            return result
+            try:
+                row = conn.execute("SELECT * FROM pi_jobs WHERE id = ?", (job_id,)).fetchone()
+                if row is None:
+                    ticket = conn.execute("""SELECT profile_id,binding_id,payload_json,created_at FROM pi_v4_inbox
+                        WHERE ticket_id=? AND part_no=0 AND kind='queued'""", (job_id,)).fetchone()
+                    if ticket is None:
+                        raise KeyError(f"Job not found: {job_id}")
+                    meta = json.loads(ticket["payload_json"])["meta"]
+                    result = dict(id=job_id, profileId=ticket["profile_id"], bindingId=ticket["binding_id"],
+                                  datasetName=meta["scope"]["datasetName"], status="queued", v4Kind="manifest",
+                                  total=meta["count"], processed=0, createdAt=ticket["created_at"])
+                else:
+                    result = self._row_to_job(row)
+                if result.get("v4Kind"):
+                    locked = conn.execute("SELECT maintenance_job_id FROM pi_profiles WHERE id=?",
+                                          (result["profileId"],)).fetchone()
+                    if locked and locked[0] and result["status"] in ("queued", "running"):
+                        result["waitingMaintenance"] = True
+                return result
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------------
     # Signed Semantic Edge Cache, Concept Cards, Subtype DAG & Ledger

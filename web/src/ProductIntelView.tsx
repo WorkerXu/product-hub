@@ -37,8 +37,6 @@ import { DesktopPageHeading } from "./DesktopPageHeading";
 import { ProductIntelParsedItemsView } from "./ProductIntelParsedItemsView";
 import { ProductIntelReviewView } from "./ProductIntelReviewView";
 import { useReviewSession } from "./useReviewSession";
-import { reviewPath, useReviewRequest } from "./productIntelReviewApi";
-import type { Release } from "./productIntelReviewTypes";
 import { apiJson } from "./productIntelApiClient";
 import {
   JOB_STATUS_LABELS,
@@ -561,21 +559,28 @@ export function ProductIntelView({
   const treeFetchSeqRef = useRef(0);
   const treeAbortRef = useRef<AbortController | null>(null);
 
-  // Tab 2: Groups state
+  // Tab 2: Groups state (server-side paginated)
+  const GROUP_PAGE_SIZE = 25;
+  const ALIAS_COLLAPSE_LIMIT = 5;
   const [groups, setGroups] = useState<PiGroup[]>([]);
+  const [groupTotal, setGroupTotal] = useState(0);
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [groupAttrCounts, setGroupAttrCounts] = useState<Record<string, number>>({});
   const [groupAttrFilter, setGroupAttrFilter] = useState<string>("all");
   const [groupStatusFilter, setGroupStatusFilter] = useState<string>("all");
   const [groupQuery, setGroupQuery] = useState("");
+  const [debouncedGroupQuery, setDebouncedGroupQuery] = useState("");
   const [groupPage, setGroupPage] = useState(1);
   const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
+  const [selectedGroupsById, setSelectedGroupsById] = useState<Record<string, PiGroup>>({});
   const [expandedAliasGroupIds, setExpandedAliasGroupIds] = useState<Set<string>>(() => new Set());
   const [addingAliasGroupId, setAddingAliasGroupId] = useState<string | null>(null);
   const [aliasDraftByGroup, setAliasDraftByGroup] = useState<Record<string, string>>({});
   const groupSelectAllRef = useRef<HTMLInputElement>(null);
   const groupsFetchSeqRef = useRef(0);
   const groupsAbortRef = useRef<AbortController | null>(null);
+  const groupCountsSeqRef = useRef(0);
+  const groupCountsAbortRef = useRef<AbortController | null>(null);
 
   // Tab 3: Discoveries state
   const [discoveries, setDiscoveries] = useState<PiDiscovery[]>([]);
@@ -845,13 +850,6 @@ export function ProductIntelView({
   }, [subTab]);
   const locked = review.locked;
   const activeId = selectedProfile?.activeReleaseId;
-  const release = useReviewRequest<Release>(subTab === "groups" && selectedProfile && activeId
-    ? reviewPath("releases/" + encodeURIComponent(activeId), selectedProfile.id) : null);
-  const customGroups = useMemo(() => {
-    const snapshot = release.data?.snapshot;
-    const concepts = new Set(snapshot?.profileConcepts?.map(c => c.conceptId));
-    return new Set(snapshot?.declaredGroups.filter(group => concepts.has(group.targetConceptId)).map(group => group.groupCode));
-  }, [release.data]);
 
   const fetchProfileTree = useCallback(
     async (pid: string) => {
@@ -889,34 +887,73 @@ export function ProductIntelView({
     [onNotice],
   );
 
-  const fetchGroups = useCallback(async (pid: string) => {
+  const fetchGroupAttrCounts = useCallback(async (pid: string) => {
+    groupCountsAbortRef.current?.abort();
+    if (!pid) {
+      setGroupAttrCounts({});
+      return;
+    }
+    const ctrl = new AbortController();
+    groupCountsAbortRef.current = ctrl;
+    const seq = ++groupCountsSeqRef.current;
+    try {
+      const res = await apiJson<{ counts: Record<string, number> }>(
+        `/groups/attr-counts?profileId=${encodeURIComponent(pid)}`,
+        { signal: ctrl.signal },
+      );
+      if (seq !== groupCountsSeqRef.current) return;
+      setGroupAttrCounts(res.counts || {});
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+    }
+  }, []);
+
+  const fetchGroups = useCallback(async (pid: string, pageOverride?: number) => {
     groupsAbortRef.current?.abort();
     if (!pid) {
       setGroups([]);
+      setGroupTotal(0);
       setGroupsLoading(false);
       return;
     }
     const ctrl = new AbortController();
     groupsAbortRef.current = ctrl;
     const seq = ++groupsFetchSeqRef.current;
+    const targetPage = Math.max(1, pageOverride ?? groupPage);
     setGroupsLoading(true);
     try {
-      const params = new URLSearchParams({ profileId: pid });
+      const params = new URLSearchParams({
+        profileId: pid,
+        limit: String(GROUP_PAGE_SIZE),
+        offset: String((targetPage - 1) * GROUP_PAGE_SIZE),
+      });
       if (groupAttrFilter !== "all") params.set("attrCode", groupAttrFilter);
       if (groupStatusFilter !== "all") params.set("status", groupStatusFilter);
-      if (groupQuery.trim()) params.set("q", groupQuery.trim());
-      const res = await apiJson<{ groups: PiGroup[] }>(`/groups?${params.toString()}`, {
+      if (debouncedGroupQuery.trim()) params.set("q", debouncedGroupQuery.trim());
+      const res = await apiJson<{ groups: PiGroup[]; total?: number }>(`/groups?${params.toString()}`, {
         signal: ctrl.signal,
       });
       if (seq !== groupsFetchSeqRef.current) return;
       const nextGroups = res.groups || [];
+      const nextTotal = typeof res.total === "number" ? res.total : nextGroups.length;
       setGroups(nextGroups);
-      if (groupAttrFilter === "all" && groupStatusFilter === "all" && !groupQuery.trim()) {
-        const counts: Record<string, number> = {};
-        for (const g of nextGroups) {
-          counts[g.attrCode] = (counts[g.attrCode] || 0) + 1;
-        }
-        setGroupAttrCounts(counts);
+      setGroupTotal(nextTotal);
+      if (nextGroups.length > 0) {
+        setSelectedGroupsById((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const g of nextGroups) {
+            if (g.id in next) {
+              next[g.id] = g;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+      const maxPage = Math.max(1, Math.ceil(nextTotal / GROUP_PAGE_SIZE));
+      if (targetPage > maxPage && pageOverride === undefined) {
+        setGroupPage(maxPage);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -927,7 +964,7 @@ export function ProductIntelView({
         setGroupsLoading(false);
       }
     }
-  }, [groupAttrFilter, groupStatusFilter, groupQuery, onNotice]);
+  }, [groupAttrFilter, groupStatusFilter, debouncedGroupQuery, groupPage, onNotice]);
 
   const fetchDiscoveries = useCallback(async (pid: string) => {
     if (!pid) {
@@ -939,6 +976,16 @@ export function ProductIntelView({
     const res = await apiJson<{ discoveries: PiDiscovery[] }>(`/discoveries?${params.toString()}`);
     setDiscoveries(res.discoveries);
   }, [discoveryStatusFilter]);
+
+  const fetchCoreBootstrapData = useCallback(async () => {
+    const [, bindRes, setRes] = await Promise.all([
+      fetchProfiles(),
+      apiJson<{ bindings: PiDatasetBinding[] }>("/bindings"),
+      apiJson<PiModelSettings>("/settings"),
+    ]);
+    setBindings(bindRes.bindings || []);
+    setSettings(setRes);
+  }, [fetchProfiles]);
 
   const fetchDebugPanelData = useCallback(async () => {
     const [dsRes, bindRes, jobsRes, setRes] = await Promise.all([
@@ -955,47 +1002,71 @@ export function ProductIntelView({
 
   const refreshAll = useCallback(async () => {
     try {
-      await fetchProfiles();
-      await fetchDebugPanelData();
+      await fetchCoreBootstrapData();
       setParsedItemsRefreshKey((n) => n + 1);
     } catch (err) {
       onNotice({ state: "error", title: err instanceof Error ? err.message : "加载属性中心失败" });
     } finally {
       setLoading(false);
     }
-  }, [fetchProfiles, fetchDebugPanelData, onNotice]);
+  }, [fetchCoreBootstrapData, onNotice]);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
 
   useEffect(() => {
+    const trimmed = groupQuery.trim();
+    if (!trimmed) {
+      setDebouncedGroupQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedGroupQuery(trimmed);
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [groupQuery]);
+
+  useEffect(() => {
     const pid = selectedProfile?.id ?? "";
-    if (subTab !== "review") void fetchProfileTree(pid);
-    if (subTab === "groups" && !locked) void fetchGroups(pid);
+    if (subTab === "profiles" || subTab === "debug") void fetchProfileTree(pid);
+    if (subTab === "groups" && !locked) {
+      void fetchGroups(pid);
+    }
     if (subTab === "discoveries") void fetchDiscoveries(pid);
     if (subTab === "debug") void fetchDebugPanelData();
   }, [subTab, locked, selectedProfile?.id, fetchProfileTree, fetchGroups, fetchDiscoveries, fetchDebugPanelData]);
 
   useEffect(() => {
+    const pid = selectedProfile?.id ?? "";
+    if (subTab === "groups" && !locked && pid) {
+      void fetchGroupAttrCounts(pid);
+    }
+  }, [subTab, locked, selectedProfile?.id, fetchGroupAttrCounts]);
+
+  useEffect(() => {
     const onChanged = () => {
       void fetchProfiles();
       const pid = selectedProfile?.id ?? "";
-      if (pid && subTab !== "review") void fetchProfileTree(pid);
+      if (pid && (subTab === "profiles" || subTab === "debug")) void fetchProfileTree(pid);
       if (subTab === "items") setParsedItemsRefreshKey((n) => n + 1);
-      if (subTab === "groups" && !locked) void fetchGroups(pid);
+      if (subTab === "groups" && !locked) {
+        void fetchGroups(pid);
+        if (pid) void fetchGroupAttrCounts(pid);
+      }
       if (subTab === "discoveries") void fetchDiscoveries(pid);
       if (subTab === "debug") void fetchDebugPanelData();
     };
     window.addEventListener("product-hub:product-intel-changed", onChanged);
     return () => window.removeEventListener("product-hub:product-intel-changed", onChanged);
-  }, [fetchProfiles, fetchProfileTree, fetchGroups, fetchDiscoveries, fetchDebugPanelData, subTab, locked, selectedProfile?.id]);
+  }, [fetchProfiles, fetchProfileTree, fetchGroups, fetchGroupAttrCounts, fetchDiscoveries, fetchDebugPanelData, subTab, locked, selectedProfile?.id]);
 
   // Cleanup in-flight aborts on unmount
   useEffect(() => {
     return () => {
       treeAbortRef.current?.abort();
       groupsAbortRef.current?.abort();
+      groupCountsAbortRef.current?.abort();
       branchGroupsAbortRef.current?.abort();
       datasetFieldsAbortRef.current?.abort();
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -1016,7 +1087,12 @@ export function ProductIntelView({
     branchGroupsAbortRef.current = ctrl;
     const seq = ++branchGroupsSeqRef.current;
     setBranchGroupsLoading(true);
-    const params = new URLSearchParams({ profileId: pid, attrCode: branchAttrCode });
+    const params = new URLSearchParams({
+      profileId: pid,
+      attrCode: branchAttrCode,
+      excludeMerged: "true",
+      limit: "200",
+    });
     void apiJson<{ groups: PiGroup[] }>(`/groups?${params.toString()}`, { signal: ctrl.signal })
       .then((res) => {
         if (seq !== branchGroupsSeqRef.current) return;
@@ -1038,16 +1114,13 @@ export function ProductIntelView({
   // Reset group pagination when filters or profile change
   useEffect(() => {
     setGroupPage(1);
-  }, [selectedProfile?.id, groupAttrFilter, groupStatusFilter, groupQuery]);
+  }, [selectedProfile?.id, groupAttrFilter, groupStatusFilter, debouncedGroupQuery]);
 
-  // Prune stale selectedGroupIds when groups list updates
+  // Clear cross-page selection when switching profile
   useEffect(() => {
-    const validIds = new Set(groups.map((g) => g.id));
-    setSelectedGroupIds((prev) => {
-      const next = prev.filter((id) => validIds.has(id));
-      return next.length === prev.length ? prev : next;
-    });
-  }, [groups]);
+    setSelectedGroupIds([]);
+    setSelectedGroupsById({});
+  }, [selectedProfile?.id]);
 
   // Fetch dataset columns when selected binding dataset changes (AbortController + seq anti-race)
   useEffect(() => {
@@ -1828,7 +1901,7 @@ export function ProductIntelView({
         }),
       });
       setNewGroupModal(null);
-      await fetchGroups(selectedProfile.id);
+      await Promise.all([fetchGroups(selectedProfile.id), fetchGroupAttrCounts(selectedProfile.id)]);
       await fetchProfiles();
       onNotice({ state: "success", title: "属性组已创建" });
     } catch (err) {
@@ -1938,9 +2011,18 @@ export function ProductIntelView({
       }
       const deletedSet = new Set(targets.map((g) => g.id));
       setSelectedGroupIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+      setSelectedGroupsById((prev) => {
+        const next = { ...prev };
+        for (const id of deletedSet) delete next[id];
+        return next;
+      });
       setDeleteGroupsModal(null);
       if (selectedProfile) {
-        await Promise.all([fetchGroups(selectedProfile.id), fetchProfileTree(selectedProfile.id)]);
+        await Promise.all([
+          fetchGroups(selectedProfile.id),
+          fetchGroupAttrCounts(selectedProfile.id),
+          fetchProfileTree(selectedProfile.id),
+        ]);
       }
       await fetchProfiles();
       onNotice({
@@ -1982,8 +2064,13 @@ export function ProductIntelView({
       });
       setMergeModal(null);
       setSelectedGroupIds([]);
+      setSelectedGroupsById({});
       if (selectedProfile) {
-        await Promise.all([fetchGroups(selectedProfile.id), fetchProfileTree(selectedProfile.id)]);
+        await Promise.all([
+          fetchGroups(selectedProfile.id),
+          fetchGroupAttrCounts(selectedProfile.id),
+          fetchProfileTree(selectedProfile.id),
+        ]);
       }
       await fetchProfiles();
       onNotice({ state: "success", title: `已合并 ${sources.length} 个属性组并建立重定向` });
@@ -2396,27 +2483,22 @@ export function ProductIntelView({
     );
   };
 
-  const GROUP_PAGE_SIZE = 25;
-  const ALIAS_COLLAPSE_LIMIT = 5;
-
   const groupById = useMemo(() => {
     const map = new Map<string, PiGroup>();
+    for (const g of Object.values(selectedGroupsById)) map.set(g.id, g);
     for (const g of groups) map.set(g.id, g);
     return map;
-  }, [groups]);
+  }, [groups, selectedGroupsById]);
 
-  const groupTotalPages = Math.max(1, Math.ceil(groups.length / GROUP_PAGE_SIZE));
+  const effectiveGroupTotal = Math.max(groupTotal, groups.length);
+  const groupTotalPages = Math.max(1, Math.ceil(effectiveGroupTotal / GROUP_PAGE_SIZE));
   const visibleGroupPage = Math.min(groupPage, groupTotalPages);
-  const visibleGroups = useMemo(
-    () => groups.slice((visibleGroupPage - 1) * GROUP_PAGE_SIZE, visibleGroupPage * GROUP_PAGE_SIZE),
-    [groups, visibleGroupPage],
-  );
+  const visibleGroups = groups;
 
   const selectedGroupIdSet = useMemo(() => new Set(selectedGroupIds), [selectedGroupIds]);
   const visibleGroupIds = useMemo(() => visibleGroups.map((g) => g.id), [visibleGroups]);
   const allVisibleGroupsSelected = visibleGroupIds.length > 0 && visibleGroupIds.every((id) => selectedGroupIdSet.has(id));
   const someVisibleGroupsSelected = visibleGroupIds.some((id) => selectedGroupIdSet.has(id)) && !allVisibleGroupsSelected;
-  const allFilteredGroupsSelected = groups.length > 0 && groups.every((g) => selectedGroupIdSet.has(g.id));
 
   useEffect(() => {
     if (groupSelectAllRef.current) {
@@ -2434,10 +2516,16 @@ export function ProductIntelView({
     [selectedGroupObjects],
   );
 
-  const activeGroupsForMerge = useMemo(
-    () => groups.filter((g) => g.status !== "merged"),
-    [groups],
-  );
+  const activeGroupsForMerge = useMemo(() => {
+    const byId = new Map<string, PiGroup>();
+    for (const g of selectedGroupObjects) {
+      if (g.status !== "merged") byId.set(g.id, g);
+    }
+    for (const g of groups) {
+      if (g.status !== "merged" && !byId.has(g.id)) byId.set(g.id, g);
+    }
+    return Array.from(byId.values());
+  }, [groups, selectedGroupObjects]);
 
   const toggleSelectAllVisibleGroups = (checked: boolean) => {
     setSelectedGroupIds((prev) => {
@@ -2448,10 +2536,14 @@ export function ProductIntelView({
       }
       return Array.from(next);
     });
-  };
-
-  const selectAllFilteredGroups = () => {
-    setSelectedGroupIds(groups.map((g) => g.id));
+    setSelectedGroupsById((prev) => {
+      const next = { ...prev };
+      for (const g of visibleGroups) {
+        if (checked) next[g.id] = g;
+        else delete next[g.id];
+      }
+      return next;
+    });
   };
 
   const toggleAliasExpanded = (groupId: string) => {
@@ -2550,6 +2642,16 @@ export function ProductIntelView({
             } else if (subTab === "items") {
               setParsedItemsRefreshKey((n) => n + 1);
               void fetchProfiles().catch(error => onNotice({ state: "error", title: error.message }));
+            } else if (subTab === "groups" && selectedProfile && !locked) {
+              void Promise.all([
+                fetchCoreBootstrapData(),
+                fetchGroups(selectedProfile.id),
+                fetchGroupAttrCounts(selectedProfile.id),
+              ]).catch(error => onNotice({ state: "error", title: error.message }));
+            } else if (subTab === "debug") {
+              void Promise.all([fetchProfiles(), fetchDebugPanelData()]).catch(error =>
+                onNotice({ state: "error", title: error.message }),
+              );
             } else void refreshAll();
           }}>
             <RefreshCw size={14} className={loading ? "animate-spin" : undefined} aria-hidden="true" />
@@ -2700,6 +2802,8 @@ export function ProductIntelView({
                   setGroupAttrFilter(targetAttrCode || "all");
                   setGroupStatusFilter("all");
                   setGroupQuery(query);
+                  setDebouncedGroupQuery(query.trim());
+                  setGroupPage(1);
                   setSubTab("groups");
                 }}
               />
@@ -3611,22 +3715,16 @@ export function ProductIntelView({
                 <div className="pi-selection-bar" role="status" aria-live="polite">
                   <div className="pi-selection-bar-info tabular-nums">
                     <span>
-                      已勾选 <strong>{formatPiCount(selectedGroupIds.length)}</strong> / {formatPiCount(groups.length)} 个属性组
+                      已勾选 <strong>{formatPiCount(selectedGroupIds.length)}</strong> / {formatPiCount(effectiveGroupTotal)} 个属性组
                       （支持跨页保留）
                     </span>
-                    {!allFilteredGroupsSelected && groups.length > visibleGroups.length && (
-                      <button
-                        type="button"
-                        className="pi-link-btn"
-                        onClick={selectAllFilteredGroups}
-                      >
-                        全选当前筛选的全部 {formatPiCount(groups.length)} 项
-                      </button>
-                    )}
                     <button
                       type="button"
                       className="pi-link-btn pi-link-btn-muted"
-                      onClick={() => setSelectedGroupIds([])}
+                      onClick={() => {
+                        setSelectedGroupIds([]);
+                        setSelectedGroupsById({});
+                      }}
                     >
                       清空勾选
                     </button>
@@ -3704,13 +3802,20 @@ export function ProductIntelView({
                                   aria-label={`选择属性组 ${g.canonicalName}`}
                                   checked={checked}
                                   onChange={(e) => {
+                                    const isChecked = e.target.checked;
                                     setSelectedGroupIds((prev) =>
-                                      e.target.checked
+                                      isChecked
                                         ? prev.includes(g.id)
                                           ? prev
                                           : [...prev, g.id]
                                         : prev.filter((id) => id !== g.id),
                                     );
+                                    setSelectedGroupsById((prev) => {
+                                      const next = { ...prev };
+                                      if (isChecked) next[g.id] = g;
+                                      else delete next[g.id];
+                                      return next;
+                                    });
                                   }}
                                 />
                               </td>
@@ -3721,7 +3826,7 @@ export function ProductIntelView({
                               <td className="pi-col-canonical">
                                 <div className="pi-cell-title">
                                   <strong>{g.canonicalName}</strong>
-                                  {customGroups.has(g.groupCode) && <span className="review-badge">方案自定义</span>}
+                                  {Boolean(g.isProfileConcept) && <span className="review-badge">方案自定义</span>}
                                   <span className="pi-code-quiet">{g.groupCode}</span>
                                 </div>
                                 {g.status === "merged" && g.mergedIntoGroupCode && (
@@ -3928,7 +4033,7 @@ export function ProductIntelView({
                     className="pi-groups-pagination"
                     page={visibleGroupPage}
                     totalPages={groupTotalPages}
-                    totalItems={groups.length}
+                    totalItems={effectiveGroupTotal}
                     itemUnit="个属性组"
                     ariaLabel="属性组列表分页"
                     onPageChange={setGroupPage}

@@ -44,6 +44,7 @@ import httpx
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field, ValidationError
 from sse_starlette.sse import EventSourceResponse
@@ -3781,6 +3782,7 @@ def create_desktop_app(
                 return await auth.dispatch(scope, receive, effective_send, self.app_inner)
             await self.app_inner(scope, receive, send)
 
+    core_app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
     core_app.add_middleware(PathRewriteMiddleware)
 
     # Serve compiled standalone Web UI from dist-web if built

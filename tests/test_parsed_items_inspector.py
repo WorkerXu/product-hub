@@ -573,3 +573,49 @@ def test_parsed_items_facets_search_filters_and_decision_paths(tmp_path: Path):
     strap_abst = next(s for s in d2["visualCanvas"]["slots"] if s["attrCode"] == "strap_material")
     assert strap_abst["outcome"] == "abstained"
     assert strap_abst["bbox"] == [310, 60, 680, 940]
+
+
+def test_attribute_center_perf_endpoints_attr_counts_compact_jobs_and_gzip(tmp_path: Path) -> None:
+    client, pid = _seed_v42_parsed_items(tmp_path)
+    pi_store = client.app.state.product_intel_service.store
+
+    # 1. Fast attr-counts endpoint returns per-attr counts without scanning all groups on frontend
+    counts_res = client.get(f"/desktop/product-intel/groups/attr-counts?profileId={pid}")
+    assert counts_res.status_code == 200
+    counts = counts_res.json()["counts"]
+    assert counts["brand"] >= 1
+    assert counts["bezel_material"] >= 1
+
+    # 2. GET /jobs strips heavy attempts/redo/redoInputs/config by default, preserving lightweight fields
+    heavy_job = pi_store.create_job(
+        profile_id=pid,
+        dataset_name="xbiao_watch_products",
+        total=100,
+        job_params={
+            "kind": "backfill",
+            "concurrency": 16,
+            "attempts": {"big": "x" * 2048},
+            "redo": {"big": "y" * 2048},
+            "redoInputs": {"big": "z" * 2048},
+            "config": {"big": "w" * 2048},
+        },
+    )
+    compact_jobs = client.get(f"/desktop/product-intel/jobs?profileId={pid}").json()["jobs"]
+    compact_target = next(j for j in compact_jobs if j["id"] == heavy_job["id"])
+    assert compact_target["jobParams"]["kind"] == "backfill"
+    assert compact_target["jobParams"]["concurrency"] == 16
+    for heavy_key in ("attempts", "redo", "redoInputs", "config"):
+        assert heavy_key not in compact_target["jobParams"]
+
+    full_jobs = client.get(f"/desktop/product-intel/jobs?profileId={pid}&includeHeavy=true").json()["jobs"]
+    full_target = next(j for j in full_jobs if j["id"] == heavy_job["id"])
+    assert "attempts" in full_target["jobParams"]
+
+    # 3. GZipMiddleware compresses large JSON responses (like /profiles/{pid}/tree)
+    tree_res = client.get(
+        f"/desktop/product-intel/profiles/{pid}/tree",
+        headers={"Accept-Encoding": "gzip"},
+    )
+    assert tree_res.status_code == 200
+    assert tree_res.headers.get("content-encoding") == "gzip"
+    assert tree_res.json()["profileId"] == pid

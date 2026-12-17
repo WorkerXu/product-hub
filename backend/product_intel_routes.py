@@ -104,7 +104,7 @@ def create_product_intel_router(
 
     @router.get("/settings")
     async def get_settings() -> dict[str, Any]:
-        return store.get_settings(include_secrets=False)
+        return await asyncio.to_thread(store.get_settings, include_secrets=False)
 
     @router.put("/settings")
     async def update_settings(req: ModelSettingsUpdateRequest) -> dict[str, Any]:
@@ -122,7 +122,7 @@ def create_product_intel_router(
 
     @router.get("/profiles")
     async def list_profiles(includeAttributes: bool = True) -> dict[str, Any]:
-        return {"profiles": store.list_profiles(include_attributes=includeAttributes)}
+        return {"profiles": await asyncio.to_thread(store.list_profiles, include_attributes=includeAttributes)}
 
     @router.post("/profiles", status_code=201)
     async def create_profile(req: ProfileCreateRequest) -> dict[str, Any]:
@@ -146,7 +146,7 @@ def create_product_intel_router(
     @router.get("/profiles/{profile_id}")
     async def get_profile(profile_id: str) -> dict[str, Any]:
         try:
-            return store.get_profile(profile_id)
+            return await asyncio.to_thread(store.get_profile, profile_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="找不到指定的属性方案。") from exc
 
@@ -176,7 +176,7 @@ def create_product_intel_router(
     @router.get("/profiles/{profile_id}/tree")
     async def get_profile_tree(profile_id: str) -> dict[str, Any]:
         try:
-            return store.get_profile_tree(profile_id)
+            return await asyncio.to_thread(store.get_profile_tree, profile_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="找不到指定的属性方案。") from exc
 
@@ -271,6 +271,31 @@ def create_product_intel_router(
     # ------------------------------------------------------------------
     # Groups & Aliases
     # ------------------------------------------------------------------
+
+    @router.get("/groups/attr-counts")
+    async def list_group_attr_counts(
+        profileId: str,
+        status: str | None = None,
+        excludeMerged: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            counts = await asyncio.to_thread(
+                store.count_groups_by_attr,
+                profile_id=profileId,
+                status=status,
+                exclude_merged=excludeMerged,
+            )
+            return {"counts": counts}
+        except ProfileMaintenanceError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "profile_maintenance",
+                    "profileId": exc.profile_id,
+                    "maintenanceJobId": exc.maintenance_job_id,
+                    "message": str(exc),
+                },
+            ) from exc
 
     @router.get("/groups")
     async def list_groups(
@@ -426,7 +451,7 @@ def create_product_intel_router(
         profileId: str | None = None,
         status: str | None = None,
     ) -> dict[str, Any]:
-        items = store.list_discoveries(profile_id=profileId, status=status)
+        items = await asyncio.to_thread(store.list_discoveries, profile_id=profileId, status=status)
         return {"discoveries": items, "total": len(items)}
 
     @router.post("/discoveries/{discovery_id}/adopt")
@@ -680,7 +705,8 @@ def create_product_intel_router(
         datasetName: str | None = None,
         profileId: str | None = None,
     ) -> dict[str, Any]:
-        return {"bindings": store.list_bindings(dataset_name=datasetName, profile_id=profileId)}
+        bindings = await asyncio.to_thread(store.list_bindings, dataset_name=datasetName, profile_id=profileId)
+        return {"bindings": bindings}
 
     @router.post("/bindings", status_code=201)
     async def create_binding(req: DatasetBindingUpsertRequest) -> dict[str, Any]:
@@ -705,13 +731,19 @@ def create_product_intel_router(
         return {"deleted": binding_id}
 
     @router.get("/jobs")
-    async def list_jobs(profileId: str | None = None, limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
-        return {"jobs": store.list_jobs(profile_id=profileId, limit=limit)}
+    async def list_jobs(
+        profileId: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+        includeHeavy: bool = False,
+    ) -> dict[str, Any]:
+        jobs = await asyncio.to_thread(store.list_jobs, profile_id=profileId, limit=limit, compact=not includeHeavy)
+        return {"jobs": jobs}
 
     @router.get("/jobs/{job_id}")
     async def get_job(job_id: str) -> dict[str, Any]:
         try:
-            return job_details(store.get_job(job_id))
+            job = await asyncio.to_thread(store.get_job, job_id)
+            return job_details(job)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "找不到指定任务。"}) from exc
 
