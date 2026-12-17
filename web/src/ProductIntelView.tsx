@@ -20,6 +20,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ScanSearch,
   Search,
   Settings2,
   Sparkles,
@@ -33,6 +34,7 @@ import { StudioButton } from "@/components/ui/StudioButton";
 import { StudioPagination } from "@/components/ui/StudioPagination";
 import { StudioSelect } from "@/components/ui/StudioSelect";
 import { DesktopPageHeading } from "./DesktopPageHeading";
+import { ProductIntelParsedItemsView } from "./ProductIntelParsedItemsView";
 import { ProductIntelReviewView } from "./ProductIntelReviewView";
 import { useReviewSession } from "./useReviewSession";
 import { reviewPath, useReviewRequest } from "./productIntelReviewApi";
@@ -88,7 +90,7 @@ import type {
   PiValueType,
 } from "./productIntelTypes";
 
-type PiSubTab = "profiles" | "groups" | "review" | "discoveries" | "debug";
+type PiSubTab = "profiles" | "items" | "groups" | "review" | "discoveries" | "debug";
 
 const VALUE_TYPE_LABELS: Record<PiValueType, string> = {
   text: "文本",
@@ -828,6 +830,7 @@ export function ProductIntelView({
 
   const review = useReviewSession(selectedProfile?.id ?? "", subTab === "review", selectedProfile?.maintenanceJobId, fetchProfiles);
   const [progressRequest, setProgressRequest] = useState(0);
+  const [parsedItemsRefreshKey, setParsedItemsRefreshKey] = useState(0);
   const tabsRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const revealTab = () => {
@@ -954,6 +957,7 @@ export function ProductIntelView({
     try {
       await fetchProfiles();
       await fetchDebugPanelData();
+      setParsedItemsRefreshKey((n) => n + 1);
     } catch (err) {
       onNotice({ state: "error", title: err instanceof Error ? err.message : "加载属性中心失败" });
     } finally {
@@ -978,6 +982,7 @@ export function ProductIntelView({
       void fetchProfiles();
       const pid = selectedProfile?.id ?? "";
       if (pid && subTab !== "review") void fetchProfileTree(pid);
+      if (subTab === "items") setParsedItemsRefreshKey((n) => n + 1);
       if (subTab === "groups" && !locked) void fetchGroups(pid);
       if (subTab === "discoveries") void fetchDiscoveries(pid);
       if (subTab === "debug") void fetchDebugPanelData();
@@ -2542,6 +2547,9 @@ export function ProductIntelView({
             if (subTab === "review") {
               review.refresh();
               void fetchProfiles().catch(error => onNotice({ state: "error", title: error.message }));
+            } else if (subTab === "items") {
+              setParsedItemsRefreshKey((n) => n + 1);
+              void fetchProfiles().catch(error => onNotice({ state: "error", title: error.message }));
             } else void refreshAll();
           }}>
             <RefreshCw size={14} className={loading ? "animate-spin" : undefined} aria-hidden="true" />
@@ -2585,9 +2593,10 @@ export function ProductIntelView({
             <button
               type="button"
               className="cf-task-stat cf-task-stat-btn"
+              data-active={subTab === "items" || undefined}
               data-tone={selectedProfile.stats.itemCount > 0 ? "default" : "muted"}
-              aria-pressed={false}
-              onClick={() => setSubTab("review")}
+              aria-pressed={subTab === "items"}
+              onClick={() => setSubTab("items")}
             >
               <span className="cf-task-stat-label">
                 <span className="cf-task-stat-dot" data-tone={selectedProfile.activeReleaseId ? "success" : "idle"} aria-hidden="true" />
@@ -2633,6 +2642,7 @@ export function ProductIntelView({
         {(
           [
             { id: "profiles", label: "方案与字段", Icon: Layers },
+            { id: "items", label: "解析结果", Icon: ScanSearch },
             { id: "groups", label: "属性组与别名", Icon: Tag },
             { id: "review", label: "批量审核与发布", Icon: ClipboardCheck },
             ...(hideDiscoveriesTab
@@ -2679,7 +2689,22 @@ export function ProductIntelView({
             ? <ProductIntelReviewView key={selectedProfile.id} profileId={selectedProfile.id}
                 session={review} onNotice={onNotice} progressRequest={progressRequest} activeReleaseId={activeId} />
             : <div className="pi-empty-state">请先新建方案</div>)}
-          <fieldset className="pi-legacy-content" disabled={locked} hidden={subTab === "review"}>
+          {subTab === "items" && (selectedProfile
+            ? <ProductIntelParsedItemsView
+                profileId={selectedProfile.id}
+                refreshSignal={parsedItemsRefreshKey}
+                copiedKey={copiedKey}
+                onCopy={handleCopyText}
+                onNotice={onNotice}
+                onOpenInGroups={(targetAttrCode, query) => {
+                  setGroupAttrFilter(targetAttrCode || "all");
+                  setGroupStatusFilter("all");
+                  setGroupQuery(query);
+                  setSubTab("groups");
+                }}
+              />
+            : <div className="pi-empty-state">请先新建方案</div>)}
+          <fieldset className="pi-legacy-content" disabled={locked} hidden={subTab === "review" || subTab === "items"}>
           {/* ============================================================
               TAB 1: PROFILES & RECURSIVE ROUTING TREE ATTRIBUTES
              ============================================================ */}

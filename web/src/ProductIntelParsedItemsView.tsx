@@ -1,0 +1,1438 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Image as ImageIcon,
+  Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  RotateCcw,
+  Scan,
+  Search,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
+import { ProductIntelDecisionPath } from "./ProductIntelDecisionPath";
+import { ProductIntelVisualCanvas } from "./ProductIntelVisualCanvas";
+import {
+  fetchParsedItemAttrValues,
+  fetchParsedItemDetail,
+  fetchParsedItemsFacets,
+  fetchParsedItemsList,
+  type ParsedAttrSourceFilter,
+  type ParsedItemAttrFacet,
+  type ParsedItemAttrValueOption,
+  type ParsedItemDetail,
+  type ParsedItemMatrixRow,
+  type ParsedItemSummary,
+  type ParsedItemVisualSlot,
+  type ParsedItemsFacets,
+  type ParsedOovFilter,
+  type ParsedStatusFilter,
+  type ParsedVisualFilter,
+} from "./productIntelParsedItemsTypes";
+import type { OperationNotice } from "./DesktopNotice";
+
+const PAGE_SIZE = 30;
+
+const VISUAL_FILTER_OPTIONS: Array<{ value: ParsedVisualFilter; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "triggered", label: "看图提取" },
+  { value: "adopted", label: "看图采纳" },
+  { value: "abstained", label: "看图弃权" },
+  { value: "route_image", label: "看图路由" },
+];
+
+const ATTR_SOURCE_OPTIONS: Array<{ value: ParsedAttrSourceFilter; label: string }> = [
+  { value: "all", label: "全部来源" },
+  { value: "structured", label: "源列直读" },
+  { value: "text", label: "文本抽取" },
+  { value: "image", label: "看图补全" },
+  { value: "derived", label: "属性派生" },
+  { value: "oov", label: "待审原词" },
+];
+
+const OOV_FILTER_OPTIONS: Array<{ value: ParsedOovFilter; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "has_oov", label: "含待审词" },
+  { value: "no_oov", label: "无待审词" },
+];
+
+const STATUS_FILTER_OPTIONS: Array<{ value: ParsedStatusFilter; label: string }> = [
+  { value: "all", label: "全部状态" },
+  { value: "completed", label: "解析成功" },
+  { value: "failed", label: "解析失败" },
+  { value: "last_failed", label: "重试失败" },
+];
+
+function formatCount(n: number): string {
+  return Number.isFinite(n) ? n.toLocaleString("zh-CN") : "0";
+}
+
+function isRowVisualAbstained(row: ParsedItemMatrixRow): boolean {
+  return row.decisionPath.extractNode.mode === "llm_9b_visual_abstained";
+}
+
+function isRowActionable(row: ParsedItemMatrixRow): boolean {
+  if (row.finalStatus === "ok") return true;
+  if (row.finalStatus === "pending_oov") return true;
+  if (row.finalStatus === "unverifiable") return true;
+  if (row.finalStatus === "failed") return true;
+  if (isRowVisualAbstained(row)) return true;
+  if (row.visualBox !== null) return true;
+  return false;
+}
+
+function pickDefaultAttrCode(detail: ParsedItemDetail): string | null {
+  const rows = detail.attributeMatrix;
+  if (!rows.length) return null;
+  const visualAdopted = rows.find((r) => !r.isRoute && r.source === "image" && r.finalStatus === "ok");
+  if (visualAdopted) return visualAdopted.code;
+  const oovRow = rows.find((r) => !r.isRoute && r.finalStatus === "pending_oov");
+  if (oovRow) return oovRow.code;
+  const rewrittenRow = rows.find((r) => !r.isRoute && r.isRewritten);
+  if (rewrittenRow) return rewrittenRow.code;
+  const visualAbstained = rows.find((r) => !r.isRoute && isRowVisualAbstained(r));
+  if (visualAbstained) return visualAbstained.code;
+  const firstOk = rows.find((r) => !r.isRoute && r.finalStatus === "ok");
+  if (firstOk) return firstOk.code;
+  return rows[0].code;
+}
+
+function ItemThumb({ url, imageCount }: { url: string | null; imageCount: number }) {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [url]);
+
+  return (
+    <div className="pi-item-thumb">
+      {url && !failed ? (
+        <img
+          src={url}
+          alt=""
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          onError={() => setFailed(true)}
+        />
+      ) : (
+        <ImageIcon size={16} aria-hidden="true" className="pi-item-thumb-icon" />
+      )}
+      {imageCount > 1 && <span className="pi-item-thumb-cnt tabular-nums">{imageCount}</span>}
+    </div>
+  );
+}
+
+interface AttrFilterComboboxProps {
+  attributes: ParsedItemAttrFacet[];
+  selectedCode: string;
+  onSelect: (code: string) => void;
+}
+
+function AttrFilterCombobox({ attributes, selectedCode, onSelect }: AttrFilterComboboxProps) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const rootRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const selectedAttr = useMemo(
+    () => attributes.find((a) => a.code === selectedCode) ?? null,
+    [attributes, selectedCode],
+  );
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return attributes;
+    return attributes.filter((a) => {
+      if (a.label.toLowerCase().includes(q)) return true;
+      if (a.code.toLowerCase().includes(q)) return true;
+      return a.branches.some((b) => b.toLowerCase().includes(q));
+    });
+  }, [attributes, search]);
+
+  useEffect(() => {
+    if (!open) return;
+    const raf = window.requestAnimationFrame(() => inputRef.current?.focus());
+    const onMouseDown = (e: MouseEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div ref={rootRef} className="pi-combo-wrap">
+      <div className={`pi-combo-trigger-shell ${selectedAttr ? "is-active" : ""} ${open ? "is-open" : ""}`}>
+        <button
+          type="button"
+          className="pi-combo-trigger"
+          data-testid="pi-filter-attr-trigger"
+          aria-label="筛选属性"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className="pi-combo-label-prefix">属性</span>
+          <span className="pi-combo-value">{selectedAttr ? selectedAttr.label : "全部"}</span>
+          <ChevronDown size={13} aria-hidden="true" className="pi-combo-caret" />
+        </button>
+        {selectedAttr && (
+          <button
+            type="button"
+            className="pi-combo-clear"
+            aria-label="清除属性筛选"
+            title="清除属性筛选"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelect("");
+              setSearch("");
+              setOpen(false);
+            }}
+          >
+            <X size={11} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      {open && (
+        <div className="pi-combo-popover" data-testid="pi-filter-attr-popover">
+          <div className="pi-combo-search">
+            <Search size={13} aria-hidden="true" />
+            <input
+              ref={inputRef}
+              type="text"
+              aria-label="搜索属性"
+              placeholder="搜索属性名或编码..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {search && (
+              <button type="button" className="pi-combo-search-clear" aria-label="清空" onClick={() => setSearch("")}>
+                <X size={11} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <div className="pi-combo-list" role="listbox" aria-label="可选属性列表">
+            {filtered.length === 0 ? (
+              <div className="pi-combo-empty">无匹配属性</div>
+            ) : (
+              filtered.map((a) => {
+                const isSelected = a.code === selectedCode;
+                const branchHint = a.branches.length > 0 && a.branches[0] !== "共用"
+                  ? a.branches.slice(0, 2).join(" · ")
+                  : "";
+                return (
+                  <button
+                    key={a.code}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`pi-combo-option ${isSelected ? "is-selected" : ""}`}
+                    data-attr-code={a.code}
+                    onClick={() => {
+                      onSelect(a.code);
+                      setSearch("");
+                      setOpen(false);
+                    }}
+                  >
+                    <div className="pi-combo-opt-main">
+                      <span className="pi-combo-opt-name">{a.label}</span>
+                      <code className="pi-combo-opt-code">{a.code}</code>
+                      {branchHint && <span className="pi-combo-opt-branch">{branchHint}</span>}
+                    </div>
+                    <span className="pi-combo-opt-count tabular-nums">{formatCount(a.hitCount)}</span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface AttrValueFilterComboboxProps {
+  profileId: string;
+  attrCode: string;
+  selectedOption: ParsedItemAttrValueOption | null;
+  onSelect: (opt: ParsedItemAttrValueOption | null) => void;
+}
+
+function AttrValueFilterCombobox({
+  profileId,
+  attrCode,
+  selectedOption,
+  onSelect,
+}: AttrValueFilterComboboxProps) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [options, setOptions] = useState<ParsedItemAttrValueOption[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const seqRef = useRef(0);
+
+  const disabled = !attrCode;
+
+  useEffect(() => {
+    setOpen(false);
+    setSearch("");
+    setDebouncedSearch("");
+    setOptions([]);
+    setTotal(0);
+  }, [attrCode, profileId]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 200);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    if (!open || !profileId || !attrCode) return;
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    const seq = ++seqRef.current;
+    setLoading(true);
+    fetchParsedItemAttrValues(
+      {
+        profileId,
+        attrCode,
+        q: debouncedSearch,
+        status: "all",
+        limit: 60,
+        offset: 0,
+      },
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (seq !== seqRef.current) return;
+        setOptions(res.values || []);
+        setTotal(res.total || 0);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (seq !== seqRef.current) return;
+        setOptions([]);
+        setTotal(0);
+      })
+      .finally(() => {
+        if (seq === seqRef.current) setLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [open, profileId, attrCode, debouncedSearch]);
+
+  useEffect(() => {
+    if (!open) return;
+    const raf = window.requestAnimationFrame(() => inputRef.current?.focus());
+    const onMouseDown = (e: MouseEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div ref={rootRef} className="pi-combo-wrap">
+      <div
+        className={`pi-combo-trigger-shell ${selectedOption ? "is-active" : ""} ${open ? "is-open" : ""} ${disabled ? "is-disabled" : ""}`}
+      >
+        <button
+          type="button"
+          className="pi-combo-trigger"
+          data-testid="pi-filter-value-trigger"
+          aria-label="筛选标准值"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          disabled={disabled}
+          onClick={() => {
+            if (!disabled) setOpen((v) => !v);
+          }}
+        >
+          <span className="pi-combo-label-prefix">标准值</span>
+          <span className="pi-combo-value">
+            {disabled ? "先选属性" : selectedOption ? selectedOption.canonicalName : "全部"}
+          </span>
+          <ChevronDown size={13} aria-hidden="true" className="pi-combo-caret" />
+        </button>
+        {selectedOption && !disabled && (
+          <button
+            type="button"
+            className="pi-combo-clear"
+            aria-label="清除标准值筛选"
+            title="清除标准值筛选"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelect(null);
+              setSearch("");
+              setOpen(false);
+            }}
+          >
+            <X size={11} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      {open && !disabled && (
+        <div className="pi-combo-popover is-wide" data-testid="pi-filter-value-popover">
+          <div className="pi-combo-search">
+            <Search size={13} aria-hidden="true" />
+            <input
+              ref={inputRef}
+              type="text"
+              aria-label="搜索标准值"
+              placeholder="搜索标准名、原始别名或编码..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {loading || search.trim() !== debouncedSearch ? (
+              <Loader2 size={12} className="desktop-studio-spin" aria-hidden="true" />
+            ) : (
+              search && (
+                <button type="button" className="pi-combo-search-clear" aria-label="清空" onClick={() => setSearch("")}>
+                  <X size={11} aria-hidden="true" />
+                </button>
+              )
+            )}
+          </div>
+          <div className="pi-combo-list" role="listbox" aria-label="可选标准值列表">
+            {loading && options.length === 0 ? (
+              <div className="pi-combo-empty">检索中...</div>
+            ) : options.length === 0 ? (
+              <div className="pi-combo-empty">无匹配标准值</div>
+            ) : (
+              options.map((opt) => {
+                const isSelected = selectedOption?.groupId === opt.groupId;
+                const showAlias = Boolean(opt.matchedAlias && opt.matchedAlias !== opt.canonicalName);
+                return (
+                  <button
+                    key={opt.groupId}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`pi-combo-option is-multiline ${isSelected ? "is-selected" : ""}`}
+                    data-group-id={opt.groupId}
+                    onClick={() => {
+                      onSelect(opt);
+                      setOpen(false);
+                    }}
+                  >
+                    <div className="pi-combo-opt-col">
+                      <div className="pi-combo-opt-main">
+                        <span className="pi-combo-opt-name">{opt.canonicalName}</span>
+                        {opt.status === "pending" && <span className="pi-chip-mini is-warn">待审</span>}
+                      </div>
+                      {(opt.scopeLabel || showAlias) && (
+                        <div className="pi-combo-opt-sub">
+                          {opt.scopeLabel && <span className="pi-combo-scope">{opt.scopeLabel}</span>}
+                          {showAlias && <span className="pi-combo-alias">别名: {opt.matchedAlias}</span>}
+                        </div>
+                      )}
+                    </div>
+                    <span className="pi-combo-opt-count tabular-nums">{formatCount(opt.hitCount)}</span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+          {total > options.length && (
+            <div className="pi-combo-footer tabular-nums">
+              已显示 {options.length} / {formatCount(total)}，继续输入缩小范围
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export interface ProductIntelParsedItemsViewProps {
+  profileId: string;
+  refreshSignal: number;
+  copiedKey: string | null;
+  onCopy: (key: string, text: string, label?: string) => void;
+  onNotice: (notice: OperationNotice) => void;
+  onOpenInGroups?: (attrCode: string, query: string) => void;
+}
+
+export function ProductIntelParsedItemsView({
+  profileId,
+  refreshSignal,
+  copiedKey,
+  onCopy,
+  onNotice,
+  onOpenInGroups,
+}: ProductIntelParsedItemsViewProps) {
+  // Filters
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [category, setCategory] = useState("all");
+  const [attrCode, setAttrCode] = useState("");
+  const [selectedGroup, setSelectedGroup] = useState<ParsedItemAttrValueOption | null>(null);
+  const [visualFilter, setVisualFilter] = useState<ParsedVisualFilter>("all");
+  const [datasetName, setDatasetName] = useState("all");
+  const [attrSource, setAttrSource] = useState<ParsedAttrSourceFilter>("all");
+  const [oovFilter, setOovFilter] = useState<ParsedOovFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<ParsedStatusFilter>("all");
+  const [page, setPage] = useState(1);
+  const [advOpen, setAdvOpen] = useState(false);
+
+  // Data state
+  const [facets, setFacets] = useState<ParsedItemsFacets | null>(null);
+  const [items, setItems] = useState<ParsedItemSummary[]>([]);
+  const [totalItems, setTotalItems] = useState(0);
+  const [listLoading, setListLoading] = useState(true);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ParsedItemDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+
+  // Workbench UI state
+  const [listCollapsed, setListCollapsed] = useState(false);
+  const [selectedAttrCode, setSelectedAttrCode] = useState<string | null>(null);
+  const [hoveredAttrCode, setHoveredAttrCode] = useState<string | null>(null);
+  const [showAllAttrs, setShowAllAttrs] = useState(false);
+
+  const advRef = useRef<HTMLDivElement>(null);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const listSeqRef = useRef(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const detailSeqRef = useRef(0);
+  const facetsAbortRef = useRef<AbortController | null>(null);
+  const rowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  // Reset filters when profile switches
+  useEffect(() => {
+    setSearchInput("");
+    setDebouncedQuery("");
+    setCategory("all");
+    setAttrCode("");
+    setSelectedGroup(null);
+    setVisualFilter("all");
+    setDatasetName("all");
+    setAttrSource("all");
+    setOovFilter("all");
+    setStatusFilter("all");
+    setPage(1);
+    setSelectedItemId(null);
+    setDetail(null);
+    setSelectedAttrCode(null);
+    setHoveredAttrCode(null);
+  }, [profileId]);
+
+  // Debounce keyword search (250ms)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchInput.trim());
+      setPage(1);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  // Close Advanced popover on outside click / Escape
+  useEffect(() => {
+    if (!advOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (!advRef.current?.contains(e.target as Node)) setAdvOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setAdvOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [advOpen]);
+
+  // Fetch facets
+  useEffect(() => {
+    if (!profileId) {
+      setFacets(null);
+      return;
+    }
+    facetsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    facetsAbortRef.current = ctrl;
+    fetchParsedItemsFacets(profileId, ctrl.signal)
+      .then((res) => setFacets(res))
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        onNotice({ state: "error", title: err instanceof Error ? err.message : "加载筛选维度失败" });
+      });
+    return () => ctrl.abort();
+  }, [profileId, refreshSignal, onNotice]);
+
+  // Fetch paginated list
+  useEffect(() => {
+    if (!profileId) {
+      setItems([]);
+      setTotalItems(0);
+      setListLoading(false);
+      return;
+    }
+    listAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    listAbortRef.current = ctrl;
+    const seq = ++listSeqRef.current;
+    setListLoading(true);
+    fetchParsedItemsList(
+      {
+        profileId,
+        datasetName,
+        category,
+        status: statusFilter,
+        visualFilter,
+        oovFilter,
+        attrCode: attrCode || undefined,
+        groupId: selectedGroup?.groupId || undefined,
+        attrSource: attrCode ? attrSource : "all",
+        q: debouncedQuery || undefined,
+        limit: PAGE_SIZE,
+        offset: (page - 1) * PAGE_SIZE,
+      },
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (seq !== listSeqRef.current) return;
+        const nextItems = res.items || [];
+        setItems(nextItems);
+        setTotalItems(res.total || 0);
+        setSelectedItemId((prev) => {
+          if (prev && nextItems.some((it) => it.id === prev)) return prev;
+          return nextItems[0]?.id ?? null;
+        });
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (seq !== listSeqRef.current) return;
+        onNotice({ state: "error", title: err instanceof Error ? err.message : "加载解析结果失败" });
+      })
+      .finally(() => {
+        if (seq === listSeqRef.current) setListLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [
+    profileId,
+    datasetName,
+    category,
+    statusFilter,
+    visualFilter,
+    oovFilter,
+    attrCode,
+    selectedGroup?.groupId,
+    attrSource,
+    debouncedQuery,
+    page,
+    refreshSignal,
+    onNotice,
+  ]);
+
+  // Fetch selected item detail (anti-race AbortController + seq)
+  useEffect(() => {
+    detailAbortRef.current?.abort();
+    if (!selectedItemId) {
+      setDetail(null);
+      setDetailError(null);
+      setDetailLoading(false);
+      setSelectedAttrCode(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    detailAbortRef.current = ctrl;
+    const seq = ++detailSeqRef.current;
+    setDetailLoading(true);
+    setDetailError(null);
+    fetchParsedItemDetail(selectedItemId, ctrl.signal)
+      .then((res) => {
+        if (seq !== detailSeqRef.current) return;
+        setDetail(res);
+        setSelectedAttrCode(pickDefaultAttrCode(res));
+        setHoveredAttrCode(null);
+        setShowAllAttrs(false);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (seq !== detailSeqRef.current) return;
+        setDetailError(err instanceof Error ? err.message : "加载商品详情失败");
+      })
+      .finally(() => {
+        if (seq === detailSeqRef.current) setDetailLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [selectedItemId, refreshSignal]);
+
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      facetsAbortRef.current?.abort();
+      listAbortRef.current?.abort();
+      detailAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Keyboard ArrowUp / ArrowDown navigation
+  useEffect(() => {
+    if (items.length === 0) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"], .pi-combo-popover, .pi-adv-popover, .arco-select-popup')) {
+        return;
+      }
+      const curIdx = items.findIndex((it) => it.id === selectedItemId);
+      const nextIdx =
+        event.key === "ArrowDown"
+          ? curIdx < 0
+            ? 0
+            : Math.min(items.length - 1, curIdx + 1)
+          : curIdx <= 0
+            ? 0
+            : curIdx - 1;
+      const nextItem = items[nextIdx];
+      if (!nextItem || nextItem.id === selectedItemId) return;
+      event.preventDefault();
+      setSelectedItemId(nextItem.id);
+      const rowEl = rowRefs.current.get(nextItem.id);
+      rowEl?.scrollIntoView({ block: "nearest" });
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [items, selectedItemId]);
+
+  const advancedActiveCount = useMemo(() => {
+    let count = 0;
+    if (datasetName !== "all") count += 1;
+    if (attrCode && attrSource !== "all") count += 1;
+    if (oovFilter !== "all") count += 1;
+    if (statusFilter !== "all") count += 1;
+    return count;
+  }, [datasetName, attrCode, attrSource, oovFilter, statusFilter]);
+
+  const hasActiveFilters = useMemo(() => {
+    return Boolean(
+      searchInput.trim() ||
+        category !== "all" ||
+        attrCode ||
+        selectedGroup ||
+        visualFilter !== "all" ||
+        advancedActiveCount > 0,
+    );
+  }, [searchInput, category, attrCode, selectedGroup, visualFilter, advancedActiveCount]);
+
+  const handleResetFilters = useCallback(() => {
+    setSearchInput("");
+    setDebouncedQuery("");
+    setCategory("all");
+    setAttrCode("");
+    setSelectedGroup(null);
+    setVisualFilter("all");
+    setDatasetName("all");
+    setAttrSource("all");
+    setOovFilter("all");
+    setStatusFilter("all");
+    setPage(1);
+    setAdvOpen(false);
+  }, []);
+
+  const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
+
+  const visualSlotByCode = useMemo(() => {
+    const map = new Map<string, ParsedItemVisualSlot>();
+    if (!detail) return map;
+    for (const s of detail.visualCanvas.slots) {
+      map.set(s.attrCode, s);
+    }
+    return map;
+  }, [detail]);
+
+  const actionableRows = useMemo(
+    () => (detail ? detail.attributeMatrix.filter(isRowActionable) : []),
+    [detail],
+  );
+  const emptyRowCount = detail ? Math.max(0, detail.attributeMatrix.length - actionableRows.length) : 0;
+  const displayedMatrixRows = useMemo(() => {
+    if (!detail) return [];
+    if (showAllAttrs || actionableRows.length === 0) return detail.attributeMatrix;
+    return actionableRows;
+  }, [detail, showAllAttrs, actionableRows]);
+
+  const selectedAttr = useMemo(() => {
+    if (!detail) return null;
+    return (
+      detail.attributeMatrix.find((r) => r.code === selectedAttrCode) ??
+      detail.attributeMatrix[0] ??
+      null
+    );
+  }, [detail, selectedAttrCode]);
+
+  const handleSelectAttrFromCanvasOrMatrix = useCallback((code: string) => {
+    setSelectedAttrCode(code);
+    setShowAllAttrs((prev) => {
+      if (prev || !detail) return prev;
+      const row = detail.attributeMatrix.find((r) => r.code === code);
+      if (row && !isRowActionable(row)) return true;
+      return prev;
+    });
+  }, [detail]);
+
+  if (!profileId) {
+    return <div className="pi-empty-state">请先选择属性方案</div>;
+  }
+
+  return (
+    <div className="pi-parsed-root" data-testid="pi-parsed-items-view">
+      {/* Single-row high-density filter bar */}
+      <div className="pi-parsed-filterbar" role="search" aria-label="筛选解析商品">
+        <div className="pi-parsed-search-box">
+          <Search size={14} aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="搜索解析商品"
+            placeholder="搜索标题、记录号或属性值..."
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+          />
+          {searchInput && (
+            <button
+              type="button"
+              className="pi-combo-search-clear"
+              aria-label="清空搜索"
+              onClick={() => {
+                setSearchInput("");
+                setDebouncedQuery("");
+                setPage(1);
+              }}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        <label className="pi-inline-select-wrap">
+          <span className="pi-inline-select-prefix">品类</span>
+          <select
+            aria-label="按品类筛选"
+            className="pi-inline-select"
+            value={category}
+            onChange={(e) => {
+              setCategory(e.target.value);
+              setPage(1);
+            }}
+          >
+            <option value="all">全部品类</option>
+            {(facets?.categories || []).map((c) => (
+              <option key={c.value} value={c.value}>
+                {c.value} ({formatCount(c.count)})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <AttrFilterCombobox
+          attributes={facets?.attributes || []}
+          selectedCode={attrCode}
+          onSelect={(nextCode) => {
+            setAttrCode(nextCode);
+            setSelectedGroup(null);
+            if (!nextCode) setAttrSource("all");
+            setPage(1);
+          }}
+        />
+
+        <AttrValueFilterCombobox
+          profileId={profileId}
+          attrCode={attrCode}
+          selectedOption={selectedGroup}
+          onSelect={(opt) => {
+            setSelectedGroup(opt);
+            setPage(1);
+          }}
+        />
+
+        <div className="pi-vis-segment" role="group" aria-label="看图筛选" data-testid="pi-filter-visual-segment">
+          {VISUAL_FILTER_OPTIONS.map((opt) => {
+            const active = visualFilter === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                className={`pi-vis-seg-btn ${active ? "is-active" : ""}`}
+                aria-pressed={active}
+                onClick={() => {
+                  setVisualFilter(opt.value);
+                  setPage(1);
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div ref={advRef} className="pi-adv-wrap">
+          <button
+            type="button"
+            className={`pi-adv-trigger ${advancedActiveCount > 0 ? "is-active" : ""} ${advOpen ? "is-open" : ""}`}
+            data-testid="pi-filter-advanced-trigger"
+            aria-label="高级筛选"
+            aria-expanded={advOpen}
+            onClick={() => setAdvOpen((v) => !v)}
+          >
+            <SlidersHorizontal size={13} aria-hidden="true" />
+            <span>高级</span>
+            {advancedActiveCount > 0 && (
+              <span className="pi-filter-badge tabular-nums" data-testid="pi-filter-advanced-count">
+                {advancedActiveCount}
+              </span>
+            )}
+          </button>
+
+          {advOpen && (
+            <div className="pi-adv-popover" data-testid="pi-filter-advanced-popover">
+              <div className="pi-adv-grid">
+                <label className="pi-adv-field">
+                  <span>数据集</span>
+                  <select
+                    aria-label="按数据集筛选"
+                    value={datasetName}
+                    onChange={(e) => {
+                      setDatasetName(e.target.value);
+                      setPage(1);
+                    }}
+                  >
+                    <option value="all">全部数据集</option>
+                    {(facets?.datasets || []).map((d) => (
+                      <option key={d.value} value={d.value}>
+                        {d.value} ({formatCount(d.count)})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="pi-adv-field">
+                  <span>
+                    取值来源
+                    {!attrCode && <em className="pi-adv-hint">选属性后生效</em>}
+                  </span>
+                  <select
+                    aria-label="按取值来源筛选"
+                    disabled={!attrCode}
+                    value={attrCode ? attrSource : "all"}
+                    onChange={(e) => {
+                      setAttrSource(e.target.value as ParsedAttrSourceFilter);
+                      setPage(1);
+                    }}
+                  >
+                    {ATTR_SOURCE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="pi-adv-field">
+                  <span>待审词</span>
+                  <select
+                    aria-label="按待审词筛选"
+                    value={oovFilter}
+                    onChange={(e) => {
+                      setOovFilter(e.target.value as ParsedOovFilter);
+                      setPage(1);
+                    }}
+                  >
+                    {OOV_FILTER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="pi-adv-field">
+                  <span>执行状态</span>
+                  <select
+                    aria-label="按执行状态筛选"
+                    value={statusFilter}
+                    onChange={(e) => {
+                      setStatusFilter(e.target.value as ParsedStatusFilter);
+                      setPage(1);
+                    }}
+                  >
+                    {STATUS_FILTER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {hasActiveFilters && (
+          <button
+            type="button"
+            className="pi-filter-reset-btn"
+            data-testid="pi-filter-reset-btn"
+            onClick={handleResetFilters}
+          >
+            <RotateCcw size={12} aria-hidden="true" />
+            <span>重置</span>
+          </button>
+        )}
+      </div>
+
+      {/* Main Master-Detail Split Workbench */}
+      <div className={`pi-parsed-workbench ${listCollapsed ? "is-list-collapsed" : ""}`}>
+        {/* Left High-Density Item List */}
+        {!listCollapsed && (
+          <aside className="pi-parsed-list-pane" aria-label="解析商品列表">
+            <header className="pi-list-pane-head">
+              <div className="pi-list-pane-count tabular-nums">
+                <span>共 {formatCount(totalItems)} 条</span>
+                {listLoading && <Loader2 size={12} className="desktop-studio-spin" aria-hidden="true" />}
+              </div>
+              <span className="pi-list-kbd-hint" title="键盘上下键快速切换商品">
+                <kbd>↑</kbd>
+                <kbd>↓</kbd>
+              </span>
+            </header>
+
+            <div
+              className="pi-list-scroll"
+              role="listbox"
+              aria-label="解析商品列表"
+              data-testid="pi-parsed-items-list"
+            >
+              {!listLoading && items.length === 0 ? (
+                <div className="pi-parsed-empty">
+                  <p>暂无匹配商品</p>
+                  {hasActiveFilters && (
+                    <button type="button" className="pi-filter-reset-btn" onClick={handleResetFilters}>
+                      <RotateCcw size={12} aria-hidden="true" />
+                      <span>清空筛选</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                items.map((item) => {
+                  const isSelected = item.id === selectedItemId;
+                  const isFailed = item.status === "failed";
+                  const routeBadge =
+                    item.routeMethod === "4b_image" || item.calls.calls4bImage > 0
+                      ? "4B看图"
+                      : item.calls.calls4b > 0
+                        ? "4B"
+                        : item.routeMethod === "cpu"
+                          ? "CPU"
+                          : null;
+                  return (
+                    <button
+                      key={item.id}
+                      ref={(el) => {
+                        if (el) rowRefs.current.set(item.id, el);
+                        else rowRefs.current.delete(item.id);
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={`pi-item-row ${isSelected ? "is-selected" : ""} ${isFailed ? "is-failed" : ""}`}
+                      data-testid={`pi-parsed-item-row-${item.id}`}
+                      data-item-id={item.id}
+                      onClick={() => setSelectedItemId(item.id)}
+                    >
+                      <ItemThumb url={item.thumbnailUrl} imageCount={item.imageCount} />
+                      <div className="pi-item-row-main">
+                        <div className="pi-item-row-top">
+                          <span className="pi-item-title" title={item.title}>
+                            {item.title}
+                          </span>
+                          {isFailed ? (
+                            <span className="pi-chip-mini is-danger">失败</span>
+                          ) : item.stats.oovCount > 0 ? (
+                            <span className="pi-chip-mini is-warn tabular-nums">待审 {item.stats.oovCount}</span>
+                          ) : null}
+                        </div>
+
+                        <div className="pi-item-row-meta">
+                          <span className="pi-item-record" title={item.itemKey || undefined}>
+                            {[item.sourceDataset, item.sourceRecordId].filter(Boolean).join(" · ") || item.id}
+                          </span>
+                          <div className="pi-item-calls">
+                            {routeBadge && (
+                              <span
+                                className={`pi-call-tag ${routeBadge === "4B看图" ? "is-accent" : ""}`}
+                              >
+                                {routeBadge}
+                              </span>
+                            )}
+                            {item.calls.calls9bText > 0 && <span className="pi-call-tag">9B</span>}
+                            {(item.calls.calls9bVisual > 0 || item.imageTriggered) && (
+                              <span className="pi-call-tag is-visual">看图</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="pi-item-row-chips">
+                          {item.routedCategory && item.routedCategory !== "FAILED" && (
+                            <span className="pi-item-cat-pill">{item.routedCategory}</span>
+                          )}
+                          {item.coreAttributes.slice(0, 3).map((attr) => (
+                            <span
+                              key={attr.code}
+                              className={`pi-item-attr-chip ${attr.source === "image" ? "is-visual" : ""} ${attr.rewritten ? "is-rewritten" : ""}`}
+                              title={`${attr.label}: ${attr.canonicalValue}${attr.rewritten ? ` (原词: ${attr.rawValue})` : ""}`}
+                            >
+                              {attr.source === "image" && <Scan size={10} aria-hidden="true" />}
+                              <span>{attr.canonicalValue}</span>
+                            </span>
+                          ))}
+                          {item.visualSummary.abstainedSlots.length > 0 && item.visualSummary.acceptedSlots.length === 0 && (
+                            <span className="pi-chip-mini is-warn">看图弃权</span>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            {totalItems > PAGE_SIZE && (
+              <footer className="pi-list-pager">
+                <button
+                  type="button"
+                  className="pi-pager-btn"
+                  aria-label="上一页"
+                  disabled={page <= 1 || listLoading}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  <ChevronLeft size={14} aria-hidden="true" />
+                </button>
+                <span className="pi-pager-info tabular-nums">
+                  {page} / {totalPages} 页
+                </span>
+                <button
+                  type="button"
+                  className="pi-pager-btn"
+                  aria-label="下一页"
+                  disabled={page >= totalPages || listLoading}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                >
+                  <ChevronRight size={14} aria-hidden="true" />
+                </button>
+              </footer>
+            )}
+          </aside>
+        )}
+
+        {/* Right Single-Item Immersive Workbench */}
+        <main className="pi-parsed-detail-pane" data-testid="pi-parsed-detail-pane" aria-label="单商品解析工作台">
+          {!selectedItemId && !listLoading ? (
+            <div className="pi-parsed-empty-detail">
+              <p>选择左侧商品查看完整解析链路</p>
+            </div>
+          ) : detailError ? (
+            <div className="pi-parsed-empty-detail is-error">
+              <AlertTriangle size={18} aria-hidden="true" />
+              <p>{detailError}</p>
+            </div>
+          ) : !detail ? (
+            <div className="pi-parsed-empty-detail">
+              <Loader2 size={18} className="desktop-studio-spin" aria-hidden="true" />
+              <span>加载商品解析详情...</span>
+            </div>
+          ) : (
+            <div className={`pi-detail-scroll ${detailLoading ? "is-refreshing" : ""}`}>
+              {/* Item Title Header */}
+              <header className="pi-detail-header">
+                <div className="pi-detail-header-left">
+                  <button
+                    type="button"
+                    className="pi-collapse-list-btn"
+                    aria-label={listCollapsed ? "展开商品列表" : "收起商品列表"}
+                    title={listCollapsed ? "展开商品列表" : "收起商品列表"}
+                    onClick={() => setListCollapsed((v) => !v)}
+                  >
+                    {listCollapsed ? <PanelLeftOpen size={15} aria-hidden="true" /> : <PanelLeftClose size={15} aria-hidden="true" />}
+                  </button>
+                  <div className="pi-detail-title-group">
+                    <div className="pi-detail-title-line">
+                      <h3 className="pi-detail-title" data-testid="pi-detail-title">
+                        {detail.title}
+                      </h3>
+                      {detail.routedCategory && detail.routedCategory !== "FAILED" && (
+                        <span className="pi-detail-cat-badge">{detail.routedCategory}</span>
+                      )}
+                      {detail.status === "failed" && <span className="pi-chip-mini is-danger">解析失败</span>}
+                    </div>
+                    <div className="pi-detail-sub-line">
+                      {detail.itemKey && (
+                        <button
+                          type="button"
+                          className="pi-copy-mini-btn"
+                          title="复制记录键"
+                          onClick={() => onCopy(`item-key-${detail.id}`, detail.itemKey || "", "记录键")}
+                        >
+                          <code>{detail.itemKey}</code>
+                          {copiedKey === `item-key-${detail.id}` ? <Check size={10} /> : <Copy size={10} />}
+                        </button>
+                      )}
+                      {detail.m2ReleaseId && (
+                        <span className="pi-detail-meta-pill">
+                          <code>{detail.m2ReleaseId}</code>
+                        </span>
+                      )}
+                      {detailLoading && <Loader2 size={12} className="desktop-studio-spin" aria-hidden="true" />}
+                    </div>
+                  </div>
+                </div>
+              </header>
+
+              {detail.status === "failed" && detail.errorMessage && (
+                <div className="pi-detail-error-banner" role="alert">
+                  <AlertTriangle size={14} aria-hidden="true" />
+                  <span>{detail.errorMessage}</span>
+                </div>
+              )}
+
+              {/* Module A: 5-Stage Pipeline Strip */}
+              <section className="pi-pipeline-strip" data-testid="pi-pipeline-strip" aria-label="解析主流程">
+                {detail.pipelineStages.map((stage, idx) => (
+                  <div key={stage.id} className="pi-pipeline-step-wrap">
+                    <div
+                      className={`pi-pipeline-step is-${stage.status}`}
+                      title={stage.detail}
+                      data-stage-id={stage.id}
+                      data-status={stage.status}
+                    >
+                      <div className="pi-pipeline-step-top">
+                        <span className="pi-pipeline-idx tabular-nums">0{idx + 1}</span>
+                        <span className="pi-pipeline-label">{stage.label}</span>
+                        <span className={`pi-node-dot is-${stage.status}`} aria-hidden="true" />
+                      </div>
+                      <div className="pi-pipeline-badge" title={stage.badge}>
+                        {stage.badge}
+                      </div>
+                      <div className="pi-pipeline-metric tabular-nums" title={stage.detail}>
+                        {stage.metric}
+                      </div>
+                    </div>
+                    {idx < detail.pipelineStages.length - 1 && (
+                      <ChevronRight size={13} className="pi-pipeline-sep" aria-hidden="true" />
+                    )}
+                  </div>
+                ))}
+              </section>
+
+              {/* Module B: Two-Column Overview (Visual Canvas + Rewritten Attribute Matrix) */}
+              <div className="pi-detail-overview-grid">
+                <ProductIntelVisualCanvas
+                  itemId={detail.id}
+                  title={detail.title}
+                  images={detail.images}
+                  routeMethod={detail.routeMethod}
+                  visualCanvas={detail.visualCanvas}
+                  selectedAttrCode={selectedAttr?.code ?? null}
+                  hoveredAttrCode={hoveredAttrCode}
+                  onSelectAttr={handleSelectAttrFromCanvasOrMatrix}
+                  onHoverAttr={setHoveredAttrCode}
+                />
+
+                <section
+                  className="pi-attr-matrix-card"
+                  data-testid="pi-attr-matrix"
+                  aria-label="标准名转写属性矩阵"
+                >
+                  <header className="pi-matrix-head">
+                    <div className="pi-matrix-head-left">
+                      <span className="pi-matrix-title">标准属性结果</span>
+                      <span className="pi-matrix-stats tabular-nums">
+                        有效 {detail.stats.extractedCount}
+                        {detail.stats.rewrittenCount > 0 ? ` · 转写 ${detail.stats.rewrittenCount}` : ""}
+                        {detail.stats.oovAttrCount > 0 ? ` · 待审 ${detail.stats.oovAttrCount}` : ""}
+                      </span>
+                    </div>
+                    {emptyRowCount > 0 && (
+                      <div className="pi-matrix-mode-toggle" role="group" aria-label="属性显示范围">
+                        <button
+                          type="button"
+                          className={!showAllAttrs ? "is-active" : ""}
+                          aria-pressed={!showAllAttrs}
+                          onClick={() => setShowAllAttrs(false)}
+                        >
+                          有效与异常
+                        </button>
+                        <button
+                          type="button"
+                          className={showAllAttrs ? "is-active" : ""}
+                          aria-pressed={showAllAttrs}
+                          onClick={() => setShowAllAttrs(true)}
+                        >
+                          全部 ({detail.attributeMatrix.length})
+                        </button>
+                      </div>
+                    )}
+                  </header>
+
+                  <div className="pi-matrix-list" role="listbox" aria-label="商品属性列表">
+                    {displayedMatrixRows.map((row) => {
+                      const isSelected = selectedAttr?.code === row.code;
+                      const isHovered = hoveredAttrCode === row.code;
+                      const visAbstained = isRowVisualAbstained(row);
+                      const visSlot = visualSlotByCode.get(row.code) ?? null;
+                      const hasBox = row.visualBox !== null;
+                      return (
+                        <button
+                          key={row.code}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          className={`pi-matrix-row ${isSelected ? "is-selected" : ""} ${isHovered ? "is-hovered" : ""} is-status-${row.finalStatus} ${visAbstained ? "is-vis-abstained" : ""}`}
+                          data-testid={`pi-matrix-row-${row.code}`}
+                          data-attr-code={row.code}
+                          data-rewritten={row.isRewritten ? "true" : "false"}
+                          data-status={row.finalStatus}
+                          onMouseEnter={() => {
+                            if (hasBox) setHoveredAttrCode(row.code);
+                          }}
+                          onMouseLeave={() => {
+                            if (hasBox) setHoveredAttrCode(null);
+                          }}
+                          onClick={() => handleSelectAttrFromCanvasOrMatrix(row.code)}
+                        >
+                          <div className="pi-matrix-col-name">
+                            <span className="pi-matrix-label">{row.label}</span>
+                            <code className="pi-matrix-code">{row.code}</code>
+                          </div>
+
+                          <div className="pi-matrix-col-val">
+                            {row.isRewritten && row.rawValue && row.canonicalValue ? (
+                              <div className="pi-matrix-rewrite">
+                                <span className="pi-diff-from">{row.rawValue}</span>
+                                <ArrowRight size={11} aria-hidden="true" className="pi-diff-arrow" />
+                                <strong className="pi-diff-to">{row.canonicalValue}</strong>
+                              </div>
+                            ) : row.finalStatus === "pending_oov" ? (
+                              <div className="pi-matrix-oov-wrap">
+                                <span className="pi-matrix-oov-val">{row.displayValue}</span>
+                              </div>
+                            ) : visAbstained ? (
+                              <div className="pi-matrix-abstain-wrap">
+                                <span className="pi-matrix-reason">
+                                  {visSlot?.reasonLabel || row.decisionPath.extractNode.summary}
+                                </span>
+                              </div>
+                            ) : row.finalStatus === "ok" && row.displayValue ? (
+                              <strong className="pi-matrix-val">{row.displayValue}</strong>
+                            ) : row.finalStatus === "unverifiable" ? (
+                              <span className="pi-matrix-reason">多源冲突存疑</span>
+                            ) : row.finalStatus === "failed" ? (
+                              <span className="pi-matrix-reason is-danger">路由失败</span>
+                            ) : (
+                              <span className="pi-matrix-empty">-</span>
+                            )}
+                          </div>
+
+                          <div className="pi-matrix-col-tags">
+                            {row.isRewritten && <span className="pi-chip-mini is-rewrite">已转写</span>}
+                            {row.finalStatus === "pending_oov" && (
+                              <span className="pi-chip-mini is-warn">待审 · 词典未收录</span>
+                            )}
+                            {visAbstained && <span className="pi-chip-mini is-warn">看图弃权</span>}
+                            {row.finalStatus === "ok" && row.source === "image" && (
+                              <span className="pi-chip-mini is-visual">
+                                <Scan size={10} aria-hidden="true" />
+                                <span>看图采纳</span>
+                              </span>
+                            )}
+                            {row.finalStatus === "ok" && row.source !== "image" && !row.isRewritten && (
+                              <span className="pi-chip-mini is-source">{row.sourceLabel}</span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {emptyRowCount > 0 && (
+                    <footer className="pi-matrix-footer">
+                      <button
+                        type="button"
+                        className="pi-matrix-expand-btn tabular-nums"
+                        onClick={() => setShowAllAttrs((v) => !v)}
+                      >
+                        {showAllAttrs ? "收起未检出字段" : `+${emptyRowCount} 项未检出字段`}
+                      </button>
+                    </footer>
+                  )}
+                </section>
+              </div>
+
+              {/* Module C: Horizontal 4-Node Decision Path */}
+              <ProductIntelDecisionPath
+                itemId={detail.id}
+                attr={selectedAttr}
+                visualSlot={selectedAttr ? (visualSlotByCode.get(selectedAttr.code) ?? null) : null}
+                boundFields={detail.boundFields}
+                copiedKey={copiedKey}
+                onCopy={onCopy}
+                onHoverVisualAttr={setHoveredAttrCode}
+                onOpenInGroups={onOpenInGroups}
+              />
+            </div>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
