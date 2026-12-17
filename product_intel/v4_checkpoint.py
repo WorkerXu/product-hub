@@ -308,8 +308,8 @@ def advance(conn, checkpoint, state, items, now):
             elif status == "manual":
                 # A concurrent job may have exhausted this input after this scan began.
                 root = params["rootJobId"]
-                debt = conn.execute("""SELECT 1 FROM pi_v4_inbox WHERE stream_key=? AND record_id=?
-                    AND kind='debt' AND (created_at<=? OR round_id=?) LIMIT 1""",
+                debt = conn.execute("""SELECT 1 FROM pi_v4_inbox WHERE stream_key=? AND record_id IS NOT NULL AND record_id=?
+                    AND kind='debt' AND (+created_at<=? OR +round_id=?) LIMIT 1""",
                     (key, pos.rid, params.get("started", now), root)).fetchone()
                 if not debt:
                     add_debt(conn, params["scope"], pos.rid, root, now, reason="failed",

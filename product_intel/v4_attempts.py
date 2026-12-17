@@ -18,7 +18,7 @@ def previous_failure(conn, row, stream_key):
     # On upgrade an old failed row has no summary yet. Only unresolved, committed
     # failures of this digest are evidence. Duplicate positions share one root job.
     history = conn.execute("""SELECT job_id, MAX(created_at) AS failed_at FROM pi_v4_inbox
-        WHERE stream_key=? AND record_id=? AND kind='debt'
+        WHERE stream_key=? AND record_id IS NOT NULL AND record_id=? AND kind='debt'
         AND json_extract(payload_json,'$.reason')='failed'
         AND json_extract(payload_json,'$.inputDigest')=?
         GROUP BY job_id ORDER BY failed_at DESC LIMIT ?""",

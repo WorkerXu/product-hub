@@ -890,3 +890,33 @@ async def test_scan_does_not_starve_behind_saturated_gpu_pages_and_blocks(tmp_pa
         gate.set()
         await asyncio.gather(*holders)
         await svc.close()
+
+
+def test_resolve_and_debt_queries_use_idx_v4_inbox_debt(tmp_path):
+    svc, pid = setup(tmp_path)
+    store = svc.store
+    with store._borrow_readonly_conn() as conn:
+        for sql, params in [
+            (
+                """UPDATE pi_v4_inbox SET kind='resolved',
+                   payload_json=json_set(payload_json,'$.settledAt',?,'$.settledDigest',?)
+                   WHERE stream_key=? AND record_id IS NOT NULL AND record_id=? AND kind='debt' AND +created_at<=?""",
+                ("2026-12-17T00:00:00+00:00", "d1", "sk1", "r1", "2026-12-17T00:00:00+00:00"),
+            ),
+            (
+                """SELECT 1 FROM pi_v4_inbox WHERE stream_key=? AND record_id IS NOT NULL AND record_id=?
+                   AND kind='debt' AND (+created_at<=? OR +round_id=?) LIMIT 1""",
+                ("sk1", "r1", "2026-12-17T00:00:00+00:00", "job_1"),
+            ),
+            (
+                """SELECT d.job_id FROM pi_v4_inbox d JOIN pi_v4_inbox q
+                   ON q.ticket_id=d.job_id AND q.part_no=0 AND q.kind='queued'
+                   WHERE d.stream_key=? AND d.record_id IS NOT NULL AND d.record_id=? AND d.kind='debt'
+                     AND json_extract(d.payload_json,'$.inputDigest')=? LIMIT 1""",
+                ("sk1", "r1", "d1"),
+            ),
+        ]:
+            plan = " ".join(str(r[-1]) for r in conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall())
+            assert "idx_v4_inbox_debt" in plan, plan
+            assert "idx_v4_inbox_watermark" not in plan, plan
+

@@ -162,7 +162,7 @@ def handoff(conn, params, missing, now):
         # job or an already executing job cannot absorb a new obligation.
         pending = conn.execute("""SELECT d.job_id FROM pi_v4_inbox d JOIN pi_v4_inbox q
             ON q.ticket_id=d.job_id AND q.part_no=0 AND q.kind='queued'
-            WHERE d.stream_key=? AND d.record_id=? AND d.kind='debt'
+            WHERE d.stream_key=? AND d.record_id IS NOT NULL AND d.record_id=? AND d.kind='debt'
               AND json_extract(d.payload_json,'$.inputDigest')=? LIMIT 1""",
             (params["streamKey"], pos.rid, pos.input_digest)).fetchone()
         if pending:
@@ -179,7 +179,7 @@ def resolve(conn, key, pos, now, observed_at):
     # Keep original detection times, attempts, and round references for audit.
     conn.execute("""UPDATE pi_v4_inbox SET kind='resolved',
         payload_json=json_set(payload_json,'$.settledAt',?,'$.settledDigest',?)
-        WHERE stream_key=? AND record_id=? AND kind='debt' AND created_at<=?""",
+        WHERE stream_key=? AND record_id IS NOT NULL AND record_id=? AND kind='debt' AND +created_at<=?""",
         (now, pos.input_digest, key, pos.rid, observed_at))
 
 
