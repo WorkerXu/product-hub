@@ -1140,6 +1140,18 @@ class ProductIntelStore:
         )
         conn.execute(
             """
+            CREATE INDEX IF NOT EXISTS idx_pi_items_profile_updated
+                ON pi_items (profile_id, updated_at DESC, id DESC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_items_profile_visual_updated
+                ON pi_items (profile_id, image_triggered, updated_at DESC, id DESC)
+            """
+        )
+        conn.execute(
+            """
             CREATE INDEX IF NOT EXISTS idx_pi_jobs_profile_status
                 ON pi_jobs (profile_id, status)
             """

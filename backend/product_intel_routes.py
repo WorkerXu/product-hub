@@ -8,6 +8,12 @@ import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Response, Depends, Request
+from backend.parsed_items_inspector import (
+    get_parsed_item_detail,
+    get_parsed_items_facets,
+    list_parsed_item_attr_values,
+    list_parsed_items,
+)
 from backend.review_auth import ReviewAuth, authorize
 from backend.review_routes import IntelRoute, register_review_routes, job_details
 
@@ -533,6 +539,80 @@ def create_product_intel_router(
             return store.get_item(item_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="找不到该属性解析记录。") from exc
+
+    @router.get("/parsed-items/facets")
+    async def parsed_items_facets(profileId: str | None = None) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(get_parsed_items_facets, store, profile_id=profileId)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到指定的属性方案。") from exc
+
+    @router.get("/parsed-items/attr-values")
+    async def parsed_items_attr_values(
+        attrCode: str,
+        profileId: str | None = None,
+        q: str = "",
+        status: str = "all",
+        limit: int = Query(default=60, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                list_parsed_item_attr_values,
+                store,
+                profile_id=profileId,
+                attr_code=attrCode,
+                query=q,
+                status=status,
+                limit=limit,
+                offset=offset,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到指定的属性方案。") from exc
+
+    @router.get("/parsed-items")
+    async def parsed_items_list(
+        profileId: str | None = None,
+        datasetName: str | None = None,
+        category: str | None = None,
+        status: str = "all",
+        visualFilter: str = "all",
+        oovFilter: str = "all",
+        attrCode: str | None = None,
+        groupId: str | None = None,
+        attrValue: str | None = None,
+        attrSource: str = "all",
+        q: str = "",
+        limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                list_parsed_items,
+                store,
+                profile_id=profileId,
+                dataset_name=datasetName,
+                category=category,
+                status=status,
+                visual_filter=visualFilter,
+                oov_filter=oovFilter,
+                attr_code=attrCode,
+                group_id=groupId,
+                attr_value=attrValue,
+                attr_source=attrSource,
+                query=q,
+                limit=limit,
+                offset=offset,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到指定的属性方案。") from exc
+
+    @router.get("/parsed-items/{item_id}")
+    async def parsed_item_detail(item_id: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(get_parsed_item_detail, store, item_id=item_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到该商品解析记录。") from exc
 
     # ------------------------------------------------------------------
     # Dataset Bindings & Batch Jobs
