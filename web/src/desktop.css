@@ -3017,6 +3017,161 @@ textarea.desktop-field-input {
   color: var(--danger);
   border-color: transparent;
 }
+.pi-chip-frozen {
+  background: color-mix(in srgb, var(--accent-soft) 65%, var(--surface-inset));
+  color: var(--accent-ink);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+}
+.pi-chip-textonly {
+  background: var(--surface-inset);
+  color: var(--fg);
+  border-color: var(--line-strong);
+}
+.pi-sub-inline {
+  margin-top: 0;
+  white-space: nowrap;
+}
+.pi-code-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 4px;
+  margin: -1px -2px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.pi-code-copy-btn svg {
+  opacity: 0.45;
+  flex-shrink: 0;
+  transition: opacity 120ms ease;
+}
+.pi-code-copy-btn:hover,
+.pi-code-copy-btn:focus-visible {
+  background: var(--surface-inset);
+  border-color: var(--line);
+  color: var(--fg);
+}
+.pi-code-copy-btn:hover svg,
+.pi-code-copy-btn:focus-visible svg {
+  opacity: 0.9;
+}
+.pi-contract-box {
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-raised);
+  overflow: hidden;
+}
+.pi-contract-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+.pi-contract-toggle:hover {
+  background: var(--surface-hover);
+}
+.pi-contract-toggle-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.pi-contract-title {
+  font-weight: 600;
+  color: var(--fg);
+}
+.pi-contract-toggle-hint {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.pi-contract-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.pi-contract-section {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+}
+.pi-contract-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  padding-top: 3px;
+  white-space: nowrap;
+}
+.pi-contract-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.pi-copy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
+  color: var(--fg);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  max-width: 100%;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.pi-copy-chip:hover,
+.pi-copy-chip:focus-visible {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--accent-soft);
+}
+.pi-copy-chip svg {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.pi-copy-chip-key {
+  font-size: 11px;
+  color: var(--muted);
+}
+.pi-job-err-clamp {
+  max-width: 24ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--danger);
+}
+.pi-text-danger {
+  color: var(--danger);
+  font-weight: 600;
+}
+@media (max-width: 720px) {
+  .pi-contract-section {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}
 .pi-status-dot {
   display: inline-flex;
   align-items: center;

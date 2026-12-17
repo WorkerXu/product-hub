@@ -32,6 +32,7 @@ export interface PiImageBudgetConfig {
 }
 
 export interface PiModelSettings {
+  engineMode?: "v2" | "v3" | "v4";
   defaultModel: PiModelEndpointConfig;
   advancedModel: PiModelEndpointConfig;
   embeddingModel: PiModelEndpointConfig;
@@ -192,25 +193,38 @@ export interface PiDiscovery {
 
 export interface PiExtractedAttr {
   code: string;
-  label: string;
-  valueType: PiValueType;
-  rawValue: unknown;
-  normalizedValue: unknown;
-  parsedValue: unknown;
-  evidence: string;
-  confidence: number;
-  source: "text" | "image" | "source_field";
-  status: "ok" | "missing" | "ambiguous" | "unit_suspect";
+  label?: string;
+  valueType?: PiValueType;
+  rawValue?: unknown;
+  value?: unknown;
+  values?: unknown[];
+  normalizedValue?: unknown;
+  parsedValue?: unknown;
+  evidence?: string;
+  span?: string;
+  sourceField?: string;
+  conceptId?: string | null;
+  abstainReason?: string | null;
+  m2RuleFilled?: boolean;
+  m2RuleId?: string | null;
+  m2RuleKind?: string | null;
+  m2Source?: string | null;
+  confidence?: number;
+  source: "text" | "image" | "source_field" | string;
+  status: "ok" | "missing" | "ambiguous" | "unit_suspect" | "unverifiable" | string;
   warning?: string | null;
 }
 
 export interface PiMatchedNodeHop {
   nodeId: string;
-  nodeName: string;
+  nodeName?: string;
+  name?: string;
   depth: number;
   routeAttrCode?: string | null;
   routeGroupId?: string | null;
   routeCanonicalName?: string | null;
+  routeGroupName?: string | null;
+  terminal?: boolean;
   matchedVia?: string;
 }
 
@@ -250,22 +264,103 @@ export interface PiDiscoveredItem {
   reason: string;
 }
 
+export interface PiV4CallStats {
+  calls9bText?: number;
+  calls9bVisual?: number;
+  calls4b?: number;
+  calls4bText?: number;
+  calls4bImage?: number;
+}
+
+export interface PiV4VisualSlotTrace {
+  part?: string;
+  eligible?: boolean;
+  reason?: string;
+  accepted?: boolean;
+  visualReason?: string;
+  applied?: boolean;
+  projectionReason?: string;
+  candidate?: string | null;
+  supportedValue?: string | null;
+  conceptId?: string | null;
+  evidence?: Record<string, any>;
+  answer?: Record<string, any>;
+}
+
+export interface PiV4VisualTrace {
+  version?: number;
+  stage?: string;
+  subject?: string;
+  eligibleCodes?: string[];
+  slots?: Record<string, PiV4VisualSlotTrace>;
+  image?: Record<string, any>;
+  errorType?: string;
+}
+
+export interface PiV4OovEvidence {
+  attrCode: string;
+  rawValue?: string;
+  normalizedSurface?: string;
+  sourceField?: string;
+  span?: string;
+  missReason?: string;
+}
+
 export interface PiSingleRunResult {
-  itemId: string | null;
-  profileId: string;
-  profileVersion: number;
-  cacheHit: boolean;
-  contentHash: string;
+  itemId?: string | null;
+  recordId?: string | null;
+  jobId?: string | null;
+  profileId?: string;
+  profileVersion?: number;
+  status?: string;
+  category?: string;
+  canonicalBrand?: string | null;
+  m2ReleaseId?: string | null;
+  m2ReleaseDigest?: string | null;
+  m2RuleFilledAttrs?: string[];
+  latencyMs?: number;
+  calls?: PiV4CallStats;
+  oovEvidences?: PiV4OovEvidence[];
+  cacheHit?: boolean;
+  contentHash?: string;
   matchedNodePath?: PiMatchedNodeHop[];
   attributes: Record<string, PiExtractedAttr>;
   groups: Record<string, any>;
-  discoveredAttributes: PiDiscoveredItem[];
+  discoveredAttributes?: PiDiscoveredItem[];
   trace: {
     engine?: string;
     cacheHit?: boolean;
     matchedNodePath?: PiMatchedNodeHop[];
     totalLlmCalls?: number;
     totalLatencyMs?: number;
+    calls?: PiV4CallStats;
+    profileDigests?: Record<string, string>;
+    route?: {
+      status?: string;
+      category?: string;
+      method?: string;
+      reason?: string;
+      calls4b?: number;
+      calls4bText?: number;
+      calls4bImage?: number;
+      trace?: Record<string, any>;
+    };
+    extract?: {
+      terminal?: boolean;
+      branchMatched?: boolean;
+      structuredLocked?: string[];
+      structuredCandidates?: string[];
+      unconsumedText?: string;
+      llm9b?: Record<string, any> | null;
+      auditWarnings?: string[];
+      visualEvidence?: Record<string, any>;
+    };
+    visual?: PiV4VisualTrace;
+    visualLatencyMs?: number;
+    visualModel?: Record<string, any>;
+    failedStep?: string | null;
+    errorType?: string | null;
+    errorMessage?: string | null;
     step1Text?: Record<string, any>;
     step2Image?: {
       triggered: boolean;
@@ -311,17 +406,25 @@ export interface PiJob {
   ruleId: string | null;
   bindingId: string | null;
   triggerSource: string;
-  status: "queued" | "running" | "completed" | "failed";
+  v4Kind?: "backfill" | "catchup" | "scan" | "manifest" | string | null;
+  nextJobId?: string | null;
+  resumedFrom?: string | null;
+  waitingMaintenance?: boolean;
+  status: "queued" | "running" | "paused" | "completed" | "failed" | "stopped" | "cancelled";
   total: number;
   processed: number;
   succeeded: number;
   failed: number;
+  skippedCount?: number;
   cacheHitCount: number;
   imageTriggeredCount: number;
   dictHitCount: number;
   llmGroupCalls: number;
   newGroupsCreated: number;
   discoveriesFound: number;
+  resumeCursor?: Record<string, any> | null;
+  jobParams?: Record<string, any> | null;
+  cancelRequested?: boolean;
   errorMessage: string | null;
   startedAt: string | null;
   finishedAt: string | null;
