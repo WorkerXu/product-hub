@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Checkbox, DatePicker, Modal, Switch } from "@arco-design/web-react";
 import {
   AlertTriangle,
@@ -47,6 +47,7 @@ import { csrfFetch } from "./csrfClient";
 
 const PAGE_SIZE = 40;
 const BOLD_TOKEN = "\u0000";
+const EMPTY_RECORDS: EmittedRecord[] = [];
 
 const DATE_TIME_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = {
   year: "numeric",
@@ -149,6 +150,7 @@ export function DataCenterView({
   const [page, setPage] = useState(1);
   const [viewMode, setViewMode] = useState<"summary" | "table">("summary");
   const [loading, setLoading] = useState(false);
+  const [listResult, setListResult] = useState<{ query: string; failed: boolean } | null>(null);
   const [data, setData] = useState<DataCenterQueryResult>(() => ({
     records: [],
     total: initialStats.totalRecords ?? 0,
@@ -174,6 +176,7 @@ export function DataCenterView({
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
+  const reloadRecordsRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
     if (selectedIds.size === 0) setExportMenuOpen(false);
@@ -206,60 +209,72 @@ export function DataCenterView({
     return () => window.clearTimeout(timer);
   }, [query, debouncedQuery]);
 
-  const fetchRecords = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams({
-        limit: String(PAGE_SIZE),
-        offset: String((page - 1) * PAGE_SIZE),
-      });
-      if (debouncedQuery.trim()) params.set("query", debouncedQuery.trim());
-      if (ruleFilter !== "all") params.set("ruleId", ruleFilter);
-      if (datasetFilter !== "all") params.set("datasetName", datasetFilter);
-      if (triggerFilter !== "all") params.set("triggerSource", triggerFilter);
-      if (errorOnly) params.set("hasDeliveryError", "true");
-      if (dateFrom) params.set("dateFrom", dateFrom);
-      if (dateTo) params.set("dateTo", dateTo);
+  const params = new URLSearchParams({
+    limit: String(PAGE_SIZE),
+    offset: String((page - 1) * PAGE_SIZE),
+  });
+  if (debouncedQuery.trim()) params.set("query", debouncedQuery.trim());
+  if (ruleFilter !== "all") params.set("ruleId", ruleFilter);
+  if (datasetFilter !== "all") params.set("datasetName", datasetFilter);
+  if (triggerFilter !== "all") params.set("triggerSource", triggerFilter);
+  if (errorOnly) params.set("hasDeliveryError", "true");
+  if (dateFrom) params.set("dateFrom", dateFrom);
+  if (dateTo) params.set("dateTo", dateTo);
+  const recordsQuery = params.toString();
 
-      const resp = await csrfFetch(`/api/actuator/desktop/data/records?${params.toString()}`, {
-        cache: "no-store",
-        signal,
-      });
-      if (!resp.ok) {
-        const body = await resp.json().catch(() => null);
-        throw new Error(body?.detail ? translateRuntimeMessage(body.detail) : t("加载数据中心失败"));
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let inFlight = false;
+    let refreshQueued = false;
+
+    const reloadRecords = async () => {
+      if (inFlight) {
+        refreshQueued = true;
+        return;
       }
-      const next: DataCenterQueryResult = await resp.json();
-      setData(next);
-      onStatsChange(next.stats);
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      onNotice({
-        state: "error",
-        title: t("加载数据中心失败"),
-        detail: translateRuntimeMessage(err instanceof Error ? err.message : String(err)),
-      });
-    } finally {
+      inFlight = true;
+      setLoading(true);
+      do {
+        refreshQueued = false;
+        try {
+          const response = await csrfFetch(`/api/actuator/desktop/data/records?${recordsQuery}`, {
+            cache: "no-store",
+            signal,
+          });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const next: DataCenterQueryResult = await response.json();
+          if (signal.aborted) return;
+          setData(next);
+          setListResult({ query: recordsQuery, failed: false });
+          onStatsChange(next.stats);
+        } catch {
+          if (signal.aborted) return;
+          setListResult({ query: recordsQuery, failed: true });
+        }
+      } while (refreshQueued);
+      inFlight = false;
       setLoading(false);
-    }
-  }, [page, debouncedQuery, ruleFilter, datasetFilter, triggerFilter, errorOnly, dateFrom, dateTo, onStatsChange, onNotice, t, translateRuntimeMessage]);
-
-  useEffect(() => {
-    const ctrl = new AbortController();
-    void fetchRecords(ctrl.signal);
-    return () => ctrl.abort();
-  }, [fetchRecords]);
-
-  useEffect(() => {
-    const onDataChanged = () => {
-      void fetchRecords();
     };
-    window.addEventListener("product-hub:data-changed", onDataChanged);
-    return () => window.removeEventListener("product-hub:data-changed", onDataChanged);
-  }, [fetchRecords]);
 
+    reloadRecordsRef.current = reloadRecords;
+    void reloadRecords();
+    const onDataChanged = () => void reloadRecords();
+    window.addEventListener("product-hub:data-changed", onDataChanged);
+    return () => {
+      controller.abort();
+      reloadRecordsRef.current = null;
+      window.removeEventListener("product-hub:data-changed", onDataChanged);
+    };
+  }, [recordsQuery, onStatsChange]);
+
+  const matchesQuery = listResult?.query === recordsQuery;
+  const hasCurrentResult = matchesQuery && !listResult.failed;
+  const loadFailed = matchesQuery && listResult.failed;
+  const listLoading = loading || (!hasCurrentResult && !loadFailed);
+  const records = hasCurrentResult ? data.records : EMPTY_RECORDS;
   const hasSchemaFilter = ruleFilter !== "all" || datasetFilter !== "all";
-  const canUseTableView = hasSchemaFilter && data.columns.length > 0;
+  const canUseTableView = hasCurrentResult && hasSchemaFilter && data.columns.length > 0;
   const activeViewMode = viewMode === "table" && canUseTableView ? "table" : "summary";
 
   useEffect(() => {
@@ -273,7 +288,7 @@ export function DataCenterView({
     return data.datasetOptions.filter((d) => d.ruleId === ruleFilter);
   }, [data.datasetOptions, ruleFilter]);
 
-  const pageIds = useMemo(() => data.records.map((r) => r.id), [data.records]);
+  const pageIds = useMemo(() => records.map((r) => r.id), [records]);
   const allPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id));
   const somePageSelected = pageIds.some((id) => selectedIds.has(id)) && !allPageSelected;
 
@@ -415,7 +430,7 @@ export function DataCenterView({
             : t("已删除 {count} 条数据记录", { count: deletedCount }),
         });
       }
-      await fetchRecords();
+      void reloadRecordsRef.current?.();
     } catch (err) {
       onNotice({
         state: "error",
@@ -496,7 +511,7 @@ export function DataCenterView({
         }
       }
       setRedeliverTargetIds(null);
-      await fetchRecords();
+      void reloadRecordsRef.current?.();
     } catch (err) {
       onNotice({
         state: "error",
@@ -511,8 +526,8 @@ export function DataCenterView({
   const totalPages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
   const safePage = Math.min(totalPages, Math.max(1, page));
   useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
+    if (hasCurrentResult && page > totalPages) setPage(totalPages);
+  }, [hasCurrentResult, page, totalPages]);
   const detailIndex = detailRecord ? data.records.findIndex((r) => r.id === detailRecord.id) : -1;
   const selectedProfile = outputTargets.find((target) => target.id === redeliverProfileId) ?? null;
 
@@ -549,7 +564,7 @@ export function DataCenterView({
           <StudioButton className="studio-button" onClick={() => onOpenOutputTargets()}>
             <Settings2 size={14} aria-hidden="true" /><span>{t("连接器管理 ({count})", { count: outputTargets.length })}</span>
           </StudioButton>
-          <StudioButton className="studio-button" disabled={loading} onClick={() => void fetchRecords()}>
+          <StudioButton className="studio-button" disabled={listLoading} onClick={() => void reloadRecordsRef.current?.()}>
             <RefreshCw size={14} className={loading ? "animate-spin" : undefined} aria-hidden="true" /><span>{t("刷新")}</span>
           </StudioButton>
         </div>
@@ -601,7 +616,7 @@ export function DataCenterView({
       </div>
 
       {/* Main Table Panel */}
-      <div className="desktop-surface-card desktop-task-panel" aria-busy={loading}>
+      <div className="desktop-surface-card desktop-task-panel" aria-busy={listLoading}>
         <div className="desktop-data-toolbar">
           <div className="desktop-data-filters">
             <div className="desktop-search-box desktop-data-search">
@@ -765,11 +780,11 @@ export function DataCenterView({
                   <X size={13} aria-hidden="true" /><span>{t("清空勾选")}</span>
                 </StudioButton>
               </>
-            ) : (
+            ) : hasCurrentResult ? (
               <span className="text-xs text-[var(--muted)] tabular-nums">
                 {t("共 {total} 条记录 · 勾选后可导出、补推或删除", { total: formatDataCount(data.total, locale) })}
               </span>
-            )}
+            ) : null}
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -840,7 +855,7 @@ export function DataCenterView({
         </div>
 
         {/* Data Records Table */}
-        <div className="desktop-task-table-scroll" tabIndex={0} role="region" aria-label={t("数据中心列表")} data-empty={data.records.length === 0}>
+        <div className="desktop-task-table-scroll" tabIndex={0} role="region" aria-label={t("数据中心列表")} data-empty={records.length === 0}>
           <table className={`desktop-task-table desktop-data-table ${activeViewMode === "summary" ? "cf-data-summary-table" : ""}`}>
             {activeViewMode === "summary" && (
               <colgroup>
@@ -886,7 +901,7 @@ export function DataCenterView({
               </tr>
             </thead>
             <tbody>
-              {data.records.map((rec) => {
+              {records.map((rec) => {
                 const checked = selectedIds.has(rec.id);
                 const latestDeliveries = summarizeDeliveries(rec.deliveries || []).filter((d) => d.kind !== "local_db");
                 const payloadObj = rec.payload && typeof rec.payload === "object" && !Array.isArray(rec.payload)
@@ -1031,13 +1046,20 @@ export function DataCenterView({
             </tbody>
           </table>
 
-          {data.records.length === 0 && (
+          {records.length === 0 && (
             <div className="cf-task-empty" role="status">
-              {loading ? (
+              {listLoading ? (
                 <div className="cf-task-empty-loading">
                   <Loader2 size={15} className="animate-spin" aria-hidden="true" />
                   <span>{t("正在读取采集数据…")}</span>
                 </div>
+              ) : loadFailed ? (
+                <>
+                  <p className="cf-task-empty-title">{t("加载数据中心失败")}</p>
+                  <StudioButton className="studio-button" onClick={() => void reloadRecordsRef.current?.()}>
+                    <span>{t("重试")}</span>
+                  </StudioButton>
+                </>
               ) : hasFilters || data.stats.totalRecords > 0 ? (
                 <>
                   <p className="cf-task-empty-title">{t("没有找到匹配的采集记录")}</p>
@@ -1057,7 +1079,7 @@ export function DataCenterView({
         </div>
 
         {/* Pagination */}
-        {data.total > PAGE_SIZE && (
+        {hasCurrentResult && data.total > PAGE_SIZE && (
           <StudioPagination
             as="footer"
             className="desktop-data-pagination"

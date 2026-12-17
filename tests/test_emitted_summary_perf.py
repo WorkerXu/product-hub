@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -74,6 +75,26 @@ def test_emitted_data_summary_accuracy_and_invalidation(tmp_path: Path) -> None:
     assert ds_page["total"] == 2
     assert len(ds_page["records"]) == 2
     assert ds_page["stats"]["totalRecords"] == 3
+
+    flow_page = store.query_emitted_records(rule_id=rule_a["id"], limit=1, offset=1)
+    assert flow_page["total"] == 2
+    assert [r["ruleId"] for r in flow_page["records"]] == [rule_a["id"]]
+    assert store.query_emitted_records(rule_id=rule_a["id"], dataset_name="lxa_products")["total"] == 0
+
+    with closing(store._connect()) as conn:
+        for dataset_name, index_name in (
+            (None, "idx_emitted_records_rule_time"),
+            ("std_products", "idx_emitted_records_rule_ds_time"),
+        ):
+            where, params = store._build_emitted_where(rule_id=rule_a["id"], dataset_name=dataset_name)
+            plan = conn.execute(
+                f"EXPLAIN QUERY PLAN SELECT * FROM emitted_records {where} "
+                "ORDER BY emitted_at DESC, record_index DESC LIMIT 40 OFFSET 0",
+                params,
+            ).fetchall()
+            details = [row["detail"] for row in plan]
+            assert any(index_name in detail for detail in details)
+            assert not any("TEMP B-TREE" in detail for detail in details)
 
     # Delivery error update invalidates summary cache immediately
     rec_b_id = res_b["recordIds"][0]

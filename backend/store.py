@@ -1133,6 +1133,8 @@ class DesktopStore:
                 adapter.create_index_safe(conn, "idx_emitted_records_time_idx", "emitted_records", "emitted_at, record_index")
                 adapter.create_index_safe(conn, "idx_emitted_records_err", "emitted_records", "has_delivery_error, emitted_at")
                 adapter.create_index_safe(conn, "idx_emitted_records_rule_ds", "emitted_records", "rule_id, dataset_name, emitted_at")
+                adapter.create_index_safe(conn, "idx_emitted_records_rule_time", "emitted_records", "rule_id, emitted_at, record_index")
+                adapter.create_index_safe(conn, "idx_emitted_records_rule_ds_time", "emitted_records", "rule_id, dataset_name, emitted_at, record_index")
                 adapter.create_index_safe(conn, "idx_emitted_records_ds_time", "emitted_records", "dataset_name, emitted_at, record_index")
                 adapter.create_index_safe(conn, "idx_emitted_records_run", "emitted_records", "run_id, record_index")
                 adapter.create_index_safe(conn, "idx_emitted_records_ds_bkey", "emitted_records", "dataset_name, business_key")
