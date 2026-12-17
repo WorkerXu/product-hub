@@ -753,11 +753,17 @@ def test_parsed_items_workbench_filters_bboxes_rewrites_and_decision_paths(brows
             expect(page.get_by_test_id("pi-decision-node-extract")).to_contain_text("直接读源表")
             expect(page.get_by_test_id("pi-decision-node-projection")).to_contain_text("Jaeger-LeCoultre/积家")
 
-            # Verify Raw DB JSON modal opens from source compare card
+            # Verify Raw DB JSON modal reuses Product Hub native JsonViewer + 字段视图/原始 JSON tabs
             page.get_by_test_id("pi-raw-json-btn").click()
             raw_modal = page.get_by_test_id("pi-raw-json-modal")
             expect(raw_modal).to_be_visible()
+            expect(raw_modal).to_contain_text("字段视图")
+            expect(raw_modal).to_contain_text("原始 JSON")
+            expect(raw_modal).to_contain_text("Object ·")
             expect(page.get_by_test_id("pi-raw-json-content")).to_contain_text("Jaeger/积家")
+            raw_modal.get_by_role("button", name="字段视图", exact=True).click()
+            expect(page.get_by_test_id("pi-raw-json-content").locator("table.desktop-data-fields-table")).to_be_visible()
+            raw_modal.get_by_role("button", name="原始 JSON", exact=True).click()
             page.keyboard.press("Escape")
             expect(raw_modal).to_have_count(0)
 

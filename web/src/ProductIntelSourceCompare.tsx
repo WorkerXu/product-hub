@@ -1,5 +1,8 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Braces, Check, ChevronDown, ChevronRight, Copy, FileText, Loader2, Search, X } from "lucide-react";
+import { Modal } from "@arco-design/web-react";
+import { Braces, ChevronDown, ChevronRight, Copy, FileText, Loader2 } from "lucide-react";
+import { StudioButton } from "@/components/ui/StudioButton";
+import { JsonViewer } from "@/components/ui/JsonViewer";
 import {
   fetchRawSourceRecord,
   type ParsedItemMatrixRow,
@@ -8,7 +11,7 @@ import {
 
 const FIELD_LABEL_MAP: Record<string, string> = {
   title: "标题",
-  sku_name: "标题",
+  sku_name: "skuName",
   name: "名称",
   product_name: "名称",
   alias_name: "别名",
@@ -167,17 +170,15 @@ function formatDatasetName(name: string | null | undefined): string {
   }
 }
 
-function filterJsonObject(obj: unknown, query: string): unknown {
-  const q = query.trim().toLowerCase();
-  if (!q || !obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-    const valStr = typeof v === "string" ? v : JSON.stringify(v ?? "");
-    if (k.toLowerCase().includes(q) || valStr.toLowerCase().includes(q)) {
-      out[k] = v;
-    }
+function formatCellValue(val: unknown): string {
+  if (val === null || val === undefined) return "-";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
   }
-  return out;
 }
 
 export interface ProductIntelSourceCompareProps {
@@ -211,12 +212,10 @@ export function ProductIntelSourceCompare({
 }: ProductIntelSourceCompareProps) {
   const [expanded, setExpanded] = useState(false);
   const [jsonOpen, setJsonOpen] = useState(false);
-  const [jsonTab, setJsonTab] = useState<"payload" | "full">("payload");
-  const [jsonSearch, setJsonSearch] = useState("");
+  const [detailTab, setDetailTab] = useState<"fields" | "json">("json");
   const [jsonLoading, setJsonLoading] = useState(false);
   const [jsonFallback, setJsonFallback] = useState(false);
   const [rawRecord, setRawRecord] = useState<RawEmittedRecordResponse["record"] | null>(null);
-  const [copiedLocal, setCopiedLocal] = useState(false);
 
   const fieldRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const focusCode = hoveredAttrCode || selectedAttrCode;
@@ -226,21 +225,7 @@ export function ProductIntelSourceCompare({
     setJsonOpen(false);
     setRawRecord(null);
     setJsonFallback(false);
-    setJsonSearch("");
   }, [itemId]);
-
-  useEffect(() => {
-    if (!jsonOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setJsonOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [jsonOpen]);
 
   useEffect(() => {
     if (!jsonOpen || rawRecord || jsonFallback) return;
@@ -264,12 +249,8 @@ export function ProductIntelSourceCompare({
   }, [jsonOpen, sourceRecordId, rawRecord, jsonFallback]);
 
   const { fieldEntries, hitsByField, activeFieldKey, totalHitCount } = useMemo(() => {
-    const rawEntries: Array<[string, string]> = Object.entries(boundFields || {}).filter(
+    const entries: Array<[string, string]> = Object.entries(boundFields || {}).filter(
       ([k, v]) => Boolean(k.trim()) && Boolean(String(v || "").trim()),
-    );
-    const titleVal = (boundFields?.title || "").trim();
-    const entries = rawEntries.filter(
-      ([k, v]) => !(k === "sku_name" && titleVal && v.trim() === titleVal),
     );
     if (entries.length === 0 && inputText.trim()) {
       entries.push(["input_text", inputText.trim()]);
@@ -327,8 +308,8 @@ export function ProductIntelSourceCompare({
 
     const priorityIndex = new Map<string, number>(FIELD_PRIORITY.map((k, i) => [k, i]));
     entries.sort(([ka], [kb]) => {
-      const aTitle = ka === "title" || ka === "sku_name" || ka === "name" || ka === "product_name" ? 0 : 1;
-      const bTitle = kb === "title" || kb === "sku_name" || kb === "name" || kb === "product_name" ? 0 : 1;
+      const aTitle = ka === "title" || ka === "name" || ka === "product_name" ? 0 : 1;
+      const bTitle = kb === "title" || kb === "name" || kb === "product_name" ? 0 : 1;
       if (aTitle !== bTitle) return aTitle - bTitle;
       const aHasHit = byField.has(ka) ? 0 : 1;
       const bHasHit = byField.has(kb) ? 0 : 1;
@@ -367,35 +348,31 @@ export function ProductIntelSourceCompare({
     }
   }, [activeFieldKey, expanded]);
 
-  const displayedJsonText = useMemo(() => {
-    const baseObj = rawRecord
-      ? jsonTab === "payload"
-        ? rawRecord.payload ?? rawRecord
-        : rawRecord
-      : {
-          dataset: sourceDataset || null,
-          recordId: sourceRecordId || null,
-          fields: boundFields,
-          inputText: inputText || null,
-          images: images || [],
-        };
-    const filtered = filterJsonObject(baseObj, jsonSearch);
-    try {
-      return JSON.stringify(filtered, null, 2);
-    } catch {
-      return "";
+  const modalPayload = useMemo<unknown>(() => {
+    if (rawRecord) {
+      return rawRecord.payload ?? rawRecord;
     }
-  }, [rawRecord, jsonTab, jsonSearch, sourceDataset, sourceRecordId, boundFields, inputText, images]);
+    const snapshot: Record<string, unknown> = { ...boundFields };
+    if (inputText && !Object.values(boundFields).includes(inputText)) {
+      snapshot.input_text = inputText;
+    }
+    if (images && images.length > 0) {
+      snapshot.images = images;
+    }
+    return snapshot;
+  }, [rawRecord, boundFields, inputText, images]);
 
-  const handleCopyJson = () => {
-    if (!displayedJsonText) return;
+  const isPayloadObject =
+    Boolean(modalPayload) && typeof modalPayload === "object" && !Array.isArray(modalPayload);
+
+  const handleCopyPayload = (text?: string) => {
+    const serialized = text ?? JSON.stringify(modalPayload, null, 2);
+    if (!serialized) return;
     if (onCopy) {
-      onCopy(`raw-json-${itemId}`, displayedJsonText, "原始 JSON");
+      onCopy(`raw-json-${itemId}`, serialized, "原始 JSON");
     } else if (navigator.clipboard) {
-      void navigator.clipboard.writeText(displayedJsonText);
+      void navigator.clipboard.writeText(serialized);
     }
-    setCopiedLocal(true);
-    window.setTimeout(() => setCopiedLocal(false), 1600);
   };
 
   if (fieldEntries.length === 0) {
@@ -427,8 +404,7 @@ export function ProductIntelSourceCompare({
               className="pi-raw-json-trigger"
               data-testid="pi-raw-json-btn"
               onClick={() => {
-                setJsonTab("payload");
-                setJsonSearch("");
+                setDetailTab("json");
                 setJsonOpen(true);
               }}
             >
@@ -442,7 +418,6 @@ export function ProductIntelSourceCompare({
           {visibleEntries.map(([fieldKey, fieldVal]) => {
             const isTitle =
               fieldKey === "title" ||
-              fieldKey === "sku_name" ||
               fieldKey === "name" ||
               fieldKey === "product_name";
             const hits = hitsByField.get(fieldKey) || [];
@@ -483,96 +458,109 @@ export function ProductIntelSourceCompare({
       </section>
 
       {jsonOpen && (
-        <div
-          className="pi-raw-json-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="原始数据库 JSON"
-          data-testid="pi-raw-json-modal"
-          onClick={() => setJsonOpen(false)}
+        <Modal
+          visible
+          alignCenter
+          escToExit
+          className="workbench-modal desktop-data-detail-modal"
+          title={sourceDataset ? `原始数据 · ${formatDatasetName(sourceDataset)}` : "原始数据"}
+          getChildrenPopupContainer={() => document.body}
+          onCancel={() => setJsonOpen(false)}
+          footer={
+            <div className="flex items-center justify-end">
+              <StudioButton className="studio-button primary-button" onClick={() => setJsonOpen(false)}>
+                关闭
+              </StudioButton>
+            </div>
+          }
         >
-          <div className="pi-raw-json-dialog" onClick={(e) => e.stopPropagation()}>
-            <header className="pi-raw-json-head">
-              <div className="pi-raw-json-head-left">
-                <Braces size={15} aria-hidden="true" />
-                <strong>原始数据</strong>
-                {sourceDataset && (
-                  <span className="pi-raw-json-ds">{formatDatasetName(sourceDataset)}</span>
+          <div className="desktop-data-detail-shell" data-testid="pi-raw-json-modal">
+            <div className="desktop-data-detail-tabs">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className={detailTab === "fields" ? "is-active" : ""}
+                  onClick={() => setDetailTab("fields")}
+                >
+                  字段视图
+                </button>
+                <button
+                  type="button"
+                  className={detailTab === "json" ? "is-active" : ""}
+                  onClick={() => setDetailTab("json")}
+                >
+                  原始 JSON
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                {jsonFallback && !rawRecord && (
+                  <span className="desktop-badge desktop-badge-neutral">入参快照</span>
+                )}
+                {detailTab === "fields" && isPayloadObject && (
+                  <StudioButton className="studio-button" onClick={() => handleCopyPayload()}>
+                    <Copy size={12} />
+                    <span>复制 JSON</span>
+                  </StudioButton>
                 )}
               </div>
-              <div className="pi-raw-json-head-right">
-                <button
-                  type="button"
-                  className="pi-raw-json-action"
-                  onClick={handleCopyJson}
-                  disabled={!displayedJsonText}
-                >
-                  {copiedLocal ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-                  <span>{copiedLocal ? "已复制" : "复制"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="pi-raw-json-close"
-                  aria-label="关闭"
-                  onClick={() => setJsonOpen(false)}
-                >
-                  <X size={15} aria-hidden="true" />
-                </button>
-              </div>
-            </header>
-
-            <div className="pi-raw-json-toolbar">
-              {rawRecord && (
-                <div className="pi-raw-json-tabs" role="tablist">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={jsonTab === "payload"}
-                    className={`pi-raw-json-tab ${jsonTab === "payload" ? "is-active" : ""}`}
-                    onClick={() => setJsonTab("payload")}
-                  >
-                    业务字段
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={jsonTab === "full"}
-                    className={`pi-raw-json-tab ${jsonTab === "full" ? "is-active" : ""}`}
-                    onClick={() => setJsonTab("full")}
-                  >
-                    完整记录
-                  </button>
-                </div>
-              )}
-              <div className="pi-raw-json-search">
-                <Search size={12} aria-hidden="true" />
-                <input
-                  type="search"
-                  value={jsonSearch}
-                  placeholder="搜索字段或值"
-                  aria-label="搜索原始 JSON"
-                  onChange={(e) => setJsonSearch(e.target.value)}
-                />
-              </div>
-              {jsonFallback && !rawRecord && (
-                <span className="pi-raw-json-fallback-tag">入参快照</span>
-              )}
             </div>
 
-            <div className="pi-raw-json-body">
-              {jsonLoading ? (
-                <div className="pi-raw-json-loading">
-                  <Loader2 size={16} className="desktop-studio-spin" aria-hidden="true" />
-                  <span>加载中</span>
-                </div>
-              ) : (
-                <pre className="pi-raw-json-pre" data-testid="pi-raw-json-content">
-                  {displayedJsonText}
-                </pre>
-              )}
-            </div>
+            {jsonLoading ? (
+              <div className="pi-raw-json-loading">
+                <Loader2 size={16} className="desktop-studio-spin" aria-hidden="true" />
+                <span>加载中</span>
+              </div>
+            ) : (
+              <div data-testid="pi-raw-json-content">
+                {detailTab === "fields" ? (
+                  isPayloadObject ? (
+                    <div className="desktop-data-fields-table-wrap">
+                      <table className="desktop-data-fields-table">
+                        <tbody>
+                          {Object.entries(modalPayload as Record<string, unknown>).map(([k, v]) => (
+                            <tr key={k}>
+                              <th>{k}</th>
+                              <td>
+                                {typeof v === "string" && /^https?:\/\//i.test(v) ? (
+                                  <a
+                                    href={v}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="text-[var(--accent-ink)] underline break-all"
+                                  >
+                                    {v}
+                                  </a>
+                                ) : typeof v === "object" && v !== null ? (
+                                  <JsonViewer data={v} inline compact defaultExpandDepth={1} maxHeight={220} />
+                                ) : (
+                                  <span className="break-words whitespace-pre-wrap">{formatCellValue(v)}</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <JsonViewer
+                      data={modalPayload}
+                      defaultExpandDepth={3}
+                      maxHeight={420}
+                      onCopy={(text) => handleCopyPayload(text)}
+                    />
+                  )
+                ) : (
+                  <JsonViewer
+                    data={modalPayload}
+                    defaultExpandDepth={3}
+                    maxHeight={420}
+                    onCopy={(text) => handleCopyPayload(text)}
+                  />
+                )}
+              </div>
+            )}
           </div>
-        </div>
+        </Modal>
       )}
     </>
   );
