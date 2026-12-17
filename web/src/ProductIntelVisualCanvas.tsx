@@ -197,6 +197,7 @@ function ImageBboxStage({
     >
       {imageUrl && loadState !== "error" ? (
         <img
+          key={imageUrl}
           ref={imgRef}
           src={imageUrl}
           alt={alt}
@@ -464,11 +465,14 @@ export function ProductIntelVisualCanvas({
                   slot.outcome === "abstained"
                     ? "看图弃权"
                     : slot.finalValue || slot.candidateValue || "未检出";
-                const obsLine = slot.observation
-                  ? slot.outcome === "abstained"
-                    ? `${slot.reasonLabel} · ${slot.observation}`
+                const obsLine =
+                  slot.outcome === "text_satisfied"
+                    ? null
                     : slot.observation
-                  : slot.reasonLabel;
+                      ? slot.outcome === "abstained" && slot.reasonLabel
+                        ? `${slot.reasonLabel} · ${slot.observation}`
+                        : slot.observation
+                      : slot.reasonLabel;
                 return (
                   <button
                     key={slot.attrCode}

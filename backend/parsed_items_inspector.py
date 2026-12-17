@@ -63,9 +63,12 @@ VISUAL_REASON_LABELS: dict[str, str] = {
     "subject_unclear": "画面主商品无法确认",
     "brand_conflict": "品牌冲突阻断投影",
     "text_present": "文本已有值不走看图",
+    "present": "文本已有值不走看图",
     "text_satisfied": "文本已有证据无需看图",
     "other_part": "文本仅提及其他部位，触发看图",
+    "other_field": "文本仅提及其他部位，触发看图",
     "missing_text": "文本缺失，触发看图补抽",
+    "absent": "文本缺失，触发看图补抽",
 }
 
 ABSTAIN_REASON_LABELS: dict[str, str] = {
@@ -1773,8 +1776,8 @@ def get_parsed_item_detail(
                     f"采纳 {vis_adopted_cnt} 槽"
                     if vis_adopted_cnt > 0
                     else f"弃权 {vis_abstained_cnt} 槽"
-                    if vis_attempted
-                    else "未触发看图"
+                    if (vis_attempted and vis_abstained_cnt > 0)
+                    else "无需看图"
                 ),
                 "metric": f"9B 看图 × {calls['calls9bVisual']}",
                 "detail": (
