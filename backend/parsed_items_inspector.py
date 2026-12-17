@@ -6,8 +6,11 @@ never acquires `ProductIntelStore._lock`, and never touches extraction or groupi
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import json
 import sqlite3
+import threading
 from typing import Any, Mapping
 
 from product_intel.store import ProductIntelStore
@@ -164,6 +167,316 @@ def _flatten_group_entries(group_slot: Any) -> list[dict[str, Any]]:
             if isinstance(sub, Mapping) and sub.get("groupCode"):
                 out.append(dict(sub))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Incremental read-only Same-Style ("同款") Canonical Signature Index
+# ---------------------------------------------------------------------------
+
+
+def _compute_same_style_signature(
+    routed_category: Any,
+    attributes_raw: Any,
+    groups_raw: Any,
+    status: Any = "completed",
+) -> tuple[str | None, list[tuple[str, tuple[str, ...]]]]:
+    """Compute a deterministic canonical attribute signature for exact same-style matching.
+
+    Two completed items belong to the same style ("同款") iff they share the exact same
+    routed category and the exact same map of canonical standard attribute values across
+    all extracted attributes (excluding pending OOV items).
+    """
+    if str(status or "completed") != "completed":
+        return None, []
+    cat = str(routed_category or "").strip()
+    if not cat or cat == "FAILED":
+        return None, []
+
+    groups = _json_loads(groups_raw, {})
+    if not isinstance(groups, Mapping):
+        groups = {}
+    attrs = _json_loads(attributes_raw, {})
+    if not isinstance(attrs, Mapping):
+        attrs = {}
+    if not groups and not attrs:
+        return None, []
+
+    all_keys = sorted(set(groups.keys()) | set(attrs.keys()))
+    pairs: list[tuple[str, tuple[str, ...]]] = []
+    for k in all_keys:
+        if k == "category":
+            continue
+        vals: set[str] = set()
+        if k in groups:
+            for g in _flatten_group_entries(groups.get(k)):
+                if g.get("isPendingOov") or str(g.get("status") or "active") == "pending":
+                    continue
+                cn = str(g.get("canonicalName") or "").strip()
+                if cn:
+                    vals.add(cn)
+        if not vals and k in attrs:
+            slot = attrs.get(k)
+            if isinstance(slot, Mapping) and str(slot.get("status") or "").lower() == "ok":
+                raw_v = slot.get("value")
+                if isinstance(raw_v, list):
+                    for item in raw_v:
+                        s = str(item).strip()
+                        if s:
+                            vals.add(s)
+                else:
+                    s = _stringify_val(raw_v)
+                    if s:
+                        vals.add(s)
+        if vals:
+            pairs.append((k, tuple(sorted(vals))))
+
+    if not pairs:
+        return None, []
+
+    payload = json.dumps(
+        [cat, [[k, list(vs)] for k, vs in pairs]],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    sig = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    return sig, pairs
+
+
+class _SameStyleProfileCache:
+    __slots__ = (
+        "lock",
+        "initialized",
+        "warming",
+        "total_rows",
+        "max_updated_at",
+        "item_to_sig",
+        "item_updated",
+        "sig_to_items",
+        "ordered_dup_ids",
+        "dup_group_count",
+        "dup_item_count",
+    )
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.initialized = False
+        self.warming = False
+        self.total_rows = 0
+        self.max_updated_at = ""
+        self.item_to_sig: dict[str, str | None] = {}
+        self.item_updated: dict[str, str] = {}
+        self.sig_to_items: dict[str, set[str]] = {}
+        self.ordered_dup_ids: list[str] | None = None
+        self.dup_group_count = 0
+        self.dup_item_count = 0
+
+
+_SAME_STYLE_CACHES_LOCK = threading.Lock()
+_SAME_STYLE_CACHES: OrderedDict[tuple[str, str], _SameStyleProfileCache] = OrderedDict()
+_SAME_STYLE_CACHE_MAX = 16
+_SAME_STYLE_ASYNC_THRESHOLD = 5000
+
+
+def _get_same_style_cache(store: ProductIntelStore, profile_id: str) -> _SameStyleProfileCache:
+    db_key = str(getattr(store, "db_path", id(store)))
+    key = (db_key, profile_id)
+    with _SAME_STYLE_CACHES_LOCK:
+        cache = _SAME_STYLE_CACHES.get(key)
+        if cache is not None:
+            _SAME_STYLE_CACHES.move_to_end(key)
+            return cache
+        cache = _SameStyleProfileCache()
+        _SAME_STYLE_CACHES[key] = cache
+        while len(_SAME_STYLE_CACHES) > _SAME_STYLE_CACHE_MAX:
+            _SAME_STYLE_CACHES.popitem(last=False)
+        return cache
+
+
+def _apply_same_style_row(
+    cache: _SameStyleProfileCache,
+    item_id: str,
+    new_sig: str | None,
+    updated_at: str,
+) -> None:
+    old_sig = cache.item_to_sig.get(item_id)
+    if old_sig is not None and old_sig != new_sig:
+        bucket = cache.sig_to_items.get(old_sig)
+        if bucket is not None:
+            bucket.discard(item_id)
+            if not bucket:
+                del cache.sig_to_items[old_sig]
+    cache.item_to_sig[item_id] = new_sig
+    cache.item_updated[item_id] = updated_at
+    if new_sig is not None:
+        bucket = cache.sig_to_items.get(new_sig)
+        if bucket is None:
+            cache.sig_to_items[new_sig] = {item_id}
+        else:
+            bucket.add(item_id)
+
+
+def _recompute_same_style_stats(cache: _SameStyleProfileCache) -> None:
+    g_cnt = 0
+    i_cnt = 0
+    for bucket in cache.sig_to_items.values():
+        n = len(bucket)
+        if n >= 2:
+            g_cnt += 1
+            i_cnt += n
+    cache.dup_group_count = g_cnt
+    cache.dup_item_count = i_cnt
+    cache.ordered_dup_ids = None
+
+
+def _warm_same_style_cache_bg(store: ProductIntelStore, profile_id: str, cache: _SameStyleProfileCache) -> None:
+    try:
+        with store._borrow_readonly_conn() as conn:
+            _sync_same_style_cache_conn(cache, conn, profile_id, allow_async_cold=False, store=None)
+    except Exception:
+        pass
+    finally:
+        with cache.lock:
+            cache.warming = False
+
+
+def _sync_same_style_cache_conn(
+    cache: _SameStyleProfileCache,
+    conn: sqlite3.Connection,
+    profile_id: str,
+    *,
+    allow_async_cold: bool,
+    store: ProductIntelStore | None,
+) -> bool:
+    meta = conn.execute(
+        "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_u FROM pi_items WHERE profile_id = ?",
+        (profile_id,),
+    ).fetchone()
+    cur_cnt = int(meta["cnt"] or 0) if meta else 0
+    cur_max = str(meta["max_u"] or "") if meta else ""
+
+    if cache.initialized and cur_cnt == cache.total_rows and cur_max == cache.max_updated_at:
+        return True
+
+    if not cache.initialized and allow_async_cold and cur_cnt > _SAME_STYLE_ASYNC_THRESHOLD and store is not None:
+        with cache.lock:
+            if not cache.initialized and not cache.warming:
+                cache.warming = True
+                t = threading.Thread(
+                    target=_warm_same_style_cache_bg,
+                    args=(store, profile_id, cache),
+                    daemon=True,
+                )
+                t.start()
+        return False
+
+    with cache.lock:
+        if cache.initialized and cur_cnt == cache.total_rows and cur_max == cache.max_updated_at:
+            return True
+
+        if cache.initialized and cur_cnt >= cache.total_rows and cache.max_updated_at:
+            delta_rows = conn.execute(
+                """
+                SELECT id, status, routed_category, attributes_json, groups_json, updated_at
+                FROM pi_items
+                WHERE profile_id = ? AND updated_at >= ?
+                """,
+                (profile_id, cache.max_updated_at),
+            ).fetchall()
+            for r in delta_rows:
+                iid = str(r["id"])
+                sig, _ = _compute_same_style_signature(
+                    r["routed_category"], r["attributes_json"], r["groups_json"], r["status"]
+                )
+                _apply_same_style_row(cache, iid, sig, str(r["updated_at"] or ""))
+            if len(cache.item_to_sig) == cur_cnt:
+                cache.total_rows = cur_cnt
+                cache.max_updated_at = cur_max
+                _recompute_same_style_stats(cache)
+                return True
+
+        # Cold start or deletion detected: full read-only rebuild
+        cache.item_to_sig.clear()
+        cache.item_updated.clear()
+        cache.sig_to_items.clear()
+        full_rows = conn.execute(
+            """
+            SELECT id, status, routed_category, attributes_json, groups_json, updated_at
+            FROM pi_items
+            WHERE profile_id = ?
+            """,
+            (profile_id,),
+        ).fetchall()
+        for r in full_rows:
+            iid = str(r["id"])
+            sig, _ = _compute_same_style_signature(
+                r["routed_category"], r["attributes_json"], r["groups_json"], r["status"]
+            )
+            _apply_same_style_row(cache, iid, sig, str(r["updated_at"] or ""))
+        cache.total_rows = cur_cnt
+        cache.max_updated_at = cur_max
+        cache.initialized = True
+        _recompute_same_style_stats(cache)
+        return True
+
+
+def _get_ordered_same_style_ids(cache: _SameStyleProfileCache) -> list[str]:
+    with cache.lock:
+        if cache.ordered_dup_ids is not None:
+            return cache.ordered_dup_ids
+        groups: list[tuple[int, str, str, list[str]]] = []
+        for sig, bucket in cache.sig_to_items.items():
+            if len(bucket) < 2:
+                continue
+            sorted_ids = sorted(
+                bucket,
+                key=lambda iid: (cache.item_updated.get(iid, ""), iid),
+                reverse=True,
+            )
+            latest_u = cache.item_updated.get(sorted_ids[0], "") if sorted_ids else ""
+            groups.append((len(sorted_ids), latest_u, sig, sorted_ids))
+        groups.sort(key=lambda g: (g[0], g[1], g[2]), reverse=True)
+        flat: list[str] = []
+        for _, _, _, ids in groups:
+            flat.extend(ids)
+        cache.ordered_dup_ids = flat
+        return flat
+
+
+def _find_same_style_siblings_cold(
+    conn: sqlite3.Connection,
+    profile_id: str,
+    routed_category: str,
+    canonical_brand: str | None,
+    target_sig: str,
+) -> list[str]:
+    """Fast targeted fallback using (profile_id, routed_category, canonical_brand) index when cache is cold."""
+    if canonical_brand:
+        rows = conn.execute(
+            """
+            SELECT id, status, routed_category, attributes_json, groups_json, updated_at
+            FROM pi_items
+            WHERE profile_id = ? AND routed_category = ? AND canonical_brand = ?
+            """,
+            (profile_id, routed_category, canonical_brand),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT id, status, routed_category, attributes_json, groups_json, updated_at
+            FROM pi_items
+            WHERE profile_id = ? AND routed_category = ? AND (canonical_brand IS NULL OR canonical_brand = '')
+            """,
+            (profile_id, routed_category),
+        ).fetchall()
+    matched: list[tuple[str, str]] = []
+    for r in rows:
+        sig, _ = _compute_same_style_signature(
+            r["routed_category"], r["attributes_json"], r["groups_json"], r["status"]
+        )
+        if sig == target_sig:
+            matched.append((str(r["updated_at"] or ""), str(r["id"])))
+    matched.sort(reverse=True)
+    return [iid for _, iid in matched]
 
 
 def _is_meaningful_rewrite(raw_text: str, canon_text: str) -> bool:
@@ -476,6 +789,9 @@ def get_parsed_items_facets(store: ProductIntelStore, *, profile_id: str | None 
                     if bname and bname not in attr_entries_by_code[code]["branches"]:
                         attr_entries_by_code[code]["branches"].append(bname)
 
+        ss_cache = _get_same_style_cache(store, pid)
+        ss_ready = _sync_same_style_cache_conn(ss_cache, conn, pid, allow_async_cold=True, store=store)
+
         return {
             "profileId": pid,
             "profileName": str(prof_row["name"] or ""),
@@ -487,6 +803,8 @@ def get_parsed_items_facets(store: ProductIntelStore, *, profile_id: str | None 
                 "visualTriggered": int(agg["visual_cnt"] or 0) if agg else 0,
                 "visualAdopted": int(visual_adopted_row["cnt"] or 0) if visual_adopted_row else 0,
                 "hasOov": int(agg["oov_cnt"] or 0) if agg else 0,
+                "sameStyleGroupCount": ss_cache.dup_group_count if ss_ready else None,
+                "sameStyleItemCount": ss_cache.dup_item_count if ss_ready else None,
             },
             "categories": categories,
             "datasets": [{"value": str(r["ds"]), "count": int(r["cnt"])} for r in ds_rows],
@@ -797,11 +1115,52 @@ def _summarize_item_row(
     }
 
 
+def _normalize_attr_filters(
+    *,
+    attr_filters: list[Mapping[str, Any]] | None,
+    attr_code: str | None,
+    group_id: str | None,
+    attr_value: str | None,
+    attr_source: str,
+) -> list[dict[str, str]]:
+    raw_list: list[Mapping[str, Any]] = []
+    if attr_filters:
+        raw_list.extend(f for f in attr_filters if isinstance(f, Mapping))
+    if (attr_code or "").strip() or (group_id or "").strip() or (attr_value or "").strip():
+        raw_list.append(
+            {
+                "attrCode": (attr_code or "").strip(),
+                "groupId": (group_id or "").strip(),
+                "attrValue": (attr_value or "").strip(),
+                "attrSource": (attr_source or "all").strip() or "all",
+            }
+        )
+
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for item in raw_list:
+        ac = str(item.get("attrCode") or "").strip()
+        gid = str(item.get("groupId") or "").strip()
+        val = str(item.get("attrValue") or "").strip()
+        src = str(item.get("attrSource") or "all").strip() or "all"
+        if not ac and not gid and not val:
+            continue
+        key = (ac, gid, val.lower(), src)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"attrCode": ac, "groupId": gid, "attrValue": val, "attrSource": src})
+        if len(out) >= 12:
+            break
+    return out
+
+
 def list_parsed_items(
     store: ProductIntelStore,
     *,
     profile_id: str | None = None,
     dataset_name: str | None = None,
+    dataset_names: list[str] | None = None,
     category: str | None = None,
     status: str = "all",
     visual_filter: str = "all",
@@ -810,42 +1169,160 @@ def list_parsed_items(
     group_id: str | None = None,
     attr_value: str | None = None,
     attr_source: str = "all",
+    attr_filters: list[Mapping[str, Any]] | None = None,
+    only_same_style: bool = False,
+    same_style_of: str | None = None,
     query: str = "",
     limit: int = 30,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Paginate and filter parsed items with adaptive covering-index plans."""
+    """Paginate and filter parsed items with selectivity-ordered covering-index plans (multi-attribute AND, multi-dataset OR, exact same-style clusters)."""
     eff_limit = max(1, min(int(limit or 30), 100))
     eff_offset = max(0, int(offset or 0))
-    clean_ds = (dataset_name or "").strip()
+    clean_ds_list: list[str] = []
+    for raw_ds in [*(dataset_names or []), *((dataset_name or "").split(","))]:
+        s = str(raw_ds or "").strip()
+        if s and s != "all" and s not in clean_ds_list:
+            clean_ds_list.append(s)
     clean_cat = (category or "").strip()
-    clean_attr = (attr_code or "").strip()
-    clean_gid = (group_id or "").strip()
-    clean_val = (attr_value or "").strip()
     clean_q = (query or "").strip()
+    clean_same_of = (same_style_of or "").strip()
+
+    normalized_filters = _normalize_attr_filters(
+        attr_filters=attr_filters,
+        attr_code=attr_code,
+        group_id=group_id,
+        attr_value=attr_value,
+        attr_source=attr_source,
+    )
 
     with store._borrow_readonly_conn() as conn:
         pid, _ = _resolve_profile_id_conn(conn, profile_id)
         catalog = _load_profile_attr_catalog_conn(conn, pid)
         route_code = str((catalog.get("rootRouteAttr") or {}).get("code") or "category")
+        ss_cache = _get_same_style_cache(store, pid)
 
-        # Handle category selected through the attribute filter
-        if clean_gid.startswith("category:"):
-            clean_cat = clean_gid.split(":", 1)[1].strip()
-            clean_gid = ""
-            if clean_attr == route_code:
-                clean_attr = ""
-        elif clean_attr == route_code and clean_val:
-            clean_cat = clean_val
-            clean_val = ""
-            clean_attr = ""
+        # Fast exact Same-Style drill-down for a specific anchor item ("查看该商品的所有同款")
+        if clean_same_of:
+            anchor = conn.execute(
+                """
+                SELECT id, status, routed_category, canonical_brand, attributes_json, groups_json, updated_at
+                FROM pi_items
+                WHERE id = ? AND profile_id = ?
+                """,
+                (clean_same_of, pid),
+            ).fetchone()
+            if anchor is None:
+                return {"items": [], "total": 0, "limit": eff_limit, "offset": eff_offset, "sameStyleMeta": None}
+            anchor_sig, anchor_pairs = _compute_same_style_signature(
+                anchor["routed_category"], anchor["attributes_json"], anchor["groups_json"], anchor["status"]
+            )
+            anchor_cat = str(anchor["routed_category"] or "")
+            if not anchor_sig:
+                sibling_ids = [clean_same_of]
+            else:
+                ss_ready = _sync_same_style_cache_conn(ss_cache, conn, pid, allow_async_cold=True, store=store)
+                if ss_ready:
+                    with ss_cache.lock:
+                        bucket = list(ss_cache.sig_to_items.get(anchor_sig) or {clean_same_of})
+                        bucket.sort(
+                            key=lambda iid: (0 if iid == clean_same_of else 1, "" if iid == clean_same_of else ss_cache.item_updated.get(iid, "")),
+                        )
+                        # Pin anchor first, sort others by updated_at DESC, id DESC
+                        others = sorted(
+                            [iid for iid in bucket if iid != clean_same_of],
+                            key=lambda iid: (ss_cache.item_updated.get(iid, ""), iid),
+                            reverse=True,
+                        )
+                        sibling_ids = ([clean_same_of] if clean_same_of in bucket else []) + others
+                else:
+                    found = _find_same_style_siblings_cold(
+                        conn,
+                        pid,
+                        anchor_cat,
+                        anchor["canonical_brand"],
+                        anchor_sig,
+                    )
+                    others = [iid for iid in found if iid != clean_same_of]
+                    sibling_ids = [clean_same_of, *others]
+
+            total_siblings = len(sibling_ids)
+            page_ids = sibling_ids[eff_offset : eff_offset + eff_limit]
+            if page_ids:
+                id_ph = ",".join("?" for _ in page_ids)
+                hydrated_rows = conn.execute(f"SELECT * FROM pi_items WHERE id IN ({id_ph})", page_ids).fetchall()
+                row_by_id = {str(r["id"]): r for r in hydrated_rows}
+                items = []
+                for iid in page_ids:
+                    if iid not in row_by_id:
+                        continue
+                    summ = _summarize_item_row(row_by_id[iid], label_by_code=catalog["labelByCode"])
+                    summ["sameStyleKey"] = anchor_sig
+                    summ["sameStyleCount"] = total_siblings
+                    items.append(summ)
+            else:
+                items = []
+
+            shared_attrs = []
+            if anchor_cat:
+                shared_attrs.append(
+                    {
+                        "code": route_code,
+                        "label": catalog["labelByCode"].get(route_code, "品类"),
+                        "value": anchor_cat,
+                    }
+                )
+            for k, vs in anchor_pairs:
+                shared_attrs.append(
+                    {
+                        "code": k,
+                        "label": catalog["labelByCode"].get(k, k),
+                        "value": "、".join(vs),
+                    }
+                )
+
+            return {
+                "items": items,
+                "total": total_siblings,
+                "limit": eff_limit,
+                "offset": eff_offset,
+                "sameStyleMeta": {
+                    "anchorItemId": clean_same_of,
+                    "signature": anchor_sig,
+                    "groupSize": total_siblings,
+                    "attributes": shared_attrs,
+                },
+            }
+
+        # Separate category filters from attribute/group filters
+        remaining_filters: list[dict[str, str]] = []
+        for flt in normalized_filters:
+            f_ac = flt["attrCode"]
+            f_gid = flt["groupId"]
+            f_val = flt["attrValue"]
+            if f_gid.startswith("category:"):
+                cat_val = f_gid.split(":", 1)[1].strip()
+                if clean_cat and clean_cat != "all" and clean_cat != cat_val:
+                    return {"items": [], "total": 0, "limit": eff_limit, "offset": eff_offset}
+                clean_cat = cat_val
+                continue
+            if f_ac == route_code and f_val:
+                if clean_cat and clean_cat != "all" and clean_cat != f_val:
+                    return {"items": [], "total": 0, "limit": eff_limit, "offset": eff_offset}
+                clean_cat = f_val
+                continue
+            remaining_filters.append(flt)
 
         item_clauses: list[str] = ["i.profile_id = ?"]
         item_params: list[Any] = [pid]
 
-        if clean_ds and clean_ds != "all":
+        if len(clean_ds_list) == 1:
             item_clauses.append("i.source_dataset = ?")
-            item_params.append(clean_ds)
+            item_params.append(clean_ds_list[0])
+        elif len(clean_ds_list) > 1:
+            ds_ph = ",".join("?" for _ in clean_ds_list)
+            item_clauses.append(f"i.source_dataset IN ({ds_ph})")
+            item_params.extend(clean_ds_list)
 
         if clean_cat and clean_cat != "all":
             if clean_cat == "未分类":
@@ -905,57 +1382,184 @@ def list_parsed_items(
             )
             item_params.extend([clean_q] * 7)
 
-        # Resolve target group IDs if filtering by standard value
-        target_group_ids: list[str] = []
-        target_attr_for_group = clean_attr
-        est_group_hits = 0
-        if clean_gid:
-            grow = conn.execute(
-                "SELECT id, attr_code, hit_count FROM pi_attr_groups WHERE id = ? AND profile_id = ?",
-                (clean_gid, pid),
-            ).fetchone()
-            if grow is None:
-                return {"items": [], "total": 0, "limit": eff_limit, "offset": eff_offset}
-            target_group_ids = [str(grow["id"])]
-            target_attr_for_group = str(grow["attr_code"])
-            est_group_hits = int(grow["hit_count"] or 0)
-        elif clean_attr and clean_val:
-            grows = conn.execute(
-                """
-                SELECT id, hit_count FROM pi_attr_groups
-                WHERE profile_id = ? AND attr_code = ? AND lower(canonical_name) = lower(?) AND status != 'merged'
-                """,
-                (pid, clean_attr, clean_val),
-            ).fetchall()
-            if not grows:
-                return {"items": [], "total": 0, "limit": eff_limit, "offset": eff_offset}
-            target_group_ids = [str(r["id"]) for r in grows]
-            est_group_hits = sum(int(r["hit_count"] or 0) for r in grows)
+        # Resolve every attribute/group filter; collect group-backed filters so we can pick the most selective driver!
+        resolved_group_filters: list[dict[str, Any]] = []
+        needs_non_empty_item_key = False
+
+        for flt in remaining_filters:
+            f_ac = flt["attrCode"]
+            f_gid = flt["groupId"]
+            f_val = flt["attrValue"]
+            f_src = flt["attrSource"]
+
+            if f_gid or (f_ac and f_val):
+                target_gids: list[str] = []
+                target_attr = f_ac
+                est_hits = 0
+                if f_gid:
+                    grow = conn.execute(
+                        "SELECT id, attr_code, hit_count FROM pi_attr_groups WHERE id = ? AND profile_id = ?",
+                        (f_gid, pid),
+                    ).fetchone()
+                    if grow is None:
+                        return {"items": [], "total": 0, "limit": eff_limit, "offset": eff_offset}
+                    target_gids = [str(grow["id"])]
+                    target_attr = str(grow["attr_code"])
+                    est_hits = int(grow["hit_count"] or 0)
+                else:
+                    grows = conn.execute(
+                        """
+                        SELECT id, hit_count FROM pi_attr_groups
+                        WHERE profile_id = ? AND attr_code = ? AND lower(canonical_name) = lower(?) AND status != 'merged'
+                        """,
+                        (pid, f_ac, f_val),
+                    ).fetchall()
+                    if not grows:
+                        return {"items": [], "total": 0, "limit": eff_limit, "offset": eff_offset}
+                    target_gids = [str(r["id"]) for r in grows]
+                    est_hits = sum(int(r["hit_count"] or 0) for r in grows)
+
+                g_ph = ",".join("?" for _ in target_gids)
+                alias_rows = conn.execute(
+                    f"SELECT id FROM pi_attr_aliases WHERE group_id IN ({g_ph})",
+                    target_gids,
+                ).fetchall()
+                alias_ids = [str(r["id"]) for r in alias_rows]
+                if not alias_ids:
+                    return {"items": [], "total": 0, "limit": eff_limit, "offset": eff_offset}
+
+                resolved_group_filters.append(
+                    {
+                        "attrCode": target_attr,
+                        "groupIds": target_gids,
+                        "aliasIds": alias_ids,
+                        "estHits": est_hits,
+                        "attrSource": f_src,
+                    }
+                )
+                needs_non_empty_item_key = True
+            elif f_ac:
+                if f_ac == route_code:
+                    item_clauses.append("(i.routed_category IS NOT NULL AND i.routed_category != '' AND i.routed_category != 'FAILED')")
+                elif f_src == "oov":
+                    item_clauses.append("i.oov_evidences_json != '[]'")
+                    item_clauses.append("instr(i.oov_evidences_json, ?) > 0")
+                    item_params.append(f'"attrCode":"{f_ac}"')
+                elif f_src in ("structured", "text", "derived"):
+                    item_clauses.append("instr(i.attributes_json, ?) > 0")
+                    item_params.append(f'"{f_ac}":')
+                    item_clauses.append("instr(i.attributes_json, ?) > 0")
+                    item_params.append(f'"source":"{f_src}"')
+                else:
+                    src_extra = " AND o.source = 'image'" if f_src == "image" else ""
+                    needs_non_empty_item_key = True
+                    item_clauses.append(
+                        f"EXISTS (SELECT 1 FROM pi_item_observations o WHERE o.profile_id = i.profile_id AND o.item_key = i.item_key AND o.attr_code = ?{src_extra})"
+                    )
+                    item_params.append(f_ac)
+
+        if needs_non_empty_item_key:
+            item_clauses.extend(["i.item_key IS NOT NULL", "i.item_key != ''"])
+
+        def _append_group_exists(gf: dict[str, Any]) -> None:
+            f_src = gf["attrSource"]
+            src_clause = ""
+            if f_src == "image":
+                src_clause = " AND o.source = 'image'"
+            elif f_src == "oov":
+                src_clause = " AND o.source = 'pending_oov'"
+            a_ids = gf["aliasIds"]
+            g_ids = gf["groupIds"]
+            if len(a_ids) <= 400:
+                a_ph = ",".join("?" for _ in a_ids)
+                item_clauses.append(
+                    f"EXISTS (SELECT 1 FROM pi_item_observations o "
+                    f"WHERE o.profile_id = i.profile_id AND o.item_key = i.item_key "
+                    f"AND o.attr_code = ? AND o.alias_id IN ({a_ph}){src_clause})"
+                )
+                item_params.extend([gf["attrCode"], *a_ids])
+            else:
+                g_ph_inner = ",".join("?" for _ in g_ids)
+                item_clauses.append(
+                    f"EXISTS (SELECT 1 FROM pi_item_observations o "
+                    f"JOIN pi_attr_aliases a ON a.id = o.alias_id "
+                    f"WHERE o.profile_id = i.profile_id AND o.item_key = i.item_key "
+                    f"AND o.attr_code = ? AND a.group_id IN ({g_ph_inner}){src_clause})"
+                )
+                item_params.extend([gf["attrCode"], *g_ids])
 
         page_ids: list[str] = []
         total = 0
 
-        if target_group_ids:
-            g_ph = ",".join("?" for _ in target_group_ids)
-            alias_rows = conn.execute(
-                f"SELECT id FROM pi_attr_aliases WHERE group_id IN ({g_ph})",
-                target_group_ids,
-            ).fetchall()
-            alias_ids = [str(r["id"]) for r in alias_rows]
-            if not alias_ids:
-                return {"items": [], "total": 0, "limit": eff_limit, "offset": eff_offset}
+        if only_same_style:
+            _sync_same_style_cache_conn(ss_cache, conn, pid, allow_async_cold=False, store=None)
+            ordered_dup_ids = _get_ordered_same_style_ids(ss_cache)
+            has_extra_filters = bool(resolved_group_filters) or len(item_clauses) > 1
+            if not has_extra_filters:
+                total = len(ordered_dup_ids)
+                page_ids = ordered_dup_ids[eff_offset : eff_offset + eff_limit]
+            elif ordered_dup_ids:
+                if resolved_group_filters:
+                    resolved_group_filters.sort(key=lambda x: (x["estHits"], len(x["aliasIds"])))
+                    driver = resolved_group_filters[0]
+                    for extra_gf in resolved_group_filters[1:]:
+                        _append_group_exists(extra_gf)
+                    d_gids = driver["groupIds"]
+                    d_src = driver["attrSource"]
+                    g_ph = ",".join("?" for _ in d_gids)
+                    src_clause_sub = ""
+                    if d_src == "image":
+                        src_clause_sub = " AND o.source = 'image'"
+                    elif d_src == "oov":
+                        src_clause_sub = " AND o.source = 'pending_oov'"
+                    where_sql = " AND ".join(item_clauses)
+                    sub_sql = f"""
+                        (
+                            SELECT DISTINCT o.profile_id, o.item_key
+                            FROM pi_attr_aliases a
+                            JOIN pi_item_observations o ON o.alias_id = a.id
+                            WHERE a.group_id IN ({g_ph}) AND o.profile_id = ? AND o.item_key != ''{src_clause_sub}
+                        ) sub
+                    """
+                    matching_rows = conn.execute(
+                        f"""
+                        SELECT i.id
+                        FROM {sub_sql}
+                        JOIN pi_items i ON i.profile_id = sub.profile_id AND i.item_key = sub.item_key
+                        WHERE {where_sql}
+                        """,
+                        [*d_gids, pid, *item_params],
+                    ).fetchall()
+                else:
+                    where_sql = " AND ".join(item_clauses)
+                    matching_rows = conn.execute(
+                        f"SELECT i.id FROM pi_items i WHERE {where_sql}",
+                        item_params,
+                    ).fetchall()
+                matching_id_set = {str(r["id"]) for r in matching_rows}
+                filtered_dup_ids = [iid for iid in ordered_dup_ids if iid in matching_id_set]
+                total = len(filtered_dup_ids)
+                page_ids = filtered_dup_ids[eff_offset : eff_offset + eff_limit]
+        elif resolved_group_filters:
+            # Sort by ascending estimated hit count -> pick the most selective group as the driving set!
+            resolved_group_filters.sort(key=lambda x: (x["estHits"], len(x["aliasIds"])))
+            driver = resolved_group_filters[0]
+            for extra_gf in resolved_group_filters[1:]:
+                _append_group_exists(extra_gf)
 
+            d_gids = driver["groupIds"]
+            d_aids = driver["aliasIds"]
+            d_est = driver["estHits"]
+            d_src = driver["attrSource"]
+            g_ph = ",".join("?" for _ in d_gids)
             src_clause_sub = ""
-            src_params_sub: list[Any] = []
-            if attr_source == "image":
+            if d_src == "image":
                 src_clause_sub = " AND o.source = 'image'"
-            elif attr_source == "oov":
+            elif d_src == "oov":
                 src_clause_sub = " AND o.source = 'pending_oov'"
 
-            # Adaptive direction: small/medium group hit set drives from `pi_item_observations` covering index
-            # into `idx_pi_items_profile_item_key` (with mandatory `i.item_key IS NOT NULL AND i.item_key != ''`!)
-            if est_group_hits <= 2500 or len(alias_ids) > 400:
-                where_sql = " AND ".join([*item_clauses, "i.item_key IS NOT NULL", "i.item_key != ''"])
+            if d_est <= 2500 or len(d_aids) > 400:
+                where_sql = " AND ".join(item_clauses)
                 sub_sql = f"""
                     (
                         SELECT DISTINCT o.profile_id, o.item_key
@@ -964,7 +1568,7 @@ def list_parsed_items(
                         WHERE a.group_id IN ({g_ph}) AND o.profile_id = ? AND o.item_key != ''{src_clause_sub}
                     ) sub
                 """
-                base_params = [*target_group_ids, pid, *src_params_sub, *item_params]
+                base_params = [*d_gids, pid, *item_params]
                 total = int(
                     conn.execute(
                         f"""
@@ -990,15 +1594,15 @@ def list_parsed_items(
                     ).fetchall()
                     page_ids = [str(r["id"]) for r in id_rows]
             else:
-                a_ph = ",".join("?" for _ in alias_ids)
-                obs_exists = (
-                    f"EXISTS (SELECT 1 FROM pi_item_observations o "
-                    f"WHERE o.profile_id = i.profile_id AND o.item_key = i.item_key "
-                    f"AND o.attr_code = ? AND o.alias_id IN ({a_ph}){src_clause_sub})"
+                # Only single trivial filter with large group: fast covering count shortcut
+                is_bare_single = (
+                    len(resolved_group_filters) == 1
+                    and len(item_clauses) == 3  # profile_id + item_key IS NOT NULL + item_key != ''
+                    and not src_clause_sub
                 )
-                full_where = " AND ".join([*item_clauses, "i.item_key IS NOT NULL", "i.item_key != ''", obs_exists])
-                full_params = [*item_params, target_attr_for_group, *alias_ids, *src_params_sub]
-                if len(item_clauses) == 1 and not src_clause_sub:
+                _append_group_exists(driver)
+                full_where = " AND ".join(item_clauses)
+                if is_bare_single:
                     total = int(
                         conn.execute(
                             f"""
@@ -1007,11 +1611,11 @@ def list_parsed_items(
                             JOIN pi_item_observations o ON o.alias_id = a.id
                             WHERE a.group_id IN ({g_ph}) AND o.profile_id = ? AND o.item_key != ''
                             """,
-                            [*target_group_ids, pid],
+                            [*d_gids, pid],
                         ).fetchone()[0]
                     )
                 else:
-                    total = int(conn.execute(f"SELECT COUNT(*) FROM pi_items i WHERE {full_where}", full_params).fetchone()[0])
+                    total = int(conn.execute(f"SELECT COUNT(*) FROM pi_items i WHERE {full_where}", item_params).fetchone()[0])
 
                 if total > 0 and eff_offset < total:
                     id_rows = conn.execute(
@@ -1022,33 +1626,10 @@ def list_parsed_items(
                         ORDER BY i.updated_at DESC, i.id DESC
                         LIMIT ? OFFSET ?
                         """,
-                        [*full_params, eff_limit, eff_offset],
+                        [*item_params, eff_limit, eff_offset],
                     ).fetchall()
                     page_ids = [str(r["id"]) for r in id_rows]
         else:
-            if clean_attr:
-                if clean_attr == route_code:
-                    item_clauses.append("(i.routed_category IS NOT NULL AND i.routed_category != '' AND i.routed_category != 'FAILED')")
-                elif attr_source == "oov":
-                    item_clauses.append("i.oov_evidences_json != '[]'")
-                    item_clauses.append("instr(i.oov_evidences_json, ?) > 0")
-                    item_params.append(f'"attrCode":"{clean_attr}"')
-                elif attr_source in ("structured", "text", "derived"):
-                    item_clauses.append("instr(i.attributes_json, ?) > 0")
-                    item_params.append(f'"{clean_attr}":')
-                    item_clauses.append("instr(i.attributes_json, ?) > 0")
-                    item_params.append(f'"source":"{attr_source}"')
-                else:
-                    src_extra = " AND o.source = 'image'" if attr_source == "image" else ""
-                    item_clauses.extend(
-                        [
-                            "i.item_key IS NOT NULL",
-                            "i.item_key != ''",
-                            f"EXISTS (SELECT 1 FROM pi_item_observations o WHERE o.profile_id = i.profile_id AND o.item_key = i.item_key AND o.attr_code = ?{src_extra})",
-                        ]
-                    )
-                    item_params.append(clean_attr)
-
             where_sql = " AND ".join(item_clauses)
             total = int(conn.execute(f"SELECT COUNT(*) FROM pi_items i WHERE {where_sql}", item_params).fetchone()[0])
             if total > 0 and eff_offset < total:
@@ -1070,11 +1651,24 @@ def list_parsed_items(
         id_ph = ",".join("?" for _ in page_ids)
         hydrated_rows = conn.execute(f"SELECT * FROM pi_items WHERE id IN ({id_ph})", page_ids).fetchall()
         row_by_id = {str(r["id"]): r for r in hydrated_rows}
-        items = [
-            _summarize_item_row(row_by_id[iid], label_by_code=catalog["labelByCode"])
-            for iid in page_ids
-            if iid in row_by_id
-        ]
+        ss_ready = _sync_same_style_cache_conn(ss_cache, conn, pid, allow_async_cold=True, store=store)
+        items = []
+        for iid in page_ids:
+            if iid not in row_by_id:
+                continue
+            row_obj = row_by_id[iid]
+            summ = _summarize_item_row(row_obj, label_by_code=catalog["labelByCode"])
+            if ss_ready:
+                sig = ss_cache.item_to_sig.get(iid)
+                cnt = len(ss_cache.sig_to_items.get(sig, ())) if sig else 0
+            else:
+                sig, _ = _compute_same_style_signature(
+                    row_obj["routed_category"], row_obj["attributes_json"], row_obj["groups_json"], row_obj["status"]
+                )
+                cnt = 1 if sig else 0
+            summ["sameStyleKey"] = sig
+            summ["sameStyleCount"] = cnt
+            items.append(summ)
         return {
             "items": items,
             "total": total,
@@ -1796,6 +2390,21 @@ def get_parsed_item_detail(
             },
         ]
 
+        ss_cache = _get_same_style_cache(store, pid)
+        ss_ready = _sync_same_style_cache_conn(ss_cache, conn, pid, allow_async_cold=True, store=store)
+        detail_sig, _ = _compute_same_style_signature(
+            row["routed_category"], row["attributes_json"], row["groups_json"], row["status"]
+        )
+        if detail_sig:
+            if ss_ready:
+                detail_same_cnt = len(ss_cache.sig_to_items.get(detail_sig, ()))
+            else:
+                detail_same_cnt = len(
+                    _find_same_style_siblings_cold(conn, pid, str(row["routed_category"] or ""), canon_brand_cid, detail_sig)
+                )
+        else:
+            detail_same_cnt = 0
+
         return {
             "id": str(row["id"]),
             "profileId": pid,
@@ -1812,6 +2421,8 @@ def get_parsed_item_detail(
             "routeMethod": route_method,
             "canonicalBrand": canon_brand_cid,
             "canonicalBrandName": canon_brand_name,
+            "sameStyleKey": detail_sig,
+            "sameStyleCount": detail_same_cnt,
             "status": str(row["status"] or "completed"),
             "errorMessage": row["error_message"],
             "lastAttemptStatus": row["last_attempt_status"],

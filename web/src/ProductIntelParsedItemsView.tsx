@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Check,
   ChevronDown,
@@ -8,9 +9,11 @@ import {
   ChevronRight,
   Copy,
   Image as ImageIcon,
+  Layers,
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
+  Plus,
   RotateCcw,
   Scan,
   Search,
@@ -18,12 +21,14 @@ import {
   X,
 } from "lucide-react";
 import { ProductIntelDecisionPath } from "./ProductIntelDecisionPath";
+import { ProductIntelSourceCompare } from "./ProductIntelSourceCompare";
 import { ProductIntelVisualCanvas } from "./ProductIntelVisualCanvas";
 import {
   fetchParsedItemAttrValues,
   fetchParsedItemDetail,
   fetchParsedItemsFacets,
   fetchParsedItemsList,
+  type ParsedAttrFilterClause,
   type ParsedAttrSourceFilter,
   type ParsedItemAttrFacet,
   type ParsedItemAttrValueOption,
@@ -33,6 +38,7 @@ import {
   type ParsedItemVisualSlot,
   type ParsedItemsFacets,
   type ParsedOovFilter,
+  type ParsedSameStyleMeta,
   type ParsedStatusFilter,
   type ParsedVisualFilter,
 } from "./productIntelParsedItemsTypes";
@@ -45,7 +51,6 @@ const VISUAL_FILTER_OPTIONS: Array<{ value: ParsedVisualFilter; label: string }>
   { value: "triggered", label: "看图提取" },
   { value: "adopted", label: "看图采纳" },
   { value: "abstained", label: "看图弃权" },
-  { value: "route_image", label: "看图路由" },
 ];
 
 const ATTR_SOURCE_OPTIONS: Array<{ value: ParsedAttrSourceFilter; label: string }> = [
@@ -478,6 +483,152 @@ function AttrValueFilterCombobox({
   );
 }
 
+function formatDatasetLabel(name: string): string {
+  switch (name) {
+    case "ahs_unmapped_sku_products":
+      return "爱回收未映射";
+    case "xbiao_watch_products":
+      return "腕表之家";
+    case "lxa_market_products":
+      return "雷小安行情";
+    case "std_sku_products":
+      return "标准商品库";
+    default:
+      return name;
+  }
+}
+
+interface DatasetMultiSelectProps {
+  datasets: Array<{ value: string; count: number }>;
+  selected: string[];
+  onChange: (next: string[]) => void;
+}
+
+function DatasetMultiSelect({ datasets, selected, onChange }: DatasetMultiSelectProps) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const toggle = (name: string) => {
+    if (selected.includes(name)) {
+      onChange(selected.filter((x) => x !== name));
+    } else {
+      onChange([...selected, name]);
+    }
+  };
+
+  const summaryText =
+    selected.length === 0
+      ? "全部"
+      : selected.length === 1
+        ? formatDatasetLabel(selected[0])
+        : `已选 ${selected.length} 个`;
+
+  return (
+    <div ref={wrapRef} className="pi-combo-wrap">
+      <div className={`pi-combo-trigger-shell ${selected.length > 0 ? "is-active" : ""} ${open ? "is-open" : ""}`}>
+        <button
+          type="button"
+          className="pi-combo-trigger"
+          data-testid="pi-filter-dataset-trigger"
+          aria-label="按数据集多选筛选"
+          aria-expanded={open}
+          aria-haspopup="listbox"
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className="pi-combo-label-prefix">数据集</span>
+          <span className="pi-combo-value">{summaryText}</span>
+          <ChevronDown size={13} className="pi-combo-caret" aria-hidden="true" />
+        </button>
+        {selected.length > 0 && (
+          <button
+            type="button"
+            className="pi-combo-clear"
+            aria-label="清空数据集筛选"
+            title="清空数据集筛选"
+            onClick={(e) => {
+              e.stopPropagation();
+              onChange([]);
+              setOpen(false);
+            }}
+          >
+            <X size={11} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      {open && (
+        <div className="pi-combo-popover pi-ds-multi-popover" data-testid="pi-filter-dataset-popover">
+          <div className="pi-ds-multi-list" role="listbox" aria-multiselectable="true" aria-label="数据集列表">
+            {datasets.length === 0 ? (
+              <div className="pi-combo-empty">暂无数据集</div>
+            ) : (
+              datasets.map((d) => {
+                const checked = selected.includes(d.value);
+                const label = formatDatasetLabel(d.value);
+                return (
+                  <label
+                    key={d.value}
+                    className={`pi-ds-multi-opt ${checked ? "is-selected" : ""}`}
+                    data-dataset-name={d.value}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggle(d.value)}
+                    />
+                    <span className="pi-ds-multi-text">
+                      <span className="pi-ds-multi-name">{label}</span>
+                      {label !== d.value && <code className="pi-ds-multi-code">{d.value}</code>}
+                    </span>
+                    <span className="pi-combo-opt-cnt tabular-nums">{formatCount(d.count)}</span>
+                  </label>
+                );
+              })
+            )}
+          </div>
+          {datasets.length > 0 && (
+            <div className="pi-ds-multi-foot">
+              <button
+                type="button"
+                className="pi-ds-foot-btn"
+                onClick={() => onChange(datasets.map((d) => d.value))}
+              >
+                全选
+              </button>
+              <button
+                type="button"
+                className="pi-ds-foot-btn"
+                onClick={() => onChange([])}
+              >
+                清空
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export interface ProductIntelParsedItemsViewProps {
   profileId: string;
   refreshSignal: number;
@@ -495,17 +646,21 @@ export function ProductIntelParsedItemsView({
   onNotice,
   onOpenInGroups,
 }: ProductIntelParsedItemsViewProps) {
-  // Filters
+  // Filters (supports multi-attribute AND combined search)
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [category, setCategory] = useState("all");
   const [attrCode, setAttrCode] = useState("");
   const [selectedGroup, setSelectedGroup] = useState<ParsedItemAttrValueOption | null>(null);
+  const [pinnedAttrFilters, setPinnedAttrFilters] = useState<ParsedAttrFilterClause[]>([]);
   const [visualFilter, setVisualFilter] = useState<ParsedVisualFilter>("all");
-  const [datasetName, setDatasetName] = useState("all");
+  const [selectedDatasets, setSelectedDatasets] = useState<string[]>([]);
   const [attrSource, setAttrSource] = useState<ParsedAttrSourceFilter>("all");
   const [oovFilter, setOovFilter] = useState<ParsedOovFilter>("all");
   const [statusFilter, setStatusFilter] = useState<ParsedStatusFilter>("all");
+  const [onlySameStyle, setOnlySameStyle] = useState(false);
+  const [sameStyleOf, setSameStyleOf] = useState<string | null>(null);
+  const [sameStyleMeta, setSameStyleMeta] = useState<ParsedSameStyleMeta | null>(null);
   const [page, setPage] = useState(1);
   const [advOpen, setAdvOpen] = useState(false);
 
@@ -540,11 +695,15 @@ export function ProductIntelParsedItemsView({
     setCategory("all");
     setAttrCode("");
     setSelectedGroup(null);
+    setPinnedAttrFilters([]);
     setVisualFilter("all");
-    setDatasetName("all");
+    setSelectedDatasets([]);
     setAttrSource("all");
     setOovFilter("all");
     setStatusFilter("all");
+    setOnlySameStyle(false);
+    setSameStyleOf(null);
+    setSameStyleMeta(null);
     setPage(1);
     setSelectedItemId(null);
     setDetail(null);
@@ -599,6 +758,57 @@ export function ProductIntelParsedItemsView({
     return () => ctrl.abort();
   }, [profileId, refreshSignal, onNotice]);
 
+  const effectiveAttrFilters = useMemo(() => {
+    const combined: Array<{
+      attrCode: string;
+      groupId?: string;
+      attrValue?: string;
+      attrSource?: ParsedAttrSourceFilter;
+    }> = pinnedAttrFilters.map((f) => ({
+      attrCode: f.attrCode,
+      groupId: f.groupId || undefined,
+      attrValue: f.attrValue || undefined,
+      attrSource: f.attrSource && f.attrSource !== "all" ? f.attrSource : undefined,
+    }));
+    if (attrCode) {
+      combined.push({
+        attrCode,
+        groupId: selectedGroup?.groupId || undefined,
+        attrSource: attrSource !== "all" ? attrSource : undefined,
+      });
+    }
+    return combined;
+  }, [pinnedAttrFilters, attrCode, selectedGroup?.groupId, attrSource]);
+
+  const effectiveAttrFiltersKey = useMemo(() => JSON.stringify(effectiveAttrFilters), [effectiveAttrFilters]);
+
+  const handlePinCurrentAttrFilter = useCallback(() => {
+    if (!attrCode) return;
+    const attrMeta = (facets?.attributes || []).find((a) => a.code === attrCode);
+    const clauseId = `${attrCode}:${selectedGroup?.groupId || "*"}:${attrSource}`;
+    setPinnedAttrFilters((prev) => {
+      if (prev.some((f) => f.id === clauseId)) return prev;
+      return [
+        ...prev,
+        {
+          id: clauseId,
+          attrCode,
+          attrLabel: attrMeta?.label || attrCode,
+          groupId: selectedGroup?.groupId || undefined,
+          attrValue: selectedGroup?.canonicalName || undefined,
+          scopeLabel: selectedGroup?.scopeLabel || undefined,
+          attrSource: attrSource !== "all" ? attrSource : undefined,
+        },
+      ];
+    });
+    setAttrCode("");
+    setSelectedGroup(null);
+    setAttrSource("all");
+    setPage(1);
+  }, [attrCode, selectedGroup, attrSource, facets?.attributes]);
+
+  const selectedDatasetsKey = useMemo(() => selectedDatasets.join(","), [selectedDatasets]);
+
   // Fetch paginated list
   useEffect(() => {
     if (!profileId) {
@@ -615,14 +825,14 @@ export function ProductIntelParsedItemsView({
     fetchParsedItemsList(
       {
         profileId,
-        datasetName,
+        datasetNames: selectedDatasets.length > 0 ? selectedDatasets : undefined,
         category,
         status: statusFilter,
         visualFilter,
         oovFilter,
-        attrCode: attrCode || undefined,
-        groupId: selectedGroup?.groupId || undefined,
-        attrSource: attrCode ? attrSource : "all",
+        attrFilters: effectiveAttrFilters.length > 0 ? effectiveAttrFilters : undefined,
+        onlySameStyle: !sameStyleOf && onlySameStyle ? true : undefined,
+        sameStyleOf: sameStyleOf || undefined,
         q: debouncedQuery || undefined,
         limit: PAGE_SIZE,
         offset: (page - 1) * PAGE_SIZE,
@@ -634,6 +844,7 @@ export function ProductIntelParsedItemsView({
         const nextItems = res.items || [];
         setItems(nextItems);
         setTotalItems(res.total || 0);
+        setSameStyleMeta(res.sameStyleMeta ?? null);
         setSelectedItemId((prev) => {
           if (prev && nextItems.some((it) => it.id === prev)) return prev;
           return nextItems[0]?.id ?? null;
@@ -650,14 +861,14 @@ export function ProductIntelParsedItemsView({
     return () => ctrl.abort();
   }, [
     profileId,
-    datasetName,
+    selectedDatasetsKey,
     category,
     statusFilter,
     visualFilter,
     oovFilter,
-    attrCode,
-    selectedGroup?.groupId,
-    attrSource,
+    effectiveAttrFiltersKey,
+    onlySameStyle,
+    sameStyleOf,
     debouncedQuery,
     page,
     refreshSignal,
@@ -748,37 +959,69 @@ export function ProductIntelParsedItemsView({
 
   const advancedActiveCount = useMemo(() => {
     let count = 0;
-    if (datasetName !== "all") count += 1;
     if (attrCode && attrSource !== "all") count += 1;
     if (oovFilter !== "all") count += 1;
     if (statusFilter !== "all") count += 1;
+    if (visualFilter === "route_image") count += 1;
     return count;
-  }, [datasetName, attrCode, attrSource, oovFilter, statusFilter]);
+  }, [attrCode, attrSource, oovFilter, statusFilter, visualFilter]);
 
   const hasActiveFilters = useMemo(() => {
     return Boolean(
       searchInput.trim() ||
+        selectedDatasets.length > 0 ||
         category !== "all" ||
         attrCode ||
         selectedGroup ||
+        pinnedAttrFilters.length > 0 ||
         visualFilter !== "all" ||
+        onlySameStyle ||
+        sameStyleOf ||
         advancedActiveCount > 0,
     );
-  }, [searchInput, category, attrCode, selectedGroup, visualFilter, advancedActiveCount]);
+  }, [
+    searchInput,
+    selectedDatasets.length,
+    category,
+    attrCode,
+    selectedGroup,
+    pinnedAttrFilters.length,
+    visualFilter,
+    onlySameStyle,
+    sameStyleOf,
+    advancedActiveCount,
+  ]);
 
   const handleResetFilters = useCallback(() => {
     setSearchInput("");
     setDebouncedQuery("");
+    setSelectedDatasets([]);
     setCategory("all");
     setAttrCode("");
     setSelectedGroup(null);
+    setPinnedAttrFilters([]);
     setVisualFilter("all");
-    setDatasetName("all");
     setAttrSource("all");
     setOovFilter("all");
     setStatusFilter("all");
+    setOnlySameStyle(false);
+    setSameStyleOf(null);
+    setSameStyleMeta(null);
     setPage(1);
     setAdvOpen(false);
+  }, []);
+
+  const handleOpenSameStyleFor = useCallback((itemId: string) => {
+    setSameStyleOf(itemId);
+    setSelectedItemId(itemId);
+    setPage(1);
+    setListCollapsed(false);
+  }, []);
+
+  const handleExitSameStyleDrill = useCallback(() => {
+    setSameStyleOf(null);
+    setSameStyleMeta(null);
+    setPage(1);
   }, []);
 
   const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
@@ -796,12 +1039,16 @@ export function ProductIntelParsedItemsView({
     () => (detail ? detail.attributeMatrix.filter(isRowActionable) : []),
     [detail],
   );
-  const emptyRowCount = detail ? Math.max(0, detail.attributeMatrix.length - actionableRows.length) : 0;
+  const missingRows = useMemo(
+    () => (detail ? detail.attributeMatrix.filter((r) => !isRowActionable(r)) : []),
+    [detail],
+  );
+  const emptyRowCount = missingRows.length;
   const displayedMatrixRows = useMemo(() => {
     if (!detail) return [];
-    if (showAllAttrs || actionableRows.length === 0) return detail.attributeMatrix;
+    if (showAllAttrs || actionableRows.length === 0) return [...actionableRows, ...missingRows];
     return actionableRows;
-  }, [detail, showAllAttrs, actionableRows]);
+  }, [detail, showAllAttrs, actionableRows, missingRows]);
 
   const selectedAttr = useMemo(() => {
     if (!detail) return null;
@@ -855,6 +1102,15 @@ export function ProductIntelParsedItemsView({
           )}
         </div>
 
+        <DatasetMultiSelect
+          datasets={facets?.datasets || []}
+          selected={selectedDatasets}
+          onChange={(next) => {
+            setSelectedDatasets(next);
+            setPage(1);
+          }}
+        />
+
         <label className="pi-inline-select-wrap">
           <span className="pi-inline-select-prefix">品类</span>
           <select
@@ -895,6 +1151,19 @@ export function ProductIntelParsedItemsView({
             setPage(1);
           }}
         />
+
+        {attrCode && (
+          <button
+            type="button"
+            className="pi-add-filter-btn"
+            data-testid="pi-add-attr-filter-btn"
+            title="固定当前属性条件并继续叠加其他属性联合筛选"
+            onClick={handlePinCurrentAttrFilter}
+          >
+            <Plus size={12} aria-hidden="true" />
+            <span>联筛</span>
+          </button>
+        )}
 
         <div className="pi-vis-segment" role="group" aria-label="看图筛选" data-testid="pi-filter-visual-segment">
           {VISUAL_FILTER_OPTIONS.map((opt) => {
@@ -937,25 +1206,6 @@ export function ProductIntelParsedItemsView({
           {advOpen && (
             <div className="pi-adv-popover" data-testid="pi-filter-advanced-popover">
               <div className="pi-adv-grid">
-                <label className="pi-adv-field">
-                  <span>数据集</span>
-                  <select
-                    aria-label="按数据集筛选"
-                    value={datasetName}
-                    onChange={(e) => {
-                      setDatasetName(e.target.value);
-                      setPage(1);
-                    }}
-                  >
-                    <option value="all">全部数据集</option>
-                    {(facets?.datasets || []).map((d) => (
-                      <option key={d.value} value={d.value}>
-                        {d.value} ({formatCount(d.count)})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
                 <label className="pi-adv-field">
                   <span>
                     取值来源
@@ -1013,6 +1263,18 @@ export function ProductIntelParsedItemsView({
                     ))}
                   </select>
                 </label>
+
+                <label className="pi-adv-field pi-adv-field-inline">
+                  <input
+                    type="checkbox"
+                    checked={visualFilter === "route_image"}
+                    onChange={(e) => {
+                      setVisualFilter(e.target.checked ? "route_image" : "all");
+                      setPage(1);
+                    }}
+                  />
+                  <span>仅看经图片确认品类</span>
+                </label>
               </div>
             </div>
           )}
@@ -1031,21 +1293,115 @@ export function ProductIntelParsedItemsView({
         )}
       </div>
 
+      {/* Multi-Attribute Combined AND Filter Chips Strip */}
+      {pinnedAttrFilters.length > 0 && (
+        <div className="pi-pinned-filters-bar" data-testid="pi-active-attr-filters" aria-label="已叠加属性联合筛选条件">
+          <span className="pi-pinned-filters-label">联合条件 (且)</span>
+          <div className="pi-pinned-filters-chips">
+            {pinnedAttrFilters.map((clause) => (
+              <span key={clause.id} className="pi-pinned-filter-chip" data-testid={`pi-pinned-filter-${clause.attrCode}`}>
+                <span className="pi-pinned-chip-attr">{clause.attrLabel}</span>
+                <span className="pi-pinned-chip-eq">=</span>
+                <strong className="pi-pinned-chip-val">{clause.attrValue || "已检出"}</strong>
+                {clause.scopeLabel && <span className="pi-pinned-chip-scope">{clause.scopeLabel}</span>}
+                <button
+                  type="button"
+                  className="pi-pinned-chip-remove"
+                  aria-label={`移除条件 ${clause.attrLabel}`}
+                  onClick={() => {
+                    setPinnedAttrFilters((prev) => prev.filter((f) => f.id !== clause.id));
+                    setPage(1);
+                  }}
+                >
+                  <X size={11} aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Main Master-Detail Split Workbench */}
       <div className={`pi-parsed-workbench ${listCollapsed ? "is-list-collapsed" : ""}`}>
         {/* Left High-Density Item List */}
         {!listCollapsed && (
           <aside className="pi-parsed-list-pane" aria-label="解析商品列表">
             <header className="pi-list-pane-head">
-              <div className="pi-list-pane-count tabular-nums">
-                <span>共 {formatCount(totalItems)} 条</span>
-                {listLoading && <Loader2 size={12} className="desktop-studio-spin" aria-hidden="true" />}
+              <div className="pi-list-pane-left">
+                <div className="pi-list-mode-switch" role="group" aria-label="列表视图模式" data-testid="pi-list-same-style-switch">
+                  <button
+                    type="button"
+                    className={`pi-list-mode-btn ${!onlySameStyle && !sameStyleOf ? "is-active" : ""}`}
+                    aria-pressed={!onlySameStyle && !sameStyleOf}
+                    onClick={() => {
+                      setOnlySameStyle(false);
+                      setSameStyleOf(null);
+                      setSameStyleMeta(null);
+                      setPage(1);
+                    }}
+                  >
+                    全部
+                  </button>
+                  <button
+                    type="button"
+                    className={`pi-list-mode-btn ${onlySameStyle || Boolean(sameStyleOf) ? "is-active" : ""}`}
+                    data-testid="pi-list-same-style-tab"
+                    aria-pressed={onlySameStyle || Boolean(sameStyleOf)}
+                    onClick={() => {
+                      setSameStyleOf(null);
+                      setSameStyleMeta(null);
+                      setOnlySameStyle(true);
+                      setPage(1);
+                    }}
+                  >
+                    <Layers size={11} aria-hidden="true" />
+                    <span>同款</span>
+                    {typeof facets?.totals?.sameStyleGroupCount === "number" && facets.totals.sameStyleGroupCount > 0 && (
+                      <span className="pi-list-mode-cnt tabular-nums">{formatCount(facets.totals.sameStyleGroupCount)}</span>
+                    )}
+                  </button>
+                </div>
+                <div className="pi-list-pane-count tabular-nums">
+                  <span>{formatCount(totalItems)} 条</span>
+                  {listLoading && <Loader2 size={12} className="desktop-studio-spin" aria-hidden="true" />}
+                </div>
               </div>
               <span className="pi-list-kbd-hint" title="键盘上下键快速切换商品">
                 <kbd>↑</kbd>
                 <kbd>↓</kbd>
               </span>
             </header>
+
+            {sameStyleOf && sameStyleMeta && (
+              <div className="pi-same-drill-banner" data-testid="pi-same-style-drill-banner">
+                <div className="pi-same-drill-top">
+                  <button
+                    type="button"
+                    className="pi-same-drill-back"
+                    data-testid="pi-same-style-back-btn"
+                    onClick={handleExitSameStyleDrill}
+                  >
+                    <ArrowLeft size={12} aria-hidden="true" />
+                    <span>返回列表</span>
+                  </button>
+                  <span className="pi-same-drill-cnt tabular-nums">同款 {sameStyleMeta.groupSize} 件</span>
+                </div>
+                {sameStyleMeta.attributes.length > 0 && (
+                  <div className="pi-same-drill-attrs" title="以下全部标准属性值完全一致">
+                    {sameStyleMeta.attributes.slice(0, 6).map((a) => (
+                      <span key={a.code} className="pi-same-drill-chip">
+                        {a.value}
+                      </span>
+                    ))}
+                    {sameStyleMeta.attributes.length > 6 && (
+                      <span className="pi-same-drill-more tabular-nums">
+                        +{sameStyleMeta.attributes.length - 6}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div
               className="pi-list-scroll"
@@ -1055,7 +1411,7 @@ export function ProductIntelParsedItemsView({
             >
               {!listLoading && items.length === 0 ? (
                 <div className="pi-parsed-empty">
-                  <p>暂无匹配商品</p>
+                  <p>{onlySameStyle ? "暂无标准属性完全一致的同款商品" : "暂无匹配商品"}</p>
                   {hasActiveFilters && (
                     <button type="button" className="pi-filter-reset-btn" onClick={handleResetFilters}>
                       <RotateCcw size={12} aria-hidden="true" />
@@ -1064,84 +1420,116 @@ export function ProductIntelParsedItemsView({
                   )}
                 </div>
               ) : (
-                items.map((item) => {
+                items.map((item, idx) => {
                   const isSelected = item.id === selectedItemId;
                   const isFailed = item.status === "failed";
-                  const routeBadge =
-                    item.routeMethod === "4b_image" || item.calls.calls4bImage > 0
-                      ? "4B看图"
-                      : item.calls.calls4b > 0
-                        ? "4B"
-                        : item.routeMethod === "cpu"
-                          ? "CPU"
-                          : null;
-                  return (
-                    <button
-                      key={item.id}
-                      ref={(el) => {
-                        if (el) rowRefs.current.set(item.id, el);
-                        else rowRefs.current.delete(item.id);
-                      }}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      className={`pi-item-row ${isSelected ? "is-selected" : ""} ${isFailed ? "is-failed" : ""}`}
-                      data-testid={`pi-parsed-item-row-${item.id}`}
-                      data-item-id={item.id}
-                      onClick={() => setSelectedItemId(item.id)}
-                    >
-                      <ItemThumb url={item.thumbnailUrl} imageCount={item.imageCount} />
-                      <div className="pi-item-row-main">
-                        <div className="pi-item-row-top">
-                          <span className="pi-item-title" title={item.title}>
-                            {item.title}
-                          </span>
-                          {isFailed ? (
-                            <span className="pi-chip-mini is-danger">失败</span>
-                          ) : item.stats.oovCount > 0 ? (
-                            <span className="pi-chip-mini is-warn tabular-nums">待审 {item.stats.oovCount}</span>
-                          ) : null}
-                        </div>
+                  const hasVisualAdopted = item.visualSummary.acceptedSlots.length > 0 || item.stats.imageFilledCount > 0;
+                  const hasVisualAbstainedOnly =
+                    !hasVisualAdopted && item.visualSummary.abstainedSlots.length > 0;
+                  const sameCount = item.sameStyleCount ?? 0;
+                  const prevItem = idx > 0 ? items[idx - 1] : null;
+                  const showClusterHeader =
+                    onlySameStyle &&
+                    !sameStyleOf &&
+                    Boolean(item.sameStyleKey) &&
+                    item.sameStyleKey !== prevItem?.sameStyleKey;
+                  const clusterLabel = [
+                    item.routedCategory && item.routedCategory !== "FAILED" ? item.routedCategory : "",
+                    ...item.coreAttributes.slice(0, 3).map((a) => a.canonicalValue),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
 
-                        <div className="pi-item-row-meta">
-                          <span className="pi-item-record" title={item.itemKey || undefined}>
-                            {[item.sourceDataset, item.sourceRecordId].filter(Boolean).join(" · ") || item.id}
+                  return (
+                    <Fragment key={item.id}>
+                      {showClusterHeader && (
+                        <div className="pi-same-cluster-head" data-testid={`pi-same-cluster-${item.sameStyleKey}`}>
+                          <span className="pi-same-cluster-title" title={clusterLabel}>
+                            {clusterLabel || "同款分组"}
                           </span>
-                          <div className="pi-item-calls">
-                            {routeBadge && (
+                          <button
+                            type="button"
+                            className="pi-same-cluster-btn tabular-nums"
+                            onClick={() => handleOpenSameStyleFor(item.id)}
+                          >
+                            {sameCount} 件同款
+                          </button>
+                        </div>
+                      )}
+                      <button
+                        ref={(el) => {
+                          if (el) rowRefs.current.set(item.id, el);
+                          else rowRefs.current.delete(item.id);
+                        }}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`pi-item-row ${isSelected ? "is-selected" : ""} ${isFailed ? "is-failed" : ""}`}
+                        data-testid={`pi-parsed-item-row-${item.id}`}
+                        data-item-id={item.id}
+                        onClick={() => setSelectedItemId(item.id)}
+                      >
+                        <ItemThumb url={item.thumbnailUrl} imageCount={item.imageCount} />
+                        <div className="pi-item-row-main">
+                          <div className="pi-item-row-top">
+                            <span className="pi-item-title" title={item.title}>
+                              {item.title}
+                            </span>
+                            {isFailed ? (
+                              <span className="pi-chip-mini is-danger">失败</span>
+                            ) : item.stats.oovCount > 0 ? (
+                              <span className="pi-chip-mini is-warn tabular-nums">待审 {item.stats.oovCount}</span>
+                            ) : hasVisualAdopted ? (
+                              <span className="pi-chip-mini is-visual">看图</span>
+                            ) : hasVisualAbstainedOnly ? (
+                              <span className="pi-chip-mini is-warn">弃权</span>
+                            ) : null}
+                          </div>
+
+                          <div className="pi-item-row-chips">
+                            {sameCount >= 2 && !sameStyleOf && (
                               <span
-                                className={`pi-call-tag ${routeBadge === "4B看图" ? "is-accent" : ""}`}
+                                role="button"
+                                tabIndex={0}
+                                className="pi-same-style-pill tabular-nums"
+                                data-testid={`pi-same-style-pill-${item.id}`}
+                                title="点击仅看所有属性标准值完全一致的同款商品"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenSameStyleFor(item.id);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    handleOpenSameStyleFor(item.id);
+                                  }
+                                }}
                               >
-                                {routeBadge}
+                                <Layers size={9} aria-hidden="true" />
+                                <span>同款 {sameCount}</span>
                               </span>
                             )}
-                            {item.calls.calls9bText > 0 && <span className="pi-call-tag">9B</span>}
-                            {(item.calls.calls9bVisual > 0 || item.imageTriggered) && (
-                              <span className="pi-call-tag is-visual">看图</span>
+                            {sameStyleOf && item.sourceDataset && (
+                              <span className="pi-item-ds-pill">{formatDatasetLabel(item.sourceDataset)}</span>
                             )}
+                            {item.routedCategory && item.routedCategory !== "FAILED" && !sameStyleOf && (
+                              <span className="pi-item-cat-pill">{item.routedCategory}</span>
+                            )}
+                            {item.coreAttributes.slice(0, sameStyleOf ? 2 : 3).map((attr) => (
+                              <span
+                                key={attr.code}
+                                className={`pi-item-attr-chip ${attr.source === "image" ? "is-visual" : ""} ${attr.rewritten ? "is-rewritten" : ""}`}
+                                title={`${attr.label}: ${attr.canonicalValue}${attr.rewritten ? ` (原词: ${attr.rawValue})` : ""}`}
+                              >
+                                {attr.source === "image" && <Scan size={10} aria-hidden="true" />}
+                                <span>{attr.canonicalValue}</span>
+                              </span>
+                            ))}
                           </div>
                         </div>
-
-                        <div className="pi-item-row-chips">
-                          {item.routedCategory && item.routedCategory !== "FAILED" && (
-                            <span className="pi-item-cat-pill">{item.routedCategory}</span>
-                          )}
-                          {item.coreAttributes.slice(0, 3).map((attr) => (
-                            <span
-                              key={attr.code}
-                              className={`pi-item-attr-chip ${attr.source === "image" ? "is-visual" : ""} ${attr.rewritten ? "is-rewritten" : ""}`}
-                              title={`${attr.label}: ${attr.canonicalValue}${attr.rewritten ? ` (原词: ${attr.rawValue})` : ""}`}
-                            >
-                              {attr.source === "image" && <Scan size={10} aria-hidden="true" />}
-                              <span>{attr.canonicalValue}</span>
-                            </span>
-                          ))}
-                          {item.visualSummary.abstainedSlots.length > 0 && item.visualSummary.acceptedSlots.length === 0 && (
-                            <span className="pi-chip-mini is-warn">看图弃权</span>
-                          )}
-                        </div>
-                      </div>
-                    </button>
+                      </button>
+                    </Fragment>
                   );
                 })
               )}
@@ -1220,17 +1608,23 @@ export function ProductIntelParsedItemsView({
                         <button
                           type="button"
                           className="pi-copy-mini-btn"
-                          title="复制记录键"
+                          title="复制商品记录键"
                           onClick={() => onCopy(`item-key-${detail.id}`, detail.itemKey || "", "记录键")}
                         >
                           <code>{detail.itemKey}</code>
                           {copiedKey === `item-key-${detail.id}` ? <Check size={10} /> : <Copy size={10} />}
                         </button>
                       )}
-                      {detail.m2ReleaseId && (
-                        <span className="pi-detail-meta-pill">
-                          <code>{detail.m2ReleaseId}</code>
-                        </span>
+                      {(detail.sameStyleCount ?? 0) >= 2 && sameStyleOf !== detail.id && (
+                        <button
+                          type="button"
+                          className="pi-detail-same-btn tabular-nums"
+                          data-testid="pi-detail-same-style-btn"
+                          onClick={() => handleOpenSameStyleFor(detail.id)}
+                        >
+                          <Layers size={11} aria-hidden="true" />
+                          <span>查看同款 ({detail.sameStyleCount})</span>
+                        </button>
                       )}
                       {detailLoading && <Loader2 size={12} className="desktop-studio-spin" aria-hidden="true" />}
                     </div>
@@ -1245,48 +1639,32 @@ export function ProductIntelParsedItemsView({
                 </div>
               )}
 
-              {/* Module A: 5-Stage Pipeline Strip */}
-              <section className="pi-pipeline-strip" data-testid="pi-pipeline-strip" aria-label="解析主流程">
-                {detail.pipelineStages.map((stage, idx) => (
-                  <div key={stage.id} className="pi-pipeline-step-wrap">
-                    <div
-                      className={`pi-pipeline-step is-${stage.status}`}
-                      title={stage.detail}
-                      data-stage-id={stage.id}
-                      data-status={stage.status}
-                    >
-                      <div className="pi-pipeline-step-top">
-                        <span className="pi-pipeline-idx tabular-nums">0{idx + 1}</span>
-                        <span className="pi-pipeline-label">{stage.label}</span>
-                        <span className={`pi-node-dot is-${stage.status}`} aria-hidden="true" />
-                      </div>
-                      <div className="pi-pipeline-badge" title={stage.badge}>
-                        {stage.badge}
-                      </div>
-                      <div className="pi-pipeline-metric tabular-nums" title={stage.detail}>
-                        {stage.metric}
-                      </div>
-                    </div>
-                    {idx < detail.pipelineStages.length - 1 && (
-                      <ChevronRight size={13} className="pi-pipeline-sep" aria-hidden="true" />
-                    )}
-                  </div>
-                ))}
-              </section>
-
-              {/* Module B: Two-Column Overview (Visual Canvas + Rewritten Attribute Matrix) */}
+              {/* Zone 1: Side-by-Side Original Evidence (Photo + Original Input Text) vs Standard Attribute Matrix */}
               <div className="pi-detail-overview-grid">
-                <ProductIntelVisualCanvas
-                  itemId={detail.id}
-                  title={detail.title}
-                  images={detail.images}
-                  routeMethod={detail.routeMethod}
-                  visualCanvas={detail.visualCanvas}
-                  selectedAttrCode={selectedAttr?.code ?? null}
-                  hoveredAttrCode={hoveredAttrCode}
-                  onSelectAttr={handleSelectAttrFromCanvasOrMatrix}
-                  onHoverAttr={setHoveredAttrCode}
-                />
+                <div className="pi-detail-evidence-col">
+                  <ProductIntelVisualCanvas
+                    itemId={detail.id}
+                    title={detail.title}
+                    images={detail.images}
+                    routeMethod={detail.routeMethod}
+                    visualCanvas={detail.visualCanvas}
+                    selectedAttrCode={selectedAttr?.code ?? null}
+                    hoveredAttrCode={hoveredAttrCode}
+                    onSelectAttr={handleSelectAttrFromCanvasOrMatrix}
+                    onHoverAttr={setHoveredAttrCode}
+                  />
+
+                  <ProductIntelSourceCompare
+                    itemId={detail.id}
+                    boundFields={detail.boundFields}
+                    inputText={detail.inputText}
+                    attributeMatrix={detail.attributeMatrix}
+                    selectedAttrCode={selectedAttr?.code ?? null}
+                    hoveredAttrCode={hoveredAttrCode}
+                    onSelectAttr={handleSelectAttrFromCanvasOrMatrix}
+                    onHoverAttr={setHoveredAttrCode}
+                  />
+                </div>
 
                 <section
                   className="pi-attr-matrix-card"
@@ -1325,81 +1703,96 @@ export function ProductIntelParsedItemsView({
                   </header>
 
                   <div className="pi-matrix-list" role="listbox" aria-label="商品属性列表">
-                    {displayedMatrixRows.map((row) => {
+                    {displayedMatrixRows.map((row, idx) => {
                       const isSelected = selectedAttr?.code === row.code;
                       const isHovered = hoveredAttrCode === row.code;
                       const visAbstained = isRowVisualAbstained(row);
                       const visSlot = visualSlotByCode.get(row.code) ?? null;
-                      const hasBox = row.visualBox !== null;
+                      const isMissingMuted = !isRowActionable(row);
+                      const showMissingDivider =
+                        showAllAttrs &&
+                        isMissingMuted &&
+                        actionableRows.length > 0 &&
+                        idx === actionableRows.length;
                       return (
-                        <button
-                          key={row.code}
-                          type="button"
-                          role="option"
-                          aria-selected={isSelected}
-                          className={`pi-matrix-row ${isSelected ? "is-selected" : ""} ${isHovered ? "is-hovered" : ""} is-status-${row.finalStatus} ${visAbstained ? "is-vis-abstained" : ""}`}
-                          data-testid={`pi-matrix-row-${row.code}`}
-                          data-attr-code={row.code}
-                          data-rewritten={row.isRewritten ? "true" : "false"}
-                          data-status={row.finalStatus}
-                          onMouseEnter={() => {
-                            if (hasBox) setHoveredAttrCode(row.code);
-                          }}
-                          onMouseLeave={() => {
-                            if (hasBox) setHoveredAttrCode(null);
-                          }}
-                          onClick={() => handleSelectAttrFromCanvasOrMatrix(row.code)}
-                        >
-                          <div className="pi-matrix-col-name">
-                            <span className="pi-matrix-label">{row.label}</span>
-                            <code className="pi-matrix-code">{row.code}</code>
-                          </div>
+                        <div key={row.code} className="pi-matrix-row-slot">
+                          {showMissingDivider && (
+                            <div className="pi-matrix-missing-divider" role="separator">
+                              <span>未检出字段</span>
+                              <span className="tabular-nums">{missingRows.length}</span>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            className={`pi-matrix-row ${isSelected ? "is-selected" : ""} ${isHovered ? "is-hovered" : ""} is-status-${row.finalStatus} ${visAbstained ? "is-vis-abstained" : ""} ${isMissingMuted ? "is-missing-muted" : ""}`}
+                            data-testid={`pi-matrix-row-${row.code}`}
+                            data-attr-code={row.code}
+                            data-rewritten={row.isRewritten ? "true" : "false"}
+                            data-status={row.finalStatus}
+                            onMouseEnter={() => setHoveredAttrCode(row.code)}
+                            onMouseLeave={() => setHoveredAttrCode(null)}
+                            onClick={() => handleSelectAttrFromCanvasOrMatrix(row.code)}
+                          >
+                            <div className="pi-matrix-col-name" title={`${row.label} (${row.code})`}>
+                              <span className="pi-matrix-label">{row.label}</span>
+                            </div>
 
-                          <div className="pi-matrix-col-val">
-                            {row.isRewritten && row.rawValue && row.canonicalValue ? (
-                              <div className="pi-matrix-rewrite">
-                                <span className="pi-diff-from">{row.rawValue}</span>
-                                <ArrowRight size={11} aria-hidden="true" className="pi-diff-arrow" />
-                                <strong className="pi-diff-to">{row.canonicalValue}</strong>
-                              </div>
-                            ) : row.finalStatus === "pending_oov" ? (
-                              <div className="pi-matrix-oov-wrap">
-                                <span className="pi-matrix-oov-val">{row.displayValue}</span>
-                              </div>
-                            ) : visAbstained ? (
-                              <div className="pi-matrix-abstain-wrap">
-                                <span className="pi-matrix-reason">
-                                  {visSlot?.reasonLabel || row.decisionPath.extractNode.summary}
+                            <div className="pi-matrix-col-val">
+                              {row.isRewritten && row.rawValue && row.canonicalValue ? (
+                                <div className="pi-matrix-rewrite">
+                                  <span className="pi-diff-from">{row.rawValue}</span>
+                                  <ArrowRight size={11} aria-hidden="true" className="pi-diff-arrow" />
+                                  <strong className="pi-diff-to">{row.canonicalValue}</strong>
+                                </div>
+                              ) : row.finalStatus === "pending_oov" ? (
+                                <div className="pi-matrix-oov-wrap">
+                                  <span className="pi-matrix-oov-val">{row.displayValue}</span>
+                                </div>
+                              ) : visAbstained ? (
+                                <div className="pi-matrix-abstain-wrap">
+                                  <span className="pi-matrix-reason">
+                                    {visSlot?.reasonLabel || row.decisionPath.extractNode.summary}
+                                  </span>
+                                </div>
+                              ) : row.finalStatus === "ok" && row.displayValue ? (
+                                <strong className="pi-matrix-val">{row.displayValue}</strong>
+                              ) : row.finalStatus === "unverifiable" ? (
+                                <span className="pi-matrix-reason">多源冲突存疑</span>
+                              ) : row.finalStatus === "failed" ? (
+                                <span className="pi-matrix-reason is-danger">路由失败</span>
+                              ) : (
+                                <span className="pi-matrix-empty">未检出</span>
+                              )}
+                            </div>
+
+                            <div className="pi-matrix-col-tags">
+                              {row.isRewritten && <span className="pi-chip-mini is-rewrite">已转写</span>}
+                              {row.finalStatus === "pending_oov" && (
+                                <span className="pi-chip-mini is-warn">待审 · 词典未收录</span>
+                              )}
+                              {visAbstained && <span className="pi-chip-mini is-warn">看图弃权</span>}
+                              {row.finalStatus === "ok" && row.source === "image" && (
+                                <span className="pi-chip-mini is-visual">
+                                  <Scan size={10} aria-hidden="true" />
+                                  <span>看图采纳</span>
                                 </span>
-                              </div>
-                            ) : row.finalStatus === "ok" && row.displayValue ? (
-                              <strong className="pi-matrix-val">{row.displayValue}</strong>
-                            ) : row.finalStatus === "unverifiable" ? (
-                              <span className="pi-matrix-reason">多源冲突存疑</span>
-                            ) : row.finalStatus === "failed" ? (
-                              <span className="pi-matrix-reason is-danger">路由失败</span>
-                            ) : (
-                              <span className="pi-matrix-empty">-</span>
-                            )}
-                          </div>
-
-                          <div className="pi-matrix-col-tags">
-                            {row.isRewritten && <span className="pi-chip-mini is-rewrite">已转写</span>}
-                            {row.finalStatus === "pending_oov" && (
-                              <span className="pi-chip-mini is-warn">待审 · 词典未收录</span>
-                            )}
-                            {visAbstained && <span className="pi-chip-mini is-warn">看图弃权</span>}
-                            {row.finalStatus === "ok" && row.source === "image" && (
-                              <span className="pi-chip-mini is-visual">
-                                <Scan size={10} aria-hidden="true" />
-                                <span>看图采纳</span>
-                              </span>
-                            )}
-                            {row.finalStatus === "ok" && row.source !== "image" && !row.isRewritten && (
-                              <span className="pi-chip-mini is-source">{row.sourceLabel}</span>
-                            )}
-                          </div>
-                        </button>
+                              )}
+                              {row.finalStatus === "ok" && row.source !== "image" && !row.isRewritten && (
+                                <span className="pi-matrix-source-quiet">
+                                  {row.source === "structured"
+                                    ? "源表"
+                                    : row.source === "derived"
+                                      ? "派生"
+                                      : row.source === "route"
+                                        ? "品类"
+                                        : "文本"}
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -1418,7 +1811,7 @@ export function ProductIntelParsedItemsView({
                 </section>
               </div>
 
-              {/* Module C: Horizontal 4-Node Decision Path */}
+              {/* Zone 2: Animated Attribute Generation Journey Rail */}
               <ProductIntelDecisionPath
                 itemId={detail.id}
                 attr={selectedAttr}
@@ -1426,7 +1819,7 @@ export function ProductIntelParsedItemsView({
                 boundFields={detail.boundFields}
                 copiedKey={copiedKey}
                 onCopy={onCopy}
-                onHoverVisualAttr={setHoveredAttrCode}
+                onHoverAttr={setHoveredAttrCode}
                 onOpenInGroups={onOpenInGroups}
               />
             </div>

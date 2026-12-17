@@ -503,6 +503,8 @@ def test_parsed_items_facets_search_filters_and_decision_paths(tmp_path: Path):
         "visualTriggered": 2,
         "visualAdopted": 1,
         "hasOov": 1,
+        "sameStyleGroupCount": 0,
+        "sameStyleItemCount": 0,
     }
     attr_codes = [a["code"] for a in facets["attributes"]]
     assert "brand" in attr_codes and "strap_material" in attr_codes and "category" in attr_codes
@@ -543,6 +545,43 @@ def test_parsed_items_facets_search_filters_and_decision_paths(tmp_path: Path):
 
     by_attr_only = client.get(f"/desktop/product-intel/parsed-items?profileId={pid}&attrCode=case_diameter_mm").json()
     assert [it["id"] for it in by_attr_only["items"]] == ["item_vis_ok"]
+
+    # 3b. Multi-attribute combined AND search via `attrFilters`
+    multi_match = client.get(
+        f"/desktop/product-intel/parsed-items?profileId={pid}",
+        params={
+            "attrFilters": json.dumps(
+                [
+                    {"attrCode": "brand", "groupId": "grp_brand_jlc"},
+                    {"attrCode": "series", "groupId": "grp_series_reverso"},
+                    {"attrCode": "strap_material", "groupId": "grp_strap_metal"},
+                ]
+            )
+        },
+    ).json()
+    assert multi_match["total"] == 1
+    assert [it["id"] for it in multi_match["items"]] == ["item_vis_ok"]
+
+    multi_conflict = client.get(
+        f"/desktop/product-intel/parsed-items?profileId={pid}",
+        params={
+            "attrFilters": json.dumps(
+                [
+                    {"attrCode": "brand", "groupId": "grp_brand_jlc"},
+                    {"attrCode": "bezel_material", "groupId": "grp_bezel_oov"},
+                ]
+            )
+        },
+    ).json()
+    assert multi_conflict["total"] == 0
+    assert multi_conflict["items"] == []
+
+    # 3c. Multi-dataset OR filter via `datasetNames`
+    multi_ds = client.get(
+        f"/desktop/product-intel/parsed-items?profileId={pid}&datasetNames=xbiao_watch_products,lxa_market_products"
+    ).json()
+    assert multi_ds["total"] >= 2
+    assert all(it["sourceDataset"] in ("xbiao_watch_products", "lxa_market_products") for it in multi_ds["items"])
 
     # 4. Detail endpoint: visual bbox overlay, raw->canonical rewrite, span highlight, and OOV fork path
     d1 = client.get("/desktop/product-intel/parsed-items/item_vis_ok").json()
@@ -619,3 +658,121 @@ def test_attribute_center_perf_endpoints_attr_counts_compact_jobs_and_gzip(tmp_p
     assert tree_res.status_code == 200
     assert tree_res.headers.get("content-encoding") == "gzip"
     assert tree_res.json()["profileId"] == pid
+
+
+def test_parsed_items_same_style_clusters_and_drilldown(tmp_path: Path) -> None:
+    client, pid = _seed_v42_parsed_items(tmp_path)
+    pi_store = client.app.state.product_intel_service.store
+
+    # Clone item_vis_ok's canonical groups into a second cross-dataset record with different raw wording
+    with pi_store._lock, closing(pi_store._connect()) as conn:
+        base = conn.execute("SELECT * FROM pi_items WHERE id = 'item_vis_ok'").fetchone()
+        assert base is not None
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO pi_items (
+                    id, profile_id, profile_version, item_key, source_dataset, source_record_id,
+                    input_text, input_images_json, bound_fields_json, oov_evidences_json,
+                    routed_category, canonical_brand, attributes_json, groups_json,
+                    trace_json, content_hash, image_triggered, status, error_message,
+                    last_success_release_id, last_attempt_status, last_attempt_error,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "item_vis_ok_dup",
+                    pid,
+                    1,
+                    "lxa_market_products:rec_dup_1",
+                    "lxa_market_products",
+                    "rec_dup_1",
+                    "积家 翻转 42mm 精钢",
+                    base["input_images_json"],
+                    json.dumps({"title": "积家 翻转系列 42mm 精钢链带", "brand_name": "积家"}, ensure_ascii=False),
+                    "[]",
+                    base["routed_category"],
+                    base["canonical_brand"],
+                    base["attributes_json"],
+                    base["groups_json"],
+                    base["trace_json"],
+                    "hash_dup_1",
+                    1,
+                    "completed",
+                    None,
+                    base["last_success_release_id"],
+                    "completed",
+                    None,
+                    "2026-12-17T06:10:00Z",
+                    "2026-12-17T06:10:00Z",
+                ),
+            )
+
+    facets = client.get(f"/desktop/product-intel/parsed-items/facets?profileId={pid}").json()
+    assert facets["totals"]["sameStyleGroupCount"] == 1
+    assert facets["totals"]["sameStyleItemCount"] == 2
+
+    only_same = client.get(f"/desktop/product-intel/parsed-items?profileId={pid}&onlySameStyle=true").json()
+    assert only_same["total"] == 2
+    assert {it["id"] for it in only_same["items"]} == {"item_vis_ok", "item_vis_ok_dup"}
+    assert only_same["items"][0]["sameStyleKey"] == only_same["items"][1]["sameStyleKey"]
+    assert all(it["sameStyleCount"] == 2 for it in only_same["items"])
+
+    drill = client.get(f"/desktop/product-intel/parsed-items?profileId={pid}&sameStyleOf=item_vis_ok").json()
+    assert drill["total"] == 2
+    assert drill["items"][0]["id"] == "item_vis_ok"
+    assert drill["items"][1]["id"] == "item_vis_ok_dup"
+    assert drill["sameStyleMeta"]["groupSize"] == 2
+    assert drill["sameStyleMeta"]["anchorItemId"] == "item_vis_ok"
+    attr_vals = {a["code"]: a["value"] for a in drill["sameStyleMeta"]["attributes"]}
+    assert attr_vals["brand"] == "Jaeger-LeCoultre/积家"
+    assert attr_vals["series"] == "Reverso翻转腕表"
+
+    # Incremental update test: insert a 3rd identical-style item and verify cache picks it up immediately
+    with pi_store._lock, closing(pi_store._connect()) as conn:
+        base = conn.execute("SELECT * FROM pi_items WHERE id = 'item_vis_ok'").fetchone()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO pi_items (
+                    id, profile_id, profile_version, item_key, source_dataset, source_record_id,
+                    input_text, input_images_json, bound_fields_json, oov_evidences_json,
+                    routed_category, canonical_brand, attributes_json, groups_json,
+                    trace_json, content_hash, image_triggered, status, error_message,
+                    last_success_release_id, last_attempt_status, last_attempt_error,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "item_vis_ok_dup2",
+                    pid,
+                    1,
+                    "xbiao_watch_products:rec_dup_2",
+                    "xbiao_watch_products",
+                    "rec_dup_2",
+                    "JLC Reverso 42mm",
+                    base["input_images_json"],
+                    json.dumps({"title": "JLC Reverso 42mm 金属链带"}, ensure_ascii=False),
+                    "[]",
+                    base["routed_category"],
+                    base["canonical_brand"],
+                    base["attributes_json"],
+                    base["groups_json"],
+                    base["trace_json"],
+                    "hash_dup_2",
+                    1,
+                    "completed",
+                    None,
+                    base["last_success_release_id"],
+                    "completed",
+                    None,
+                    "2026-12-17T06:20:00Z",
+                    "2026-12-17T06:20:00Z",
+                ),
+            )
+
+    detail_after = client.get("/desktop/product-intel/parsed-items/item_vis_ok").json()
+    assert detail_after["sameStyleCount"] == 3
+    only_same_after = client.get(f"/desktop/product-intel/parsed-items?profileId={pid}&onlySameStyle=true").json()
+    assert only_same_after["total"] == 3
+

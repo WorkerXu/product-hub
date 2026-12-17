@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
+import json
 import re
 from typing import Any
 
@@ -599,6 +600,7 @@ def create_product_intel_router(
     async def parsed_items_list(
         profileId: str | None = None,
         datasetName: str | None = None,
+        datasetNames: str | None = None,
         category: str | None = None,
         status: str = "all",
         visualFilter: str = "all",
@@ -607,16 +609,34 @@ def create_product_intel_router(
         groupId: str | None = None,
         attrValue: str | None = None,
         attrSource: str = "all",
+        attrFilters: str | None = None,
+        onlySameStyle: bool = False,
+        sameStyleOf: str | None = None,
         q: str = "",
         limit: int = Query(default=30, ge=1, le=100),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
+        parsed_attr_filters: list[dict[str, Any]] | None = None
+        if attrFilters and attrFilters.strip():
+            try:
+                raw_filters = json.loads(attrFilters)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail="属性联合筛选参数格式无效。") from exc
+            if not isinstance(raw_filters, list):
+                raise HTTPException(status_code=422, detail="属性联合筛选参数必须为数组。")
+            parsed_attr_filters = [f for f in raw_filters if isinstance(f, dict)]
+        parsed_dataset_names = (
+            [s.strip() for s in datasetNames.split(",") if s.strip()]
+            if datasetNames and datasetNames.strip()
+            else None
+        )
         try:
             return await asyncio.to_thread(
                 list_parsed_items,
                 store,
                 profile_id=profileId,
                 dataset_name=datasetName,
+                dataset_names=parsed_dataset_names,
                 category=category,
                 status=status,
                 visual_filter=visualFilter,
@@ -625,6 +645,9 @@ def create_product_intel_router(
                 group_id=groupId,
                 attr_value=attrValue,
                 attr_source=attrSource,
+                attr_filters=parsed_attr_filters,
+                only_same_style=onlySameStyle,
+                same_style_of=sameStyleOf,
                 query=q,
                 limit=limit,
                 offset=offset,

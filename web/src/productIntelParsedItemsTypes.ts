@@ -32,6 +32,8 @@ export interface ParsedItemsFacets {
     visualTriggered: number;
     visualAdopted: number;
     hasOov: number;
+    sameStyleGroupCount?: number | null;
+    sameStyleItemCount?: number | null;
   };
   categories: ParsedItemFacetCount[];
   datasets: ParsedItemFacetCount[];
@@ -115,9 +117,18 @@ export interface ParsedItemSummary {
     imageFilledCount: number;
   };
   oovPreviews: ParsedItemOovPreview[];
+  sameStyleKey?: string | null;
+  sameStyleCount?: number;
   m2ReleaseId: string | null;
   createdAt: string | null;
   updatedAt: string | null;
+}
+
+export interface ParsedSameStyleMeta {
+  anchorItemId: string;
+  signature: string | null;
+  groupSize: number;
+  attributes: Array<{ code: string; label: string; value: string }>;
 }
 
 export interface ParsedItemsListResponse {
@@ -125,6 +136,7 @@ export interface ParsedItemsListResponse {
   total: number;
   limit: number;
   offset: number;
+  sameStyleMeta?: ParsedSameStyleMeta | null;
 }
 
 export type ParsedNodeStatus = "ok" | "warn" | "error" | "muted";
@@ -281,6 +293,8 @@ export interface ParsedItemDetail {
   routeMethod: string | null;
   canonicalBrand: string | null;
   canonicalBrandName: string | null;
+  sameStyleKey?: string | null;
+  sameStyleCount?: number;
   status: "completed" | "failed" | string;
   errorMessage: string | null;
   lastAttemptStatus: string | null;
@@ -305,9 +319,20 @@ export interface ParsedItemDetail {
   updatedAt: string | null;
 }
 
+export interface ParsedAttrFilterClause {
+  id: string;
+  attrCode: string;
+  attrLabel: string;
+  groupId?: string;
+  attrValue?: string;
+  scopeLabel?: string;
+  attrSource?: ParsedAttrSourceFilter;
+}
+
 export interface ParsedItemsListParams {
   profileId: string;
   datasetName?: string;
+  datasetNames?: string[];
   category?: string;
   status?: ParsedStatusFilter;
   visualFilter?: ParsedVisualFilter;
@@ -316,6 +341,14 @@ export interface ParsedItemsListParams {
   groupId?: string;
   attrValue?: string;
   attrSource?: ParsedAttrSourceFilter;
+  attrFilters?: Array<{
+    attrCode: string;
+    groupId?: string;
+    attrValue?: string;
+    attrSource?: ParsedAttrSourceFilter;
+  }>;
+  onlySameStyle?: boolean;
+  sameStyleOf?: string;
   q?: string;
   limit?: number;
   offset?: number;
@@ -358,7 +391,11 @@ export function fetchParsedItemsList(
     limit: String(args.limit ?? 30),
     offset: String(args.offset ?? 0),
   });
-  if (args.datasetName && args.datasetName !== "all") params.set("datasetName", args.datasetName);
+  if (args.datasetNames && args.datasetNames.length > 0) {
+    params.set("datasetNames", args.datasetNames.join(","));
+  } else if (args.datasetName && args.datasetName !== "all") {
+    params.set("datasetName", args.datasetName);
+  }
   if (args.category && args.category !== "all") params.set("category", args.category);
   if (args.status && args.status !== "all") params.set("status", args.status);
   if (args.visualFilter && args.visualFilter !== "all") params.set("visualFilter", args.visualFilter);
@@ -367,6 +404,11 @@ export function fetchParsedItemsList(
   if (args.groupId) params.set("groupId", args.groupId);
   if (args.attrValue) params.set("attrValue", args.attrValue);
   if (args.attrSource && args.attrSource !== "all") params.set("attrSource", args.attrSource);
+  if (args.attrFilters && args.attrFilters.length > 0) {
+    params.set("attrFilters", JSON.stringify(args.attrFilters));
+  }
+  if (args.onlySameStyle) params.set("onlySameStyle", "true");
+  if (args.sameStyleOf) params.set("sameStyleOf", args.sameStyleOf);
   if (args.q && args.q.trim()) params.set("q", args.q.trim());
   return apiJson<ParsedItemsListResponse>(`/parsed-items?${params.toString()}`, { signal });
 }

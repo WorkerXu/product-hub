@@ -336,15 +336,15 @@ export function ProductIntelVisualCanvas({
       if (outcome === "text_satisfied") return 2;
       return 3;
     };
-    const evaluated = visualCanvas.slots.filter((s) => s.outcome !== "not_invoked");
-    const list = evaluated.length > 0 ? evaluated : visualCanvas.slots;
+    const list = visualCanvas.slots.filter(
+      (s) => s.outcome === "adopted" || s.outcome === "abstained",
+    );
     return [...list].sort((a, b) => rank(a.outcome) - rank(b.outcome));
   }, [visualCanvas.slots]);
 
-  const showRecognitionCard = Boolean(
-    (visualCanvas.attempted || visualCanvas.hasVisualEvaluation) &&
-      (summarySlots.length > 0 || routeMethod === "4b_image"),
-  );
+  const adoptedCount = useMemo(() => summarySlots.filter((s) => s.outcome === "adopted").length, [summarySlots]);
+  const abstainedCount = useMemo(() => summarySlots.filter((s) => s.outcome === "abstained").length, [summarySlots]);
+  const showRecognitionCard = summarySlots.length > 0;
 
   return (
     <div className="pi-vis-column" data-testid="pi-visual-column">
@@ -446,12 +446,8 @@ export function ProductIntelVisualCanvas({
               <span>图像识别结果</span>
             </div>
             <div className="pi-vis-summary-meta tabular-nums">
-              {visualCanvas.processedSize && (
-                <span>
-                  {visualCanvas.processedSize[0]}×{visualCanvas.processedSize[1]}
-                </span>
-              )}
-              {routeMethod === "4b_image" && <span className="pi-chip-mini is-accent">4B 看图路由</span>}
+              {adoptedCount > 0 && <span className="pi-chip-mini is-visual">采纳 {adoptedCount}</span>}
+              {abstainedCount > 0 && <span className="pi-chip-mini is-warn">弃权 {abstainedCount}</span>}
             </div>
           </header>
 
@@ -500,7 +496,7 @@ export function ProductIntelVisualCanvas({
               })}
             </div>
           ) : (
-            <div className="pi-vis-summary-note">一级品类经 4B 看图确认，未触发属性级视觉补抽</div>
+            <div className="pi-vis-summary-note">当前商品未触发属性级看图补抽</div>
           )}
         </section>
       )}
