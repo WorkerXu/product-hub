@@ -105,9 +105,15 @@ def test_same_style_signature_excludes_sku_sizes_and_season_year():
     assert s37 is not None and s37 == s38
 
     bag_base = {"brand": {"status": "ok", "value": "CHANEL"}, "bag_style": {"status": "ok", "value": "单肩包"}}
-    b21, _ = _compute_same_style_signature("箱包", {**bag_base, "season_year": {"status": "ok", "value": "21B"}}, {})
-    b23, _ = _compute_same_style_signature("箱包", {**bag_base, "season_year": {"status": "ok", "value": "23P"}}, {})
+    b21, _ = _compute_same_style_signature("箱包", {**bag_base, "production_year": {"status": "ok", "value": "2021"}}, {})
+    b23, _ = _compute_same_style_signature("箱包", {**bag_base, "production_year": {"status": "ok", "value": "2023"}}, {})
     assert b21 is not None and b21 == b23
+    assert "配饰" not in SINGLE_PASS_CATEGORY_SCHEMA
+    assert len(SINGLE_PASS_CATEGORY_SCHEMA["腕表"]) == 43
+    assert len(SINGLE_PASS_CATEGORY_SCHEMA["鞋靴"]) == 25
+    assert len(SINGLE_PASS_CATEGORY_SCHEMA["箱包"]) == 25
+    assert len(SINGLE_PASS_CATEGORY_SCHEMA["首饰/饰品"]) == 29
+    assert len(SINGLE_PASS_CATEGORY_SCHEMA["服装"]) == 33
 
 
 class _StubSinglePassModelClient(ModelClient):
@@ -162,7 +168,7 @@ def test_single_pass_vlm_persists_raw_groups_conflicts_hints_and_5th_dataset(tmp
         "attributes": {
             "brand": {"v": "CHANEL/香奈儿", "e": "text_confirmed", "t": "CHANEL", "i": "CHANEL"},
             "color": {"v": "深红色", "e": "conflict", "t": "深红色", "i": "粉藕色"},
-            "material": {"v": "母牛皮", "e": "text_confirmed", "t": "母牛皮"},
+            "exterior_material": {"v": "母牛皮", "e": "text_confirmed", "t": "母牛皮"},
             "pattern": {"v": "菱格", "e": "image_direct", "i": "菱格"},
             "closure_type": {"v": "翻盖", "e": "image_direct", "i": "翻盖"},
         },
@@ -198,21 +204,21 @@ def test_single_pass_vlm_persists_raw_groups_conflicts_hints_and_5th_dataset(tmp
     )
     assert res["status"] == "ok"
     assert res["category"] == "箱包"
-    assert res["groups"]["material"]["canonicalName"] == "母牛皮"
-    assert res["groups"]["material"]["ruleKind"] == "model_raw"
+    assert res["groups"]["exterior_material"]["canonicalName"] == "母牛皮"
+    assert res["groups"]["exterior_material"]["ruleKind"] == "model_raw"
 
     listed = list_parsed_items(store, profile_id=pid)
     assert listed["total"] == 1
     row0 = listed["items"][0]
     assert row0["stats"]["conflictCount"] == 1
     assert row0["stats"]["hintCount"] == 1
-    assert any(a["code"] == "material" and a["canonicalValue"] == "母牛皮" for a in row0["coreAttributes"])
+    assert any(a["code"] == "exterior_material" and a["canonicalValue"] == "母牛皮" for a in row0["coreAttributes"])
 
     detail = get_parsed_item_detail(store, item_id=row0["id"])
     assert detail["singlePassAudit"] is not None
     assert detail["singlePassAudit"]["conflicts"][0]["rec"] == "粉藕色"
     assert detail["singlePassAudit"]["knowledgeHints"][0]["value"] == "21B小金球"
-    assert any(r["code"] == "pattern" and r["label"] == "图案/花纹" and r["displayValue"] == "菱格" for r in detail["attributeMatrix"])
+    assert any(r["code"] == "pattern" and r["label"] == "图案" and r["displayValue"] == "菱格" for r in detail["attributeMatrix"])
 
     # Also verify pure-text 5th dataset record runs cleanly without images
     rec_text = {
@@ -236,3 +242,12 @@ def test_single_pass_vlm_persists_raw_groups_conflicts_hints_and_5th_dataset(tmp
     assert res5["status"] == "ok"
     assert res5["trace"]["singlePassVlm"]["usedImage"] is False
     assert "dial_material" in {c for c, _ in SINGLE_PASS_CATEGORY_SCHEMA["腕表"]}
+
+
+def test_raw_group_entry_prevents_chunk_alias_collision():
+    from product_intel.v4_single_pass_vlm import _raw_group_entry
+
+    g1 = _raw_group_entry(attr_code="brand", canonical_name="Cartier/卡地亚", raw_alias="Cartier/卡地亚")
+    g2 = _raw_group_entry(attr_code="brand", canonical_name="卡地亚", raw_alias="Cartier/卡地亚")
+    assert g1["groupCode"] != g2["groupCode"]
+    assert g1["normalizedAlias"] != g2["normalizedAlias"]

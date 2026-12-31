@@ -35,92 +35,189 @@ from product_intel.v4_router import format_listing_for_prompt
 
 SINGLE_PASS_CATEGORY_SCHEMA: dict[str, list[tuple[str, str]]] = {
     "腕表": [
+        # 基础 (6)
         ("brand", "品牌"),
         ("series", "系列"),
         ("model_code", "型号"),
-        ("sex", "适用人群"),
-        ("movement_type", "机芯类型"),
-        ("movement_model", "机芯型号"),
+        ("sex", "性别"),
+        ("style", "风格"),
+        ("origin", "产地"),
+        # 表壳与表镜 (15)
+        ("case_shape", "表壳形状"),
         ("case_diameter_mm", "表径"),
         ("case_thickness_mm", "表壳厚度"),
-        ("case_color", "表壳颜色"),
+        ("lug_width_mm", "表耳间距"),
         ("case_material", "表壳材质"),
+        ("case_craft", "表壳工艺"),
+        ("case_color", "表壳颜色"),
         ("bezel_material", "表圈材质"),
-        ("crystal_material", "表镜材质"),
+        ("bezel_style", "表圈款式"),
+        ("crystal_material", "表镜"),
+        ("case_back", "表底"),
+        ("crown_type", "表冠类型"),
+        ("crown_material", "表冠材质"),
+        ("water_resistance", "防水"),
+        ("weight", "重量"),
+        # 表盘 (10)
+        ("dial_shape", "表盘形状"),
         ("dial_color", "表盘颜色"),
         ("dial_material", "表盘材质"),
-        ("dial_shape", "表盘形状"),
-        ("dial_marker", "表盘时标/镶钻"),
+        ("dial_finish", "表盘处理"),
+        ("dial_marker", "时标"),
+        ("hands", "指针"),
+        ("minute_track", "分钟刻度"),
+        ("display_type", "显示类型"),
+        ("small_seconds", "小秒盘"),
+        ("date_window", "日历窗"),
+        # 机芯与功能 (6)
+        ("movement_type", "机芯类型"),
+        ("movement_model", "机芯型号"),
+        ("power_reserve", "动力储备"),
+        ("frequency", "振频"),
+        ("jewel_count", "宝石数"),
+        ("functions", "功能"),
+        # 表带 (6)
         ("strap_color", "表带颜色"),
         ("strap_material", "表带材质"),
+        ("strap_width_mm", "表带宽度"),
         ("buckle_type", "表扣类型"),
-        ("water_resistance", "防水深度"),
-        ("power_reserve", "动力储备"),
-        ("functions", "功能"),
-    ],
-    "箱包": [
-        ("brand", "品牌"),
-        ("series", "系列"),
-        ("model_code", "型号"),
-        ("sex", "适用性别"),
-        ("color", "主颜色"),
-        ("pattern", "图案/花纹"),
-        ("material", "主材质"),
-        ("bag_style", "箱包款式"),
-        ("closure_type", "开合方式"),
-        ("hardware_color", "五金颜色"),
-        ("size_class", "尺寸档"),
-        ("dimensions_cm", "尺寸"),
-        ("season_year", "年份/季"),
-    ],
-    "首饰/饰品": [
-        ("brand", "品牌"),
-        ("series", "系列"),
-        ("model_code", "型号"),
-        ("sex", "适用性别"),
-        ("color", "主颜色"),
-        ("jewelry_style", "首饰款式"),
-        ("motif", "造型/元素"),
-        ("metal", "贵金属材质"),
-        ("material", "主材质"),
-        ("gemstone", "宝石镶嵌"),
-        ("ring_or_size", "圈号/尺寸"),
-    ],
-    "服装": [
-        ("brand", "品牌"),
-        ("series", "系列"),
-        ("model_code", "型号"),
-        ("sex", "适用性别"),
-        ("color", "主颜色"),
-        ("pattern", "图案/花纹"),
-        ("material", "主材质"),
-        ("apparel_style", "服装款式"),
-        ("neckline", "领型"),
-        ("sleeve_length", "袖长"),
-        ("apparel_size", "服装尺码"),
-        ("season", "季别"),
+        ("buckle_material", "表扣材质"),
+        ("buckle_color", "表扣颜色"),
     ],
     "鞋靴": [
+        # 基础 (7)
         ("brand", "品牌"),
         ("series", "系列"),
         ("model_code", "型号"),
-        ("sex", "适用性别"),
-        ("color", "主颜色"),
-        ("material", "主材质"),
+        ("sex", "性别"),
         ("shoe_style", "鞋靴款式"),
-        ("heel_height", "跟高"),
+        ("season", "季节"),
+        ("origin", "产地"),
+        # 鞋面与外观 (7)
+        ("color", "颜色"),
+        ("upper_material", "鞋面材质"),
+        ("lining_material", "内衬"),
+        ("toe_shape", "鞋头形状"),
         ("shaft_height", "帮高"),
-        ("shoe_size", "鞋码"),
+        ("fastening", "固定方式"),
+        ("logo", "Logo"),
+        # 鞋跟与鞋底 (7)
+        ("heel_type", "鞋跟类型"),
+        ("heel_height", "鞋跟高度"),
+        ("heel_decor", "鞋跟装饰"),
+        ("platform_height", "前掌厚度"),
+        ("outsole_material", "外底材质"),
+        ("outsole_structure", "外底结构"),
+        ("outsole_logo", "外底标志"),
+        # 尺码与实测 (4)
+        ("shoe_size", "尺码"),
+        ("insole_length", "鞋垫长度"),
+        ("insole_forefoot_width", "鞋垫前部宽度"),
+        ("weight", "重量"),
     ],
-    "配饰": [
+    "箱包": [
+        # 基础 (8)
         ("brand", "品牌"),
         ("series", "系列"),
         ("model_code", "型号"),
-        ("color", "主颜色"),
-        ("pattern", "图案/花纹"),
-        ("material", "主材质"),
-        ("accessory_style", "配饰款式"),
-        ("dimensions_cm", "尺寸"),
+        ("sex", "性别"),
+        ("bag_style", "箱包款式"),
+        ("bag_silhouette", "版型"),
+        ("production_year", "生产年份"),
+        ("origin", "产地"),
+        # 材质与结构 (10)
+        ("color", "颜色"),
+        ("exterior_material", "外部材质"),
+        ("pattern", "图案"),
+        ("lining_material", "内衬"),
+        ("hardware_color", "五金颜色"),
+        ("closure_type", "开合方式"),
+        ("interior_pockets", "内袋"),
+        ("exterior_pockets", "外袋"),
+        ("strap", "肩带"),
+        ("carry_way", "背法"),
+        # 尺寸与重量 (7)
+        ("size_class", "尺寸档"),
+        ("length_cm", "长度"),
+        ("height_cm", "高度"),
+        ("depth_cm", "深度"),
+        ("strap_drop_cm", "肩带垂直长度"),
+        ("strap_adjust_range", "肩带调节范围"),
+        ("weight", "重量"),
+    ],
+    "首饰/饰品": [
+        # 基础 (9)
+        ("brand", "品牌"),
+        ("series", "系列"),
+        ("model_code", "型号"),
+        ("sex", "性别"),
+        ("jewelry_category", "首饰品类"),
+        ("spec_size", "规格"),
+        ("jewelry_style", "款式"),
+        ("motif", "设计元素"),
+        ("origin", "产地"),
+        # 材质与颜色 (5)
+        ("main_material", "主体材质"),
+        ("metal_purity", "贵金属纯度"),
+        ("metal_color", "金属颜色"),
+        ("decor_craft", "装饰工艺"),
+        ("decor_color", "装饰颜色"),
+        # 宝石属性 (7)
+        ("gemstone", "宝石种类"),
+        ("gemstone_count", "宝石数量"),
+        ("gemstone_carat", "宝石总重"),
+        ("gemstone_color_grade", "宝石色级"),
+        ("gemstone_clarity", "宝石净度"),
+        ("gemstone_cut", "切工类型"),
+        ("setting_type", "镶嵌方式"),
+        # 尺寸与结构 (8)
+        ("clasp_type", "搭扣类型"),
+        ("ring_or_size", "圈号"),
+        ("chain_length_cm", "链长"),
+        ("chain_thickness", "链条粗细"),
+        ("adjust_positions", "可调档位"),
+        ("motif_length_mm", "主图案长度"),
+        ("motif_width_mm", "主图案宽度"),
+        ("metal_weight", "金属重量"),
+    ],
+    "服装": [
+        # 基础 (8)
+        ("brand", "品牌"),
+        ("series", "系列"),
+        ("model_code", "型号"),
+        ("sex", "性别"),
+        ("apparel_style", "服装款式"),
+        ("season", "季节"),
+        ("fit_type", "版型松紧"),
+        ("origin", "产地"),
+        # 外观与结构 (14)
+        ("color", "颜色"),
+        ("pattern", "图案"),
+        ("neckline", "领型"),
+        ("sleeve_type", "袖长类型"),
+        ("shoulder_design", "肩部设计"),
+        ("closure_type", "开合方式"),
+        ("placket", "门襟"),
+        ("button_count", "纽扣数量"),
+        ("pockets", "口袋"),
+        ("collar_craft", "领口工艺"),
+        ("cuff_craft", "袖口工艺"),
+        ("hem_craft", "下摆工艺"),
+        ("logo", "Logo"),
+        ("patchwork_design", "拼接设计"),
+        # 面料属性 (6)
+        ("main_fabric", "主面料"),
+        ("secondary_fabric", "拼接面料"),
+        ("fiber_composition", "纤维百分比"),
+        ("fabric_weave", "面料组织"),
+        ("elasticity", "弹性"),
+        ("care_instructions", "洗护要求"),
+        # 尺码与实测 (5)
+        ("apparel_size", "尺码"),
+        ("chest_cm", "胸围"),
+        ("garment_length_cm", "衣长"),
+        ("shoulder_width_cm", "肩宽"),
+        ("sleeve_length_cm", "实测袖长"),
     ],
 }
 
@@ -130,36 +227,26 @@ SINGLE_PASS_ATTR_LABELS: dict[str, str] = {
 }
 
 SINGLE_PASS_NEW_ATTR_DEFS: dict[str, list[dict[str, Any]]] = {
-    "腕表": [
-        {"code": "case_color", "label": "表壳颜色", "valueType": "enum", "sortOrder": 145, "imagePolicy": "on_missing"},
-        {"code": "dial_material", "label": "表盘材质", "valueType": "text", "sortOrder": 185, "imagePolicy": "on_missing"},
-        {"code": "dial_marker", "label": "表盘时标/镶钻", "valueType": "text", "sortOrder": 195, "imagePolicy": "on_missing"},
-        {"code": "strap_color", "label": "表带颜色", "valueType": "enum", "sortOrder": 198, "imagePolicy": "on_missing"},
-    ],
-    "箱包": [
-        {"code": "sex", "label": "适用性别", "valueType": "enum", "sortOrder": 95, "imagePolicy": "never"},
-        {"code": "pattern", "label": "图案/花纹", "valueType": "text", "sortOrder": 105, "imagePolicy": "on_missing"},
-        {"code": "closure_type", "label": "开合方式", "valueType": "enum", "sortOrder": 125, "imagePolicy": "on_missing"},
-    ],
-    "首饰/饰品": [
-        {"code": "sex", "label": "适用性别", "valueType": "enum", "sortOrder": 95, "imagePolicy": "never"},
-        {"code": "motif", "label": "造型/元素", "valueType": "text", "sortOrder": 105, "imagePolicy": "on_missing"},
-    ],
-    "服装": [
-        {"code": "pattern", "label": "图案/花纹", "valueType": "text", "sortOrder": 105, "imagePolicy": "on_missing"},
-        {"code": "neckline", "label": "领型", "valueType": "enum", "sortOrder": 112, "imagePolicy": "on_missing"},
-        {"code": "sleeve_length", "label": "袖长", "valueType": "enum", "sortOrder": 114, "imagePolicy": "on_missing"},
-        {"code": "apparel_size", "label": "服装尺码", "valueType": "text", "sortOrder": 116, "imagePolicy": "never"},
-    ],
-    "鞋靴": [
-        {"code": "heel_height", "label": "跟高", "valueType": "enum", "sortOrder": 115, "imagePolicy": "on_missing"},
-        {"code": "shaft_height", "label": "帮高", "valueType": "enum", "sortOrder": 118, "imagePolicy": "on_missing"},
-        {"code": "shoe_size", "label": "鞋码", "valueType": "text", "sortOrder": 122, "imagePolicy": "never"},
-    ],
-    "配饰": [
-        {"code": "pattern", "label": "图案/花纹", "valueType": "text", "sortOrder": 105, "imagePolicy": "on_missing"},
-        {"code": "dimensions_cm", "label": "尺寸", "valueType": "numeric", "sortOrder": 120, "imagePolicy": "never"},
-    ],
+    cat: [
+        {
+            "code": code,
+            "label": label,
+            "valueType": (
+                "identifier" if code in ("model_code", "movement_model")
+                else "numeric" if code.endswith(("_mm", "_cm")) or code in (
+                    "water_resistance", "power_reserve", "frequency", "jewel_count", "weight",
+                    "metal_weight", "insole_length", "insole_forefoot_width", "platform_height",
+                    "gemstone_carat", "gemstone_count", "button_count",
+                )
+                else "text"
+            ),
+            "sortOrder": (idx + 1) * 10,
+            "imagePolicy": "never",
+        }
+        for idx, (code, label) in enumerate(attrs)
+        if code not in ("brand", "series", "model_code", "sex")
+    ]
+    for cat, attrs in SINGLE_PASS_CATEGORY_SCHEMA.items()
 }
 
 AHS_SKU_SPU_DEFAULT_TEXT_FIELDS: tuple[str, ...] = (
@@ -181,7 +268,7 @@ _ATTR_SPEC_TEXT = "\n".join(
 
 _SHARED_BOUNDARY_RULES = f"""严格遵守以下边界：
 1. **先看图再核对（visual）**：若有商品图片，先用一句话客观描述图片中实际出售的主体（品类、款式、颜色、材质、花纹、表盘/五金/开合细节），忽略赠品和包装盒；若无图片则简要写「无图，仅基于文本」。
-2. **一级品类**：从 腕表、箱包、首饰/饰品、服装、鞋靴、配饰、非主品类 中按实际出售主体选择（忽略赠品、包装盒）。
+2. **一级品类**：从 腕表、鞋靴、箱包、首饰/饰品、服装、非主品类 中按实际出售主体选择（围巾/墨镜/腰带/帽子/笔/挂件等配饰与空盒/配件一律归 非主品类，忽略赠品、包装盒）。
 3. **输出规范（无死词库、保留专业原词、零空值）**：
    - 统一用规范**简体中文**，英文品牌与系列保留官方写法，K金统一大写（如 18K玫瑰金），**禁止直接照抄源表里的英文颜色或英文材质词**（禁用 Gold、Black、Round、Shoulder Bag、Nubuck leather、Alligator skin 等，必须翻译为规范中文如 磨砂牛皮、鳄鱼皮；EVA 等行业通行缩写除外）。
    - 完整保留文本里准确的专业原词（如 母牛皮、Togo牛皮、Saffiano皮革、精密陶瓷、水桶包、波士顿包、内缝 等），不压成模糊大类。
@@ -260,10 +347,40 @@ BANNED_IMAGE_ONLY = frozenset({
     "movement_model",
     "case_diameter_mm",
     "case_thickness_mm",
-    "dimensions_cm",
+    "lug_width_mm",
     "water_resistance",
     "power_reserve",
-    "season_year",
+    "frequency",
+    "jewel_count",
+    "weight",
+    "metal_weight",
+    "metal_purity",
+    "gemstone_carat",
+    "gemstone_color_grade",
+    "gemstone_clarity",
+    "chain_length_cm",
+    "chain_thickness",
+    "adjust_positions",
+    "motif_length_mm",
+    "motif_width_mm",
+    "strap_width_mm",
+    "insole_length",
+    "insole_forefoot_width",
+    "platform_height",
+    "length_cm",
+    "height_cm",
+    "depth_cm",
+    "strap_drop_cm",
+    "strap_adjust_range",
+    "chest_cm",
+    "garment_length_cm",
+    "shoulder_width_cm",
+    "sleeve_length_cm",
+    "fiber_composition",
+    "care_instructions",
+    "origin",
+    "production_year",
+    "season",
     "apparel_size",
     "shoe_size",
     "ring_or_size",
@@ -280,12 +397,24 @@ WAIST_WORDS_BLOCKED_IN_NECKLINE = frozenset({
     "高腰", "中腰", "低腰", "松紧腰", "抽绳腰", "弹力腰", "系带腰",
 })
 
-# Attributes excluded from exact same-style fingerprint (SKU-level size/season variants)
+# Attributes excluded from exact same-style fingerprint (SKU-level size/season & deep search-only specs)
 SAME_STYLE_EXCLUDED_ATTRS = frozenset({
     "apparel_size",
     "shoe_size",
     "ring_or_size",
-    "season_year",
+    "season",
+    "production_year",
+    "weight",
+    "metal_weight",
+    "frequency",
+    "jewel_count",
+    "lug_width_mm",
+    "insole_length",
+    "insole_forefoot_width",
+    "chest_cm",
+    "garment_length_cm",
+    "shoulder_width_cm",
+    "sleeve_length_cm",
 })
 
 
@@ -567,13 +696,15 @@ def _raw_group_entry(
     scope_key: str = "",
 ) -> dict[str, Any]:
     norm_canon = normalize_alias_key(canonical_name) or canonical_name.strip().lower()
-    norm_alias = normalize_alias_key(raw_alias) or norm_canon
     natural_key = json.dumps(
         [attr_code, scope_key, "model_raw", norm_canon],
         ensure_ascii=False,
         separators=(",", ":"),
     )
     group_code = hashlib.sha256(natural_key.encode("utf-8")).hexdigest()
+    # In model_raw mode every normalized_alias MUST deterministically map 1:1 to its own group_code
+    # so two items in the same chunk sharing raw source text (e.g. 'Cartier/卡地亚') with slightly
+    # different canonical values never trigger a chunk alias collision.
     return {
         "attrCode": attr_code,
         "scopeKey": scope_key,
@@ -583,8 +714,8 @@ def _raw_group_entry(
         "canonicalName": canonical_name,
         "status": "active",
         "valueType": "open_raw",
-        "rawAlias": raw_alias or canonical_name,
-        "normalizedAlias": norm_alias,
+        "rawAlias": canonical_name,
+        "normalizedAlias": norm_canon,
         "ruleKind": "model_raw",
         "isPendingOov": False,
     }
