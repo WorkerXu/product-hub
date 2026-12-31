@@ -490,7 +490,15 @@ class Scheduler:
         self.recover()
         if self.closing:
             return
-        for row in jobs.active_jobs(self.store):
+        pending_jobs = jobs.active_jobs(self.store)
+        if self.pool.outage and any(r["status"] == "queued" and r["v4_kind"] != "scan" for r in pending_jobs):
+            try:
+                settings = self.store.get_settings(include_secrets=True)
+                if await self.pool.probe(self.pool.client(settings)):
+                    self.pool.outage = None
+            except Exception:
+                pass
+        for row in pending_jobs:
             if len(self.tasks) >= 8:
                 break
             if self.pool.outage and row["v4_kind"] != "scan":
