@@ -531,7 +531,7 @@ def build_stage1_system_prompt() -> str:
 4. 严格按目标品类的英文字段 code 输出 attributes：
 {ALL_SCHEMAS_COMPACT}
 
-严格返回纯 JSON（无 markdown 围栏）：
+严格返回合法纯 JSON（无 markdown 围栏；JSON 字符串值内严禁出现未转义英文双引号 `"`，如需引用请一律用中文书名号「」或单引号）：
 {{
   "category": "腕表|鞋靴|箱包|首饰/饰品|服装|非主品类",
   "attributes": {{
@@ -1377,7 +1377,7 @@ def build_stage3_v3_system_prompt(cat: str, has_refs: bool, is_grade_d: bool) ->
    - **仅对传入的「待裁决冲突列表」以及图1与前序文本/网页分歧的真冲突输出裁决**；普通「第一步空、第二步补全」的无分歧字段不要写进 `adjudications`！
    - 肉眼可见外观冲突看图拍板；肉眼不可测硬参数（尺寸数字、表径、纤维比例、机芯）诚实说明肉眼无法测量，采信第二步权威网页值作为推荐值。
 
-严格返回纯 JSON（无 markdown 围栏）：
+严格返回合法纯 JSON（无 markdown 围栏；JSON 字符串值内严禁出现未转义英文双引号 `"`，如需引用请一律用中文书名号「」或单引号）：
 {{
   "visual_summary": "一句话客观描述图1主体",
   "ref_image_quality": "clean|partial_noisy|unusable|none",
@@ -1483,21 +1483,31 @@ async def run_stage3_vision_batch(
         t0 = time.perf_counter()
         async with sem:
             try:
-                body = {
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": build_stage3_v3_system_prompt(cat, has_refs, is_grade_d)},
-                        {"role": "user", "content": content_parts},
-                    ],
-                    "temperature": 0.0,
-                    "max_tokens": 1400,
-                    "response_format": {"type": "json_object"},
-                    "chat_template_kwargs": {"enable_thinking": False},
-                }
-                resp = await client.post(f"{base_url}/chat/completions", json=body, timeout=150.0)
-                resp.raise_for_status()
-                content = resp.json()["choices"][0]["message"]["content"]
-                parsed = _parse_json_lenient(content)
+                parsed = None
+                last_exc: Exception | None = None
+                for attempt_temp in (0.0, 0.2):
+                    body = {
+                        "model": model_name,
+                        "messages": [
+                            {"role": "system", "content": build_stage3_v3_system_prompt(cat, has_refs, is_grade_d)},
+                            {"role": "user", "content": content_parts},
+                        ],
+                        "temperature": attempt_temp,
+                        "max_tokens": 2200,
+                        "response_format": {"type": "json_object"},
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    }
+                    resp = await client.post(f"{base_url}/chat/completions", json=body, timeout=150.0)
+                    resp.raise_for_status()
+                    content = resp.json()["choices"][0]["message"]["content"]
+                    try:
+                        parsed = _parse_json_lenient(content)
+                        break
+                    except Exception as parse_exc:
+                        last_exc = parse_exc
+                        continue
+                if parsed is None:
+                    raise last_exc or ValueError("Stage 3 returned invalid JSON")
                 fcat = str(parsed.get("final_category") or cat).strip()
                 if fcat not in SINGLE_PASS_CATEGORY_SCHEMA and fcat != "非主品类":
                     fcat = cat
