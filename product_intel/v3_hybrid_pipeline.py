@@ -519,8 +519,12 @@ async def run_stage1_text_batch(
                     cat = str(it.get("expectedCategory") or "非主品类")
 
                 schema = SINGLE_PASS_CATEGORY_SCHEMA.get(cat, [])
-                allowed = {c for c, _ in schema}
+                # Always preserve brand & model_code even if Stage 1 tags 非主品类 so Stage 2 can rescue misclassifications
+                allowed = {c for c, _ in schema} | {"brand", "model_code"}
                 label_to_code = {lbl: c for c, lbl in schema}
+                label_to_code.setdefault("品牌", "brand")
+                label_to_code.setdefault("型号", "model_code")
+                label_to_code.setdefault("货号", "model_code")
                 clean_attrs: dict[str, str] = {}
                 for k, v in (parsed.get("attributes") or {}).items():
                     rk = str(k).strip()
@@ -532,13 +536,19 @@ async def run_stage1_text_batch(
                         continue
                     clean_attrs[code] = val
 
-                # Recover full multi-token model_code if raw bound field explicitly has a clean model field
-                for mk in ("model_no", "model_code", "sku_code", "style_code", "item_no", "product_code", "货号", "型号"):
+                # Recover full multi-token model_code / brand if raw bound field explicitly has a clean model/brand field
+                for mk in ("model", "model_no", "model_code", "sku_code", "sku_name", "style_code", "item_no", "product_code", "货号", "型号"):
                     bv = str(bound.get(mk) or "").strip()
                     if bv and is_valid_model_code(bv):
                         cur_mc = clean_attrs.get("model_code", "")
                         if not cur_mc or (len(bv) > len(cur_mc) and bv.upper().startswith(cur_mc.upper())):
                             clean_attrs["model_code"] = bv
+                            break
+                if not clean_attrs.get("brand"):
+                    for bk in ("brand_name", "brand", "brand_name_en", "brand_name_cn"):
+                        bv = str(bound.get(bk) or "").strip()
+                        if bv and bv.lower() not in PLACEHOLDER_NOISE:
+                            clean_attrs["brand"] = bv
                             break
 
                 brand = clean_attrs.get("brand", "")
