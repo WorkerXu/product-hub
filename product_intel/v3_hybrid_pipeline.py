@@ -536,10 +536,10 @@ async def run_stage1_text_batch(
                         continue
                     clean_attrs[code] = val
 
-                # Recover full multi-token model_code / brand if raw bound field explicitly has a clean model/brand field
+                # Recover full multi-token model_code / brand if raw bound field explicitly has a clean ASCII model/brand field
                 for mk in ("model", "model_no", "model_code", "sku_code", "sku_name", "style_code", "item_no", "product_code", "货号", "型号"):
                     bv = str(bound.get(mk) or "").strip()
-                    if bv and is_valid_model_code(bv):
+                    if bv and re.fullmatch(r"[A-Za-z0-9._/\- ]+", bv) and is_valid_model_code(bv):
                         cur_mc = clean_attrs.get("model_code", "")
                         if not cur_mc or (len(bv) > len(cur_mc) and bv.upper().startswith(cur_mc.upper())):
                             clean_attrs["model_code"] = bv
