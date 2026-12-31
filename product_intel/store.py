@@ -1569,7 +1569,22 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
                     merged[section].update(saved[section])
             if saved.get("engineMode") in ("v2", "v3", "v4"):
                 merged["engineMode"] = saved["engineMode"]
+            if saved.get("disableCpuRules") is not None:
+                merged["disableCpuRules"] = bool(saved["disableCpuRules"])
+            if saved.get("singlePassVlm") is not None:
+                merged["singlePassVlm"] = bool(saved["singlePassVlm"])
+            if saved.get("singlePassAuditMode") in ("strict", "fast"):
+                merged["singlePassAuditMode"] = saved["singlePassAuditMode"]
+            if saved.get("imageMaxEdgePx") is not None:
+                try:
+                    merged["imageMaxEdgePx"] = max(256, min(2048, int(saved["imageMaxEdgePx"])))
+                except (TypeError, ValueError):
+                    pass
         merged.setdefault("engineMode", "v2")
+        merged.setdefault("disableCpuRules", False)
+        merged.setdefault("singlePassVlm", False)
+        merged.setdefault("singlePassAuditMode", "strict")
+        merged.setdefault("imageMaxEdgePx", 1024)
 
         if not include_secrets:
             for section in ("defaultModel", "advancedModel", "embeddingModel"):
@@ -1609,6 +1624,14 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
 
         if patch.get("engineMode") in ("v2", "v3", "v4"):
             current["engineMode"] = patch["engineMode"]
+        if patch.get("disableCpuRules") is not None:
+            current["disableCpuRules"] = bool(patch["disableCpuRules"])
+        if patch.get("singlePassVlm") is not None:
+            current["singlePassVlm"] = bool(patch["singlePassVlm"])
+        if patch.get("singlePassAuditMode") in ("strict", "fast"):
+            current["singlePassAuditMode"] = patch["singlePassAuditMode"]
+        if patch.get("imageMaxEdgePx") is not None:
+            current["imageMaxEdgePx"] = max(256, min(2048, int(patch["imageMaxEdgePx"])))
 
         now = utc_now_iso()
         with self._lock, closing(self._connect()) as conn, conn:

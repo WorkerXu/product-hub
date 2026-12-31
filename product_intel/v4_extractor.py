@@ -11,7 +11,7 @@ import asyncio
 import re
 from typing import Any
 
-from product_intel.model_client import ModelClient
+from product_intel.model_client import ModelClient, ModelTruncationError
 from product_intel.parsers import normalize_alias_key
 from product_intel.v4_compiled_rules import (
     CompiledAttrParse,
@@ -2306,8 +2306,15 @@ async def extract_branch_attributes_v4(
     sem_primary: asyncio.Semaphore | None = None,
     call_tracker: dict[str, int] | None = None,
     skip_llm: bool = False,
+    disable_cpu_rules: bool = False,
 ) -> dict[str, Any]:
-    """Run V4 structured direct read + optional single 9B pure-text joint extraction + CPU audit."""
+    """Run V4 structured direct read + optional single LLM pure-text joint extraction + audit.
+
+    When ``disable_cpu_rules=True``, all pre-extraction structured locking and post-extraction
+    CPU heuristic scans/fallbacks/overrides are bypassed so the primary model performs full
+    text extraction; legacy structured candidates are still recorded passively in
+    ``trace.cpuShadowStructured`` for model-vs-CPU comparison.
+    """
     if branch.terminal or not branch.effective_attrs:
         return {
             "attributes": {},
@@ -2320,15 +2327,38 @@ async def extract_branch_attributes_v4(
 
     raw_item = record.get("item") if isinstance(record.get("item"), dict) else None
     visual = None
-    if compiled.visual_contract:
+    if compiled.visual_contract and not disable_cpu_rules:
         contracts = (binding or {}).get("fieldContracts") or {}
         descriptive = set(contracts.get("descriptiveTextFields", ())) | set(contracts.get("labeledTextFields", ()))
         visual = VisualTextEvidence(compiled, branch, field_texts, descriptive, _fold_fn_for(compiled))
         if raw_item is not None:
             raw_item = {k: v for k, v in raw_item.items() if k in field_texts}
-    candidates, consumed_fields, rejected_struct_fields = _extract_structured_candidates(
-        compiled, branch, raw_item, field_texts, nested_kv, binding
-    )
+    elif compiled.visual_contract and raw_item is not None:
+        raw_item = {k: v for k, v in raw_item.items() if k in field_texts}
+
+    cpu_shadow_structured: dict[str, dict[str, Any]] = {}
+    if disable_cpu_rules:
+        try:
+            shadow_cands, _, _ = _extract_structured_candidates(
+                compiled, branch, raw_item, field_texts, nested_kv, binding
+            )
+            cpu_shadow_structured = {
+                str(k): {
+                    "status": v.get("status"),
+                    "value": v.get("value"),
+                    "rawValue": v.get("rawValue"),
+                    "sourceField": v.get("sourceField"),
+                    "locked": bool(v.get("locked")),
+                }
+                for k, v in shadow_cands.items()
+            }
+        except Exception:
+            cpu_shadow_structured = {}
+        candidates, consumed_fields, rejected_struct_fields = {}, set(), set()
+    else:
+        candidates, consumed_fields, rejected_struct_fields = _extract_structured_candidates(
+            compiled, branch, raw_item, field_texts, nested_kv, binding
+        )
 
     locked_codes = [c for c, v in candidates.items() if v.get("locked")]
     pending_attrs = [
@@ -2341,9 +2371,13 @@ async def extract_branch_attributes_v4(
         False
         if (skip_llm or model_client is None)
         else (
-            bool(pending_attrs)
-            and _has_unconsumed_text(
-                field_texts, candidates, consumed_fields, rejected_struct_fields, branch, binding, route_hints
+            bool(pending_attrs and field_texts)
+            if disable_cpu_rules
+            else (
+                bool(pending_attrs)
+                and _has_unconsumed_text(
+                    field_texts, candidates, consumed_fields, rejected_struct_fields, branch, binding, route_hints
+                )
             )
         )
     )
@@ -2377,7 +2411,7 @@ async def extract_branch_attributes_v4(
             if call_tracker is not None:
                 call_tracker["calls9bText"] = int(call_tracker.get("calls9bText", 0)) + 1
 
-        async def _invoke_9b() -> Any:
+        async def _invoke_9b(freq_pen: float | None = None) -> Any:
             return await model_client.chat_completion(
                 before_send=sent,
                 static_system_prompt=sys_prompt,
@@ -2385,18 +2419,27 @@ async def extract_branch_attributes_v4(
                 tier="default",
                 thinking=False,
                 expect_json=True,
-                max_completion_tokens_override=1536,
+                max_completion_tokens_override=2048 if disable_cpu_rules else 1536,
                 response_format=schema,
                 temperature_override=0.0,
                 strict_mode=True,
                 required_json_keys=[str(a["code"]) for a in pending_attrs],
+                frequency_penalty=freq_pen,
             )
+
+        async def _invoke_9b_with_guard() -> Any:
+            try:
+                return await _invoke_9b()
+            except ModelTruncationError:
+                if not disable_cpu_rules:
+                    raise
+                return await _invoke_9b(freq_pen=0.2)
 
         if sem_primary is not None:
             async with sem_primary:
-                res = await _invoke_9b()
+                res = await _invoke_9b_with_guard()
         else:
-            res = await _invoke_9b()
+            res = await _invoke_9b_with_guard()
 
         calls_9b_text = 1
         llm_slots = res.parsedJson
@@ -2411,6 +2454,236 @@ async def extract_branch_attributes_v4(
     branch_cat = branch.route_canonical_name
     compiled_ap = branch.compiled_attr_parse
     fold_fn = _fold_fn_for(compiled)
+
+    if disable_cpu_rules:
+        mf_attrs: dict[str, dict[str, Any]] = {}
+        mf_warnings: list[dict[str, Any]] = []
+        mf_oovs: list[dict[str, Any]] = []
+        mf_oov_seen: set[tuple[str, str, str]] = set()
+        lex = compiled.lexicon
+
+        def _is_placeholder_str(v: str) -> bool:
+            cl = nfkc_clean(v)
+            if not cl:
+                return True
+            if lex is not None and lex.is_placeholder(cl):
+                return True
+            return cl.lower() in {"null", "none", "n/a", "na", "unknown", "missing", "-", "--", "无", "未知", "暂无", "其他"}
+
+        # Pass 1: accept model extractions with pure mechanical format parsing & span lookup (no CPU heuristics)
+        for attr in branch.effective_attrs:
+            code = str(attr["code"])
+            cp = compiled_ap.get(code)
+            multi = bool(attr.get("multiValue"))
+            entry = llm_slots.get(code) if isinstance(llm_slots, dict) else None
+            if not isinstance(entry, dict):
+                mf_attrs[code] = _make_missing_slot(code, reason="model_missing")
+                continue
+
+            src_field = nfkc_clean(entry.get("source_field") or "").strip("[] ")
+            span = nfkc_clean(entry.get("span") or "")
+
+            if multi:
+                raw_vals = [nfkc_clean(v) for v in (entry.get("values") or []) if isinstance(v, (str, int, float)) and not _is_placeholder_str(str(v))]
+                if not raw_vals:
+                    mf_attrs[code] = _make_missing_slot(code, reason="model_empty")
+                    continue
+                parsed_multi = _parse_slot_value(
+                    attr, raw_vals, compiled, branch_cat=branch_cat, brand_cid=None, span=span, source_field=src_field, compiled_parse=cp
+                )
+                eff_vals = parsed_multi["values"] if (parsed_multi["status"] == "ok" and parsed_multi["values"]) else raw_vals
+                grounded, matched_field, fb_used, _ = verify_span_in_fields(
+                    span or eff_vals[0], src_field, field_texts, allow_fallback=True, fold_fn=fold_fn
+                )
+                _bump_span(code, ("fallbackHit" if fb_used else "directHit") if grounded else "rejected")
+                mf_attrs[code] = {
+                    "code": code,
+                    "status": "ok",
+                    "rawValue": raw_vals,
+                    "value": eff_vals,
+                    "values": eff_vals,
+                    "parsedValue": eff_vals,
+                    "source": "text",
+                    "sourceField": matched_field or src_field,
+                    "span": span or "、".join(raw_vals),
+                    "spanFallbackField": bool(fb_used),
+                    **({"spanSoftMatch": True} if not grounded else {}),
+                }
+            else:
+                raw_val = entry.get("value")
+                raw_str = nfkc_clean(raw_val) if raw_val is not None else ""
+                if _is_placeholder_str(raw_str):
+                    mf_attrs[code] = _make_missing_slot(code, reason="model_empty")
+                    continue
+                parsed_single = _parse_slot_value(
+                    attr, raw_str, compiled, branch_cat=branch_cat, brand_cid=None, span=span, source_field=src_field, compiled_parse=cp
+                )
+                if (
+                    parsed_single["status"] != "ok"
+                    and parsed_single.get("warning") == "missing_explicit_unit"
+                    and span
+                    and span != raw_str
+                ):
+                    raw_nums = [n.rstrip("0").rstrip(".") if "." in n else n for n in _SPAN_DIGITS_RE.findall(raw_str)]
+                    parsed_from_span = _parse_slot_value(
+                        attr, span, compiled, branch_cat=branch_cat, brand_cid=None, span=span, source_field=src_field, compiled_parse=cp
+                    )
+                    if parsed_from_span["status"] == "ok":
+                        pv = parsed_from_span.get("parsedValue")
+                        src_axes = (pv.get("sourceAxes") or pv.get("axes") or []) if isinstance(pv, dict) else []
+                        span_nums = [str(x).rstrip("0").rstrip(".") if "." in str(x) else str(x) for x in src_axes]
+                        if raw_nums and span_nums and raw_nums == span_nums:
+                            parsed_single = parsed_from_span
+                if parsed_single["status"] == "unverifiable":
+                    mf_attrs[code] = _make_unverifiable_slot(
+                        code,
+                        label=str(parsed_single.get("unverifiableLabel") or "无法判定"),
+                        reason=str(parsed_single.get("warning") or "model_unverifiable"),
+                        source_field=src_field,
+                        span=span or raw_str,
+                    )
+                    continue
+                eff_val = parsed_single["value"] if (parsed_single["status"] == "ok" and parsed_single["value"] is not None) else raw_str
+                eff_vals = parsed_single["values"] if (parsed_single["status"] == "ok" and parsed_single["values"]) else [str(eff_val)]
+                eff_parsed = parsed_single.get("parsedValue") if parsed_single["status"] == "ok" else raw_str
+
+                grounded, matched_field, fb_used, _ = verify_span_in_fields(
+                    span or raw_str, src_field, field_texts, allow_fallback=True, fold_fn=fold_fn
+                )
+                if not grounded and span and raw_str != span:
+                    grounded, matched_field, fb_used, _ = verify_span_in_fields(
+                        raw_str, src_field, field_texts, allow_fallback=True, fold_fn=fold_fn
+                    )
+                _bump_span(code, ("fallbackHit" if fb_used else "directHit") if grounded else "rejected")
+                if not grounded:
+                    mf_warnings.append({"attr": code, "reason": "span_soft_match", "span": span, "sourceField": src_field, "value": raw_str})
+                mf_attrs[code] = {
+                    "code": code,
+                    "status": "ok",
+                    "rawValue": raw_str,
+                    "value": eff_val,
+                    "values": eff_vals,
+                    "parsedValue": eff_parsed,
+                    "source": "text",
+                    "sourceField": matched_field or src_field,
+                    "span": span or raw_str,
+                    "spanFallbackField": bool(fb_used),
+                    **({"spanSoftMatch": True} if not grounded else {}),
+                }
+
+        # Pass 2: normalize brand first so brand-scoped slots (e.g. series) resolve under canonical brand
+        mf_brand_cid: str | None = None
+        mf_brand_val: str | None = None
+        brand_attr = next((a for a in branch.effective_attrs if str(a["code"]) == "brand"), None)
+        if brand_attr is not None and mf_attrs.get("brand", {}).get("status") == "ok":
+            b_oovs: list[dict[str, Any]] = []
+            b_orig = dict(mf_attrs["brand"])
+            b_norm = _normalize_slot_with_lexicon(
+                compiled, branch_cat, brand_attr, b_orig, brand_cid=None, compiled_parse=compiled_ap.get("brand"), oov_out=b_oovs
+            )
+            mf_attrs["brand"] = b_norm
+            if b_norm.get("status") == "ok":
+                mf_brand_cid = str(b_norm.get("conceptId") or "").strip() or None
+                mf_brand_val = str(b_norm.get("value") or "").strip() or None
+            if b_oovs:
+                for ev in b_oovs:
+                    rv = str(ev.get("rawValue") or b_orig.get("rawValue") or "").strip()
+                    ns = lex.normalize(rv, attr_code="brand") if lex is not None else rv.lower()
+                    dk = ("brand", str(b_orig.get("sourceField") or ""), ns)
+                    if rv and dk not in mf_oov_seen:
+                        mf_oov_seen.add(dk)
+                        mf_oovs.append({
+                            "attrCode": "brand",
+                            "rawValue": rv,
+                            "normalizedSurface": ns,
+                            "span": str(b_orig.get("span") or rv),
+                            "source": "text",
+                            "sourceField": str(b_orig.get("sourceField") or ""),
+                            "spanCodepoints": None,
+                            "part": "primary",
+                            "brandConceptId": None,
+                            "brandValue": None,
+                            "missReason": str(ev.get("missReason") or "lexicon_oov"),
+                            "revertedToStructured": False,
+                            "isMultiAtom": False,
+                        })
+
+        for attr in branch.effective_attrs:
+            code = str(attr["code"])
+            if code == "brand":
+                continue
+            slot = mf_attrs.get(code)
+            if not slot or slot.get("status") != "ok":
+                continue
+            cp = compiled_ap.get(code)
+            slot_oovs: list[dict[str, Any]] = []
+            orig_slot = dict(slot)
+            norm_slot = _normalize_slot_with_lexicon(
+                compiled, branch_cat, attr, orig_slot, brand_cid=mf_brand_cid, compiled_parse=cp, oov_out=slot_oovs
+            )
+            mf_attrs[code] = norm_slot
+            if slot_oovs:
+                src_fk = str(orig_slot.get("sourceField") or "")
+                part_o = str((attr.get("parseConfig") or {}).get("part") or "primary").strip() or "primary"
+                for ev in slot_oovs:
+                    rv = str(ev.get("rawValue") or "").strip()
+                    if not rv:
+                        continue
+                    ns = lex.normalize(rv, attr_code=code) if lex is not None else rv.lower()
+                    dk = (code, src_fk, ns)
+                    if dk in mf_oov_seen:
+                        continue
+                    mf_oov_seen.add(dk)
+                    mf_oovs.append({
+                        "attrCode": code,
+                        "rawValue": rv,
+                        "normalizedSurface": ns,
+                        "span": str(ev.get("spanHint") or orig_slot.get("span") or rv),
+                        "source": "text",
+                        "sourceField": src_fk,
+                        "spanCodepoints": None,
+                        "part": part_o,
+                        "brandConceptId": mf_brand_cid,
+                        "brandValue": mf_brand_val,
+                        "missReason": str(ev.get("missReason") or "lexicon_oov"),
+                        "revertedToStructured": False,
+                        "isMultiAtom": bool(ev.get("isMultiAtom", False)),
+                    })
+
+        # Pass 3: clean visual evidence states without CPU text-regex gating
+        mf_visual_states: dict[str, dict[str, Any]] = {}
+        if compiled.visual_contract:
+            oov_attr_codes = {str(ev.get("attrCode") or "") for ev in mf_oovs}
+            for vslot in compiled.visual_contract.branches.get(branch_cat, ()):
+                vc = vslot.code
+                sl = mf_attrs.get(vc) or {}
+                if sl.get("status") == "ok":
+                    mf_visual_states[vc] = {"state": "present", "reason": "model_text", "sourceField": sl.get("sourceField", "")}
+                elif vc in oov_attr_codes:
+                    mf_visual_states[vc] = {"state": "oov", "reason": "lexicon_oov", "sourceField": sl.get("sourceField", "")}
+                elif sl.get("status") == "unverifiable":
+                    mf_visual_states[vc] = {"state": "unverifiable", "reason": "model_unverifiable", "sourceField": sl.get("sourceField", "")}
+                else:
+                    mf_visual_states[vc] = {"state": "absent", "reason": "model_text_missing"}
+
+        return {
+            "attributes": mf_attrs,
+            "oovEvidences": mf_oovs,
+            "calls9bText": calls_9b_text,
+            "textSkipped": calls_9b_text == 0,
+            "spanStats": span_stats,
+            "trace": {
+                "terminal": False,
+                "disableCpuRules": True,
+                "structuredLocked": [],
+                "structuredCandidates": [],
+                "cpuShadowStructured": cpu_shadow_structured,
+                "unconsumedText": unconsumed,
+                "llm9b": llm_trace,
+                "auditWarnings": mf_warnings,
+                **({"visualEvidence": mf_visual_states} if compiled.visual_contract else {}),
+            },
+        }
     cr = compiled.compiled_route
     b_ds = str((binding or {}).get("datasetName") or "")
     bmeta = cr.bindings_meta.get(b_ds) if (cr is not None and b_ds) else None

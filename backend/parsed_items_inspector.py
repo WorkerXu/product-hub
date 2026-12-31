@@ -14,6 +14,7 @@ import threading
 from typing import Any, Mapping
 
 from product_intel.store import ProductIntelStore
+from product_intel.v4_single_pass_vlm import SAME_STYLE_EXCLUDED_ATTRS, SINGLE_PASS_ATTR_LABELS
 
 VISUAL_PART_LABELS: dict[str, str] = {
     "strap": "表带",
@@ -46,6 +47,7 @@ ROUTE_REASON_LABELS: dict[str, str] = {
     "4b_sale_object_verified_terminal": "4B 售卖物复核归非主品类",
     "4b_missing": "4B 证据不足留空",
     "text_image_conflict": "图文主体冲突留空",
+    "single_pass_vlm": "单次图文联合识别",
 }
 
 VISUAL_REASON_LABELS: dict[str, str] = {
@@ -86,12 +88,15 @@ RULE_KIND_LABELS: dict[str, str] = {
     "synonym": "已审同义词规则",
     "nickname": "已审俗称规则",
     "open": "开放值确定性归一",
+    "model_raw": "模型原词直出",
     "pending_oov": "词典未命中待审",
 }
 
 TITLE_FIELD_CANDIDATES: tuple[str, ...] = (
     "title",
     "sku_name",
+    "ahs_sku_name",
+    "ahs_spu_name",
     "name",
     "product_name",
     "alias_name",
@@ -204,7 +209,7 @@ def _compute_same_style_signature(
     all_keys = sorted(set(groups.keys()) | set(attrs.keys()))
     pairs: list[tuple[str, tuple[str, ...]]] = []
     for k in all_keys:
-        if k == "category":
+        if k == "category" or k in SAME_STYLE_EXCLUDED_ATTRS:
             continue
         vals: set[str] = set()
         if k in groups:
@@ -980,6 +985,9 @@ def _summarize_item_row(
 
     vis_obj = trace.get("visual") if isinstance(trace.get("visual"), Mapping) else {}
     vis_slots = vis_obj.get("slots") if isinstance(vis_obj.get("slots"), Mapping) else {}
+    spv_obj = trace.get("singlePassVlm") if isinstance(trace.get("singlePassVlm"), Mapping) else {}
+    spv_conflicts = spv_obj.get("conflicts") if isinstance(spv_obj.get("conflicts"), list) else []
+    spv_hints = spv_obj.get("knowledgeHints") if isinstance(spv_obj.get("knowledgeHints"), list) else []
     accepted_vis: list[str] = []
     abstained_vis: list[str] = []
     box_count = 0
@@ -1049,17 +1057,9 @@ def _summarize_item_row(
                     "isPendingOov": True,
                 }
 
-    core_chips: list[dict[str, Any]] = []
-    seen_chip_codes: set[str] = set()
-    for pcode in (*CORE_PRIORITY_CODES, *resolved_by_code.keys()):
-        if pcode in resolved_by_code and pcode not in seen_chip_codes and not resolved_by_code[pcode]["isPendingOov"]:
-            core_chips.append(resolved_by_code[pcode])
-            seen_chip_codes.add(pcode)
-            if len(core_chips) >= 5:
-                break
-
     oov_previews: list[dict[str, Any]] = []
     seen_oov_pairs: set[tuple[str, str]] = set()
+    oov_vals_by_code: dict[str, list[str]] = {}
     for ev in oovs:
         if not isinstance(ev, Mapping):
             continue
@@ -1068,6 +1068,7 @@ def _summarize_item_row(
         if not ac or not rv or (ac, rv) in seen_oov_pairs:
             continue
         seen_oov_pairs.add((ac, rv))
+        oov_vals_by_code.setdefault(ac, []).append(rv)
         oov_previews.append(
             {
                 "attrCode": ac,
@@ -1076,6 +1077,30 @@ def _summarize_item_row(
                 "missReason": str(ev.get("missReason") or "lexicon_oov"),
             }
         )
+
+    for ac, rvs in oov_vals_by_code.items():
+        if ac not in resolved_by_code and rvs:
+            p_raw = "、".join(dict.fromkeys(rvs))
+            resolved_by_code[ac] = {
+                "code": ac,
+                "label": label_by_code.get(ac, ac),
+                "rawValue": p_raw,
+                "canonicalValue": p_raw,
+                "rewritten": False,
+                "source": "oov",
+                "isPendingOov": True,
+            }
+
+    core_chips: list[dict[str, Any]] = []
+    seen_chip_codes: set[str] = set()
+    for pcode in (*CORE_PRIORITY_CODES, *resolved_by_code.keys()):
+        if pcode in resolved_by_code and pcode not in seen_chip_codes and not resolved_by_code[pcode]["isPendingOov"]:
+            core_chips.append(resolved_by_code[pcode])
+            seen_chip_codes.add(pcode)
+    for pcode in (*CORE_PRIORITY_CODES, *resolved_by_code.keys()):
+        if pcode in resolved_by_code and pcode not in seen_chip_codes and resolved_by_code[pcode]["isPendingOov"]:
+            core_chips.append(resolved_by_code[pcode])
+            seen_chip_codes.add(pcode)
 
     return {
         "id": str(row["id"]),
@@ -1107,6 +1132,8 @@ def _summarize_item_row(
             "rewrittenCount": rewritten_cnt,
             "oovCount": len(seen_oov_pairs),
             "imageFilledCount": image_filled_cnt,
+            "conflictCount": len(spv_conflicts),
+            "hintCount": len(spv_hints),
         },
         "oovPreviews": oov_previews[:3],
         "m2ReleaseId": row["last_success_release_id"] or trace.get("m2ReleaseId"),
@@ -1361,7 +1388,7 @@ def list_parsed_items(
                 )"""
             )
         elif visual_filter == "route_image":
-            item_clauses.append("(instr(i.trace_json, '\"calls4bImage\":1') > 0 OR instr(i.trace_json, '\"4b_image\"') > 0)")
+            item_clauses.append("(instr(i.trace_json, '\"calls4bImage\":1') > 0 OR instr(i.trace_json, '\"4b_image\"') > 0 OR instr(i.trace_json, '\"model_image\"') > 0)")
 
         if oov_filter == "has_oov":
             item_clauses.append("(i.oov_evidences_json != '[]' AND i.oov_evidences_json != '')")
@@ -1711,7 +1738,7 @@ def get_parsed_item_detail(
 
         pid = str(row["profile_id"])
         catalog = _load_profile_attr_catalog_conn(conn, pid)
-        label_by_code = catalog["labelByCode"]
+        label_by_code = {**SINGLE_PASS_ATTR_LABELS, **catalog["labelByCode"]}
         brand_names = _load_brand_concept_names_conn(conn, pid)
 
         images = [str(u).strip() for u in _json_loads(row["input_images_json"], []) if str(u or "").strip()]
@@ -1932,11 +1959,11 @@ def get_parsed_item_detail(
                 cat_ok = bool(routed_cat and routed_cat != "FAILED")
                 matched_hint = next((h for h in hints if bound.get(h)), "")
                 r_method_label = (
-                    "4B 看图路由"
-                    if route_method == "4b_image"
-                    else "4B 文本路由"
-                    if route_method == "4b_text"
-                    else "CPU 规则直判"
+                    "看图判定品类"
+                    if route_method in ("4b_image", "model_image")
+                    else "正文判定品类"
+                    if route_method in ("4b_text", "model_text")
+                    else "规则直判"
                     if route_method == "cpu"
                     else "路由分流"
                 )
@@ -1957,7 +1984,7 @@ def get_parsed_item_detail(
                         "isBranchOwn": False,
                         "finalStatus": "ok" if cat_ok else ("failed" if routed_cat == "FAILED" else "missing"),
                         "source": "route" if cat_ok else "none",
-                        "sourceLabel": "看图路由" if route_method == "4b_image" else "一级路由",
+                        "sourceLabel": "看图路由" if route_method in ("4b_image", "model_image") else "一级路由",
                         "rawValue": raw_src_cat or None,
                         "extractedValue": routed_cat if cat_ok else None,
                         "canonicalValue": routed_cat if cat_ok else None,
@@ -1973,7 +2000,7 @@ def get_parsed_item_detail(
                                 "fieldRawText": raw_src_cat or None,
                                 "span": raw_src_cat or None,
                                 "highlightRanges": [[0, len(raw_src_cat)]] if raw_src_cat else [],
-                                "usedImageIndex": 0 if route_method == "4b_image" else None,
+                                "usedImageIndex": 0 if route_method in ("4b_image", "model_image") else None,
                                 "bbox": None,
                             },
                             "extractNode": {
@@ -2030,7 +2057,9 @@ def get_parsed_item_detail(
             src_label_map = {
                 "structured": "源列直读",
                 "text": "文本抽取",
+                "text_and_image": "图文核验",
                 "image": "看图补全",
+                "conflict": "图文冲突",
                 "derived": "属性派生",
                 "m2_rule": "规则回填",
                 "oov": "待审原词",
@@ -2128,7 +2157,7 @@ def get_parsed_item_detail(
                 ext_summary = f"读取源字段 {matched_field}" if matched_field else "读取结构化字段"
             elif src == "image":
                 ext_mode = "llm_9b_visual"
-                ext_title = "9B 联合看图采纳"
+                ext_title = "看图识别采纳"
                 ext_node_status = "ok"
                 ans_v = (vis_slot_trace or {}).get("answer") if isinstance((vis_slot_trace or {}).get("answer"), Mapping) else {}
                 obs_cue = str(ans_v.get("observation") or "")
@@ -2149,9 +2178,21 @@ def get_parsed_item_detail(
                 ext_title = "已发布规则回填"
                 ext_node_status = "ok"
                 ext_summary = f"命中规则 {slot.get('m2RuleId') or 'approved_rule'}"
+            elif src == "conflict":
+                ext_mode = "llm_9b_text"
+                ext_title = "图文冲突复核"
+                ext_node_status = "warn"
+                tv = str(slot.get("textValue") or raw_val_str or "")
+                iv = str(slot.get("imageValue") or ext_val_str or "")
+                ext_summary = f"文本「{tv}」与实拍图「{iv}」存在矛盾" if (tv or iv) else "文本与图片存在视觉冲突"
+            elif src == "text_and_image":
+                ext_mode = "llm_9b_text"
+                ext_title = "图文一致核验"
+                ext_node_status = "ok"
+                ext_summary = "文本提取并经实拍图核验一致"
             elif src == "text" or (src == "oov" and attr_oovs):
                 ext_mode = "llm_9b_text"
-                ext_title = "9B 文本抽取"
+                ext_title = "模型正文抽取"
                 ext_node_status = "ok"
                 ext_summary = f"从 {matched_field or '描述文本'} 提取原文片段"
             else:
@@ -2405,6 +2446,23 @@ def get_parsed_item_detail(
         else:
             detail_same_cnt = 0
 
+        spv_obj = trace.get("singlePassVlm") if isinstance(trace.get("singlePassVlm"), Mapping) else {}
+        spv_conflicts = spv_obj.get("conflicts") if isinstance(spv_obj.get("conflicts"), list) else []
+        spv_hints = spv_obj.get("knowledgeHints") if isinstance(spv_obj.get("knowledgeHints"), list) else []
+        single_pass_audit = (
+            {
+                "auditMode": str(spv_obj.get("auditMode") or "strict"),
+                "usedImage": bool(spv_obj.get("usedImage")),
+                "visualSummary": str(spv_obj.get("visualSummary") or ""),
+                "origImageSize": spv_obj.get("origImageSize"),
+                "processedImageSize": spv_obj.get("processedImageSize"),
+                "conflicts": spv_conflicts,
+                "knowledgeHints": spv_hints,
+            }
+            if spv_obj
+            else None
+        )
+
         return {
             "id": str(row["id"]),
             "profileId": pid,
@@ -2434,7 +2492,7 @@ def get_parsed_item_detail(
             "m2ReleaseDigest": trace.get("m2ReleaseDigest"),
             "pipelineStages": pipeline_stages,
             "visualCanvas": {
-                "hasVisualEvaluation": bool(vis_slots_map) or route_method == "4b_image",
+                "hasVisualEvaluation": bool(vis_slots_map) or route_method in ("4b_image", "model_image"),
                 "attempted": vis_attempted,
                 "imageIndex": vis_img_index if vis_img_index < len(images) else 0,
                 "imageUrl": images[vis_img_index] if (images and vis_img_index < len(images)) else (images[0] if images else None),
@@ -2447,6 +2505,7 @@ def get_parsed_item_detail(
                 "slots": visual_canvas_slots,
             },
             "attributeMatrix": attribute_matrix,
+            "singlePassAudit": single_pass_audit,
             "stats": {
                 "extractedCount": extracted_total,
                 "rewrittenCount": rewritten_total,
@@ -2454,6 +2513,8 @@ def get_parsed_item_detail(
                 "oovAttrCount": len(oov_by_attr),
                 "visualAdoptedCount": vis_adopted_cnt,
                 "visualAbstainedCount": vis_abstained_cnt,
+                "conflictCount": len(spv_conflicts),
+                "hintCount": len(spv_hints),
             },
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],

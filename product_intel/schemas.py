@@ -112,6 +112,10 @@ class ModelSettingsUpdateRequest(BaseModel):
     embeddingModel: ModelEndpointPatch | None = None
     imageBudget: ImageBudgetPatch | None = None
     engineMode: Literal["v2", "v3", "v4"] | None = None
+    disableCpuRules: bool | None = None
+    singlePassVlm: bool | None = None
+    singlePassAuditMode: Literal["strict", "fast"] | None = None
+    imageMaxEdgePx: int | None = Field(default=None, ge=256, le=2048)
 
 
 class ModelSettingsTestRequest(BaseModel):

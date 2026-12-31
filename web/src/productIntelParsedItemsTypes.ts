@@ -116,6 +116,8 @@ export interface ParsedItemSummary {
     rewrittenCount: number;
     oovCount: number;
     imageFilledCount: number;
+    conflictCount?: number;
+    hintCount?: number;
   };
   oovPreviews: ParsedItemOovPreview[];
   sameStyleKey?: string | null;
@@ -278,6 +280,32 @@ export interface ParsedItemMatrixRow {
   decisionPath: ParsedItemDecisionPath;
 }
 
+export interface ParsedSinglePassConflict {
+  attr: string;
+  attrLabel: string;
+  text: string;
+  image: string;
+  rec: string;
+  reason: string;
+}
+
+export interface ParsedSinglePassHint {
+  attr: string;
+  attrLabel: string;
+  value: string;
+  reason: string;
+}
+
+export interface ParsedSinglePassAudit {
+  auditMode: string;
+  usedImage: boolean;
+  visualSummary: string;
+  origImageSize: [number, number] | null;
+  processedImageSize: [number, number] | null;
+  conflicts: ParsedSinglePassConflict[];
+  knowledgeHints: ParsedSinglePassHint[];
+}
+
 export interface ParsedItemDetail {
   id: string;
   profileId: string;
@@ -308,6 +336,7 @@ export interface ParsedItemDetail {
   pipelineStages: ParsedItemPipelineStage[];
   visualCanvas: ParsedItemVisualCanvas;
   attributeMatrix: ParsedItemMatrixRow[];
+  singlePassAudit?: ParsedSinglePassAudit | null;
   stats: {
     extractedCount: number;
     rewrittenCount: number;
@@ -315,6 +344,8 @@ export interface ParsedItemDetail {
     oovAttrCount: number;
     visualAdoptedCount: number;
     visualAbstainedCount: number;
+    conflictCount?: number;
+    hintCount?: number;
   };
   createdAt: string | null;
   updatedAt: string | null;

@@ -485,6 +485,8 @@ function formatDatasetLabel(name: string): string {
   switch (name) {
     case "ahs_unmapped_sku_products":
       return "爱回收未映射";
+    case "dw_saas_dwd_ahs_sku_spu_info":
+      return "爱回收标准映射";
     case "xbiao_watch_products":
       return "腕表之家";
     case "lxa_market_products":
@@ -1379,7 +1381,7 @@ export function ProductIntelParsedItemsView({
                 </div>
                 {sameStyleMeta.attributes.length > 0 && (
                   <div className="pi-same-drill-attrs" title="以下全部标准属性值完全一致">
-                    {sameStyleMeta.attributes.slice(0, 6).map((a) => (
+                    {sameStyleMeta.attributes.map((a) => (
                       <span key={a.code} className="pi-same-drill-chip">
                         {a.value}
                       </span>
@@ -1468,6 +1470,8 @@ export function ProductIntelParsedItemsView({
                             </span>
                             {isFailed ? (
                               <span className="pi-chip-mini is-danger">失败</span>
+                            ) : (item.stats.conflictCount ?? 0) > 0 ? (
+                              <span className="pi-chip-mini is-danger tabular-nums">冲突 {item.stats.conflictCount}</span>
                             ) : item.stats.oovCount > 0 ? (
                               <span className="pi-chip-mini is-warn tabular-nums">待审 {item.stats.oovCount}</span>
                             ) : hasVisualAdopted ? (
@@ -1507,11 +1511,11 @@ export function ProductIntelParsedItemsView({
                             {item.routedCategory && item.routedCategory !== "FAILED" && !sameStyleOf && (
                               <span className="pi-item-cat-pill">{item.routedCategory}</span>
                             )}
-                            {item.coreAttributes.slice(0, sameStyleOf ? 2 : 3).map((attr) => (
+                            {item.coreAttributes.map((attr) => (
                               <span
                                 key={attr.code}
-                                className={`pi-item-attr-chip ${attr.source === "image" ? "is-visual" : ""} ${attr.rewritten ? "is-rewritten" : ""}`}
-                                title={`${attr.label}: ${attr.canonicalValue}${attr.rewritten ? ` (原词: ${attr.rawValue})` : ""}`}
+                                className={`pi-item-attr-chip ${attr.source === "image" ? "is-visual" : ""} ${attr.rewritten ? "is-rewritten" : ""} ${attr.isPendingOov ? "is-oov" : ""}`}
+                                title={`${attr.label}: ${attr.canonicalValue}${attr.rewritten ? ` (原词: ${attr.rawValue})` : attr.isPendingOov ? " (待审)" : ""}`}
                               >
                                 {attr.source === "image" && <Scan size={10} aria-hidden="true" />}
                                 <span>{attr.canonicalValue}</span>
@@ -1617,6 +1621,21 @@ export function ProductIntelParsedItemsView({
                 </div>
               )}
 
+              {detail.singlePassAudit && detail.singlePassAudit.conflicts.length > 0 && (
+                <div className="pi-spv-conflicts-bar" data-testid="pi-spv-conflicts" role="status">
+                  {detail.singlePassAudit.conflicts.map((cf, cIdx) => (
+                    <div key={`${cf.attr}-${cIdx}`} className="pi-spv-conflict-row">
+                      <AlertTriangle size={13} aria-hidden="true" className="pi-spv-conflict-icon" />
+                      <span className="pi-spv-conflict-attr">{cf.attrLabel || cf.attr}</span>
+                      <span className="pi-spv-conflict-body">
+                        文本「{cf.text || "-"}」 / 实图「{cf.image || "-"}」
+                        {cf.rec ? ` → ${cf.rec}` : ""}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Zone 1: Side-by-Side Original Evidence (Photo + Original Input Text) vs Standard Attribute Matrix */}
               <div className="pi-detail-overview-grid">
                 <div className="pi-detail-evidence-col">
@@ -1657,7 +1676,21 @@ export function ProductIntelParsedItemsView({
                     <div className="pi-matrix-head-left">
                       <span className="pi-matrix-title">属性结果</span>
                     </div>
-                    {emptyRowCount > 0 && (
+                    {detail.singlePassAudit && detail.singlePassAudit.knowledgeHints.length > 0 && (
+                    <div className="pi-spv-hints-strip" data-testid="pi-spv-hints">
+                      <span className="pi-spv-hints-label">参考推测</span>
+                      <div className="pi-spv-hints-chips">
+                        {detail.singlePassAudit.knowledgeHints.map((h, hIdx) => (
+                          <span key={`${h.attr}-${hIdx}`} className="pi-spv-hint-chip" title={h.reason || h.value}>
+                            <span className="pi-spv-hint-attr">{h.attrLabel || h.attr}</span>
+                            <span>{h.value}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {emptyRowCount > 0 && (
                       <div className="pi-matrix-mode-toggle" role="group" aria-label="属性显示范围">
                         <button
                           type="button"
@@ -1749,21 +1782,26 @@ export function ProductIntelParsedItemsView({
                                 <span className="pi-chip-mini is-warn">待审核</span>
                               )}
                               {visAbstained && <span className="pi-chip-mini is-warn">看图未用</span>}
+                              {row.finalStatus === "ok" && row.source === "conflict" && (
+                                <span className="pi-chip-mini is-danger">冲突</span>
+                              )}
                               {row.finalStatus === "ok" && row.source === "image" && (
                                 <span className="pi-chip-mini is-visual">
                                   <Scan size={10} aria-hidden="true" />
                                   <span>看图</span>
                                 </span>
                               )}
-                              {row.finalStatus === "ok" && row.source !== "image" && !row.isRewritten && (
+                              {row.finalStatus === "ok" && row.source !== "image" && row.source !== "conflict" && !row.isRewritten && (
                                 <span className="pi-matrix-source-quiet">
                                   {row.source === "structured"
                                     ? "源表"
-                                    : row.source === "derived"
-                                      ? "推算"
-                                      : row.source === "route"
-                                        ? "品类"
-                                        : "正文"}
+                                    : row.source === "text_and_image"
+                                      ? "图文"
+                                      : row.source === "derived"
+                                        ? "推算"
+                                        : row.source === "route"
+                                          ? "品类"
+                                          : "正文"}
                                 </span>
                               )}
                             </div>
@@ -1772,6 +1810,20 @@ export function ProductIntelParsedItemsView({
                       );
                     })}
                   </div>
+
+                  {detail.singlePassAudit && detail.singlePassAudit.knowledgeHints.length > 0 && (
+                    <div className="pi-spv-hints-strip" data-testid="pi-spv-hints">
+                      <span className="pi-spv-hints-label">参考推测</span>
+                      <div className="pi-spv-hints-chips">
+                        {detail.singlePassAudit.knowledgeHints.map((h, hIdx) => (
+                          <span key={`${h.attr}-${hIdx}`} className="pi-spv-hint-chip" title={h.reason || h.value}>
+                            <span className="pi-spv-hint-attr">{h.attrLabel || h.attr}</span>
+                            <span>{h.value}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {emptyRowCount > 0 && (
                     <footer className="pi-matrix-footer">

@@ -35,6 +35,7 @@ from product_intel.v4_ledger import DEFAULT_MAX_CHUNK_SIZE, build_v4_item_key, c
 from product_intel.v4_m2_release import CompiledM2Release
 from product_intel.v4_profile import CompiledV4Profile, scoped_profile
 from product_intel.v4_router import extract_record_fields, route_record_v4
+from product_intel.v4_single_pass_vlm import apply_single_pass_raw_grouping, extract_single_pass_vlm
 from product_intel.v4_visual_admission import plan_visual_admission
 from product_intel.v4_visual_completion import complete_visual, skip_visual, visual_protocol
 from product_intel.v4_visual_config import validate_visual_release
@@ -189,6 +190,7 @@ async def _extract_single_v4_m1(
     strict_image_faults: bool = False,
     capture_m1_semantic_digest: bool = False,
     planning_release: CompiledM2Release | None = None,
+    disable_cpu_rules: bool | None = None,
 ) -> dict[str, Any]:
     """Extract M1 and optional V4.2 side evidence without committing any item or group.
 
@@ -203,6 +205,12 @@ async def _extract_single_v4_m1(
         }
     """
     t0 = time.perf_counter()
+    mc_settings = getattr(model_client, "settings", None) or {}
+    if disable_cpu_rules is None:
+        disable_cpu_rules = bool(mc_settings.get("disableCpuRules"))
+    single_pass_vlm = bool(mc_settings.get("singlePassVlm"))
+    if single_pass_vlm:
+        disable_cpu_rules = True
     if compiled.visual_contract:
         validate_visual_release(compiled.visual_contract, planning_release)
     record_id = _first_non_empty_str(record, ("recordId", "id", "record_id"))
@@ -238,9 +246,11 @@ async def _extract_single_v4_m1(
         if isinstance(raw_exp_img_shas, dict)
         else None
     )
+    bundle = getattr(model_client, "replay_bundle", None)
+    eff_strict_image_faults = bool(strict_image_faults) and not (disable_cpu_rules and bundle is None)
     first_image = FirstImage(
         compiled, images, model_client, http_client,
-        expected_sha=(expected_img_shas or {}).get(0), strict=strict_image_faults,
+        expected_sha=(expected_img_shas or {}).get(0), strict=eff_strict_image_faults,
     )
     plan = None
     projection = None
@@ -255,7 +265,6 @@ async def _extract_single_v4_m1(
     }
     failed_step: str | None = None
 
-    bundle = getattr(model_client, "replay_bundle", None)
     if compiled.visual_contract and getattr(model_client, "replay_mode", "off") != "off" and not bundle:
         raise ValueError("v4.2 requires a v2 recording or replay bundle")
     need_scope = bundle is not None and get_active_replay_context() is None
@@ -375,7 +384,33 @@ async def _extract_single_v4_m1(
     try:
         with fault_cm, scope_cm as replay_ctx:
             try:
-                # Stage 1: Primary sale-object routing (CPU first, at most 1x 4B)
+                if single_pass_vlm:
+                    failed_step = "text_extract"
+                    result = await extract_single_pass_vlm(
+                        compiled=compiled,
+                        record_id=record_id,
+                        source_dataset=source_dataset,
+                        field_texts=field_texts,
+                        images=images,
+                        content_hash=content_hash,
+                        model_client=model_client,
+                        http_client=http_client,
+                        sem_primary=sem_primary,
+                        use_images=use_images,
+                        job_id=job_id,
+                        audit_mode=str(mc_settings.get("singlePassAuditMode") or "strict"),
+                        image_max_edge=int(mc_settings.get("imageMaxEdgePx") or 1024),
+                    )
+                    return {
+                        "result": result,
+                        "fieldTexts": field_texts,
+                        "images": images,
+                        "binding": binding,
+                        "sourceRevision": source_revision,
+                        "m1SemanticDigest": None,
+                    }
+
+                # Stage 1: Primary sale-object routing (CPU first, or direct model when disable_cpu_rules=True)
                 failed_step = "route"
                 route_res = await route_record_v4(
                     compiled=compiled,
@@ -386,11 +421,13 @@ async def _extract_single_v4_m1(
                     binding=binding,
                     model_client=model_client,
                     http_client=http_client,
+                    sem_primary=sem_primary,
                     sem_secondary=sem_secondary,
                     allow_visual_routing=use_images and allow_visual_routing,
                     first_image=first_image,
-                    strict_image_faults=strict_image_faults,
+                    strict_image_faults=eff_strict_image_faults,
                     call_tracker=call_tracker,
+                    disable_cpu_rules=bool(disable_cpu_rules),
                 )
                 for key in ("calls4b", "calls4bText", "calls4bImage"):
                     call_tracker[key] = route_res[key]
@@ -435,6 +472,7 @@ async def _extract_single_v4_m1(
                             model_client=model_client,
                             sem_primary=sem_primary,
                             call_tracker=call_tracker,
+                            disable_cpu_rules=bool(disable_cpu_rules),
                         )
                     call_tracker["calls9bText"] = extract_res["calls9bText"]
                     node_path = [
@@ -465,6 +503,7 @@ async def _extract_single_v4_m1(
                     "latencyMs": elapsed_ms,
                     "trace": {
                         "engine": "v4",
+                        **({"disableCpuRules": True} if disable_cpu_rules else {}),
                         "profileDigests": compiled.digests,
                         "route": route_res,
                         "extract": extract_res["trace"],
@@ -562,7 +601,13 @@ def finalize_and_persist_v4_chunk(
     early_ms = sum(ent.get("earlyGroupingCpuNs", 0) for ent in extracted_entries) / 1_000_000
     for ent in extracted_entries:
         res = ent["result"]
-        if (compiled.visual_contract and ent.get("textProjection") is not None
+        if isinstance((res.get("trace") or {}).get("singlePassVlm"), dict):
+            res = apply_single_pass_raw_grouping(
+                compiled=compiled,
+                m2_release=m2_release,
+                item_result=res,
+            )
+        elif (compiled.visual_contract and ent.get("textProjection") is not None
                 and ent["projectionKey"] == _projection_key(compiled, m2_release, ent)):
             res = project_visual_evidence(compiled, m2_release, res, ent["textProjection"])
         elif m2_release is not None:
@@ -659,6 +704,7 @@ async def run_single_v4(
     planning_release: CompiledM2Release | None = None,
     compact_trace: bool = False,
     seed_declared_groups: bool = False,
+    disable_cpu_rules: bool | None = None,
 ) -> dict[str, Any]:
     """Run one V4 record through extraction and the unified final projection."""
     _check_visual_run(compiled, m2_release, persist_result, store=store)
@@ -676,6 +722,7 @@ async def run_single_v4(
         job_id=job_id,
         fault_controller=fault_controller,
         strict_image_faults=strict_image_faults,
+        disable_cpu_rules=disable_cpu_rules,
     )
     final_items, _ = finalize_and_persist_v4_chunk(
         compiled=compiled,
@@ -746,6 +793,7 @@ async def run_batch_v4(
     max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE,
     capture_m1_semantic_digest: bool = False,
     defer_wal_checkpoint: bool = False,
+    disable_cpu_rules: bool | None = None,
 ) -> dict[str, Any]:
     """Run V4 extraction across a batch of records, then apply unified M2 grouping & chunk ledger commit."""
     _check_visual_run(compiled, m2_release, persist_result, store=store)
@@ -786,6 +834,7 @@ async def run_batch_v4(
                 allow_visual_routing=allow_visual_routing, allow_visual_completion=allow_visual_completion,
                 use_images=use_images, job_id=job_id, fault_controller=fault_controller,
                 strict_image_faults=strict_image_faults, capture_m1_semantic_digest=capture_m1_semantic_digest,
+                disable_cpu_rules=disable_cpu_rules,
             )
             for rec in records
         ]

@@ -1042,6 +1042,7 @@ def project_v4_text(
     labeled_fields = [str(f) for f in (contracts.get("labeledTextFields") or []) if str(f)]
     text_ctx_fields = set(desc_fields) | set(labeled_fields)
     has_any_approved_rules = bool(m2_release.rules_by_key)
+    disable_cpu_rules = bool((item_result.get("trace") or {}).get("disableCpuRules"))
     has_r65 = bool(getattr(lex, "has_r65", False))
     retired_cids = getattr(lex, "retired_concept_ids", frozenset()) or frozenset()
     has_retired = bool(retired_cids)
@@ -1807,8 +1808,8 @@ def project_v4_text(
                     matched_raw = str(win_ev.get("rawValue") or matched_span)
                     matched_source = str(win_ev.get("source") or "text")
 
-        # 4b. Dual-slot / direct bound-field exact scan for approved rules (e.g. style already took surface, series scans too)
-        if has_any_approved_rules and matched_rule is None and (not is_brand_scoped or can_apply_brand_scoped):
+        # 4b. Dual-slot / direct bound-field exact scan for approved rules (skipped in disable_cpu_rules mode)
+        if has_any_approved_rules and not disable_cpu_rules and matched_rule is None and (not is_brand_scoped or can_apply_brand_scoped):
             scan_fields = _collect_scan_fields(attr)
             if scan_fields:
                 scan_hit = _scan_approved_rules_in_fields(

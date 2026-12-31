@@ -43,6 +43,20 @@ def auto_scope(binding, bindings):
 
 def model_contract(settings):
     primary, secondary = settings["defaultModel"], settings["advancedModel"]
+    disable_cpu = bool(settings.get("disableCpuRules"))
+    single_pass = bool(settings.get("singlePassVlm"))
+    if disable_cpu or single_pass:
+        if not str(primary.get("model") or "").strip() or not str(primary.get("baseUrl") or "").strip():
+            raise ValueError("Model-first mode requires defaultModel.model and defaultModel.baseUrl")
+        out = {k: {key: settings[k].get(key) for key in
+                   ("model", "enabled", "enableThinking", "enablePrefixCacheOrdering", "samplingOverride")}
+               for k in ("defaultModel", "advancedModel")}
+        out["disableCpuRules"] = True
+        if single_pass:
+            out["singlePassVlm"] = True
+            out["singlePassAuditMode"] = str(settings.get("singlePassAuditMode") or "strict")
+            out["imageMaxEdgePx"] = int(settings.get("imageMaxEdgePx") or 1024)
+        return out
     for role, name in ((primary, DEFAULT_MODEL_9B), (secondary, DEFAULT_MODEL_4B)):
         if role["model"].split("/")[-1] != name or not role["baseUrl"].strip():
             raise ValueError(f"V4 requires {name}")
@@ -99,7 +113,8 @@ class Resources:
         self.secondary_slots = secondary_slots
         self.primary = asyncio.Semaphore(primary_slots)
         self.secondary = asyncio.Semaphore(secondary_slots)
-        self.image_slots = asyncio.Semaphore(16)
+        image_slots = max(1, int(os.environ.get("PRODUCT_INTEL_V4_IMAGE_SLOTS") or 32))
+        self.image_slots = asyncio.Semaphore(image_slots)
         self.blocks = BlockSlots()
         self.images = None
         self.model = None
@@ -122,7 +137,12 @@ class Resources:
             self.model = ModelClient(settings, transport=self.service._transport, pool_transport=True,
                                      replay_bundle=bundle)
         if self.images is None:
-            self.images = httpx.AsyncClient(transport=self.service._transport, follow_redirects=True, trust_env=False)
+            self.images = httpx.AsyncClient(
+                transport=self.service._transport,
+                follow_redirects=True,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+            )
         return self.model
 
     async def close(self):
@@ -166,12 +186,14 @@ class Resources:
         record = v4_input(raw, binding, use_images=use_images)
         record["sourceDataset"] = ds
         item_client = ItemClient(self, client, run, pos, generation)
+        disable_cpu_rules = bool((getattr(client, "settings", None) or {}).get("disableCpuRules"))
         entry = await _extract_single_v4_m1(
             compiled=profile, record=record, model_client=item_client, http_client=self.images,
             planning_release=planning_release, use_images=use_images,
             allow_visual_routing=allow_visual_routing, allow_visual_completion=allow_visual_completion,
             sem_primary=self.primary, sem_secondary=self.secondary, strict_image_faults=True,
             job_id=run.job_id if run else None, fault_controller=self.fault_controller,
+            disable_cpu_rules=disable_cpu_rules,
         )
         if pos:
             entry["inputDigest"] = pos.input_digest

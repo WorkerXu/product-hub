@@ -625,8 +625,10 @@ export function isV4SingleRunResult(res: PiSingleRunResult | null | undefined): 
 
 const V4_ROUTE_METHOD_LABELS: Record<string, string> = {
   cpu: "CPU 路由",
-  "4b_text": "4B 文本路由",
-  "4b_image": "4B 选图路由",
+  "4b_text": "正文定类",
+  "4b_image": "首图定类",
+  "model_text": "正文定类",
+  "model_image": "首图定类",
 };
 
 const V4_VISUAL_STAGE_LABELS: Record<string, string> = {

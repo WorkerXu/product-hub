@@ -1164,15 +1164,17 @@ async def route_record_v4(
     binding: dict[str, Any] | None,
     model_client: ModelClient,
     http_client: httpx.AsyncClient | None = None,
+    sem_primary: asyncio.Semaphore | None = None,
     sem_secondary: asyncio.Semaphore | None = None,
     allow_visual_routing: bool = True,
     strict_image_faults: bool = False,
     first_image: FirstImage | None = None,
     call_tracker: dict[str, int] | None = None,
+    disable_cpu_rules: bool = False,
 ) -> dict[str, Any]:
-    """Execute V4 primary sale-object routing: CPU first, at most ONE 4B call on ambiguity."""
+    """Execute V4 primary sale-object routing: CPU first (or direct model routing when disable_cpu_rules=True)."""
     cpu_res = route_cpu(compiled, record, field_texts, nested_kv, binding)
-    if cpu_res["resolved"]:
+    if not disable_cpu_rules and cpu_res["resolved"]:
         return {
             "status": "ok",
             "category": cpu_res["category"],
@@ -1184,18 +1186,19 @@ async def route_record_v4(
             "trace": cpu_res["trace"],
         }
 
-    # V4 budget invariant: ambiguous routing MUST use the secondary 4B model and never
-    # silently fall back to the primary 9B model.
-    if not model_client.has_secondary_model():
+    # In standard V4 mode, ambiguous routing MUST use the secondary 4B model.
+    # In model-first mode (disable_cpu_rules=True), route directly with the primary model (e.g. 35B).
+    use_primary_for_route = bool(disable_cpu_rules)
+    if not use_primary_for_route and not model_client.has_secondary_model():
         raise ModelClientError(
             "Secondary 4B routing model is unavailable; refusing to fall back to primary 9B model.",
             error_type="secondary_model_unavailable",
         )
 
     sys_prompt, schema = build_v4_route_prompt_and_schema(compiled)
-    if compiled.visual_contract and compiled.route_attr.get("imagePolicy") != "on_ambiguous":
+    if not disable_cpu_rules and compiled.visual_contract and compiled.route_attr.get("imagePolicy") != "on_ambiguous":
         allow_visual_routing = False
-    use_image = bool(allow_visual_routing and cpu_res.get("needImage") and images)
+    use_image = bool(allow_visual_routing and images and (disable_cpu_rules or cpu_res.get("needImage")))
     image_used = False
     image_note: str | None = None
 
@@ -1216,7 +1219,7 @@ async def route_record_v4(
                 return format_listing_for_prompt(pf)
         return format_listing_for_prompt(field_texts)
 
-    base_hide_source_cat = bool(cpu_res.get("hideSourceCategory"))
+    base_hide_source_cat = False if disable_cpu_rules else bool(cpu_res.get("hideSourceCategory"))
     listing_str = _build_listing(base_hide_source_cat)
     user_content: str | list[dict[str, Any]] = f"Product listing:\n{listing_str}"
 
@@ -1271,12 +1274,15 @@ async def route_record_v4(
                 else:
                     call_tracker["calls4bText"] = int(call_tracker.get("calls4bText", 0)) + 1
 
-        async def _invoke_4b() -> Any:
+        route_tier = "default" if use_primary_for_route else "advanced"
+        route_sem = sem_primary if use_primary_for_route else sem_secondary
+
+        async def _invoke_route_model() -> Any:
             return await model_client.chat_completion(
                 before_send=sent,
                 static_system_prompt=sys_prompt,
                 user_content=user_content,
-                tier="advanced",
+                tier=route_tier,
                 thinking=False,
                 expect_json=True,
                 max_completion_tokens_override=220,
@@ -1293,11 +1299,11 @@ async def route_record_v4(
                 ],
             )
 
-        if sem_secondary is not None:
-            async with sem_secondary:
-                res = await _invoke_4b()
+        if route_sem is not None:
+            async with route_sem:
+                res = await _invoke_route_model()
         else:
-            res = await _invoke_4b()
+            res = await _invoke_route_model()
 
     parsed = res.parsedJson
     valid_cats = set(compiled.target_categories) | {compiled.terminal_category}
@@ -1320,8 +1326,9 @@ async def route_record_v4(
         reason = "4b_missing"
 
     # Deterministic CPU verification of 4B's saleObject against profile saleObjectTerms / directTerminalTerms
+    # Skipped in disable_cpu_rules mode so the model's decision is preserved verbatim.
     reconciled_from: str | None = None
-    if not conflict and sale_object:
+    if not disable_cpu_rules and not conflict and sale_object:
         terminal_cat = compiled.terminal_category
         if cr is not None:
             target_set = cr.target_set
@@ -1387,17 +1394,23 @@ async def route_record_v4(
                 final_cat = so_cat
                 reason = "4b_sale_object_reconciled"
 
+    route_method_name = (
+        ("model_image" if image_used else "model_text")
+        if use_primary_for_route
+        else ("4b_image" if image_used else "4b_text")
+    )
     return {
         "status": "ok",
         "category": final_cat,
-        "method": "4b_image" if image_used else "4b_text",
+        "method": route_method_name,
         "reason": reason,
         "calls4b": 1,
         "calls4bText": 0 if image_used else 1,
         "calls4bImage": 1 if image_used else 0,
         "trace": {
             "cpu": cpu_res["trace"],
-            "escalateReason": cpu_res["reason"],
+            **({"cpuShadow": {"resolved": bool(cpu_res.get("resolved")), "category": cpu_res.get("category"), "reason": cpu_res.get("reason")}} if disable_cpu_rules else {}),
+            "escalateReason": "disable_cpu_rules" if disable_cpu_rules else cpu_res["reason"],
             "imageNote": image_note,
             "imageRawSha256": image_raw_sha256,
             "imageProcessedSha256": image_processed_sha256,

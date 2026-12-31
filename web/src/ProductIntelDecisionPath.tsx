@@ -70,8 +70,10 @@ function humanizeExtractTitle(mode: string, fallback: string): string {
     case "route_cpu":
       return "规则定类";
     case "route_4b_image":
+    case "route_model_image":
       return "首图定类";
     case "route_4b_text":
+    case "route_model_text":
       return "正文定类";
     case "derived":
     case "derived_rule":
@@ -250,7 +252,11 @@ export function ProductIntelDecisionPath({
       attr.source === "image" ||
       extractNode.mode === "llm_9b_visual" ||
       extractNode.mode === "llm_9b_visual_adopted";
-    const isVisualChannel = isVisualAdopted || isVisualAbstained || extractNode.mode === "route_4b_image";
+    const isVisualChannel =
+      isVisualAdopted ||
+      isVisualAbstained ||
+      extractNode.mode === "route_4b_image" ||
+      extractNode.mode === "route_model_image";
     const isStructuredChannel =
       !isVisualChannel &&
       (extractNode.mode === "structured_locked" ||
@@ -266,6 +272,7 @@ export function ProductIntelDecisionPath({
           extractNode.mode === "llm_9b_text" ||
           extractNode.mode === "route_cpu" ||
           extractNode.mode === "route_4b_text" ||
+          extractNode.mode === "route_model_text" ||
           extractNode.mode === "derived" ||
           extractNode.mode === "m2_rule_scan" ||
           attr.finalStatus === "ok" ||

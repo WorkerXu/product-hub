@@ -159,6 +159,8 @@ function formatDatasetName(name: string | null | undefined): string {
   switch (name) {
     case "ahs_unmapped_sku_products":
       return "爱回收未映射";
+    case "dw_saas_dwd_ahs_sku_spu_info":
+      return "爱回收标准映射";
     case "xbiao_watch_products":
       return "腕表之家";
     case "lxa_market_products":

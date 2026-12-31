@@ -140,7 +140,7 @@ def build_compact_batch_trace(item_result: Mapping[str, Any]) -> dict[str, Any]:
         "m2ReleaseId": item_result.get("m2ReleaseId"),
         "m2RuleFilledAttrs": item_result.get("m2RuleFilledAttrs") or [],
     }
-    for key in ("visual", "visualEvidenceDigest", "bindingRuleId", "httpStatus", "warningCount"):
+    for key in ("visual", "visualEvidenceDigest", "bindingRuleId", "httpStatus", "warningCount", "singlePassVlm"):
         if key in raw_trace:
             compact[key] = raw_trace[key]
     if "visual" in compact:
@@ -1037,7 +1037,8 @@ def _commit_single_chunk(
                     )
                 else:
                     calls = trace_obj.get("calls") or res.get("calls") or {}
-                    img_trig = int(bool(calls.get("calls4bImage") or calls.get("calls9bVisual")))
+                    spv = trace_obj.get("singlePassVlm") if isinstance(trace_obj.get("singlePassVlm"), Mapping) else {}
+                    img_trig = int(bool(calls.get("calls4bImage") or calls.get("calls9bVisual") or spv.get("usedImage")))
                     routed_cat = str(res.get("category") or "").strip() or None
                     canon_brand = res.get("canonicalBrand") or None
                     oov_evs = entry.get("m1OovEvidences")
