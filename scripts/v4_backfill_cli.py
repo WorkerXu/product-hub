@@ -35,9 +35,8 @@ DEFAULT_DATASETS = (
 
 def _open_service(data_dir: Path) -> tuple[ProductIntelStore, DesktopStore, ProductIntelService]:
     desktop_store = DesktopStore(data_dir)
-    pi_store = ProductIntelStore(data_dir)
-    service = ProductIntelService(pi_store, desktop_store=desktop_store)
-    return pi_store, desktop_store, service
+    service = ProductIntelService(data_dir, desktop_store=desktop_store)
+    return service.store, desktop_store, service
 
 
 def _leaf_backfills(pi_store: ProductIntelStore, profile_id: str, datasets: list[str]) -> list[dict]:
