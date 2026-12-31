@@ -884,5 +884,7 @@ def create_product_intel_router(
             raise HTTPException(status_code=500, detail=f"恢复数据集批跑失败：{exc}") from exc
 
     # ------------------------------------------------------------------
+    from backend.v5_catalog_routes import register_v5_catalog_routes
+    register_v5_catalog_routes(router, pi_service)
     register_review_routes(router, pi_service)
     return router

@@ -136,6 +136,8 @@ class ProductIntelStore:
         self._ro_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=8)
         self._v4_search_indexes_ready: bool = False
         self._init_schema()
+        from product_intel.v5_store import V5CatalogStore
+        self.v5 = V5CatalogStore(self)
 
     def _drain_ro_pool(self) -> None:
         pool = getattr(self, "_ro_pool", None)

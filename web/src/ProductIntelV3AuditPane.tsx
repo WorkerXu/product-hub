@@ -22,6 +22,7 @@ import {
   type ParsedItemDetail,
   type ParsedV3AuditField,
 } from "./productIntelParsedItemsTypes";
+import { resolveRefImageUrl } from "./v5CatalogTypes";
 import type { OperationNotice } from "./DesktopNotice";
 
 interface ProductIntelV3AuditPaneProps {
@@ -359,12 +360,12 @@ export function ProductIntelV3AuditPane({
                       type="button"
                       className="pi-v3-img-btn"
                       onClick={() => {
-                        setZoomUrl(activeRef.imageUrl);
+                        setZoomUrl(resolveRefImageUrl(activeRef.imageUrl));
                         setZoomCaption(`参考图 · ${activeRef.domain} (${activeRef.origDim})`);
                       }}
                     >
                       <img
-                        src={activeRef.imageUrl}
+                        src={resolveRefImageUrl(activeRef.imageUrl)}
                         alt={`参考图 ${activeRef.domain}`}
                         onError={() => setRefImgErr(true)}
                       />

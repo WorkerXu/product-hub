@@ -36,6 +36,8 @@ import { StudioSelect } from "@/components/ui/StudioSelect";
 import { DesktopPageHeading } from "./DesktopPageHeading";
 import { ProductIntelParsedItemsView } from "./ProductIntelParsedItemsView";
 import { ProductIntelReviewView } from "./ProductIntelReviewView";
+import { ProductIntelV5CatalogView } from "./ProductIntelV5CatalogView";
+import { ProductIntelV5AttrLibraryView } from "./ProductIntelV5AttrLibraryView";
 import { useReviewSession } from "./useReviewSession";
 import { apiJson } from "./productIntelApiClient";
 import {
@@ -88,7 +90,7 @@ import type {
   PiValueType,
 } from "./productIntelTypes";
 
-type PiSubTab = "profiles" | "items" | "groups" | "review" | "discoveries" | "debug";
+type PiSubTab = "catalog" | "attrlib" | "profiles" | "items" | "groups" | "review" | "discoveries" | "debug";
 
 const VALUE_TYPE_LABELS: Record<PiValueType, string> = {
   text: "文本",
@@ -534,6 +536,7 @@ export function ProductIntelView({
   onOpenModelSettings?: () => void;
 }) {
   const [subTab, setSubTab] = useState<PiSubTab>("profiles");
+  const [v5AttrLibScope, setV5AttrLibScope] = useState<{ category: string; normBrand: string; normModel: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [profiles, setProfiles] = useState<PiProfile[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
@@ -2743,7 +2746,9 @@ export function ProductIntelView({
       <div ref={tabsRef} className="pi-subtabs" role="tablist" aria-label="属性中心功能区">
         {(
           [
-            { id: "profiles", label: "方案与字段", Icon: Layers },
+            { id: "catalog", label: "标准商品库", Icon: Layers },
+            { id: "attrlib", label: "动态属性库", Icon: Sparkles },
+            { id: "profiles", label: "方案与字段", Icon: Settings2 },
             { id: "items", label: "解析结果", Icon: ScanSearch },
             { id: "groups", label: "属性组与别名", Icon: Tag },
             { id: "review", label: "批量审核与发布", Icon: ClipboardCheck },
@@ -2787,6 +2792,23 @@ export function ProductIntelView({
         </div>
       ) : (
         <div className="pi-content">
+          {subTab === "catalog" && (selectedProfile
+            ? <ProductIntelV5CatalogView
+                profileId={selectedProfile.id}
+                onNotice={onNotice}
+                onJumpToAttrLibrary={(scope) => {
+                  setV5AttrLibScope(scope);
+                  setSubTab("attrlib");
+                }}
+              />
+            : <div className="pi-empty-state">请先新建方案</div>)}
+          {subTab === "attrlib" && (selectedProfile
+            ? <ProductIntelV5AttrLibraryView
+                profileId={selectedProfile.id}
+                initialScope={v5AttrLibScope}
+                onNotice={onNotice}
+              />
+            : <div className="pi-empty-state">请先新建方案</div>)}
           {subTab === "review" && (selectedProfile
             ? <ProductIntelReviewView key={selectedProfile.id} profileId={selectedProfile.id}
                 session={review} onNotice={onNotice} progressRequest={progressRequest} activeReleaseId={activeId} />
@@ -2808,7 +2830,7 @@ export function ProductIntelView({
                 }}
               />
             : <div className="pi-empty-state">请先新建方案</div>)}
-          <fieldset className="pi-legacy-content" disabled={locked} hidden={subTab === "review" || subTab === "items"}>
+          <fieldset className="pi-legacy-content" disabled={locked} hidden={subTab === "catalog" || subTab === "attrlib" || subTab === "review" || subTab === "items"}>
           {/* ============================================================
               TAB 1: PROFILES & RECURSIVE ROUTING TREE ATTRIBUTES
              ============================================================ */}
