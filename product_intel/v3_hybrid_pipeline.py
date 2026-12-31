@@ -203,18 +203,19 @@ def is_valid_model_code(model_code: str) -> bool:
     return True
 
 
+import unicodedata
+
+def _strip_accents(s: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch))
+
+
 def normalize_brand_for_cache(brand: str) -> str:
-    raw = (brand or "").strip()
+    raw = _strip_accents((brand or "").strip())
     if not raw:
         return ""
-    # Prefer English token if bilingual like "LONGINES/浪琴"
-    parts = [p.strip() for p in re.split(r"[/|｜]", raw) if p.strip()]
-    en_parts = [p for p in parts if re.search(r"[A-Za-z]", p)]
-    chosen = en_parts[0] if en_parts else parts[0]
-    norm = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", chosen.lower())
-    # Common luxury brand aliases
     alias = {
         "jaeger": "jaegerlecoultre",
+        "jaegerlecoultre": "jaegerlecoultre",
         "积家": "jaegerlecoultre",
         "浪琴": "longines",
         "劳力士": "rolex",
@@ -229,7 +230,6 @@ def normalize_brand_for_cache(brand: str) -> str:
         "宝珀": "blancpain",
         "欧米茄": "omega",
         "爱马仕": "hermes",
-        "hermès": "hermes",
         "普拉达": "prada",
         "古驰": "gucci",
         "香奈儿": "chanel",
@@ -242,7 +242,7 @@ def normalize_brand_for_cache(brand: str) -> str:
         "ysl": "saintlaurent",
         "蔻驰": "coach",
         "思琳": "celine",
-        "céline": "celine",
+        "赛琳": "celine",
         "葆蝶家": "bottegaveneta",
         "华伦天奴": "valentino",
         "范思哲": "versace",
@@ -252,12 +252,49 @@ def normalize_brand_for_cache(brand: str) -> str:
         "斐登": "fred",
         "伯爵": "piaget",
         "尚美": "chaumet",
+        "尚美巴黎": "chaumet",
         "布契拉提": "buccellati",
         "纪梵希": "givenchy",
         "缪缪": "miumiu",
         "盟可睐": "moncler",
         "日默瓦": "rimowa",
+        "卡西欧": "casio",
+        "精工": "seiko",
+        "东方双狮": "orient",
+        "雷达": "rado",
+        "泰格豪雅": "tagheuer",
+        "豪雅": "tagheuer",
+        "名士": "baumemercier",
+        "名士表": "baumemercier",
+        "万国": "iwc",
+        "万国表": "iwc",
+        "波尔": "ball",
+        "戈雅": "goyard",
+        "博柏利": "burberry",
+        "巴宝莉": "burberry",
+        "宝格丽": "bvlgari",
+        "bulgari": "bvlgari",
+        "宝诗龙": "boucheron",
+        "梵克雅宝": "vancleefarpels",
+        "亚历山大麦昆": "alexandermcqueen",
+        "麦昆": "alexandermcqueen",
+        "亚历山大王": "alexanderwang",
+        "周仰杰": "jimmychoo",
+        "加拿大鹅": "canadagoose",
+        "阿玛尼": "giorgioarmani",
+        "万宝龙": "montblanc",
+        "迈克科尔斯": "michaelkors",
     }
+    # Split on slashes and parentheses so "东方双狮（ORIENT）" and "雷达 (Rado)" resolve to the exact same canonical token
+    parts = [p.strip() for p in re.split(r"[/|｜()（）\[\]【】]", raw) if p.strip()]
+    # Prefer any token that maps cleanly via alias or has ASCII letters
+    for p in parts:
+        np = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", p.lower())
+        if np in alias:
+            return alias[np]
+    en_parts = [p for p in parts if re.search(r"[A-Za-z]", p)]
+    chosen = en_parts[0] if en_parts else (parts[0] if parts else raw)
+    norm = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", chosen.lower())
     return alias.get(norm, norm)
 
 
@@ -284,14 +321,38 @@ def build_pure_search_query(brand: str, model_code: str) -> str:
 
 
 def _norm_text_for_eq(val: str) -> str:
-    s = (val or "").strip().lower()
-    s = re.sub(r"[\s\-_/·・•（）()【】\[\],，。.;；:：]", "", s)
+    s = _strip_accents((val or "").strip()).lower()
+    s = re.sub(r"[\s\-_/·・•（）()【】\[\],，。.;；:：™®©]", "", s)
     return s
 
 
 def _extract_first_float(val: str) -> float | None:
     m = re.search(r"\d+(?:\.\d+)?", str(val or ""))
     return float(m.group(0)) if m else None
+
+
+def _canon_movement_type(val: str) -> str:
+    n = _norm_text_for_eq(val)
+    if any(k in n for k in ("太阳能", "光动能", "solar", "ecodrive")):
+        return "solar"
+    if any(k in n for k in ("人动电能", "kinetic", "springdrive")):
+        return n
+    if n in ("自动机械", "自动机械机芯", "自动上链", "自动上链机芯", "自动上链机械", "自动上链机械机芯", "automatic", "机械自动"):
+        return "automatic"
+    if n in ("手动机械", "手动机械机芯", "手动上链", "手动上链机芯", "手动上链机械", "手动上链机械机芯", "manual"):
+        return "manual"
+    if n in ("石英", "石英机芯", "quartz"):
+        return "quartz"
+    return n
+
+
+def _canon_watch_metal(val: str) -> str:
+    n = _norm_text_for_eq(val)
+    n = n.replace("精钢", "不锈钢").replace("316l不锈钢", "不锈钢").replace("蚝式钢", "不锈钢")
+    n = re.sub(r"18ct", "18k", n)
+    if "sedna" in n and "18k" in n and "金" in n:
+        return "18ksedna金"
+    return n
 
 
 def _is_trivial_equivalent(code: str, v1: str, v2: str) -> bool:
@@ -312,6 +373,17 @@ def _is_trivial_equivalent(code: str, v1: str, v2: str) -> bool:
         if c2 == "CR" + c1 or c1 == "CR" + c2:
             return True
         return False
+    if code == "movement_type":
+        return _canon_movement_type(v1) == _canon_movement_type(v2)
+    if code in ("case_material", "bezel_material", "crown_material", "buckle_material", "main_material"):
+        if _canon_watch_metal(v1) == _canon_watch_metal(v2):
+            return True
+    if code == "series":
+        # Treat pure bilingual translation expansion (e.g. "蚝式恒动" == "蚝式恒动（Oyster Perpetual）" or "卡雷拉/卡莱拉" == "Carrera（卡莱拉）") as equivalent
+        t1 = {_norm_text_for_eq(p) for p in re.split(r"[/|｜()（）]", v1) if len(_norm_text_for_eq(p)) >= 2}
+        t2 = {_norm_text_for_eq(p) for p in re.split(r"[/|｜()（）]", v2) if len(_norm_text_for_eq(p)) >= 2}
+        if t1 and t2 and (t1 & t2):
+            return True
     if code == "sex":
         def _sex_norm(x: str) -> str:
             if any(k in x for k in ("中性", "男女", "通用")):
@@ -1532,7 +1604,7 @@ def build_v3_audit_bundle(
     s2_grade = str(s2.get("evidence_grade") or "D").upper()
     s2_cat = str(s2.get("category") or s1_cat) if s2_grade != "D" else s1_cat
     s2_attrs = dict(s2.get("attributes") or {}) if s2_grade != "D" else {}
-    s2_diffs = list(s2.get("s1_s2_diffs") or compute_s1_s2_diffs(s1_cat, s1_attrs, s2_cat, s2_attrs, s2_grade))
+    s2_diffs = compute_s1_s2_diffs(s1_cat, s1_attrs, s2_cat, s2_attrs, s2_grade)
 
     pm = str(s3.get("photo_match") or "no_image")
     ref_qual = str(s3.get("ref_image_quality") or "none")
@@ -1741,7 +1813,7 @@ def build_v3_audit_bundle(
             })
 
     # Evaluate STRICT Option-A 5 Gates
-    gate_code_ab = s2_grade in ("A", "B") and final_cat != "非主品类"
+    gate_code_ab = s2_grade in ("A", "B") and final_cat != "非主品类" and len(s2_attrs) >= 2
     gate_ref_valid = mode == "dual_image_verify" and ref_qual in ("clean", "partial_noisy")
     gate_photo_match = pm == "match"
     gate_dual_match = gate_ref_valid and gate_photo_match
