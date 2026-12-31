@@ -19,6 +19,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import queue
@@ -1021,9 +1022,33 @@ class ProductIntelStore:
             ("last_attempt_status", "TEXT"),
             ("last_attempt_error", "TEXT"),
             ("last_attempt_at", "TEXT"),
+            ("review_status", "TEXT NOT NULL DEFAULT ''"),
+            ("review_priority", "TEXT NOT NULL DEFAULT ''"),
+            ("evidence_grade", "TEXT NOT NULL DEFAULT ''"),
+            ("pipeline_version", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col_name not in item_cols:
                 conn.execute(f"ALTER TABLE pi_items ADD COLUMN {col_name} {col_ddl}")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pi_model_search_cache (
+                cache_key TEXT PRIMARY KEY,
+                norm_brand TEXT NOT NULL DEFAULT '',
+                norm_model TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '',
+                evidence_grade TEXT NOT NULL DEFAULT 'D',
+                verification_note TEXT NOT NULL DEFAULT '',
+                attributes_json TEXT NOT NULL DEFAULT '{}',
+                sources_json TEXT NOT NULL DEFAULT '[]',
+                ref_images_json TEXT NOT NULL DEFAULT '[]',
+                tool_result_count INTEGER NOT NULL DEFAULT 0,
+                pipeline_version TEXT NOT NULL DEFAULT 'v3_hybrid',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
 
         grp_cols = self._table_columns(conn, "pi_attr_groups")
         for col_name, col_ddl in (
@@ -1148,6 +1173,12 @@ class ProductIntelStore:
             """
             CREATE INDEX IF NOT EXISTS idx_pi_items_profile_visual_updated
                 ON pi_items (profile_id, image_triggered, updated_at DESC, id DESC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pi_items_profile_review
+                ON pi_items (profile_id, review_status, updated_at DESC, id DESC)
             """
         )
         conn.execute(
@@ -6828,3 +6859,449 @@ CREATE INDEX IF NOT EXISTS idx_pi_v4_pconcepts_idem
                 (candidate_id,),
             ).fetchone()
             return self._row_to_review_candidate(row) if row is not None else None
+
+    # ------------------------------------------------------------------
+    # V3 Hybrid Pipeline: Model Search Cache, Upsert & Human Audit Lock
+    # ------------------------------------------------------------------
+
+    @property
+    def ref_images_dir(self) -> Path:
+        d = self.data_dir / "product_intel_ref_imgs"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def get_model_search_cache(self, cache_key: str) -> dict[str, Any] | None:
+        clean = (cache_key or "").strip()
+        if not clean:
+            return None
+        with self._borrow_readonly_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM pi_model_search_cache WHERE cache_key = ?",
+                (clean,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "cacheKey": str(row["cache_key"]),
+            "normBrand": str(row["norm_brand"]),
+            "normModel": str(row["norm_model"]),
+            "category": str(row["category"]),
+            "evidenceGrade": str(row["evidence_grade"]),
+            "verificationNote": str(row["verification_note"]),
+            "attributes": _json_loads(row["attributes_json"], {}),
+            "sources": _json_loads(row["sources_json"], []),
+            "refImages": _json_loads(row["ref_images_json"], []),
+            "toolResultCount": int(row["tool_result_count"] or 0),
+            "pipelineVersion": str(row["pipeline_version"] or "v3_hybrid"),
+            "updatedAt": str(row["updated_at"]),
+        }
+
+    def upsert_model_search_cache(
+        self,
+        *,
+        cache_key: str,
+        norm_brand: str,
+        norm_model: str,
+        category: str,
+        evidence_grade: str,
+        verification_note: str,
+        attributes: dict[str, Any],
+        sources: list[dict[str, Any]],
+        ref_images: list[dict[str, Any]],
+        tool_result_count: int = 1,
+        pipeline_version: str = "v3_hybrid",
+    ) -> None:
+        clean = (cache_key or "").strip()
+        if not clean:
+            return
+        now = utc_now_iso()
+        # Strip machine-specific localPath so cache stays portable across local/india
+        portable_refs = [
+            {
+                "url": str(r.get("url") or ""),
+                "page_url": str(r.get("page_url") or r.get("pageUrl") or ""),
+                "domain": str(r.get("domain") or ""),
+                "alt": str(r.get("alt") or ""),
+                "pickedBy": str(r.get("pickedBy") or "model"),
+                "origDim": str(r.get("origDim") or ""),
+                "filename": str(r.get("filename") or ""),
+            }
+            for r in ref_images
+            if r.get("filename")
+        ]
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO pi_model_search_cache (
+                    cache_key, norm_brand, norm_model, category, evidence_grade,
+                    verification_note, attributes_json, sources_json, ref_images_json,
+                    tool_result_count, pipeline_version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    category = excluded.category,
+                    evidence_grade = excluded.evidence_grade,
+                    verification_note = excluded.verification_note,
+                    attributes_json = excluded.attributes_json,
+                    sources_json = excluded.sources_json,
+                    ref_images_json = excluded.ref_images_json,
+                    tool_result_count = excluded.tool_result_count,
+                    pipeline_version = excluded.pipeline_version,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean,
+                    norm_brand,
+                    norm_model,
+                    category,
+                    evidence_grade,
+                    verification_note,
+                    _json_dumps(attributes),
+                    _json_dumps(sources),
+                    _json_dumps(portable_refs),
+                    int(tool_result_count),
+                    pipeline_version,
+                    now,
+                    now,
+                ),
+            )
+
+    def upsert_v3_parsed_item(
+        self,
+        *,
+        profile_id: str,
+        source_dataset: str,
+        source_record_id: str,
+        item_key: str,
+        input_text: str,
+        input_images: list[str],
+        bound_fields: dict[str, Any],
+        routed_category: str,
+        attributes: dict[str, Any],
+        v3_audit: dict[str, Any],
+        evidence_grade: str,
+        review_status: str,
+        review_priority: str,
+        image_triggered: bool,
+        pipeline_version: str = "v3_hybrid",
+    ) -> str:
+        """Upsert a v3 hybrid parsed item into pi_items while preserving any humanLocked field overrides."""
+        now = utc_now_iso()
+        content_hash = hashlib.sha256(
+            f"{source_dataset}|{source_record_id}|{input_text[:200]}|{pipeline_version}".encode("utf-8")
+        ).hexdigest()[:24]
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                """
+                SELECT id, profile_version, attributes_json, trace_json, review_status, routed_category
+                FROM pi_items
+                WHERE profile_id = ? AND (item_key = ? OR (source_dataset = ? AND source_record_id = ?))
+                LIMIT 1
+                """,
+                (profile_id, item_key, source_dataset, source_record_id),
+            ).fetchone()
+
+            prof_row = conn.execute("SELECT version FROM pi_profiles WHERE id = ?", (profile_id,)).fetchone()
+            prof_ver = int(prof_row["version"]) if prof_row else 1
+
+            merged_attrs = dict(attributes)
+            merged_audit = json.loads(json.dumps(v3_audit, ensure_ascii=False))
+            eff_review_status = review_status
+            eff_review_priority = review_priority
+            eff_cat = routed_category
+
+            # Preserve humanLocked overrides if item was previously reviewed by a human
+            if existing is not None:
+                old_trace = _json_loads(existing["trace_json"], {})
+                old_v3 = old_trace.get("v3Audit") if isinstance(old_trace, dict) else None
+                if isinstance(old_v3, dict) and old_v3.get("humanReview"):
+                    locked_map: dict[str, dict[str, Any]] = {}
+                    for f in (old_v3.get("auditFields") or []):
+                        if isinstance(f, dict) and f.get("humanLocked") and f.get("code"):
+                            locked_map[str(f["code"])] = f
+                    if locked_map:
+                        for f in (merged_audit.get("auditFields") or []):
+                            code = str(f.get("code") or "")
+                            if code in locked_map:
+                                lf = locked_map[code]
+                                val = str(lf.get("finalValue") or "")
+                                f["finalValue"] = val
+                                f["humanLocked"] = True
+                                f["auditState"] = "green" if val else "missing"
+                                f["sourceBadge"] = "人工定稿"
+                                f["statusTag"] = "人工定稿"
+                                if code == "category" and val:
+                                    eff_cat = val
+                                elif val:
+                                    merged_attrs[code] = {
+                                        "status": "ok",
+                                        "value": val,
+                                        "rawValue": str(f.get("stage1Value") or val),
+                                        "source": "human",
+                                    }
+                        merged_audit["humanReview"] = old_v3["humanReview"]
+                        old_rs = str(existing["review_status"] or "")
+                        if old_rs in ("human_approved", "flagged_wrong_photo", "flagged_wrong_code"):
+                            eff_review_status = old_rs
+                            eff_review_priority = ""
+                            merged_audit["reviewStatus"] = old_rs
+                            merged_audit["reviewPriority"] = ""
+
+            canon_brand = str((merged_attrs.get("brand") or {}).get("value") or "") if isinstance(merged_attrs.get("brand"), dict) else ""
+            trace_payload = {
+                "pipelineVersion": pipeline_version,
+                "routeMethod": "v3_hybrid",
+                "calls": {"calls9bText": 1, "calls9bVisual": int(image_triggered), "calls4b": 0, "calls4bText": 0, "calls4bImage": 0},
+                "v3Audit": merged_audit,
+            }
+
+            if existing is not None:
+                iid = str(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE pi_items SET
+                        profile_version = ?,
+                        item_key = ?,
+                        source_dataset = ?,
+                        source_record_id = ?,
+                        input_text = ?,
+                        input_images_json = ?,
+                        bound_fields_json = ?,
+                        oov_evidences_json = '[]',
+                        routed_category = ?,
+                        canonical_brand = ?,
+                        attributes_json = ?,
+                        groups_json = '{}',
+                        trace_json = ?,
+                        content_hash = ?,
+                        image_triggered = ?,
+                        status = 'completed',
+                        error_message = NULL,
+                        review_status = ?,
+                        review_priority = ?,
+                        evidence_grade = ?,
+                        pipeline_version = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        prof_ver,
+                        item_key,
+                        source_dataset,
+                        source_record_id,
+                        input_text,
+                        _json_dumps(input_images),
+                        _json_dumps(bound_fields),
+                        eff_cat,
+                        canon_brand,
+                        _json_dumps(merged_attrs),
+                        _json_dumps(trace_payload),
+                        content_hash,
+                        int(image_triggered),
+                        eff_review_status,
+                        eff_review_priority,
+                        evidence_grade,
+                        pipeline_version,
+                        now,
+                        iid,
+                    ),
+                )
+            else:
+                iid = f"item_{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    """
+                    INSERT INTO pi_items (
+                        id, profile_id, profile_version, item_key, source_dataset, source_record_id,
+                        input_text, input_images_json, bound_fields_json, oov_evidences_json,
+                        routed_category, canonical_brand, attributes_json, groups_json,
+                        discovered_attributes_json, matched_node_path_json, trace_json, content_hash,
+                        image_triggered, status, error_message,
+                        review_status, review_priority, evidence_grade, pipeline_version,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, '{}', '[]', '[]', ?, ?, ?, 'completed', NULL, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        iid,
+                        profile_id,
+                        prof_ver,
+                        item_key,
+                        source_dataset,
+                        source_record_id,
+                        input_text,
+                        _json_dumps(input_images),
+                        _json_dumps(bound_fields),
+                        eff_cat,
+                        canon_brand,
+                        _json_dumps(merged_attrs),
+                        _json_dumps(trace_payload),
+                        content_hash,
+                        int(image_triggered),
+                        eff_review_status,
+                        eff_review_priority,
+                        evidence_grade,
+                        pipeline_version,
+                        now,
+                        now,
+                    ),
+                )
+        self._notify("item_saved", iid, {"profileId": profile_id, "sourceDataset": source_dataset})
+        return iid
+
+    def apply_parsed_item_review(
+        self,
+        item_id: str,
+        *,
+        decision: str,
+        overrides: dict[str, dict[str, Any]] | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Apply human audit decision & field overrides, locking manually confirmed attributes."""
+        dec_map = {
+            "approve": "human_approved",
+            "flag_wrong_photo": "flagged_wrong_photo",
+            "flag_wrong_code": "flagged_wrong_code",
+            "reopen": "pending_review",
+        }
+        if decision not in dec_map:
+            raise ValueError(f"Unsupported review decision: {decision}")
+        new_status = dec_map[decision]
+        now = utc_now_iso()
+
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM pi_items WHERE id = ?", (item_id,)).fetchone()
+            if row is None:
+                raise KeyError(item_id)
+
+            attrs = _json_loads(row["attributes_json"], {})
+            if not isinstance(attrs, dict):
+                attrs = {}
+            trace = _json_loads(row["trace_json"], {})
+            if not isinstance(trace, dict):
+                trace = {}
+            v3_audit = trace.get("v3Audit")
+            if not isinstance(v3_audit, dict):
+                v3_audit = {"pipelineVersion": "v3_hybrid", "auditFields": [], "gates": [], "counts": {}}
+                trace["v3Audit"] = v3_audit
+
+            audit_fields = list(v3_audit.get("auditFields") or [])
+            field_by_code = {str(f.get("code") or ""): f for f in audit_fields if isinstance(f, dict) and f.get("code")}
+            routed_cat = str(row["routed_category"] or "")
+
+            clean_overrides = overrides or {}
+            applied_overrides: dict[str, Any] = {}
+            for code, ov in clean_overrides.items():
+                if not isinstance(ov, dict):
+                    continue
+                val = str(ov.get("value") or "").strip()
+                choice = str(ov.get("choice") or "manual").strip()
+                applied_overrides[code] = {"value": val, "choice": choice}
+
+                if code == "category" and val:
+                    routed_cat = val
+                elif val:
+                    prev = attrs.get(code) if isinstance(attrs.get(code), dict) else {}
+                    attrs[code] = {
+                        **prev,
+                        "status": "ok",
+                        "value": val,
+                        "rawValue": str(prev.get("rawValue") or val),
+                        "source": "human",
+                    }
+                else:
+                    attrs.pop(code, None)
+
+                f = field_by_code.get(code)
+                if f is not None:
+                    f["finalValue"] = val
+                    f["humanLocked"] = True
+                    f["humanChoice"] = choice
+                    if decision == "approve":
+                        f["auditState"] = "green" if val else "missing"
+                        f["sourceBadge"] = "人工定稿"
+                        f["statusTag"] = "人工定稿"
+                elif val:
+                    nf = {
+                        "code": code,
+                        "label": str(ov.get("label") or code),
+                        "auditState": "green",
+                        "statusTag": "人工补录",
+                        "finalValue": val,
+                        "recommendedValue": val,
+                        "stage1Value": "",
+                        "stage2Value": "",
+                        "imageSeen": "",
+                        "reason": "",
+                        "sourceBadge": "人工定稿",
+                        "sourceStage": "human",
+                        "humanLocked": True,
+                        "humanChoice": choice,
+                    }
+                    audit_fields.append(nf)
+                    field_by_code[code] = nf
+
+            # When approving, convert remaining red/yellow fields to accepted green (preserving original stage1/stage2 history!)
+            if decision == "approve":
+                for f in audit_fields:
+                    if f.get("auditState") in ("red", "yellow"):
+                        val = str(f.get("finalValue") or f.get("recommendedValue") or "").strip()
+                        f["finalValue"] = val
+                        f["humanLocked"] = True
+                        f["auditState"] = "green" if val else "missing"
+                        f["sourceBadge"] = "人工定稿"
+                        f["statusTag"] = "人工已确认"
+                        fc = str(f.get("code") or "")
+                        if fc == "category" and val:
+                            routed_cat = val
+                        elif fc and val:
+                            prev = attrs.get(fc) if isinstance(attrs.get(fc), dict) else {}
+                            attrs[fc] = {**prev, "status": "ok", "value": val, "source": "human"}
+
+            red_c = sum(1 for f in audit_fields if f.get("auditState") == "red")
+            yel_c = sum(1 for f in audit_fields if f.get("auditState") == "yellow")
+            grn_c = sum(1 for f in audit_fields if f.get("auditState") == "green")
+            mis_c = sum(1 for f in audit_fields if f.get("auditState") == "missing")
+            v3_audit["auditFields"] = audit_fields
+            v3_audit["counts"] = {
+                "red": red_c,
+                "yellow": yel_c,
+                "green": grn_c,
+                "missing": mis_c,
+                "totalReviewable": red_c + yel_c,
+            }
+            v3_audit["reviewStatus"] = new_status
+            new_prio = "" if decision != "reopen" else "medium"
+            v3_audit["reviewPriority"] = new_prio
+            v3_audit["humanReview"] = {
+                "decision": decision,
+                "status": new_status,
+                "overrides": applied_overrides,
+                "note": note.strip(),
+                "reviewedAt": now,
+            }
+
+            conn.execute(
+                """
+                UPDATE pi_items SET
+                    routed_category = ?,
+                    attributes_json = ?,
+                    trace_json = ?,
+                    review_status = ?,
+                    review_priority = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    routed_cat,
+                    _json_dumps(attrs),
+                    _json_dumps(trace),
+                    new_status,
+                    new_prio,
+                    now,
+                    item_id,
+                ),
+            )
+
+        self._notify("item_reviewed", item_id, {"decision": decision, "reviewStatus": new_status})
+        return {"itemId": item_id, "reviewStatus": new_status, "reviewedAt": now}

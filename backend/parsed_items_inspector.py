@@ -707,7 +707,13 @@ def get_parsed_items_facets(store: ProductIntelStore, *, profile_id: str | None 
                 SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_cnt,
                 SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_cnt,
                 SUM(CASE WHEN image_triggered = 1 THEN 1 ELSE 0 END) AS visual_cnt,
-                SUM(CASE WHEN oov_evidences_json != '[]' AND oov_evidences_json != '' THEN 1 ELSE 0 END) AS oov_cnt
+                SUM(CASE WHEN oov_evidences_json != '[]' AND oov_evidences_json != '' THEN 1 ELSE 0 END) AS oov_cnt,
+                SUM(CASE WHEN pipeline_version != '' THEN 1 ELSE 0 END) AS v3_cnt,
+                SUM(CASE WHEN review_status = 'auto_approved' THEN 1 ELSE 0 END) AS auto_approved_cnt,
+                SUM(CASE WHEN review_status = 'pending_review' THEN 1 ELSE 0 END) AS pending_review_cnt,
+                SUM(CASE WHEN review_status = 'human_approved' THEN 1 ELSE 0 END) AS human_approved_cnt,
+                SUM(CASE WHEN review_status IN ('flagged_wrong_photo', 'flagged_wrong_code') THEN 1 ELSE 0 END) AS flagged_cnt,
+                SUM(CASE WHEN review_status = 'pending_review' AND review_priority = 'high' THEN 1 ELSE 0 END) AS high_prio_pending_cnt
             FROM pi_items
             WHERE profile_id = ?
             """,
@@ -810,6 +816,12 @@ def get_parsed_items_facets(store: ProductIntelStore, *, profile_id: str | None 
                 "hasOov": int(agg["oov_cnt"] or 0) if agg else 0,
                 "sameStyleGroupCount": ss_cache.dup_group_count if ss_ready else None,
                 "sameStyleItemCount": ss_cache.dup_item_count if ss_ready else None,
+                "v3Total": int(agg["v3_cnt"] or 0) if agg else 0,
+                "autoApproved": int(agg["auto_approved_cnt"] or 0) if agg else 0,
+                "pendingReview": int(agg["pending_review_cnt"] or 0) if agg else 0,
+                "humanApproved": int(agg["human_approved_cnt"] or 0) if agg else 0,
+                "flagged": int(agg["flagged_cnt"] or 0) if agg else 0,
+                "highPriorityPending": int(agg["high_prio_pending_cnt"] or 0) if agg else 0,
             },
             "categories": categories,
             "datasets": [{"value": str(r["ds"]), "count": int(r["cnt"])} for r in ds_rows],
@@ -1102,6 +1114,24 @@ def _summarize_item_row(
             core_chips.append(resolved_by_code[pcode])
             seen_chip_codes.add(pcode)
 
+    v3_audit = trace.get("v3Audit") if isinstance(trace.get("v3Audit"), Mapping) else None
+    v3_summary: dict[str, Any] | None = None
+    if v3_audit is not None:
+        v3_counts = v3_audit.get("counts") if isinstance(v3_audit.get("counts"), Mapping) else {}
+        row_rs = str(row["review_status"] or "") if "review_status" in row.keys() else ""
+        row_rp = str(row["review_priority"] or "") if "review_priority" in row.keys() else ""
+        row_eg = str(row["evidence_grade"] or "") if "evidence_grade" in row.keys() else ""
+        v3_summary = {
+            "evidenceGrade": row_eg or str(v3_audit.get("evidenceGrade") or ""),
+            "reviewStatus": row_rs or str(v3_audit.get("reviewStatus") or ""),
+            "reviewPriority": row_rp or str(v3_audit.get("reviewPriority") or ""),
+            "photoMatch": str(v3_audit.get("photoMatch") or ""),
+            "hasDualRef": bool(v3_audit.get("refImages")),
+            "redCount": int(v3_counts.get("red") or 0),
+            "yellowCount": int(v3_counts.get("yellow") or 0),
+            "greenCount": int(v3_counts.get("green") or 0),
+        }
+
     return {
         "id": str(row["id"]),
         "profileId": str(row["profile_id"]),
@@ -1132,9 +1162,10 @@ def _summarize_item_row(
             "rewrittenCount": rewritten_cnt,
             "oovCount": len(seen_oov_pairs),
             "imageFilledCount": image_filled_cnt,
-            "conflictCount": len(spv_conflicts),
+            "conflictCount": (v3_summary["redCount"] + v3_summary["yellowCount"]) if v3_summary else len(spv_conflicts),
             "hintCount": len(spv_hints),
         },
+        "v3Summary": v3_summary,
         "oovPreviews": oov_previews[:3],
         "m2ReleaseId": row["last_success_release_id"] or trace.get("m2ReleaseId"),
         "createdAt": row["created_at"],
@@ -1190,6 +1221,7 @@ def list_parsed_items(
     dataset_names: list[str] | None = None,
     category: str | None = None,
     status: str = "all",
+    review_status: str = "all",
     visual_filter: str = "all",
     oov_filter: str = "all",
     attr_code: str | None = None,
@@ -1364,6 +1396,17 @@ def list_parsed_items(
             item_clauses.append("i.status = 'failed'")
         elif status == "last_failed":
             item_clauses.append("(i.status = 'failed' OR i.last_attempt_status = 'failed')")
+
+        if review_status == "pending_review":
+            item_clauses.append("i.review_status = 'pending_review'")
+        elif review_status == "auto_approved":
+            item_clauses.append("i.review_status = 'auto_approved'")
+        elif review_status == "human_approved":
+            item_clauses.append("i.review_status = 'human_approved'")
+        elif review_status == "flagged":
+            item_clauses.append("i.review_status IN ('flagged_wrong_photo', 'flagged_wrong_code')")
+        elif review_status == "v3_only":
+            item_clauses.append("i.pipeline_version != ''")
 
         if visual_filter == "triggered":
             item_clauses.append("i.image_triggered = 1")
@@ -1659,13 +1702,18 @@ def list_parsed_items(
         else:
             where_sql = " AND ".join(item_clauses)
             total = int(conn.execute(f"SELECT COUNT(*) FROM pi_items i WHERE {where_sql}", item_params).fetchone()[0])
+            order_sql = (
+                "CASE i.review_priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END ASC, i.updated_at DESC, i.id DESC"
+                if review_status == "pending_review"
+                else "i.updated_at DESC, i.id DESC"
+            )
             if total > 0 and eff_offset < total:
                 id_rows = conn.execute(
                     f"""
                     SELECT i.id
                     FROM pi_items i
                     WHERE {where_sql}
-                    ORDER BY i.updated_at DESC, i.id DESC
+                    ORDER BY {order_sql}
                     LIMIT ? OFFSET ?
                     """,
                     [*item_params, eff_limit, eff_offset],
@@ -2463,6 +2511,28 @@ def get_parsed_item_detail(
             else None
         )
 
+        v3_raw = trace.get("v3Audit") if isinstance(trace.get("v3Audit"), Mapping) else None
+        v3_audit_out: dict[str, Any] | None = None
+        if v3_raw is not None:
+            v3_copy = json.loads(json.dumps(dict(v3_raw), ensure_ascii=False))
+            row_rs = str(row["review_status"] or "") if "review_status" in row.keys() else ""
+            row_rp = str(row["review_priority"] or "") if "review_priority" in row.keys() else ""
+            if row_rs:
+                v3_copy["reviewStatus"] = row_rs
+            if "reviewPriority" not in v3_copy or row_rs in ("human_approved", "flagged_wrong_photo", "flagged_wrong_code"):
+                v3_copy["reviewPriority"] = row_rp
+            enriched_refs = []
+            for rf in (v3_copy.get("refImages") or []):
+                if not isinstance(rf, Mapping):
+                    continue
+                fname = str(rf.get("filename") or "").strip()
+                enriched_refs.append({
+                    **dict(rf),
+                    "imageUrl": f"/desktop/product-intel/ref-images/{fname}" if fname else str(rf.get("sourceUrl") or ""),
+                })
+            v3_copy["refImages"] = enriched_refs
+            v3_audit_out = v3_copy
+
         return {
             "id": str(row["id"]),
             "profileId": pid,
@@ -2506,6 +2576,7 @@ def get_parsed_item_detail(
             },
             "attributeMatrix": attribute_matrix,
             "singlePassAudit": single_pass_audit,
+            "v3Audit": v3_audit_out,
             "stats": {
                 "extractedCount": extracted_total,
                 "rewrittenCount": rewritten_total,

@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Response, Depends, Request
+from pydantic import BaseModel, Field
 from backend.parsed_items_inspector import (
     get_parsed_item_detail,
     get_parsed_items_facets,
@@ -51,6 +52,15 @@ _IMAGE_URL_VALUE_RE = re.compile(
     r"^https?://.+\.(?:jpe?g|png|webp|gif|bmp|avif)(?:[?#].*)?$",
     re.IGNORECASE,
 )
+
+
+_REF_IMAGE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp)$", re.IGNORECASE)
+
+
+class ParsedItemReviewRequest(BaseModel):
+    decision: str = Field(..., pattern="^(approve|flag_wrong_photo|flag_wrong_code|reopen)$")
+    overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    note: str = Field(default="", max_length=1000)
 
 
 def _looks_like_image_value(value: Any) -> bool:
@@ -603,6 +613,7 @@ def create_product_intel_router(
         datasetNames: str | None = None,
         category: str | None = None,
         status: str = "all",
+        reviewStatus: str = "all",
         visualFilter: str = "all",
         oovFilter: str = "all",
         attrCode: str | None = None,
@@ -639,6 +650,7 @@ def create_product_intel_router(
                 dataset_names=parsed_dataset_names,
                 category=category,
                 status=status,
+                review_status=reviewStatus,
                 visual_filter=visualFilter,
                 oov_filter=oovFilter,
                 attr_code=attrCode,
@@ -661,6 +673,38 @@ def create_product_intel_router(
             return await asyncio.to_thread(get_parsed_item_detail, store, item_id=item_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="找不到该商品解析记录。") from exc
+
+    @router.post("/parsed-items/{item_id}/review")
+    async def submit_parsed_item_review(item_id: str, req: ParsedItemReviewRequest) -> dict[str, Any]:
+        try:
+            await asyncio.to_thread(
+                store.apply_parsed_item_review,
+                item_id,
+                decision=req.decision,
+                overrides=req.overrides,
+                note=req.note,
+            )
+            return await asyncio.to_thread(get_parsed_item_detail, store, item_id=item_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到该商品解析记录。") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/ref-images/{filename}")
+    async def get_cached_ref_image(filename: str) -> Response:
+        clean = filename.strip()
+        if not _REF_IMAGE_FILENAME_RE.match(clean):
+            raise HTTPException(status_code=400, detail="无效的参考图文件名。")
+        target = (store.ref_images_dir / clean).resolve()
+        if target.parent != store.ref_images_dir.resolve() or not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail="参考图不存在。")
+        suffix = target.suffix.lower()
+        media_type = "image/png" if suffix == ".png" else ("image/webp" if suffix == ".webp" else "image/jpeg")
+        return Response(
+            content=target.read_bytes(),
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     # ------------------------------------------------------------------
     # Dataset Bindings & Batch Jobs

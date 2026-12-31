@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { ProductIntelDecisionPath } from "./ProductIntelDecisionPath";
 import { ProductIntelSourceCompare } from "./ProductIntelSourceCompare";
+import { ProductIntelV3AuditPane } from "./ProductIntelV3AuditPane";
 import { ProductIntelVisualCanvas } from "./ProductIntelVisualCanvas";
 import {
   fetchParsedItemAttrValues,
@@ -36,6 +37,7 @@ import {
   type ParsedItemVisualSlot,
   type ParsedItemsFacets,
   type ParsedOovFilter,
+  type ParsedReviewStatusFilter,
   type ParsedSameStyleMeta,
   type ParsedStatusFilter,
   type ParsedVisualFilter,
@@ -658,6 +660,7 @@ export function ProductIntelParsedItemsView({
   const [attrSource, setAttrSource] = useState<ParsedAttrSourceFilter>("all");
   const [oovFilter, setOovFilter] = useState<ParsedOovFilter>("all");
   const [statusFilter, setStatusFilter] = useState<ParsedStatusFilter>("all");
+  const [reviewStatusFilter, setReviewStatusFilter] = useState<ParsedReviewStatusFilter>("all");
   const [onlySameStyle, setOnlySameStyle] = useState(false);
   const [sameStyleOf, setSameStyleOf] = useState<string | null>(null);
   const [sameStyleMeta, setSameStyleMeta] = useState<ParsedSameStyleMeta | null>(null);
@@ -701,6 +704,7 @@ export function ProductIntelParsedItemsView({
     setAttrSource("all");
     setOovFilter("all");
     setStatusFilter("all");
+    setReviewStatusFilter("all");
     setOnlySameStyle(false);
     setSameStyleOf(null);
     setSameStyleMeta(null);
@@ -828,6 +832,7 @@ export function ProductIntelParsedItemsView({
         datasetNames: selectedDatasets.length > 0 ? selectedDatasets : undefined,
         category,
         status: statusFilter,
+        reviewStatus: reviewStatusFilter,
         visualFilter,
         oovFilter,
         attrFilters: effectiveAttrFilters.length > 0 ? effectiveAttrFilters : undefined,
@@ -864,6 +869,7 @@ export function ProductIntelParsedItemsView({
     selectedDatasetsKey,
     category,
     statusFilter,
+    reviewStatusFilter,
     visualFilter,
     oovFilter,
     effectiveAttrFiltersKey,
@@ -975,6 +981,7 @@ export function ProductIntelParsedItemsView({
         selectedGroup ||
         pinnedAttrFilters.length > 0 ||
         visualFilter !== "all" ||
+        reviewStatusFilter !== "all" ||
         onlySameStyle ||
         sameStyleOf ||
         advancedActiveCount > 0,
@@ -987,6 +994,7 @@ export function ProductIntelParsedItemsView({
     selectedGroup,
     pinnedAttrFilters.length,
     visualFilter,
+    reviewStatusFilter,
     onlySameStyle,
     sameStyleOf,
     advancedActiveCount,
@@ -1004,6 +1012,7 @@ export function ProductIntelParsedItemsView({
     setAttrSource("all");
     setOovFilter("all");
     setStatusFilter("all");
+    setReviewStatusFilter("all");
     setOnlySameStyle(false);
     setSameStyleOf(null);
     setSameStyleMeta(null);
@@ -1023,6 +1032,49 @@ export function ProductIntelParsedItemsView({
     setSameStyleMeta(null);
     setPage(1);
   }, []);
+
+  const handleV3Reviewed = useCallback(
+    (updated: ParsedItemDetail, advanceNext: boolean) => {
+      setDetail(updated);
+      const v3a = updated.v3Audit;
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === updated.id && v3a
+            ? {
+                ...it,
+                routedCategory: updated.routedCategory,
+                v3Summary: {
+                  evidenceGrade: v3a.evidenceGrade,
+                  reviewStatus: v3a.reviewStatus,
+                  reviewPriority: v3a.reviewPriority,
+                  photoMatch: v3a.photoMatch,
+                  hasDualRef: v3a.refImages.length > 0,
+                  redCount: v3a.counts.red,
+                  yellowCount: v3a.counts.yellow,
+                  greenCount: v3a.counts.green,
+                },
+              }
+            : it,
+        ),
+      );
+      if (advanceNext) {
+        const curIdx = items.findIndex((it) => it.id === updated.id);
+        const nextPending =
+          items.slice(curIdx + 1).find((it) => it.v3Summary?.reviewStatus === "pending_review") ??
+          items[curIdx + 1];
+        if (nextPending && nextPending.id !== updated.id) {
+          setSelectedItemId(nextPending.id);
+          rowRefs.current.get(nextPending.id)?.scrollIntoView({ block: "nearest" });
+        }
+      }
+      if (profileId) {
+        fetchParsedItemsFacets(profileId)
+          .then((res) => setFacets(res))
+          .catch(() => {});
+      }
+    },
+    [items, profileId],
+  );
 
   const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
 
@@ -1163,6 +1215,36 @@ export function ProductIntelParsedItemsView({
             <Plus size={12} aria-hidden="true" />
             <span>联筛</span>
           </button>
+        )}
+
+        {(facets?.totals?.v3Total ?? 0) > 0 && (
+          <div className="pi-vis-segment" role="group" aria-label="审核状态筛选" data-testid="pi-filter-review-segment">
+            {(
+              [
+                { value: "all", label: "全部" },
+                { value: "pending_review", label: `待审核 ${facets?.totals?.pendingReview ?? 0}` },
+                { value: "auto_approved", label: `自动通过 ${facets?.totals?.autoApproved ?? 0}` },
+                { value: "human_approved", label: `已人工审 ${facets?.totals?.humanApproved ?? 0}` },
+                { value: "flagged", label: `错图错号 ${facets?.totals?.flagged ?? 0}` },
+              ] as Array<{ value: ParsedReviewStatusFilter; label: string }>
+            ).map((opt) => {
+              const active = reviewStatusFilter === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`pi-vis-seg-btn ${active ? "is-active" : ""}`}
+                  aria-pressed={active}
+                  onClick={() => {
+                    setReviewStatusFilter(opt.value);
+                    setPage(1);
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
         )}
 
         <div className="pi-vis-segment" role="group" aria-label="看图筛选" data-testid="pi-filter-visual-segment">
@@ -1470,6 +1552,20 @@ export function ProductIntelParsedItemsView({
                             </span>
                             {isFailed ? (
                               <span className="pi-chip-mini is-danger">失败</span>
+                            ) : item.v3Summary ? (
+                              item.v3Summary.reviewStatus === "auto_approved" ? (
+                                <span className="pi-chip-mini is-ok">自动通过</span>
+                              ) : item.v3Summary.reviewStatus === "human_approved" ? (
+                                <span className="pi-chip-mini is-ok">已审</span>
+                              ) : item.v3Summary.reviewStatus === "flagged_wrong_photo" ? (
+                                <span className="pi-chip-mini is-danger">错图</span>
+                              ) : item.v3Summary.reviewStatus === "flagged_wrong_code" ? (
+                                <span className="pi-chip-mini is-danger">错货号</span>
+                              ) : (
+                                <span className={`pi-chip-mini ${item.v3Summary.redCount > 0 || item.v3Summary.photoMatch !== "match" ? "is-danger" : "is-warn"} tabular-nums`}>
+                                  待审{item.v3Summary.redCount + item.v3Summary.yellowCount > 0 ? ` ${item.v3Summary.redCount + item.v3Summary.yellowCount}` : ""}
+                                </span>
+                              )
                             ) : (item.stats.conflictCount ?? 0) > 0 ? (
                               <span className="pi-chip-mini is-danger tabular-nums">冲突 {item.stats.conflictCount}</span>
                             ) : item.stats.oovCount > 0 ? (
@@ -1574,6 +1670,18 @@ export function ProductIntelParsedItemsView({
               <Loader2 size={18} className="desktop-studio-spin" aria-hidden="true" />
               <span>加载商品解析详情...</span>
             </div>
+          ) : detail.v3Audit ? (
+            <ProductIntelV3AuditPane
+              detail={detail}
+              detailLoading={detailLoading}
+              listCollapsed={listCollapsed}
+              sameStyleOf={sameStyleOf}
+              onToggleListCollapsed={() => setListCollapsed((v) => !v)}
+              onOpenSameStyle={handleOpenSameStyleFor}
+              onReviewed={handleV3Reviewed}
+              onCopy={onCopy}
+              onNotice={onNotice}
+            />
           ) : (
             <div className={`pi-detail-scroll ${detailLoading ? "is-refreshing" : ""}`}>
               {/* Item Title Header */}

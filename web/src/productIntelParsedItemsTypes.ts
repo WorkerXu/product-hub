@@ -4,6 +4,13 @@ import { csrfFetch } from "./csrfClient";
 export type ParsedVisualFilter = "all" | "triggered" | "adopted" | "abstained" | "route_image";
 export type ParsedOovFilter = "all" | "has_oov" | "no_oov";
 export type ParsedStatusFilter = "all" | "completed" | "failed" | "last_failed";
+export type ParsedReviewStatusFilter =
+  | "all"
+  | "pending_review"
+  | "auto_approved"
+  | "human_approved"
+  | "flagged"
+  | "v3_only";
 export type ParsedAttrSourceFilter = "all" | "structured" | "text" | "image" | "derived" | "oov";
 
 export interface ParsedItemFacetCount {
@@ -35,6 +42,12 @@ export interface ParsedItemsFacets {
     hasOov: number;
     sameStyleGroupCount?: number | null;
     sameStyleItemCount?: number | null;
+    v3Total?: number;
+    autoApproved?: number;
+    pendingReview?: number;
+    humanApproved?: number;
+    flagged?: number;
+    highPriorityPending?: number;
   };
   categories: ParsedItemFacetCount[];
   datasets: ParsedItemFacetCount[];
@@ -120,6 +133,16 @@ export interface ParsedItemSummary {
     hintCount?: number;
   };
   oovPreviews: ParsedItemOovPreview[];
+  v3Summary?: {
+    evidenceGrade: string;
+    reviewStatus: string;
+    reviewPriority: string;
+    photoMatch: string;
+    hasDualRef: boolean;
+    redCount: number;
+    yellowCount: number;
+    greenCount: number;
+  } | null;
   sameStyleKey?: string | null;
   sameStyleCount?: number;
   m2ReleaseId: string | null;
@@ -306,6 +329,77 @@ export interface ParsedSinglePassAudit {
   knowledgeHints: ParsedSinglePassHint[];
 }
 
+export interface ParsedV3AuditGate {
+  key: string;
+  passed: boolean;
+  label: string;
+}
+
+export interface ParsedV3RefImage {
+  filename: string;
+  domain: string;
+  origDim: string;
+  pageUrl: string;
+  sourceUrl: string;
+  imageUrl: string;
+}
+
+export interface ParsedV3Source {
+  title: string;
+  url: string;
+}
+
+export interface ParsedV3AuditField {
+  code: string;
+  label: string;
+  auditState: "red" | "yellow" | "green" | "missing" | string;
+  statusTag: string;
+  finalValue: string;
+  recommendedValue: string;
+  stage1Value: string;
+  stage2Value: string;
+  imageSeen: string;
+  reason: string;
+  sourceBadge: string;
+  sourceStage: string;
+  humanLocked: boolean;
+  humanChoice?: string;
+}
+
+export interface ParsedV3Audit {
+  pipelineVersion: string;
+  evidenceGrade: "A" | "B" | "C" | "D" | string;
+  reviewStatus: "auto_approved" | "pending_review" | "human_approved" | "flagged_wrong_photo" | "flagged_wrong_code" | string;
+  reviewPriority: "high" | "medium" | "low" | string;
+  searchQuery: string;
+  cacheHit: boolean;
+  gates: ParsedV3AuditGate[];
+  photoMatch: "match" | "wrong_photo" | "variant_mismatch" | "no_image" | string;
+  photoMatchReason: string;
+  refImageQuality: "clean" | "partial_noisy" | "unusable" | "none" | string;
+  refComparison: string;
+  visualSummary: string;
+  visionMode: string;
+  refImages: ParsedV3RefImage[];
+  sources: ParsedV3Source[];
+  verificationNote: string;
+  auditFields: ParsedV3AuditField[];
+  counts: {
+    red: number;
+    yellow: number;
+    green: number;
+    missing: number;
+    totalReviewable: number;
+  };
+  humanReview?: {
+    decision: string;
+    status: string;
+    overrides: Record<string, { value: string; choice: string }>;
+    note: string;
+    reviewedAt: string;
+  } | null;
+}
+
 export interface ParsedItemDetail {
   id: string;
   profileId: string;
@@ -337,6 +431,7 @@ export interface ParsedItemDetail {
   visualCanvas: ParsedItemVisualCanvas;
   attributeMatrix: ParsedItemMatrixRow[];
   singlePassAudit?: ParsedSinglePassAudit | null;
+  v3Audit?: ParsedV3Audit | null;
   stats: {
     extractedCount: number;
     rewrittenCount: number;
@@ -367,6 +462,7 @@ export interface ParsedItemsListParams {
   datasetNames?: string[];
   category?: string;
   status?: ParsedStatusFilter;
+  reviewStatus?: ParsedReviewStatusFilter;
   visualFilter?: ParsedVisualFilter;
   oovFilter?: ParsedOovFilter;
   attrCode?: string;
@@ -430,6 +526,7 @@ export function fetchParsedItemsList(
   }
   if (args.category && args.category !== "all") params.set("category", args.category);
   if (args.status && args.status !== "all") params.set("status", args.status);
+  if (args.reviewStatus && args.reviewStatus !== "all") params.set("reviewStatus", args.reviewStatus);
   if (args.visualFilter && args.visualFilter !== "all") params.set("visualFilter", args.visualFilter);
   if (args.oovFilter && args.oovFilter !== "all") params.set("oovFilter", args.oovFilter);
   if (args.attrCode) params.set("attrCode", args.attrCode);
@@ -447,6 +544,24 @@ export function fetchParsedItemsList(
 
 export function fetchParsedItemDetail(itemId: string, signal?: AbortSignal): Promise<ParsedItemDetail> {
   return apiJson<ParsedItemDetail>(`/parsed-items/${encodeURIComponent(itemId)}`, { signal });
+}
+
+export async function submitParsedItemReview(
+  itemId: string,
+  payload: {
+    decision: "approve" | "flag_wrong_photo" | "flag_wrong_code" | "reopen";
+    overrides?: Record<string, { value: string; choice: "stage1" | "stage2" | "manual"; label?: string }>;
+    note?: string;
+  },
+): Promise<ParsedItemDetail> {
+  return apiJson<ParsedItemDetail>(`/parsed-items/${encodeURIComponent(itemId)}/review`, {
+    method: "POST",
+    body: JSON.stringify({
+      decision: payload.decision,
+      overrides: payload.overrides || {},
+      note: payload.note || "",
+    }),
+  });
 }
 
 export interface RawEmittedRecordResponse {

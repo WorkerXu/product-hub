@@ -505,6 +505,12 @@ def test_parsed_items_facets_search_filters_and_decision_paths(tmp_path: Path):
         "hasOov": 1,
         "sameStyleGroupCount": 0,
         "sameStyleItemCount": 0,
+        "v3Total": 0,
+        "autoApproved": 0,
+        "pendingReview": 0,
+        "humanApproved": 0,
+        "flagged": 0,
+        "highPriorityPending": 0,
     }
     attr_codes = [a["code"] for a in facets["attributes"]]
     assert "brand" in attr_codes and "strap_material" in attr_codes and "category" in attr_codes
